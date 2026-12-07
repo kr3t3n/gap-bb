@@ -51,7 +51,7 @@
     "@bb/server-contract": "workspace:*",
     "@bb/templates": "workspace:*",
     "hono": "^4.7.0",
-    "ws": "^8.19.0",
+    "ws": "^8.23.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {

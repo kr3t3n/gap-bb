@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@bb/tunnel-contract": "workspace:*",
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@bb/tsconfig": "workspace:*",

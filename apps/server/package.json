@@ -47,7 +47,7 @@
     "pino-pretty": "^13.0.0",
     "pino-roll": "^4.0.0",
     "semver": "^7.7.0",
-    "ws": "^8.19.0",
+    "ws": "^8.23.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -64,6 +64,6 @@
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "typescript-7": "npm:typescript@^7.0.2",
     "vitest": "^4.1.11",
-    "ws": "^8.19.0"
+    "ws": "^8.23.0"
   }
 }

@@ -10,58 +10,106 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import type { ComposerView, PluginComposerScope } from "@get-bb/plugin-sdk";
+import type {
+  ComposerSelection,
+  ComposerView,
+  PluginComposerScope,
+} from "@get-bb/plugin-sdk";
 import { isComposerDraftEmpty } from "@get-bb/plugin-sdk/internal/composer-view";
 import type { PromptDraftState } from "@bb/client-core";
 
-/**
- * Binds plugin composer hooks to the exact composer owned by a pane. This is
- * authoritative even when the route points at another split pane and also
- * carries host-only state such as root-project selection or an inline queued
- * message editor.
- *
- * A host must stay referentially stable while the user types: it is published
- * to the pane scope (and provided via context) where large non-draft
- * subscribers such as the secondary-panel layout hold it, so a per-keystroke
- * identity would re-render the whole thread shell per character. The live
- * draft is therefore exposed as `getCurrent` + `subscribeDraft` instead of a
- * value field; draft consumers read it via `usePluginComposerHostDraft`.
- */
 export interface PluginComposerHost {
   scope: PluginComposerScope;
   textEffectKey: string;
   getCurrent(): PromptDraftState;
-  /**
-   * Subscribes to changes of `getCurrent()`'s committed result. Returns an
-   * unsubscribe function. Must be identity-stable for the host's lifetime.
-   */
   subscribeDraft(listener: () => void): () => void;
+  getSelection?(): ComposerSelection;
+  subscribeSelection?(listener: () => void): () => void;
   setDraft(next: PromptDraftState): void;
+  isAvailable?(): boolean;
   focus(): void;
+  sendsOnEnter?: boolean;
+  setSelection?(selection: ComposerSelection): Promise<ComposerSelection>;
 }
 
-export function composerScopeIdentity(scope: PluginComposerScope): string {
+export type ComposerScopeIdentityInput =
+  | { kind: "thread"; threadId: string }
+  | { kind: "queued-message"; threadId: string; queuedMessageId: string }
+  | { kind: "new-thread"; projectId: string | null }
+  | { kind: "threads"; threadIds: readonly string[] };
+
+export function composerScopeIdentity(
+  scope: ComposerScopeIdentityInput,
+): string {
   switch (scope.kind) {
     case "thread":
       return `thread/${scope.threadId}`;
     case "queued-message":
       return `queued-message/${scope.threadId}/${scope.queuedMessageId}`;
-    case "side-chat":
-      return `side-chat/${scope.projectId}/${scope.parentThreadId}/${scope.tabId}/${scope.childThreadId ?? "draft"}`;
     case "new-thread":
       return `new-thread/${scope.projectId ?? "unresolved"}`;
+    case "threads":
+      return `threads/${scope.threadIds.join(",")}`;
   }
+}
+
+export type ComposerDraftStore = Pick<
+  PluginComposerHost,
+  "getCurrent" | "subscribeDraft" | "setDraft"
+>;
+
+export type ComposerDraftSource = Pick<
+  PluginComposerHost,
+  "getCurrent" | "subscribeDraft"
+>;
+
+export function createComposerDraftStore(
+  initial: PromptDraftState,
+): ComposerDraftStore {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getCurrent: () => current,
+    subscribeDraft: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    setDraft: (next) => {
+      if (next === current) return;
+      current = next;
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
+function cachedDraftSelection<T>(
+  source: ComposerDraftSource,
+  select: (draft: PromptDraftState) => T,
+): () => T {
+  let cache: { draft: PromptDraftState; value: T } | null = null;
+  return () => {
+    const draft = source.getCurrent();
+    if (cache?.draft !== draft) cache = { draft, value: select(draft) };
+    return cache.value;
+  };
+}
+
+export function useComposerDraftSelector<T>(
+  source: ComposerDraftSource,
+  select: (draft: PromptDraftState) => T,
+): T {
+  const getSnapshot = useMemo(
+    () => cachedDraftSelection(source, select),
+    [select, source],
+  );
+  return useSyncExternalStore(source.subscribeDraft, getSnapshot, getSnapshot);
 }
 
 const subscribeToNoDraft = () => () => {};
 const getNoDraft = () => null;
 
-/**
- * The live draft of a composer host. This is the only reactive read of a
- * host's draft: the host object itself stays identity-stable across
- * keystrokes, so components that hold a host without calling this hook do not
- * re-render while the user types.
- */
 export function usePluginComposerHostDraft(
   host: PluginComposerHost | null,
 ): PromptDraftState | null {
@@ -70,15 +118,6 @@ export function usePluginComposerHostDraft(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-/**
- * `subscribeDraft` for hosts whose draft lives in React state (the inline
- * queued-message and sent-message editors) rather than in the prompt-draft
- * store. Returns a stable subscribe function; listeners fire in a layout
- * effect after a render committed a different `draft` identity, by which point
- * the host's ref-backed `getCurrent` already returns the new value (edit
- * commits write their ref synchronously, `useLatestRef` writes during render).
- * Pass null while the corresponding editor is closed.
- */
 export function useComposerHostDraftNotifier(
   draft: PromptDraftState | null,
 ): (listener: () => void) => () => void {
@@ -105,64 +144,130 @@ export function useComposerHostDraftNotifier(
   return store.subscribe;
 }
 
+function createComposerSelectionStore(key: string, initial: ComposerSelection) {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    key,
+    getSelection: () => current,
+    subscribeSelection: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    publish: (next: ComposerSelection) => {
+      if (current === next) return;
+      current = next;
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
+export function useComposerHostSelection(
+  key: string,
+  selection: ComposerSelection,
+): Required<Pick<PluginComposerHost, "getSelection" | "subscribeSelection">> {
+  const [binding, setBinding] = useState(() =>
+    createComposerSelectionStore(key, selection),
+  );
+  let store = binding;
+  if (binding.key !== key) {
+    store = createComposerSelectionStore(key, selection);
+    setBinding(store);
+  }
+  useLayoutEffect(() => {
+    store.publish(selection);
+  }, [selection, store]);
+  return store;
+}
+
 interface PluginComposerViewModelInput {
   scope: PluginComposerScope;
   layout: ComposerView["layout"];
-  text: string;
-  attachmentCount: number;
   isRunning: boolean;
   isSubmitting: boolean;
 }
 
-/** The single model builder shared by concrete composer shells and the editor. */
-export function usePluginComposerViewModel({
+export type PluginComposerStaticView = Omit<ComposerView, "draft">;
+
+export function usePluginComposerStaticViewModel({
   scope,
   layout,
-  text,
-  attachmentCount,
   isRunning,
   isSubmitting,
-}: PluginComposerViewModelInput): ComposerView {
+}: PluginComposerViewModelInput): PluginComposerStaticView {
   return useMemo(
-    () => ({
-      scope,
-      layout,
-      draft: {
-        text,
-        isEmpty: isComposerDraftEmpty(text, attachmentCount),
-        attachmentCount,
-      },
-      run: { isRunning, isSubmitting },
-    }),
-    [attachmentCount, isRunning, isSubmitting, layout, scope, text],
+    () => ({ scope, layout, run: { isRunning, isSubmitting } }),
+    [isRunning, isSubmitting, layout, scope],
   );
+}
+
+export function composerViewDraft(
+  draft: PromptDraftState,
+): ComposerView["draft"] {
+  return {
+    text: draft.text,
+    isEmpty: isComposerDraftEmpty(draft.text, draft.attachments.length),
+    attachmentCount: draft.attachments.length,
+  };
 }
 
 const PluginComposerHostContext = createContext<
   PluginComposerHost | null | undefined
 >(undefined);
 
-/** Reactive composer state supplied by the concrete prompt-box host. */
-export const PluginComposerViewContext = createContext<
-  ComposerView | undefined
+interface PluginComposerViewSource {
+  view: PluginComposerStaticView;
+  draft: ComposerDraftSource;
+}
+
+const PluginComposerViewContext = createContext<
+  PluginComposerViewSource | undefined
 >(undefined);
 
 export function PluginComposerViewProvider({
   children,
-  value,
+  draft,
+  view,
 }: {
   children: ReactNode;
-  value: ComposerView;
+  draft: ComposerDraftSource;
+  view: PluginComposerStaticView;
 }) {
+  const source = useMemo(() => ({ view, draft }), [draft, view]);
   return (
-    <PluginComposerViewContext.Provider value={value}>
+    <PluginComposerViewContext.Provider value={source}>
       {children}
     </PluginComposerViewContext.Provider>
   );
 }
 
+export function useOptionalPluginComposerStaticView():
+  | PluginComposerStaticView
+  | undefined {
+  return useContext(PluginComposerViewContext)?.view;
+}
+
+const EMPTY_VIEW_DRAFT: PromptDraftState = {
+  text: "",
+  mentions: [],
+  attachments: [],
+};
+const NO_DRAFT_SOURCE: ComposerDraftSource = {
+  getCurrent: () => EMPTY_VIEW_DRAFT,
+  subscribeDraft: () => () => {},
+};
+
 export function useOptionalPluginComposerView(): ComposerView | undefined {
-  return useContext(PluginComposerViewContext);
+  const source = useContext(PluginComposerViewContext);
+  const draft = useComposerDraftSelector(
+    source?.draft ?? NO_DRAFT_SOURCE,
+    composerViewDraft,
+  );
+  const staticView = source?.view;
+  return useMemo(
+    () => (staticView === undefined ? undefined : { ...staticView, draft }),
+    [draft, staticView],
+  );
 }
 
 interface PluginComposerHostStore {
@@ -216,10 +321,6 @@ export function PluginComposerHostProvider({
   );
 }
 
-/**
- * Shares an active composer host with sibling plugin surfaces in one compose
- * pane without forcing the pane owner to lift the transient draft state.
- */
 export function PluginComposerHostScopeProvider({
   children,
 }: {
@@ -233,7 +334,6 @@ export function PluginComposerHostScopeProvider({
   );
 }
 
-/** Publishes a nested composer's current host to its enclosing pane scope. */
 export function usePublishPluginComposerHost(
   host: PluginComposerHost | null,
 ): void {

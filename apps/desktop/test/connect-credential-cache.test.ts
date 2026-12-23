@@ -11,7 +11,6 @@ const CREDENTIAL = {
   serverUrl: "https://laptop.getbb.app",
 };
 
-/** Stand-in for the OS keychain: a reversible byte tag, never plain JSON. */
 function createEncryption(
   available = true,
 ): ConnectCredentialEncryption & { available: boolean } {
@@ -54,6 +53,19 @@ function createFs(seed: Buffer | null = null): ConnectCredentialCacheFs & {
 }
 
 describe("createConnectCredentialCache", () => {
+  it("does not access the keychain when the profile has no saved credential", async () => {
+    const encryption = createEncryption();
+    vi.spyOn(encryption, "isEncryptionAvailable").mockImplementation(() => {
+      throw new Error("Keychain access requires user interaction");
+    });
+    const cache = createConnectCredentialCache({
+      encryption,
+      fs: createFs(),
+      userDataPath: "/data",
+    });
+    await expect(cache.read()).resolves.toBeNull();
+  });
+
   it("round-trips a credential through the keychain", async () => {
     const fs = createFs();
     const cache = createConnectCredentialCache({
@@ -63,7 +75,6 @@ describe("createConnectCredentialCache", () => {
     });
 
     await cache.write(CREDENTIAL);
-    // Only sealed bytes reach the disk; the cache never writes plain JSON.
     expect(fs.file?.toString().startsWith("sealed:")).toBe(true);
     await expect(cache.read()).resolves.toEqual(CREDENTIAL);
 
@@ -83,8 +94,6 @@ describe("createConnectCredentialCache", () => {
     });
     await cache.write(CREDENTIAL);
 
-    // The caller checks this before enrolling, so a keychain-less machine
-    // never burns an account machine slot on every launch.
     expect(cache.canPersist()).toBe(false);
     expect(encryptString).not.toHaveBeenCalled();
     expect(fs.file).toBeNull();

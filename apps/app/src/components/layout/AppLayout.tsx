@@ -1,40 +1,61 @@
+import { useChildThreads } from "@/hooks/queries/thread-queries";
+import { useCorePageTitle } from "./core-page-title";
+import { type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import {
-  type MouseEvent as ReactMouseEvent,
-  type Ref,
-  type ReactNode,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
 } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { Link, matchPath, useLocation, useNavigate } from "react-router-dom";
+import {
+  Link,
+  matchPath,
+  Navigate,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
+import { useImmediateRouteNavigate } from "@/components/ui/app-route-anchor";
 import type { ProjectResponse } from "@bb/server-contract";
 import { Icon } from "@bb/shared-ui/icon";
-import { RESOURCE_ROUTE_LABEL_EVENT } from "@bb/shared-ui/resource-list";
+import { useRedirectRetiredPluginPaths } from "@/lib/retired-plugin-redirect";
+import { TooltipProvider } from "@bb/shared-ui/tooltip";
 import {
   SidebarInset,
   SidebarProvider,
   SidebarTrigger,
+  useIsSidebarFramed,
+  useSidebar,
 } from "@/components/ui/sidebar.js";
 import {
+  resolveThreadTitleDisplayText,
   ThreadTitleMentionResourcesProvider,
   useSidebarThreadTitleMentionResources,
 } from "@/components/thread/ThreadTitleMentions";
-import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
 import { CommandPalette } from "@/components/commands/CommandPalette";
-import {
-  resolveAutomationBreadcrumbs,
-  resolveToolsAreaHeaderMeta,
-  resolveToolsBreadcrumbs,
-} from "@/components/tools/tools-navigation";
+import { NotificationCenter } from "@/components/notifications/NotificationCenter";
+import { resolvePluginsWorkspaceHeaderMeta } from "@/components/tools/tools-navigation";
 import { AppBreadcrumbs } from "./AppBreadcrumbs";
-import { resourceRouteLabelAtom } from "./resourceRouteLabelAtom";
+import { PageTitleHeader } from "./PageTitleHeader";
+import {
+  PageHeaderActionsProvider,
+  PageHeaderActionsTarget,
+} from "./page-header-actions";
+import {
+  PageTitleProvider,
+  usePageTitleValue,
+  focusedPageTitleAtom,
+} from "./page-title";
 import { AppPageHeader, HEADER_ICON_BUTTON_CLASS } from "./AppPageHeader";
 import { stripProjectThreads } from "@/hooks/queries/project-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import {
   didThreadDetailBootstrapRefreshAfterMount,
-  getLatestPendingInteraction,
   useThread,
   useThreadDetailBootstrap,
   useThreadPendingInteractions,
@@ -42,63 +63,87 @@ import {
 import { useRouteState } from "@/hooks/useRouteState";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
+import { APP_OVERLAY_LAYER } from "@/components/ui/app-overlay-layers";
+import {
+  COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS,
+  useFixedChromePanelShelfState,
+} from "@/components/ui/secondary-panel-shelf-visibility";
+import { LazyProjectPathDialog } from "@/components/dialogs/LazyProjectPathDialog";
 import { ProjectActionsMenu } from "@/components/project/ProjectActionsMenu";
 import { ProjectActionsProvider } from "@/components/project/ProjectActionsProvider";
 import {
   PluginPanelHeaderActions,
   PluginPanelHeaderCenter,
 } from "@/components/plugin/PluginPanelHeader";
+import { PluginAppOverlays } from "@/components/plugin/PluginAppOverlays";
+import { ThreadRowMetadataCollectors } from "@/components/plugin/ThreadRowMetadataCollectors";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
 import {
   usePluginNavPanelChrome,
   type PluginNavPanelChrome,
 } from "@/lib/plugin-nav-panel-chrome";
 import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
-import { createLocalStorageSyncStorage } from "@/lib/browser-storage";
+import { createTabScopedStorage } from "@/lib/browser-storage";
 import {
   BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
   CHROME_ROW_CLASS,
   getBbDesktopInfo,
   MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
-  MACOS_CHROME_TRAFFIC_LIGHT_AXIS_NUDGE_CLASS,
+  MACOS_TITLE_BAR_CONTROL_AXIS_CLASS,
+  MACOS_TITLE_BAR_CONTROL_SIZE_CLASS,
   MACOS_TRAFFIC_LIGHT_RESERVE_OFFSET_CLASS,
+  MACOS_TRAFFIC_LIGHT_RESERVE_PADDING_CLASS,
   MACOS_WINDOW_DRAG_CLASS,
   shouldReserveMacosTrafficLights,
   shouldUseMacosDesktopChrome,
 } from "@/lib/bb-desktop";
 import { useDesktopWindowState } from "@/hooks/useDesktopWindowState";
+import { useDataDirectoryCommand } from "@/hooks/useDataDirectoryCommand";
+import { useWindowReloadCommand } from "@/hooks/useWindowReloadCommand";
+import { usePluginSafeModeCommands } from "@/hooks/usePluginSafeModeCommands";
+import { usePluginCachePruneCommand } from "@/hooks/usePluginCachePruneCommand";
+import { useServerDaemonLogsCommand } from "@/hooks/useServerDaemonLogsCommand";
 import {
   getLegacyProjectComposeRoutePath,
-  getProjectSettingsRoutePath,
   getRootComposeRoutePath,
-  getThreadRoutePath,
+  getThreadLocationPath,
   isProjectlessProjectId,
-  isToolsRoutePath,
-  PLUGIN_PANEL_ROUTE_PATH,
   SETTINGS_ROUTE_PATH,
 } from "@/lib/route-paths";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import { IframeDragGuardOverlay } from "@/lib/iframe-drag-guard";
 import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
 import { useFaviconBadge } from "@/lib/favicon-color-preference";
-import { shouldShowFaviconAttentionDot } from "./faviconAttentionDot";
+import { shellSetBadge } from "@/lib/native-shell";
+import {
+  desktopAttentionThreads,
+  shouldShowFaviconAttentionDot,
+} from "./faviconAttentionDot";
 import { AppLayoutSidebar } from "./AppLayoutSidebar";
+import { resolveRouteSidebar } from "./routeSidebar";
+import { NAV_RAIL_COLLAPSED_SIDEBAR_WIDTH } from "@/components/sidebar/navRailWidth";
+import { useSidebarNavigationPlacement } from "@/components/sidebar/sidebarNavigationProvider";
+import { SidebarHistoryNavigationControls } from "@/components/sidebar/SidebarHistoryNavigationControls";
 import {
   useAppCommandHandler,
   useAppCommandShortcut,
 } from "@/components/commands/AppCommandProvider";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
-import {
-  shouldRestoreIOSViewportOnKeyboardDismissal,
-  useMobileVisualViewportHeight,
-} from "./useMobileVisualViewportHeight";
+import { useMobileVisualViewportHeight } from "./useMobileVisualViewportHeight";
+import { isIOSWebKit } from "@/lib/ios-webkit";
 import { wsManager } from "@/lib/ws";
-import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { findPaneByThread } from "@/lib/split-layout";
-import { applyThreadOpenToLayout } from "@/views/thread-detail/splitThreadNavigation";
+import { openThread } from "@/lib/split-layout/openThread";
+import { paneContentForPathname } from "@/views/thread-detail/splitThreadNavigation";
 import { useAppSettingsRouteMemory } from "@/hooks/useAppSettingsRouteMemory";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { useOpenNewThread } from "@/hooks/useOpenNewThread";
+import { BackToAppCommandHandler } from "./BackToAppCommandHandler";
+import { HistoryCommandHandlers } from "./HistoryCommandHandlers";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+
+const SettingsPageTitlePublisher = lazy(
+  () => import("@/components/settings/SettingsPageTitlePublisher"),
+);
 
 const SIDEBAR_WIDTH_KEY = "bb.sidebar.width";
 const SIDEBAR_OPEN_KEY = "bb.sidebar.open";
@@ -110,46 +155,43 @@ function clampSidebarWidth(value: number) {
   return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, value));
 }
 
-const sidebarWidthStorage = createLocalStorageSyncStorage<number>({
-  parse: (storedValue, initialValue) => {
-    if (storedValue === null) {
-      return initialValue;
-    }
-    const parsedValue = Number(storedValue);
-    if (!Number.isFinite(parsedValue)) {
-      return initialValue;
-    }
-    return clampSidebarWidth(parsedValue);
+const sidebarWidthStorage = createTabScopedStorage<number>(
+  {
+    parse: (storedValue, initialValue) => {
+      if (storedValue === null) {
+        return initialValue;
+      }
+      const parsedValue = Number(storedValue);
+      if (!Number.isFinite(parsedValue)) {
+        return initialValue;
+      }
+      return clampSidebarWidth(parsedValue);
+    },
+    serialize: (value) => String(clampSidebarWidth(value)),
   },
-  serialize: (value) => String(clampSidebarWidth(value)),
-});
+  { persistInitialValue: true },
+);
+
 const sidebarWidthAtom = atomWithStorage<number>(
   SIDEBAR_WIDTH_KEY,
   SIDEBAR_DEFAULT_WIDTH,
   sidebarWidthStorage,
   { getOnInit: true },
 );
-// The in-flight width while the resize handle is dragged, or null at rest.
-// Written from the drag's animation-frame callback and read only by the
-// bridge below, so a frame of dragging re-renders the bridge and the
-// `Sidebar` element (which writes `--sidebar-width` on the two elements that
-// use it) and nothing else: not AppLayout, not the route subtree, and no
-// ancestor of the thread timeline changes style.
 const sidebarLiveWidthAtom = atom<number | null>(null);
 
-// Held in jotai (rather than as `useState` inside AppLayout) so that toggling
-// the sidebar does not re-render AppLayout — only the small bridge below
-// subscribes. AppLayout's `children` reference stays stable across toggles,
-// so React's element-reference bailout skips re-rendering the entire route
-// subtree (ThreadDetailView, the timeline, etc.).
-const sidebarOpenStorage = createLocalStorageSyncStorage<boolean>({
-  parse: (storedValue, initialValue) => {
-    if (storedValue === "true") return true;
-    if (storedValue === "false") return false;
-    return initialValue;
+const sidebarOpenStorage = createTabScopedStorage<boolean>(
+  {
+    parse: (storedValue, initialValue) => {
+      if (storedValue === "true") return true;
+      if (storedValue === "false") return false;
+      return initialValue;
+    },
+    serialize: (value) => String(value),
   },
-  serialize: (value) => String(value),
-});
+  { persistInitialValue: true },
+);
+
 const sidebarOpenAtom = atomWithStorage<boolean>(
   SIDEBAR_OPEN_KEY,
   true,
@@ -158,7 +200,7 @@ const sidebarOpenAtom = atomWithStorage<boolean>(
 );
 
 interface SidebarStateBridgeProps {
-  providerRef: Ref<HTMLDivElement>;
+  usesDesktopChrome: boolean;
   children: ReactNode;
 }
 
@@ -166,10 +208,11 @@ type SidebarResizeMouseEvent = ReactMouseEvent<HTMLDivElement>;
 type SidebarOpenChangeHandler = (open: boolean) => void;
 
 function SidebarStateBridge({
-  providerRef,
+  usesDesktopChrome,
   children,
 }: SidebarStateBridgeProps) {
   const [open, setOpen] = useAtom(sidebarOpenAtom);
+  const hasRail = useSidebarNavigationPlacement() === "rail";
   const sidebarWidth = useAtomValue(sidebarWidthAtom);
   const sidebarLiveWidth = useAtomValue(sidebarLiveWidthAtom);
   const handleOpenChange = useCallback<SidebarOpenChangeHandler>(
@@ -185,9 +228,13 @@ function SidebarStateBridge({
   });
   return (
     <SidebarProvider
-      ref={providerRef}
       width={`${sidebarLiveWidth ?? sidebarWidth}px`}
+      collapsedRailWidth={
+        hasRail ? NAV_RAIL_COLLAPSED_SIDEBAR_WIDTH : undefined
+      }
+      framed={usesDesktopChrome}
       data-testid="app-layout-root"
+      data-app-shell=""
       open={open}
       onOpenChange={handleOpenChange}
     >
@@ -200,30 +247,25 @@ function resetSidebarResizeDocumentState(): void {
   document.body.classList.remove("sidebar-resizing");
 }
 
+const MACOS_SIDEBAR_TRIGGER_TRANSITION_CLASS =
+  "[transition:left_120ms_linear,padding-left_120ms_linear]";
+
 interface SidebarTriggerOverlayProps {
   reserveMacosTrafficLights: boolean;
   usesDesktopChrome: boolean;
 }
 
-/**
- * Sidebar toggle pinned at the app's top-left, rendered once at the layout root
- * — outside the sliding sidebar panel and the content inset — so it holds a
- * constant position while the sidebar animates in/out behind it, instead of
- * riding whichever container would otherwise host it. The collapsed page header
- * reserves its footprint as animated padding (see AppPageHeader), so toggling
- * slides the header content smoothly past it rather than snapping around a
- * toggle that mounts/unmounts in the header.
- *
- * Desktop chrome keeps the strip a window-drag region; only the button itself
- * is no-drag, so the title strip above and below the (shorter) button stays
- * draggable rather than becoming an oversized dead zone. When macOS traffic
- * lights are visible it offsets past them; in fullscreen, where the lights are
- * hidden, it uses the same small top-left inset as browser chrome.
- */
 function SidebarTriggerOverlay({
   reserveMacosTrafficLights,
   usesDesktopChrome,
 }: SidebarTriggerOverlayProps) {
+  const isCompactViewport = useIsCompactViewport();
+  const { openMobile } = useSidebar();
+  const isFramed = useIsSidebarFramed();
+  const panelShelfState = useFixedChromePanelShelfState({
+    isCompactViewport,
+    isSidebarDrawerOpen: openMobile,
+  });
   const shortcut = useAppCommandShortcut("sidebar.toggle");
   const triggerProps = {
     "aria-label": shortcut
@@ -231,33 +273,54 @@ function SidebarTriggerOverlay({
       : "Toggle sidebar",
     "aria-keyshortcuts": shortcut?.ariaKeyshortcuts,
   };
+  if (isFramed) {
+    return (
+      <div
+        data-testid="app-window-title-bar"
+        style={{ zIndex: APP_OVERLAY_LAYER.sidebarTrigger }}
+        className={cn(
+          "pointer-events-none fixed top-0 left-0",
+          "flex h-(--bb-window-title-bar-height) items-center",
+          MACOS_TITLE_BAR_CONTROL_AXIS_CLASS,
+          MACOS_TITLE_BAR_CONTROL_SIZE_CLASS,
+          reserveMacosTrafficLights
+            ? MACOS_TRAFFIC_LIGHT_RESERVE_PADDING_CLASS
+            : BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
+        )}
+      >
+        <div
+          className={cn(
+            "pointer-events-auto flex items-center gap-(--bb-title-bar-sidebar-toggle-gap)",
+            MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
+          )}
+        >
+          <SidebarHistoryNavigationControls className="gap-0" />
+          <SidebarTrigger {...triggerProps} />
+        </div>
+      </div>
+    );
+  }
   if (usesDesktopChrome) {
     return (
       <div
         data-testid="app-desktop-sidebar-trigger"
+        data-panel-shelf={panelShelfState}
+        style={{ zIndex: APP_OVERLAY_LAYER.sidebarTrigger }}
         className={cn(
-          "fixed top-0 z-50",
+          "fixed top-0 motion-reduce:transition-none!",
+          COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS,
           CHROME_ROW_CLASS,
+          MACOS_SIDEBAR_TRIGGER_TRANSITION_CLASS,
           reserveMacosTrafficLights
             ? MACOS_TRAFFIC_LIGHT_RESERVE_OFFSET_CLASS
-            : "left-0",
-          !reserveMacosTrafficLights && BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
+            : ["left-0", BROWSER_SIDEBAR_TRIGGER_INSET_CLASS],
           MACOS_WINDOW_DRAG_CLASS,
+          MACOS_TITLE_BAR_CONTROL_SIZE_CLASS,
         )}
       >
-        {/* The overlay's CHROME_ROW_CLASS box-centers the trigger on the shared
-            traffic-light axis, matching the sidebar arrows and page-title
-            header in desktop chrome. */}
         <SidebarTrigger
           className={MACOS_CHROME_CONTROL_NO_DRAG_CLASS}
           {...triggerProps}
-        />
-        <AppCommandShortcutHint
-          shortcut={shortcut}
-          className={cn(
-            "absolute left-full ml-1",
-            MACOS_CHROME_TRAFFIC_LIGHT_AXIS_NUDGE_CLASS,
-          )}
         />
       </div>
     );
@@ -265,17 +328,20 @@ function SidebarTriggerOverlay({
   return (
     <div
       data-testid="app-sidebar-trigger-overlay"
+      data-panel-shelf={panelShelfState}
+      style={{
+        zIndex: isCompactViewport
+          ? APP_OVERLAY_LAYER.compactSidebarTrigger
+          : APP_OVERLAY_LAYER.sidebarTrigger,
+      }}
       className={cn(
-        "fixed top-[env(safe-area-inset-top)] left-[env(safe-area-inset-left)] z-50",
+        "fixed top-[env(safe-area-inset-top)] left-[env(safe-area-inset-left)]",
+        COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS,
         CHROME_ROW_CLASS,
         BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
       )}
     >
       <SidebarTrigger {...triggerProps} />
-      <AppCommandShortcutHint
-        shortcut={shortcut}
-        className="absolute left-full ml-1"
-      />
     </div>
   );
 }
@@ -284,12 +350,9 @@ const routeTitles: Record<string, { title: string }> = {
   "/": { title: "bb" },
   "/settings": { title: "Settings" },
   "/automations": { title: "Automations" },
-  "/skills": { title: "Skills" },
 };
 
 function resolveRouteTitle(pathname: string): { title: string } | undefined {
-  // The global settings page owns /settings/:section. Legacy plugin settings
-  // links still match briefly before AppRoutes redirects them to Tools.
   if (matchPath(`${SETTINGS_ROUTE_PATH}/*`, pathname)) {
     return routeTitles[SETTINGS_ROUTE_PATH];
   }
@@ -297,22 +360,13 @@ function resolveRouteTitle(pathname: string): { title: string } | undefined {
 }
 
 interface AppHeaderProps {
-  /**
-   * True for routes that should use quiet chrome. This suppresses the center
-   * title; project-scoped quiet routes also get project actions on the right.
-   */
+  isPluginsWorkspace: boolean;
   usesProjectChromeStyle: boolean;
   usesDesktopChrome: boolean;
-  isSettingsView: boolean;
   projectId?: string;
   project?: ProjectResponse;
-  /** Registered navPanel when this is a plugin panel route (design §5.2):
-   * the registration's `headerContent` becomes the actions. */
   pluginPanel?: PluginNavPanelSlot;
-  /** The panel's icon + title for the header center — from the live
-   * registration, or remembered chrome until plugin frontends have booted. */
   pluginPanelChrome?: PluginNavPanelChrome;
-  /** The panel route's splat remainder ("" at the panel root). */
   pluginPanelSubPath?: string;
   meta: {
     title: string;
@@ -321,9 +375,9 @@ interface AppHeaderProps {
 }
 
 function AppHeader({
+  isPluginsWorkspace,
   usesProjectChromeStyle,
   usesDesktopChrome,
-  isSettingsView,
   projectId,
   project,
   pluginPanel,
@@ -331,13 +385,26 @@ function AppHeader({
   pluginPanelSubPath,
   meta,
 }: AppHeaderProps) {
-  const headerBreadcrumbs = meta.breadcrumbs;
+  const pageTitle = usePageTitleValue();
+  const headerBreadcrumbs = pluginPanelChrome
+    ? undefined
+    : (pageTitle?.breadcrumbs ?? meta.breadcrumbs);
   const headerTitle =
-    headerBreadcrumbs || usesProjectChromeStyle ? undefined : meta.title;
+    headerBreadcrumbs || usesProjectChromeStyle
+      ? undefined
+      : (pageTitle?.title ?? meta.title);
 
   const hasCenterContent = Boolean(headerBreadcrumbs) || Boolean(headerTitle);
 
-  const center = headerBreadcrumbs ? (
+  const center = isPluginsWorkspace ? (
+    <PageTitleHeader
+      icon={
+        <Icon name="Plug02" className="size-4 shrink-0 text-muted-foreground" />
+      }
+      title="Plugins"
+      value={pageTitle}
+    />
+  ) : headerBreadcrumbs ? (
     <div className="min-w-0 flex-1">
       <AppBreadcrumbs
         breadcrumbs={headerBreadcrumbs}
@@ -345,7 +412,11 @@ function AppHeader({
       />
     </div>
   ) : pluginPanelChrome ? (
-    <PluginPanelHeaderCenter chrome={pluginPanelChrome} />
+    <PluginPanelHeaderCenter
+      chrome={pluginPanelChrome}
+      panel={pluginPanel}
+      subPath={pluginPanelSubPath ?? ""}
+    />
   ) : hasCenterContent ? (
     <div className="min-w-0 flex-1">
       {headerTitle ? (
@@ -364,16 +435,13 @@ function AppHeader({
     !isProjectlessProjectId(projectId) ? (
     <>
       <Link
-        to={getProjectSettingsRoutePath(projectId)}
+        to={getSettingsTargetPath({ projectId: projectId })}
         className={cn(
           HEADER_ICON_BUTTON_CLASS,
           "inline-flex items-center justify-center transition-colors",
-          isSettingsView
-            ? "bg-state-active text-foreground"
-            : "text-muted-foreground hover:bg-state-hover hover:text-foreground",
+          "text-muted-foreground hover:bg-state-hover hover:text-foreground",
         )}
         aria-label="Project settings"
-        aria-current={isSettingsView ? "page" : undefined}
       >
         <Icon name="Settings" />
       </Link>
@@ -384,7 +452,9 @@ function AppHeader({
         />
       ) : null}
     </>
-  ) : null;
+  ) : (
+    <PageHeaderActionsTarget />
+  );
 
   return <AppPageHeader center={center} actions={actions} />;
 }
@@ -394,97 +464,86 @@ interface AppLayoutProps {
 }
 
 export function AppLayout({ children }: AppLayoutProps) {
+  const location = useLocation();
+  const pageTitle = useCorePageTitle({
+    subPath: location.pathname + location.search,
+  });
+  return (
+    <PageTitleProvider value={pageTitle}>
+      <PageHeaderActionsProvider>
+        <AppLayoutContent>{children}</AppLayoutContent>
+      </PageHeaderActionsProvider>
+    </PageTitleProvider>
+  );
+}
+
+function AppLayoutContent({ children }: AppLayoutProps) {
   const quickCreateProject = useQuickCreateProjectController();
   const isCompactViewport = useIsCompactViewport();
   const store = useStore();
-  const contentShellRef = useRef<HTMLDivElement>(null);
-  const providerRef = useRef<HTMLDivElement>(null);
+  const [contentShell, setContentShell] = useState<HTMLDivElement | null>(null);
   const restoreIOSViewportOnKeyboardDismissal = useMemo(
-    () => shouldRestoreIOSViewportOnKeyboardDismissal(navigator),
+    () => isIOSWebKit(navigator),
     [],
   );
   useMobileVisualViewportHeight(
-    contentShellRef,
-    providerRef,
-    isCompactViewport,
+    contentShell,
     restoreIOSViewportOnKeyboardDismissal,
   );
   const location = useLocation();
-  const {
-    projectId,
-    threadId,
-    isThreadView,
-    isArchivedView,
-    isSettingsView,
-    isRootView,
-  } = useRouteState();
-  const [resourceRouteLabel, setResourceRouteLabel] = useAtom(
-    resourceRouteLabelAtom,
-  );
-  useEffect(() => {
-    setResourceRouteLabel(null);
-    function handleResourceRouteLabel(event: Event) {
-      if (!(event instanceof CustomEvent)) return;
-      const detail = event.detail;
-      if (
-        typeof detail !== "object" ||
-        detail === null ||
-        !("label" in detail) ||
-        (typeof detail.label !== "string" && detail.label !== null)
-      ) {
-        return;
-      }
-      setResourceRouteLabel(detail.label);
-    }
-    window.addEventListener(
-      RESOURCE_ROUTE_LABEL_EVENT,
-      handleResourceRouteLabel,
-    );
-    return () => {
-      window.removeEventListener(
-        RESOURCE_ROUTE_LABEL_EVENT,
-        handleResourceRouteLabel,
-      );
-    };
-  }, [location.pathname, setResourceRouteLabel]);
+  useRedirectRetiredPluginPaths();
+  const { projectId, threadId, isThreadView, isArchivedView, isRootView } =
+    useRouteState();
+  const focusedPageTitle = useAtomValue(focusedPageTitleAtom);
   const navigate = useNavigate();
-  const {
-    appRoutePath,
-    settingsRoutePath,
-    toolsBackRoutePath,
-    toolsRoutePath,
-  } = useAppSettingsRouteMemory();
-  const setRootComposeProjectId = useSetRootComposeProjectId();
+  const navigateRoute = useImmediateRouteNavigate();
+  const navPanelChrome = usePluginNavPanelChrome();
+  const isGlobalSettingsView =
+    matchPath(`${SETTINGS_ROUTE_PATH}/*`, location.pathname) !== null;
+  const routeContent = paneContentForPathname(location.pathname);
+  const pluginPanelRoute =
+    routeContent?.kind === "plugin-panel" ? routeContent : null;
+  const pluginPanelEntry = pluginPanelRoute
+    ? navPanelChrome.find(
+        (candidate) =>
+          candidate.chrome.pluginId === pluginPanelRoute.pluginId &&
+          candidate.chrome.path === pluginPanelRoute.panelPath,
+      )
+    : undefined;
+  const pluginPanel = pluginPanelEntry?.panel ?? undefined;
+  const pluginPanelChrome = pluginPanelEntry?.chrome;
+  const pluginPanelSubPath = pluginPanelRoute?.subPath ?? "";
+  const routeSidebar = resolveRouteSidebar(
+    location.pathname,
+    pluginPanel === undefined
+      ? null
+      : { panel: pluginPanel, subPath: pluginPanelSubPath },
+  );
+  const { appRoutePath, settingsRoutePath, sectionBackRoutePath } =
+    useAppSettingsRouteMemory(routeSidebar !== null);
+  const backToAppRoutePath =
+    routeSidebar === null
+      ? null
+      : isGlobalSettingsView
+        ? appRoutePath
+        : sectionBackRoutePath;
   useEffect(
     () =>
       wsManager.onThreadOpen((signal) => {
-        const route = getThreadRoutePath({
+        openThread({
+          navigate: navigateRoute,
           projectId: signal.projectId,
           threadId: signal.threadId,
+          split: { zone: signal.split, store, isCompact: isCompactViewport },
         });
-        const current = store.get(splitLayoutAtom);
-        const alreadyOpen =
-          current !== null &&
-          findPaneByThread(current.root, signal.projectId, signal.threadId) !==
-            null;
-        const next = applyThreadOpenToLayout(
-          current,
-          { projectId: signal.projectId, threadId: signal.threadId },
-          isCompactViewport ? "replace" : signal.split,
-        );
-        if (next !== current) {
-          store.set(splitLayoutAtom, next);
-        }
-        void navigate(route, alreadyOpen ? { replace: true } : undefined);
       }),
-    [isCompactViewport, navigate, store],
+    [isCompactViewport, navigateRoute, store],
   );
+  const openNewThread = useOpenNewThread();
   useAppCommandHandler("thread.new", () => {
-    if (projectId !== undefined) {
-      setRootComposeProjectId(projectId);
-    }
-    void navigate(getRootComposeRoutePath(), {
-      state: { focusPrompt: true },
+    openNewThread({
+      ...(projectId !== undefined ? { projectId } : {}),
+      focusPrompt: true,
     });
     return true;
   });
@@ -492,35 +551,18 @@ export function AppLayout({ children }: AppLayoutProps) {
     void navigate(settingsRoutePath);
     return true;
   });
-  // Native server rail "+" tile.
   useAppCommandHandler("settings.openServers", () => {
     void navigate(`${SETTINGS_ROUTE_PATH}/servers`);
     return true;
   });
+  useServerDaemonLogsCommand();
+  useDataDirectoryCommand();
+  useWindowReloadCommand();
+  usePluginSafeModeCommands();
+  usePluginCachePruneCommand();
   const archivedSectionId = isArchivedView
     ? new URLSearchParams(location.search).get("sectionId")
     : null;
-  // Plugin panel routes ride the shared header (design §5.2): icon + panel
-  // title in the center, the registration's headerContent as the actions.
-  const navPanelChrome = usePluginNavPanelChrome();
-  // Global settings routes swap the app sidebar for the settings sidebar.
-  const isGlobalSettingsView =
-    matchPath(`${SETTINGS_ROUTE_PATH}/*`, location.pathname) !== null;
-  const isGlobalToolsView = isToolsRoutePath(location.pathname);
-  const pluginPanelMatch = matchPath(
-    PLUGIN_PANEL_ROUTE_PATH,
-    location.pathname,
-  );
-  const pluginPanelEntry = pluginPanelMatch
-    ? navPanelChrome.find(
-        (candidate) =>
-          candidate.chrome.pluginId === pluginPanelMatch.params.pluginId &&
-          candidate.chrome.path === pluginPanelMatch.params.panelPath,
-      )
-    : undefined;
-  const pluginPanel = pluginPanelEntry?.panel ?? undefined;
-  const pluginPanelChrome = pluginPanelEntry?.chrome;
-  const pluginPanelSubPath = pluginPanelMatch?.params["*"] ?? "";
   const sidebarNavigationQuery = useSidebarNavigation();
   const projects = useMemo(
     () => sidebarNavigationQuery.data?.projects.map(stripProjectThreads),
@@ -545,16 +587,24 @@ export function AppLayout({ children }: AppLayoutProps) {
   });
   const hasThreadDetailBootstrapSettled =
     threadDetailBootstrapQuery.isSuccess || threadDetailBootstrapQuery.isError;
-  // The committed width is read and written through the store, not
-  // subscribed to: AppLayout must not re-render when a resize commits.
+  const resolvedThreadProjectId = threadDetailBootstrapQuery.data?.projectId;
+  const canonicalThreadRoutePath =
+    isThreadView &&
+    projectId !== undefined &&
+    threadId !== undefined &&
+    resolvedThreadProjectId !== undefined &&
+    resolvedThreadProjectId !== projectId
+      ? getThreadLocationPath({
+          projectId: resolvedThreadProjectId,
+          threadId,
+        })
+      : null;
   const [isSidebarResizing, setIsSidebarResizing] = useState(false);
   const startXRef = useRef(0);
   const startWidthRef = useRef(0);
   const liveWidthRef = useRef(0);
   const animationFrameRef = useRef<number | null>(null);
-  // Plugin pages own the same page header + secondary-panel frame whether they
-  // render alone or in a split. Avoid drawing the global header above it.
-  const showHeader = !isThreadView && !isRootView && pluginPanelMatch === null;
+  const showHeader = !isThreadView && !isRootView && pluginPanelRoute === null;
   const [desktopInfo] = useState(getBbDesktopInfo);
   const desktopWindowState = useDesktopWindowState();
   const usesDesktopChrome = shouldUseMacosDesktopChrome(desktopInfo);
@@ -582,35 +632,24 @@ export function AppLayout({ children }: AppLayoutProps) {
         : "always",
   });
   const threadDisplayTitle = thread
-    ? getThreadDisplayTitle(thread)
+    ? resolveThreadTitleDisplayText(
+        getThreadDisplayTitle(thread),
+        titleMentionResources,
+      )
     : threadId
       ? `Thread ${threadId.slice(0, 8)}`
       : "Thread";
-  const toolsBreadcrumbs = resolveToolsBreadcrumbs(
+  const resourceWorkspaceHeaderMeta = resolvePluginsWorkspaceHeaderMeta(
     location.pathname,
-    location.search,
-    resourceRouteLabel,
-  );
-  const automationBreadcrumbs = resolveAutomationBreadcrumbs(
-    location.pathname,
-    resourceRouteLabel,
-  );
-  // Tools breadcrumbs feed only the document title now; the header's choice
-  // between the Extensions title and automation breadcrumbs lives in the pure
-  // (and tested) resolveToolsAreaHeaderMeta.
-  const documentTitleBreadcrumbs = toolsBreadcrumbs ?? automationBreadcrumbs;
-  const toolsAreaHeaderMeta = resolveToolsAreaHeaderMeta(
-    location.pathname,
-    resourceRouteLabel,
     location.search,
   );
   const meta =
-    toolsAreaHeaderMeta?.kind === "extensions-title"
-      ? { title: toolsAreaHeaderMeta.title }
-      : toolsAreaHeaderMeta?.kind === "breadcrumbs"
+    resourceWorkspaceHeaderMeta?.kind === "section-title"
+      ? { title: resourceWorkspaceHeaderMeta.title }
+      : resourceWorkspaceHeaderMeta?.kind === "breadcrumbs"
         ? {
             title: "",
-            breadcrumbs: toolsAreaHeaderMeta.breadcrumbs,
+            breadcrumbs: resourceWorkspaceHeaderMeta.breadcrumbs,
           }
         : isArchivedView && projectId
           ? isProjectlessProjectId(projectId)
@@ -634,36 +673,27 @@ export function AppLayout({ children }: AppLayoutProps) {
                   { label: "Archived" },
                 ],
               }
-          : isSettingsView && projectId
+          : projectId
             ? {
-                title: "",
-                breadcrumbs: [
-                  {
-                    label: projectLabel ?? projectId,
-                    to: getLegacyProjectComposeRoutePath(projectId),
-                  },
-                  { label: "Settings" },
-                ],
+                title: projectLabel ?? projectId,
               }
-            : projectId
-              ? {
-                  title: projectLabel ?? projectId,
-                }
-              : (resolveRouteTitle(location.pathname) ?? { title: "" });
+            : (resolveRouteTitle(location.pathname) ?? { title: "" });
 
   const documentTitle = (() => {
+    if (focusedPageTitle) {
+      if (focusedPageTitle.windowTitle !== undefined)
+        return focusedPageTitle.windowTitle;
+      const leaf =
+        focusedPageTitle.title ?? focusedPageTitle.breadcrumbs?.at(-1)?.label;
+      const base =
+        pluginPanel?.title ?? focusedPageTitle.breadcrumbs?.[0]?.label;
+      if (leaf) return base && base !== leaf ? `${leaf} · ${base}` : leaf;
+    }
     if (isThreadView) {
       return threadDisplayTitle;
     }
     if (pluginPanel) {
       return pluginPanel.title;
-    }
-    if (documentTitleBreadcrumbs) {
-      const sectionLabel = documentTitleBreadcrumbs[0]?.label ?? "BB";
-      const pageLabel = documentTitleBreadcrumbs.at(-1)?.label ?? sectionLabel;
-      return pageLabel === sectionLabel
-        ? sectionLabel
-        : `${pageLabel} · ${sectionLabel}`;
     }
     if (isArchivedView && projectId) {
       if (isProjectlessProjectId(projectId)) {
@@ -673,46 +703,56 @@ export function AppLayout({ children }: AppLayoutProps) {
       }
       return `${projectLabel ?? projectId} · Archived`;
     }
-    if (isSettingsView && projectId) {
-      return `${projectLabel ?? projectId} · Settings`;
-    }
     if (projectId) {
       return projectLabel ?? projectId;
     }
     const routeTitle = resolveRouteTitle(location.pathname)?.title;
     return routeTitle && routeTitle.length > 0 ? routeTitle : "BB";
   })();
-  // The sidebar list omits archived threads and side chats, so it can't answer
-  // whether the currently-viewed thread is blocked on input. Read the current
-  // thread's pending interactions directly (the thread view already warms this
-  // cache) so an in-view thread waiting on the user always lights the favicon,
-  // mirroring how the in-view unread signal covers every thread kind.
   const currentThreadPendingInteractionsQuery = useThreadPendingInteractions(
     threadId ?? "",
     { enabled: isThreadView && Boolean(threadId) },
   );
   const currentThreadHasPendingInteraction =
-    getLatestPendingInteraction(currentThreadPendingInteractionsQuery.data) !==
-    null;
-  const faviconBadge = shouldShowFaviconAttentionDot({
-    currentThreadHasPendingInteraction,
-    currentThreadId: threadId,
-    isThreadView,
-    sidebarThreads,
-    thread,
-  })
-    ? "unread"
-    : "none";
+    (currentThreadPendingInteractionsQuery.data?.length ?? 0) > 0;
+  const compactPage = sidebarNavigationQuery.data?.page;
+  const childrenWithAttention = useChildThreads({
+    enabled: compactPage !== undefined && isThreadView,
+    parentThreadId: threadId ?? undefined,
+  }).data;
+  const showAttention =
+    !isThreadView && compactPage !== undefined
+      ? compactPage.hasUnread || compactPage.pendingCount > 0
+      : shouldShowFaviconAttentionDot({
+          currentThreadHasPendingInteraction,
+          currentThreadId: threadId,
+          isThreadView,
+          sidebarThreads: childrenWithAttention ?? sidebarThreads,
+          thread,
+        });
+  const faviconBadge = showAttention ? "unread" : "none";
   useFaviconBadge(faviconBadge);
+  const attentionThreads = useMemo(
+    () => compactPage?.attention ?? desktopAttentionThreads(sidebarThreads),
+    [compactPage?.attention, sidebarThreads],
+  );
+  const pendingThreadCount =
+    compactPage?.pendingCount ?? attentionThreads.pendingThreadIds.length;
+  useEffect(() => {
+    window.bbDesktop?.setAttentionThreads?.(attentionThreads);
+  }, [attentionThreads]);
+  useEffect(() => {
+    shellSetBadge(pendingThreadCount);
+  }, [pendingThreadCount]);
+  useEffect(
+    () => () =>
+      window.bbDesktop?.setAttentionThreads?.({
+        pendingThreadIds: [],
+        unreadThreadIds: [],
+      }),
+    [],
+  );
 
-  // Drag-time document state is deliberately minimal: only the
-  // `sidebar-resizing` body class (matched by selector, so its invalidation is
-  // scoped to `[data-sidebar]` elements). `preventDefault` on the mousedown
-  // stops a text selection from starting, and the drag-guard overlay (the
-  // pointer target for the whole drag) carries the resize cursor. Setting
-  // `user-select` or `cursor` on `body` instead would change an inherited
-  // property on the document root and restyle every element on mousedown and
-  // again on mouseup.
   const handleResizeMouseDown = useCallback(
     (event: SidebarResizeMouseEvent) => {
       event.preventDefault();
@@ -730,8 +770,6 @@ export function AppLayout({ children }: AppLayoutProps) {
       window.cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
     }
-    // flushSync so the sidebar is at its final width in the DOM before the
-    // bounds sync below measures it.
     flushSync(() => {
       store.set(sidebarWidthAtom, liveWidthRef.current);
       store.set(sidebarLiveWidthAtom, null);
@@ -746,8 +784,6 @@ export function AppLayout({ children }: AppLayoutProps) {
 
     const applyLiveWidth = () => {
       animationFrameRef.current = null;
-      // flushSync commits the new width to the DOM inside this frame, so the
-      // bounds sync measures the moved content rect rather than last frame's.
       flushSync(() => {
         store.set(sidebarLiveWidthAtom, liveWidthRef.current);
       });
@@ -764,7 +800,7 @@ export function AppLayout({ children }: AppLayoutProps) {
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (isNonImeKey(event, "Escape")) {
         finishSidebarResize();
       }
     };
@@ -782,8 +818,6 @@ export function AppLayout({ children }: AppLayoutProps) {
         window.cancelAnimationFrame(animationFrameRef.current);
         animationFrameRef.current = null;
       }
-      // Unmount mid-drag: drop the in-flight width so a remount shows the
-      // committed one.
       store.set(sidebarLiveWidthAtom, null);
       resetSidebarResizeDocumentState();
     };
@@ -795,76 +829,92 @@ export function AppLayout({ children }: AppLayoutProps) {
   }, [documentTitle]);
 
   return (
-    <ProjectActionsProvider>
-      <ThreadTitleMentionResourcesProvider {...titleMentionResources}>
-        <ThreadActionsProvider>
-          <SidebarStateBridge providerRef={providerRef}>
-            <AppLayoutSidebar
-              mode={
-                isGlobalSettingsView
-                  ? "settings"
-                  : isGlobalToolsView
-                    ? "tools"
-                    : "app"
-              }
-              onResizeMouseDown={handleResizeMouseDown}
-              isResizing={isSidebarResizing}
-              appRoutePath={appRoutePath}
-              settingsRoutePath={settingsRoutePath}
-              toolsBackRoutePath={toolsBackRoutePath}
-              toolsRoutePath={toolsRoutePath}
+    <TooltipProvider delayDuration={300} disableHoverableContent>
+      {isGlobalSettingsView ? (
+        <Suspense fallback={null}>
+          <SettingsPageTitlePublisher />
+        </Suspense>
+      ) : null}
+      <ProjectActionsProvider>
+        <ThreadTitleMentionResourcesProvider {...titleMentionResources}>
+          <ThreadActionsProvider>
+            <SidebarStateBridge usesDesktopChrome={usesDesktopChrome}>
+              {canonicalThreadRoutePath !== null ? (
+                <Navigate
+                  to={{
+                    pathname: canonicalThreadRoutePath,
+                    search: location.search,
+                    hash: location.hash,
+                  }}
+                  replace
+                />
+              ) : null}
+              {backToAppRoutePath !== null && !isSidebarResizing ? (
+                <BackToAppCommandHandler routePath={backToAppRoutePath} />
+              ) : null}
+              <HistoryCommandHandlers />
+              <AppLayoutSidebar
+                routeSidebar={routeSidebar}
+                isSettingsActive={isGlobalSettingsView}
+                onResizeMouseDown={handleResizeMouseDown}
+                isResizing={isSidebarResizing}
+                settingsRoutePath={settingsRoutePath}
+                backToAppRoutePath={backToAppRoutePath}
+              />
+              <SidebarInset>
+                <div
+                  ref={setContentShell}
+                  data-testid="app-layout-content-shell"
+                  data-app-content-shell=""
+                  className="relative flex h-full min-h-0 min-w-0 w-full flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-(--bb-content-bottom-inset) pl-[env(safe-area-inset-left)] [--bb-content-bottom-inset:var(--bb-safe-area-bottom,env(safe-area-inset-bottom))]"
+                >
+                  {showHeader ? (
+                    <AppHeader
+                      isPluginsWorkspace={resourceWorkspaceHeaderMeta !== null}
+                      usesDesktopChrome={usesDesktopChrome}
+                      usesProjectChromeStyle={isRootView || isArchivedView}
+                      projectId={projectId}
+                      project={project}
+                      pluginPanel={pluginPanel}
+                      pluginPanelChrome={pluginPanelChrome}
+                      pluginPanelSubPath={pluginPanelSubPath}
+                      meta={meta}
+                    />
+                  ) : null}
+                  <main className="flex min-h-0 flex-1 flex-col p-4 md:p-5">
+                    {children}
+                  </main>
+                </div>
+              </SidebarInset>
+              <SidebarTriggerOverlay
+                reserveMacosTrafficLights={reserveMacosTrafficLights}
+                usesDesktopChrome={usesDesktopChrome}
+              />
+            </SidebarStateBridge>
+            <PluginAppOverlays />
+            <ThreadRowMetadataCollectors />
+            <IframeDragGuardOverlay
+              active={isSidebarResizing}
+              cursor="col-resize"
             />
-            <SidebarInset>
-              <div
-                ref={contentShellRef}
-                data-testid="app-layout-content-shell"
-                className="relative flex h-full min-h-0 min-w-0 w-full flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
-              >
-                {showHeader ? (
-                  <AppHeader
-                    usesDesktopChrome={usesDesktopChrome}
-                    usesProjectChromeStyle={
-                      isRootView || isArchivedView || isSettingsView
-                    }
-                    isSettingsView={isSettingsView}
-                    projectId={projectId}
-                    project={project}
-                    pluginPanel={pluginPanel}
-                    pluginPanelChrome={pluginPanelChrome}
-                    pluginPanelSubPath={pluginPanelSubPath}
-                    meta={meta}
-                  />
-                ) : null}
-                <main className="flex min-h-0 flex-1 flex-col p-4 md:p-5">
-                  {children}
-                </main>
-              </div>
-            </SidebarInset>
-            <SidebarTriggerOverlay
-              reserveMacosTrafficLights={reserveMacosTrafficLights}
-              usesDesktopChrome={usesDesktopChrome}
+            <CommandPalette
+              threadId={threadId ?? null}
+              projectId={projectId ?? null}
             />
-          </SidebarStateBridge>
-          <IframeDragGuardOverlay
-            active={isSidebarResizing}
-            cursor="col-resize"
-          />
-          <CommandPalette
-            threadId={threadId ?? null}
-            projectId={projectId ?? null}
-          />
-          <ProjectPathDialog
-            target={quickCreateProject.projectPathDialog.target}
-            pending={quickCreateProject.isCreating}
-            platform={quickCreateProject.platform}
-            hostId={quickCreateProject.hostId}
-            hostName={quickCreateProject.hostName}
-            hosts={quickCreateProject.hosts}
-            onOpenChange={quickCreateProject.projectPathDialog.onOpenChange}
-            onSubmit={quickCreateProject.submitProjectPath}
-          />
-        </ThreadActionsProvider>
-      </ThreadTitleMentionResourcesProvider>
-    </ProjectActionsProvider>
+            <NotificationCenter />
+            <LazyProjectPathDialog
+              target={quickCreateProject.projectPathDialog.target}
+              pending={quickCreateProject.isCreating}
+              platform={quickCreateProject.platform}
+              hostId={quickCreateProject.hostId}
+              hostName={quickCreateProject.hostName}
+              hosts={quickCreateProject.hosts}
+              onOpenChange={quickCreateProject.projectPathDialog.onOpenChange}
+              onSubmit={quickCreateProject.submitProjectPath}
+            />
+          </ThreadActionsProvider>
+        </ThreadTitleMentionResourcesProvider>
+      </ProjectActionsProvider>
+    </TooltipProvider>
   );
 }

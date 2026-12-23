@@ -1,14 +1,17 @@
+import { hostToolchain } from "@bb/process-utils";
+import { createRequire } from "node:module";
 import {
-  chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   writeFile,
 } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
-import { basename, delimiter, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { basename, dirname, join, sep } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildPluginApp } from "./build-plugin-app.js";
 import {
   PLUGIN_TOOLCHAIN_PINS,
@@ -24,21 +27,19 @@ describe("plugin build toolchain", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await rm(baseDir, { recursive: true, force: true });
   });
 
-  // Bumping a pin must install beside the old set rather than mutate a
-  // directory a concurrent build may already be importing from.
   it("keys the cache directory on the pinned versions", () => {
     const dir = toolchainCacheDir("/data");
     for (const version of Object.values(PLUGIN_TOOLCHAIN_PINS)) {
       expect(basename(dir)).toContain(version);
     }
-    expect(dir.startsWith("/data/")).toBe(true);
+    expect(dir.startsWith(`${join("/data")}${sep}`)).toBe(true);
   });
 
-  // The monorepo and any machine that already has the packages must not pay a
-  // download — only a shipped artifact, which carries none of them, fetches.
   it("prefers a locally resolvable toolchain over fetching", async () => {
     const toolchain = await resolvePluginBuildToolchain(baseDir, {
       onFetchStart: () => {
@@ -50,7 +51,6 @@ describe("plugin build toolchain", () => {
     expect(toolchain.esbuild).toContain("esbuild");
     expect(toolchain.tailwindNode).toContain("@tailwindcss/node");
     expect(toolchain.tailwindOxide).toContain("@tailwindcss/oxide");
-    // Nothing was written, so no cache directory exists.
     expect(
       await rm(toolchainCacheDir(baseDir), { recursive: true }).then(
         () => true,
@@ -59,22 +59,6 @@ describe("plugin build toolchain", () => {
     ).toBe(false);
   });
 
-  it("returns importable module specifiers", async () => {
-    const toolchain = await resolvePluginBuildToolchain(baseDir);
-    const esbuild = (await import(
-      toolchain.esbuild
-    )) as typeof import("esbuild");
-    const result = await esbuild.transform("const x: number = 1", {
-      loader: "ts",
-    });
-
-    expect(result.code.trim()).toBe("const x = 1;");
-  });
-
-  // The path a shipped server, CLI, or desktop app takes. Exercised end to end
-  // because a build that resolved Tailwind's CSS relative to this module
-  // passed every local-toolchain test and still could not build anything once
-  // packaged.
   describe("fetched toolchain", () => {
     it.runIf(process.env.BB_TEST_TOOLCHAIN_FETCH === "1")(
       "builds a plugin frontend with nothing resolvable locally",
@@ -86,9 +70,6 @@ describe("plugin build toolchain", () => {
           onFetchDone: (ms) => fetchEvents.push(`done:${ms > 0}`),
         });
 
-        // Both ends are reported: without the completion callback the caller
-        // has no way to say the download finished, which is what left the CLI
-        // silent for the whole fetch.
         expect(fetchEvents).toEqual(["start", "done:true"]);
 
         expect(toolchain.esbuild).toContain("toolchain-");
@@ -123,31 +104,29 @@ describe("plugin build toolchain", () => {
         const result = await buildPluginApp(pluginDir, "0.9.0-test", toolchain);
         const css = await readFile(result.cssPath, "utf8");
 
-        // Proves `tailwindcss/theme.css` resolved from the fetched package.
         expect(css.length).toBeGreaterThan(0);
         expect(css).toContain("--");
       },
       600_000,
     );
 
-    // The fetch is bb's own npm child and passes --ignore-scripts. A bb
-    // launched through a package manager inherits the user's .npmrc as
-    // npm_config_*, and npm 11/12 refuses an inherited allow-scripts on a
-    // project-scoped install (EALLOWSCRIPTS). A fake npm on PATH records what
-    // the child actually saw; it installs nothing, so the resolve fails after
-    // the spawn, which is all this test needs.
     it.skipIf(process.platform === "win32")(
-      "keeps script-policy npm config out of the fetch",
+      "fetches with the shipped npm and excludes script-policy config without PATH executables",
       async () => {
-        const binDir = join(baseDir, "bin");
         const envDump = join(baseDir, "npm-env.txt");
-        await mkdir(binDir, { recursive: true });
-        const fakeNpm = join(binDir, "npm");
-        await writeFile(fakeNpm, `#!/bin/sh\nenv > "${envDump}"\nexit 0\n`);
-        await chmod(fakeNpm, 0o755);
+        const preload = join(baseDir, "capture-npm-env.mjs");
+        await writeFile(
+          preload,
+          [
+            'import { writeFileSync } from "node:fs";',
+            `writeFileSync(${JSON.stringify(envDump)}, Object.entries(process.env).map(([key, value]) => key + "=" + value).join("\\n"));`,
+            "process.exit(0);",
+          ].join("\n"),
+        );
 
         const overrides: Record<string, string> = {
-          PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+          PATH: baseDir,
+          NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
           npm_config_allow_scripts: "@github/keytar,node-pty",
           NPM_CONFIG_IGNORE_SCRIPTS: "false",
           npm_config_registry: "https://registry.example.invalid/",
@@ -184,11 +163,105 @@ describe("plugin build toolchain", () => {
         );
       },
     );
+  });
 
-    it("reuses an already-fetched toolchain without reinstalling", async () => {
-      const local = await resolvePluginBuildToolchain(baseDir);
-      // Stand in for a promoted cache: the marker plus a resolvable tree.
-      expect(local.tailwindCssDir.length).toBeGreaterThan(0);
+  describe("npm selection", () => {
+    const repoNpmCli = join(
+      dirname(createRequire(import.meta.url).resolve("npm/package.json")),
+      "bin",
+      "npm-cli.js",
+    );
+
+    function bundledNpmMissing(): void {
+      vi.spyOn(hostToolchain, "bundledNpmCli").mockImplementation(() => {
+        throw Object.assign(
+          new Error("Cannot find module 'npm/package.json'"),
+          {
+            code: "MODULE_NOT_FOUND",
+          },
+        );
+      });
+    }
+
+    async function recordNpmLaunch(): Promise<() => Promise<string | null>> {
+      const marker = join(baseDir, "npm-launch.txt");
+      const preload = join(baseDir, "record-npm-launch.mjs");
+      await writeFile(
+        preload,
+        [
+          'import { writeFileSync } from "node:fs";',
+          `writeFileSync(${JSON.stringify(marker)}, process.argv[1] ?? "");`,
+          "process.exit(0);",
+        ].join("\n"),
+      );
+      vi.stubEnv("PATH", baseDir);
+      vi.stubEnv("NODE_OPTIONS", `--import=${pathToFileURL(preload).href}`);
+      return () => readFile(marker, "utf8").catch(() => null);
+    }
+
+    it.skipIf(process.platform === "win32")(
+      "falls back to the npm the host finds when the bundled npm cannot be resolved",
+      async () => {
+        bundledNpmMissing();
+        const found = vi
+          .spyOn(hostToolchain, "npmCli")
+          .mockReturnValue({ node: process.execPath, cli: repoNpmCli });
+        const launched = await recordNpmLaunch();
+
+        await expect(
+          resolvePluginBuildToolchain(baseDir, { ignoreLocal: true }),
+        ).rejects.toThrow(/incomplete or misversioned/);
+
+        expect(found).toHaveBeenCalledOnce();
+        expect(await launched()).toBe(repoNpmCli);
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "keeps using the bundled npm when it resolves",
+      async () => {
+        const found = vi.spyOn(hostToolchain, "npmCli");
+        const launched = await recordNpmLaunch();
+
+        await expect(
+          resolvePluginBuildToolchain(baseDir, { ignoreLocal: true }),
+        ).rejects.toThrow(/incomplete or misversioned/);
+
+        expect(found).not.toHaveBeenCalled();
+        expect(await launched()).toBe(hostToolchain.bundledNpmCli());
+      },
+    );
+
+    it("reports a missing npm before announcing a download", async () => {
+      bundledNpmMissing();
+      vi.spyOn(hostToolchain, "npmCli").mockReturnValue(null);
+      const events: string[] = [];
+
+      await expect(
+        resolvePluginBuildToolchain(baseDir, {
+          ignoreLocal: true,
+          onFetchStart: () => events.push("start"),
+        }),
+      ).rejects.toThrow(/could not find npm/);
+
+      expect(events).toEqual([]);
+      expect(await readdir(baseDir)).toEqual([]);
+    });
+
+    it("does not hide other failures of the bundled npm lookup", async () => {
+      const failure = Object.assign(new Error("permission denied"), {
+        code: "EACCES",
+      });
+      vi.spyOn(hostToolchain, "bundledNpmCli").mockImplementation(() => {
+        throw failure;
+      });
+      const found = vi.spyOn(hostToolchain, "npmCli");
+
+      await expect(
+        resolvePluginBuildToolchain(baseDir, { ignoreLocal: true }),
+      ).rejects.toBe(failure);
+
+      expect(found).not.toHaveBeenCalled();
     });
   });
 });

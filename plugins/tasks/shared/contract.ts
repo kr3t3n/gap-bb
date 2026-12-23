@@ -5,6 +5,22 @@ import {
   TASKS_PAGE_DEFAULT_LIMIT,
   TASKS_PAGE_MAX_LIMIT,
 } from "./pagination.js";
+import {
+  TASK_META_TAG,
+  ALL_TASKS_TAG,
+  ACTIVE_TASKS_TAG,
+  FOLDERS_TAG,
+  PRESETS_TAG,
+  PROJECTS_TAG,
+  attachmentsTag,
+  commentTag,
+  commentsTag,
+  labelsTag,
+  pullRequestsTag,
+  taskListTags,
+  taskReadTags,
+  threadsTag,
+} from "./tags.js";
 
 export const TASK_STATUSES = [
   "backlog",
@@ -36,24 +52,15 @@ export const PRESET_ENVIRONMENT_KINDS = [
   "new-worktree",
 ] as const;
 
-const ULID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
-const PROJECT_PREFIX_PATTERN = /^[A-Z][A-Z0-9]{0,9}$/;
-const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+export const ULID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+export const PROJECT_PREFIX_PATTERN = /^[A-Z][A-Z0-9]{0,9}$/;
+export const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-const idSchema = z.string().regex(ULID_PATTERN, "must be a ULID");
+export const idSchema = z.string().regex(ULID_PATTERN, "must be a ULID");
 const nonBlankStringSchema = z.string().trim().min(1, "must not be blank");
-export const presetReasoningLevelSchema = z.enum([
-  "none",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "ultracode",
-  "max",
-  "ultra",
-]);
+export const presetReasoningLevelSchema = nonBlankStringSchema;
 export type PresetReasoningLevel = z.infer<typeof presetReasoningLevelSchema>;
-export const presetServiceTierSchema = z.enum(["default", "fast"]);
+export const presetServiceTierSchema = nonBlankStringSchema;
 export type PresetServiceTier = z.infer<typeof presetServiceTierSchema>;
 export const PRESET_PERMISSION_MODES = [
   "accept-edits",
@@ -84,6 +91,7 @@ const taskStatusSchema = z.enum(TASK_STATUSES);
 const taskPrioritySchema = z.enum(TASK_PRIORITIES);
 const taskSortSchema = z.enum(TASK_SORTS);
 const threadSearchStatusSchema = z.enum([
+  "pending",
   "idle",
   "starting",
   "active",
@@ -155,34 +163,23 @@ const commentSchema = z
   })
   .strict();
 
-/**
- * Identity of the provider (agent) that authored an agent comment, resolved at
- * read time from the authoring thread's live `providerId`. `name` and
- * `logoUrl` come from the host provider list; `logoUrl` is populated only for
- * providers that serve a logo asset (custom ACP agents) — built-in providers
- * carry a null `logoUrl` and the UI renders a bundled brand glyph keyed by
- * `id`. `name` falls back to the raw provider id when the provider is no longer
- * installed. See `commentProviderSchema` usages in `displayCommentSchema`.
- */
 const commentProviderSchema = z
   .object({
     id: z.string(),
     name: z.string(),
     logoUrl: z.string().nullable(),
+    icon: z.object({ glyph: z.string() }).strict().nullable(),
+    strings: z
+      .object({
+        iconTint: z
+          .object({ light: z.string(), dark: z.string() })
+          .strict()
+          .nullable(),
+      })
+      .strict(),
   })
   .strict();
 
-/**
- * A comment enriched for display with (a) the current human title of the agent
- * thread that authored it and (b) the authoring provider. Both are resolved at
- * read time against the live thread. `threadTitle` is null for user/system
- * comments, legacy agent comments that carry no `threadId`, and threads that
- * are deleted, hidden, side chats, or otherwise inaccessible — callers fall
- * back to `authorName` and render no link. `provider` is null for user/system
- * comments, legacy agent comments with no `threadId`, and threads that are
- * deleted/hidden/inaccessible; it is present (and drives the comment's logo)
- * whenever the authoring thread resolves, including side chats.
- */
 const displayCommentSchema = commentSchema
   .extend({
     threadTitle: z.string().nullable(),
@@ -216,13 +213,6 @@ const taskThreadSchema = z
   })
   .strict();
 
-/**
- * A GitHub pull request associated with a task through an attached thread's
- * environment (the branch the delegated agent pushed). Assembled server-side
- * from environment pull-request metadata — never scraped from comments.
- * `state` matches the server's product-facing PR state, which already folds
- * GitHub's isDraft flag into a single enum.
- */
 const taskPullRequestSchema = z
   .object({
     url: z.string().url(),
@@ -230,7 +220,6 @@ const taskPullRequestSchema = z
     title: z.string(),
     state: z.enum(["open", "draft", "merged", "closed"]),
     updatedAt: z.string(),
-    /** Task threads whose environment resolved to this pull request. */
     threadIds: z.array(z.string().startsWith("thr_")).min(1),
   })
   .strict();
@@ -417,6 +406,19 @@ const updatePresetInputSchema = z
     }
   });
 
+const taskFilterSchema = z
+  .object({
+    projectId: idSchema.optional(),
+    statuses: z.array(taskStatusSchema).optional(),
+    priorities: z.array(taskPrioritySchema).optional(),
+    labelIds: z.array(idSchema).optional(),
+    activeOnly: z.boolean().default(false),
+    parentTaskId: idSchema.nullable().optional(),
+    search: z.string().optional(),
+    sort: taskSortSchema.default("manual"),
+  })
+  .strict();
+
 export const tasksRpcContract = defineRpcContract({
   createFolder: {
     input: z
@@ -441,8 +443,6 @@ export const tasksRpcContract = defineRpcContract({
   },
   deleteFolder: {
     input: z.object({ folderId: idSchema }).strict(),
-    // `deleted: false` means no folder matched (already removed by another
-    // client). The moved IDs are read in the delete's own transaction.
     output: z
       .object({
         deleted: z.boolean(),
@@ -452,6 +452,7 @@ export const tasksRpcContract = defineRpcContract({
       .strict(),
   },
   listFolders: {
+    tags: () => [FOLDERS_TAG],
     input: z.null(),
     output: z.object({ folders: z.array(folderSchema) }).strict(),
   },
@@ -488,6 +489,7 @@ export const tasksRpcContract = defineRpcContract({
     output: projectDeleteResultSchema,
   },
   listProjects: {
+    tags: () => [PROJECTS_TAG],
     input: z.object({ folderId: idSchema.nullable().optional() }).strict(),
     output: z.object({ projects: z.array(projectSchema) }).strict(),
   },
@@ -507,15 +509,12 @@ export const tasksRpcContract = defineRpcContract({
     output: taskMutationResultSchema,
   },
   getTask: {
+    tags: (_input, output) => taskReadTags(output.task),
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ task: taskSchema.nullable() }).strict(),
   },
-  /**
-   * Resolve a task key like "TSK-4" with one targeted query. The prefix is
-   * matched case-insensitively; a malformed key resolves to null rather than
-   * erroring so stale chat references degrade to the card's not-found state.
-   */
   getTaskByKey: {
+    tags: (_input, output) => taskReadTags(output.task),
     input: z.object({ taskKey: nonBlankStringSchema }).strict(),
     output: z.object({ task: taskSchema.nullable() }).strict(),
   },
@@ -527,22 +526,10 @@ export const tasksRpcContract = defineRpcContract({
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ deleted: z.boolean() }).strict(),
   },
-  /**
-   * Stable keyset page in the requested database sort. `nextCursor` is opaque
-   * and bound to the filters, sort, and task-list revision; any list-affecting
-   * mutation makes it stale so callers restart instead of mixing snapshots.
-   */
   listTasks: {
-    input: z
-      .object({
-        projectId: idSchema.optional(),
-        statuses: z.array(taskStatusSchema).optional(),
-        priorities: z.array(taskPrioritySchema).optional(),
-        labelIds: z.array(idSchema).optional(),
-        activeOnly: z.boolean().default(false),
-        parentTaskId: idSchema.nullable().optional(),
-        search: z.string().optional(),
-        sort: taskSortSchema.default("manual"),
+    tags: (input) => taskListTags(input),
+    input: taskFilterSchema
+      .extend({
         limit: z
           .number()
           .int()
@@ -559,6 +546,13 @@ export const tasksRpcContract = defineRpcContract({
       })
       .strict(),
   },
+  listAllTasks: {
+    experimental_description:
+      "Every task matching the filters, unpaged, for views that show a whole project or filter.",
+    tags: (input) => taskListTags(input),
+    input: taskFilterSchema,
+    output: z.object({ tasks: z.array(taskSchema) }).strict(),
+  },
   boardMove: {
     input: z
       .object({
@@ -566,6 +560,16 @@ export const tasksRpcContract = defineRpcContract({
         status: taskStatusSchema,
         beforeTaskId: idSchema.nullable().optional(),
         afterTaskId: idSchema.nullable().optional(),
+        authorName: nonBlankStringSchema.default("You"),
+      })
+      .strict(),
+    output: taskMutationResultSchema,
+  },
+  moveTaskToProject: {
+    input: z
+      .object({
+        taskId: idSchema,
+        projectId: idSchema,
         authorName: nonBlankStringSchema.default("You"),
       })
       .strict(),
@@ -590,8 +594,16 @@ export const tasksRpcContract = defineRpcContract({
     output: z.object({ deleted: z.boolean() }).strict(),
   },
   listLabels: {
+    tags: (input) => [labelsTag(input.projectId)],
     input: z.object({ projectId: idSchema }).strict(),
     output: z.object({ labels: z.array(labelSchema) }).strict(),
+  },
+  labelsByProject: {
+    experimental_description:
+      "Each project's labels, keyed by project id. Unknown projects have no labels.",
+    input: z.object({ keys: z.array(idSchema).min(1).max(500) }).strict(),
+    output: z.record(z.string(), z.array(labelSchema)),
+    keyTags: (key) => [labelsTag(key)],
   },
   createComment: {
     input: z
@@ -599,8 +611,6 @@ export const tasksRpcContract = defineRpcContract({
         taskId: idSchema,
         body: z.string(),
         notify: z.boolean(),
-        // Attachment-only comments opt in explicitly so existing text-only
-        // callers retain the non-empty body invariant.
         allowEmptyBody: z.boolean().default(false),
       })
       .strict()
@@ -611,13 +621,21 @@ export const tasksRpcContract = defineRpcContract({
     output: z.object({ comment: commentSchema }).strict(),
   },
   listComments: {
+    tags: (input) => [commentsTag(input.taskId)],
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ comments: z.array(displayCommentSchema) }).strict(),
   },
   listAttachments: {
+    tags: (input) =>
+      "taskId" in input
+        ? [attachmentsTag(input.taskId)]
+        : "commentId" in input
+          ? [commentTag(input.commentId)]
+          : [commentsTag(input.commentsOfTaskId)],
     input: z.union([
       z.object({ taskId: idSchema }).strict(),
       z.object({ commentId: idSchema }).strict(),
+      z.object({ commentsOfTaskId: idSchema }).strict(),
     ]),
     output: z.object({ attachments: z.array(attachmentSchema) }).strict(),
   },
@@ -631,16 +649,31 @@ export const tasksRpcContract = defineRpcContract({
     output: attachmentDeleteResultSchema,
   },
   listTaskThreads: {
+    tags: (input) => [threadsTag(input.taskId)],
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ taskThreads: z.array(taskThreadSchema) }).strict(),
   },
-  // Pull requests reached through the task's attached threads, deduplicated
-  // by URL. Threads whose PR lookup failed (deleted thread, gh missing or
-  // unauthenticated, unreachable workspace) are reported in
-  // `unavailableThreadIds` rather than failing the whole call — distinct from
-  // threads with no environment or a genuinely absent PR, which produce
-  // nothing.
+  listTaskCardMeta: {
+    experimental_description:
+      "Attachment counts and starting or working agent threads of top-level tasks, in one project or all projects. Tasks with neither are omitted.",
+    tags: () => [TASK_META_TAG],
+    input: z.object({ projectId: idSchema.optional() }).strict(),
+    output: z
+      .object({
+        cards: z.array(
+          z
+            .object({
+              taskId: idSchema,
+              attachmentCount: z.number().int().nonnegative(),
+              activeThreads: z.array(taskThreadSchema),
+            })
+            .strict(),
+        ),
+      })
+      .strict(),
+  },
   listTaskPullRequests: {
+    tags: (input) => [threadsTag(input.taskId), pullRequestsTag(input.taskId)],
     input: z.object({ taskId: idSchema }).strict(),
     output: z
       .object({
@@ -697,6 +730,7 @@ export const tasksRpcContract = defineRpcContract({
     output: z.object({ deleted: z.boolean() }).strict(),
   },
   listPresets: {
+    tags: () => [PRESETS_TAG],
     input: z.null(),
     output: z.object({ presets: z.array(presetSchema) }).strict(),
   },
@@ -731,8 +765,6 @@ export const tasksRpcContract = defineRpcContract({
       })
       .strict(),
   },
-  // BB workspace projects (proj_…) for the linked-project picker; distinct
-  // from this plugin's own task projects.
   listBbProjects: {
     input: z.null(),
     output: z
@@ -746,12 +778,14 @@ export const tasksRpcContract = defineRpcContract({
       .strict(),
   },
   sidebarOpenTaskCount: {
+    tags: () => [ALL_TASKS_TAG],
     input: z.null(),
     output: z
       .object({ openTaskCount: z.number().int().nonnegative() })
       .strict(),
   },
   sidebarSummary: {
+    tags: () => [ALL_TASKS_TAG, ACTIVE_TASKS_TAG, PROJECTS_TAG],
     input: z.null(),
     output: z
       .object({
@@ -788,24 +822,9 @@ export type TaskMutationResult = z.infer<typeof taskMutationResultSchema>;
 export type BbProjectOption = z.infer<
   (typeof tasksRpcContract)["listBbProjects"]["output"]
 >["bbProjects"][number];
+export type TaskCardMeta = z.infer<
+  (typeof tasksRpcContract)["listTaskCardMeta"]["output"]
+>["cards"][number];
 export type SidebarProjectSummary = z.infer<
   (typeof tasksRpcContract)["sidebarSummary"]["output"]
 >["projects"][number];
-
-export interface TasksChangedEvent {
-  taskId: string;
-  projectId: string;
-}
-
-export interface ProjectsChangedEvent {
-  projectId: string | null;
-}
-
-export interface CommentsChangedEvent {
-  taskId: string;
-  notifiedCount?: number;
-}
-
-export interface ThreadsChangedEvent {
-  taskId: string;
-}

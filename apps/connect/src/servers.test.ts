@@ -1,27 +1,26 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import Database from "better-sqlite3";
-import { drizzle } from "drizzle-orm/better-sqlite3";
 import { eq } from "drizzle-orm";
+import {
+  type TestConnectDb,
+  createTestConnectDb,
+} from "@bb/connect-db-pg/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SERVER_OFFLINE_AFTER_MS,
   labelClaim,
   machine,
   profile,
-  schema,
+  type ConnectDb,
   server,
   session,
+  sha256Hex,
   user,
+  first,
 } from "@bb/connect-db";
 
 import {
-  createDesktopSessionCookie,
   listAccountServers,
-  resolveAccountUserId,
+  resolveAccount,
   revokeServerCredential,
-  verifyDesktopSessionCookie,
   verifyServerCredential,
 } from "./servers.js";
 import {
@@ -32,55 +31,33 @@ import {
 import { SECURE_SESSION_COOKIE } from "./cloud-dev.js";
 import { verifyMachineCredential } from "./session.js";
 
-// Real in-memory SQLite (never mock the DB). Same harness as session.test.ts.
-const MIGRATIONS_DIR = fileURLToPath(
-  new URL("../../../packages/connect-db/migrations", import.meta.url),
-);
+let database: TestConnectDb;
+let db: ConnectDb;
 
-let sqlite: Database.Database;
-let db: ReturnType<typeof drizzle>;
-
-beforeEach(() => {
-  sqlite = new Database(":memory:");
-  sqlite.pragma("foreign_keys = ON");
-  for (const file of readdirSync(MIGRATIONS_DIR).sort()) {
-    if (!file.endsWith(".sql")) continue;
-    sqlite.exec(readFileSync(join(MIGRATIONS_DIR, file), "utf8"));
-  }
-  db = drizzle(sqlite, { schema });
+beforeEach(async () => {
+  database = await createTestConnectDb();
+  db = database.db;
 });
 
-afterEach(() => {
-  sqlite.close();
+afterEach(async () => {
+  await database.close();
   vi.restoreAllMocks();
 });
 
 const now = new Date("2026-07-01T12:00:00.000Z");
 
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value),
-  );
-  return [...new Uint8Array(digest)]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+async function seedUser(id: string): Promise<void> {
+  await db.insert(user).values({
+    id,
+    name: id,
+    email: `${id}@example.com`,
+    emailVerified: true,
+    createdAt: now,
+    updatedAt: now,
+  });
 }
 
-function seedUser(id: string): void {
-  db.insert(user)
-    .values({
-      id,
-      name: id,
-      email: `${id}@example.com`,
-      emailVerified: true,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .run();
-}
-
-function seedServer(over: {
+async function seedServer(over: {
   id: string;
   userId: string;
   name: string;
@@ -88,67 +65,41 @@ function seedServer(over: {
   credentialHash?: string | null;
   revokedAt?: Date | null;
   lastSeenAt?: Date | null;
-}): void {
-  db.insert(server)
-    .values({
-      id: over.id,
-      userId: over.userId,
-      name: over.name,
-      subdomain: over.subdomain,
-      credentialHash: "credentialHash" in over ? over.credentialHash : "hash",
-      revokedAt: over.revokedAt ?? null,
-      lastSeenAt: over.lastSeenAt ?? null,
-      createdAt: now,
-    })
-    .run();
-}
-
-describe("desktop session cookie", () => {
-  it("round-trips account identity until expiry and rejects tampering", async () => {
-    const expiresAt = now.getTime() + 60_000;
-    const cookie = await createDesktopSessionCookie(
-      "acct-a",
-      "test-secret",
-      expiresAt,
-    );
-    await expect(
-      verifyDesktopSessionCookie(cookie, "test-secret", now.getTime()),
-    ).resolves.toBe("acct-a");
-    await expect(
-      verifyDesktopSessionCookie(cookie, "test-secret", expiresAt),
-    ).resolves.toBeNull();
-    await expect(
-      verifyDesktopSessionCookie(
-        `${cookie.slice(0, -1)}x`,
-        "test-secret",
-        now.getTime(),
-      ),
-    ).resolves.toBeNull();
+}): Promise<void> {
+  await db.insert(server).values({
+    id: over.id,
+    userId: over.userId,
+    name: over.name,
+    subdomain: over.subdomain,
+    credentialHash: "credentialHash" in over ? over.credentialHash : "hash",
+    revokedAt: over.revokedAt ?? null,
+    lastSeenAt: over.lastSeenAt ?? null,
+    createdAt: now,
   });
-});
+}
 
 describe("listAccountServers", () => {
   it("returns only the authenticated account's rows with live from last_seen_at", async () => {
-    seedUser("acct-a");
-    seedUser("acct-b");
+    await seedUser("acct-a");
+    await seedUser("acct-b");
     const liveAt = new Date(now.getTime() - 30_000);
     const staleAt = new Date(now.getTime() - SERVER_OFFLINE_AFTER_MS - 1_000);
 
-    seedServer({
+    await seedServer({
       id: "s1",
       userId: "acct-a",
       name: "default",
       subdomain: "sawyer",
       lastSeenAt: liveAt,
     });
-    seedServer({
+    await seedServer({
       id: "s2",
       userId: "acct-a",
       name: "desktop",
       subdomain: "sawyer-desktop",
       lastSeenAt: staleAt,
     });
-    seedServer({
+    await seedServer({
       id: "s3",
       userId: "acct-b",
       name: "default",
@@ -167,9 +118,70 @@ describe("listAccountServers", () => {
     expect(listed.find((s) => s.handle === "other")).toBeUndefined();
   });
 
+  it("takes live from each paired server's tunnel object when a lookup is given, and the timestamp when it is unknown", async () => {
+    await seedUser("acct-a");
+    const liveAt = new Date(now.getTime() - 30_000);
+    const staleAt = new Date(now.getTime() - SERVER_OFFLINE_AFTER_MS - 1_000);
+    await seedServer({
+      id: "s1",
+      userId: "acct-a",
+      name: "connected",
+      subdomain: "connected",
+      lastSeenAt: staleAt,
+    });
+    await seedServer({
+      id: "s2",
+      userId: "acct-a",
+      name: "dropped",
+      subdomain: "dropped",
+      lastSeenAt: liveAt,
+    });
+    await seedServer({
+      id: "s3",
+      userId: "acct-a",
+      name: "unknown",
+      subdomain: "unknown",
+      lastSeenAt: liveAt,
+    });
+    await seedServer({
+      id: "s4",
+      userId: "acct-a",
+      name: "revoked",
+      subdomain: "revoked-box",
+      revokedAt: new Date(now.getTime() - 5_000),
+      lastSeenAt: liveAt,
+    });
+    const asked: string[] = [];
+    const answers: Record<string, boolean | null> = {
+      connected: true,
+      dropped: false,
+      unknown: null,
+    };
+
+    const listed = await listAccountServers(
+      db,
+      "acct-a",
+      now.getTime(),
+      async (routingKey) => {
+        asked.push(routingKey);
+        return answers[routingKey] ?? null;
+      },
+    );
+
+    expect(listed).toEqual(
+      expect.arrayContaining([
+        { handle: "connected", name: "connected", live: true },
+        { handle: "dropped", name: "dropped", live: false },
+        { handle: "unknown", name: "unknown", live: true },
+        { handle: "revoked-box", name: "revoked", live: false },
+      ]),
+    );
+    expect(asked.sort()).toEqual(["connected", "dropped", "unknown"]);
+  });
+
   it("falls back name to handle and treats unpaired/revoked as not live", async () => {
-    seedUser("acct-a");
-    seedServer({
+    await seedUser("acct-a");
+    await seedServer({
       id: "s1",
       userId: "acct-a",
       name: "   ",
@@ -177,7 +189,7 @@ describe("listAccountServers", () => {
       credentialHash: "hash",
       lastSeenAt: now,
     });
-    seedServer({
+    await seedServer({
       id: "s2",
       userId: "acct-a",
       name: "revoked",
@@ -186,7 +198,7 @@ describe("listAccountServers", () => {
       revokedAt: now,
       lastSeenAt: now,
     });
-    seedServer({
+    await seedServer({
       id: "s3",
       userId: "acct-a",
       name: "never",
@@ -206,11 +218,11 @@ describe("listAccountServers", () => {
   });
 });
 
-describe("verifyServerCredential / resolveAccountUserId", () => {
+describe("verifyServerCredential / resolveAccount", () => {
   it("authenticates a non-revoked server tunnel credential to its owner", async () => {
-    seedUser("acct-a");
+    await seedUser("acct-a");
     const plaintext = "bbcred_server_secret";
-    seedServer({
+    await seedServer({
       id: "s1",
       userId: "acct-a",
       name: "default",
@@ -223,16 +235,16 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
   });
 
   it("revokes only the row authenticated by the presenting server", async () => {
-    seedUser("acct-a");
+    await seedUser("acct-a");
     const plaintext = "bbcred_revoke_this_server";
-    seedServer({
+    await seedServer({
       id: "s1",
       userId: "acct-a",
       name: "default",
       subdomain: "sawyer",
       credentialHash: await sha256Hex(plaintext),
     });
-    seedServer({
+    await seedServer({
       id: "s2",
       userId: "acct-a",
       name: "desktop",
@@ -240,7 +252,6 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
       credentialHash: await sha256Hex("bbcred_keep_this_server"),
     });
 
-    // Prime the warm-isolate credential cache before revoking.
     expect(await verifyServerCredential(plaintext, db)).toBe("acct-a");
     await expect(revokeServerCredential(plaintext, db)).resolves.toEqual({
       subdomain: "sawyer",
@@ -252,8 +263,7 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
         credentialHash: server.credentialHash,
         revokedAt: server.revokedAt,
       })
-      .from(server)
-      .all();
+      .from(server);
     expect(rows.find((row) => row.id === "s1")).toMatchObject({
       credentialHash: null,
       revokedAt: expect.any(Date),
@@ -267,27 +277,25 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
   });
 
   it("authenticates a machine credential and isolates cross-account rows", async () => {
-    seedUser("acct-a");
-    seedUser("acct-b");
+    await seedUser("acct-a");
+    await seedUser("acct-b");
     const machinePlain = "bbcm_machine_a";
-    db.insert(machine)
-      .values({
-        id: "m1",
-        userId: "acct-a",
-        name: "laptop",
-        credentialHash: await sha256Hex(machinePlain),
-        createdAt: now,
-        revokedAt: null,
-      })
-      .run();
-    seedServer({
+    await db.insert(machine).values({
+      id: "m1",
+      userId: "acct-a",
+      name: "laptop",
+      credentialHash: await sha256Hex(machinePlain),
+      createdAt: now,
+      revokedAt: null,
+    });
+    await seedServer({
       id: "s-a",
       userId: "acct-a",
       name: "default",
       subdomain: "sawyer",
       lastSeenAt: now,
     });
-    seedServer({
+    await seedServer({
       id: "s-b",
       userId: "acct-b",
       name: "default",
@@ -300,28 +308,32 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
     const req = new Request("https://sawyer.getbb.app/api/connect/servers", {
       headers: { "x-bb-connect-machine": machinePlain },
     });
-    const userId = await resolveAccountUserId(
+    const account = await resolveAccount(
       req,
       "secret",
       db,
       SECURE_SESSION_COOKIE,
     );
-    expect(userId).toBe("acct-a");
-    const listed = await listAccountServers(db, userId!, now.getTime());
+    expect(account).toEqual({
+      userId: "acct-a",
+      grant: {
+        kind: "machine",
+        credentialHash: await sha256Hex(machinePlain),
+      },
+    });
+    const listed = await listAccountServers(db, account!.userId, now.getTime());
     expect(listed.map((s) => s.handle)).toEqual(["sawyer"]);
   });
 
   it("returns null (unauthorized) when no credential or session is presented", async () => {
     const req = new Request("https://sawyer.getbb.app/api/connect/servers");
     expect(
-      await resolveAccountUserId(req, "secret", db, SECURE_SESSION_COOKIE),
+      await resolveAccount(req, "secret", db, SECURE_SESSION_COOKIE),
     ).toBeNull();
   });
 
   it("accepts a valid owner session cookie", async () => {
-    seedUser("acct-a");
-    // verifySessionCookie checks HMAC(token, secret) then session row by token.
-    // Use a real HMAC so the signature path succeeds.
+    await seedUser("acct-a");
     const token = "sess_token_abc";
     const secret = "test-better-auth-secret";
     const key = await crypto.subtle.importKey(
@@ -339,17 +351,14 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
     const sig = btoa(String.fromCharCode(...new Uint8Array(sigBuf)));
     const cookieValue = `${token}.${sig}`;
 
-    db.insert(session)
-      .values({
-        id: "sess1",
-        token,
-        // Must be relative to wall clock: verifySessionCookie uses Date.now().
-        expiresAt: new Date(Date.now() + 60_000),
-        userId: "acct-a",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
+    await db.insert(session).values({
+      id: "sess1",
+      token,
+      expiresAt: new Date(Date.now() + 60_000),
+      userId: "acct-a",
+      createdAt: now,
+      updatedAt: now,
+    });
 
     const req = new Request("https://sawyer.getbb.app/api/connect/servers", {
       headers: {
@@ -357,8 +366,11 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
       },
     });
     expect(
-      await resolveAccountUserId(req, secret, db, SECURE_SESSION_COOKIE),
-    ).toBe("acct-a");
+      await resolveAccount(req, secret, db, SECURE_SESSION_COOKIE),
+    ).toEqual({
+      userId: "acct-a",
+      grant: { kind: "session", sessionId: "sess1" },
+    });
 
     const localRequest = new Request(
       "http://sawyer.bb.localhost:8787/api/connect/servers",
@@ -367,45 +379,45 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
       },
     );
     expect(
-      await resolveAccountUserId(
-        localRequest,
-        secret,
-        db,
-        "better-auth.session_token",
-      ),
+      (
+        await resolveAccount(
+          localRequest,
+          secret,
+          db,
+          "better-auth.session_token",
+        )
+      )?.userId,
     ).toBe("acct-a");
   });
 });
 
 describe("machine label assignment", () => {
   it("sanitizes a host name, suffixes across every namespace, and is idempotent", async () => {
-    seedUser("acct-a");
-    db.insert(profile)
-      .values({ userId: "acct-a", handle: "sawyer-air", createdAt: now })
-      .run();
-    seedServer({
+    await seedUser("acct-a");
+    await db
+      .insert(profile)
+      .values({ userId: "acct-a", handle: "sawyer-air", createdAt: now });
+    await seedServer({
       id: "s2",
       userId: "acct-a",
       name: "second",
       subdomain: "sawyer-air-2",
     });
-    db.insert(machine)
-      .values([
-        {
-          id: "machine-existing",
-          userId: "acct-a",
-          subdomain: "sawyer-air-3",
-          credentialHash: "existing-hash",
-          createdAt: now,
-        },
-        {
-          id: "machine-new",
-          userId: "acct-a",
-          credentialHash: "new-hash",
-          createdAt: now,
-        },
-      ])
-      .run();
+    await db.insert(machine).values([
+      {
+        id: "machine-existing",
+        userId: "acct-a",
+        subdomain: "sawyer-air-3",
+        credentialHash: "existing-hash",
+        createdAt: now,
+      },
+      {
+        id: "machine-new",
+        userId: "acct-a",
+        credentialHash: "new-hash",
+        createdAt: now,
+      },
+    ]);
     expect(sanitizeMachineLabelBase("  Sawyer Air!!!  ", "machine-new")).toBe(
       "sawyer-air",
     );
@@ -418,15 +430,13 @@ describe("machine label assignment", () => {
   });
 
   it("uses machine-<id-prefix> when the desired name is empty or invalid", async () => {
-    seedUser("acct-a");
-    db.insert(machine)
-      .values({
-        id: "ABC-12345-rest",
-        userId: "acct-a",
-        credentialHash: "hash",
-        createdAt: now,
-      })
-      .run();
+    await seedUser("acct-a");
+    await db.insert(machine).values({
+      id: "ABC-12345-rest",
+      userId: "acct-a",
+      credentialHash: "hash",
+      createdAt: now,
+    });
 
     expect(sanitizeMachineLabelBase("", "ABC-12345-rest")).toBe(
       "machine-abc12345",
@@ -437,66 +447,60 @@ describe("machine label assignment", () => {
   });
 
   it("authenticates the assigning machine and refuses revoked credentials", async () => {
-    seedUser("acct-a");
+    await seedUser("acct-a");
     const credential = "bbcm_assigning_machine";
-    db.insert(machine)
-      .values({
-        id: "machine-auth",
-        userId: "acct-a",
-        credentialHash: await sha256Hex(credential),
-        createdAt: now,
-      })
-      .run();
+    await db.insert(machine).values({
+      id: "machine-auth",
+      userId: "acct-a",
+      credentialHash: await sha256Hex(credential),
+      createdAt: now,
+    });
 
     await expect(
       assignMachineLabelForCredential(db, credential, "Sawyer Air"),
     ).resolves.toBe("sawyer-air");
-    db.update(machine)
+    await db
+      .update(machine)
       .set({ revokedAt: now, subdomain: null })
-      .where(eq(machine.id, "machine-auth"))
-      .run();
+      .where(eq(machine.id, "machine-auth"));
     await expect(
       assignMachineLabelForCredential(db, credential, "Sawyer Air"),
     ).resolves.toBeNull();
   });
 
   it("keeps concurrent assignments on one atomic global claim", async () => {
-    seedUser("acct-a");
-    db.insert(machine)
-      .values([
-        {
-          id: "machine-a",
-          userId: "acct-a",
-          credentialHash: "a",
-          createdAt: now,
-        },
-        {
-          id: "machine-b",
-          userId: "acct-a",
-          credentialHash: "b",
-          createdAt: now,
-        },
-      ])
-      .run();
+    await seedUser("acct-a");
+    await db.insert(machine).values([
+      {
+        id: "machine-a",
+        userId: "acct-a",
+        credentialHash: "a",
+        createdAt: now,
+      },
+      {
+        id: "machine-b",
+        userId: "acct-a",
+        credentialHash: "b",
+        createdAt: now,
+      },
+    ]);
 
     const [a, b] = await Promise.all([
       assignMachineLabel(db, "machine-a", "Shared Name"),
       assignMachineLabel(db, "machine-b", "Shared Name"),
     ]);
     expect(new Set([a, b])).toEqual(new Set(["shared-name", "shared-name-2"]));
-    expect(db.select().from(labelClaim).all()).toHaveLength(2);
+    expect(await db.select().from(labelClaim)).toHaveLength(2);
   });
 
   it("loses cleanly when revocation crosses the pre-attach barrier", async () => {
-    seedUser("acct-a");
-    db.insert(machine)
-      .values({
-        id: "machine-race",
-        userId: "acct-a",
-        credentialHash: "hash",
-        createdAt: now,
-      })
-      .run();
+    await seedUser("acct-a");
+    await db.insert(machine).values({
+      id: "machine-race",
+      userId: "acct-a",
+      credentialHash: "hash",
+      createdAt: now,
+    });
     let releaseBarrier: (() => void) | undefined;
     const barrier = new Promise<void>((resolve) => {
       releaseBarrier = resolve;
@@ -513,31 +517,36 @@ describe("machine label assignment", () => {
     });
 
     await attaching;
-    db.update(machine)
+    await db
+      .update(machine)
       .set({ revokedAt: now })
-      .where(eq(machine.id, "machine-race"))
-      .run();
+      .where(eq(machine.id, "machine-race"));
     releaseBarrier?.();
 
     await expect(assignment).resolves.toBeNull();
     expect(
-      db.select().from(machine).where(eq(machine.id, "machine-race")).get()
-        ?.subdomain,
+      (
+        await first(
+          db
+            .select()
+            .from(machine)
+            .where(eq(machine.id, "machine-race"))
+            .limit(1),
+        )
+      )?.subdomain,
     ).toBeNull();
-    expect(db.select().from(labelClaim).all()).toEqual([]);
+    expect(await db.select().from(labelClaim)).toEqual([]);
   });
 
   it("has no pause-after-claim gap against a claim-ignorant server writer", async () => {
-    seedUser("acct-a");
-    seedUser("acct-b");
-    db.insert(machine)
-      .values({
-        id: "machine-atomic",
-        userId: "acct-a",
-        credentialHash: "hash",
-        createdAt: now,
-      })
-      .run();
+    await seedUser("acct-a");
+    await seedUser("acct-b");
+    await db.insert(machine).values({
+      id: "machine-atomic",
+      userId: "acct-a",
+      credentialHash: "hash",
+      createdAt: now,
+    });
     let resumeAttach: (() => void) | undefined;
     const barrier = new Promise<void>((resolve) => {
       resumeAttach = resolve;
@@ -562,11 +571,8 @@ describe("machine label assignment", () => {
     );
 
     await attaching;
-    // The machine update has not begun, so neither source nor claim exists.
-    expect(db.select().from(labelClaim).all()).toEqual([]);
-    // Simulate an old web worker: it inserts only the server source row. The
-    // migration trigger claims the label in that same statement.
-    seedServer({
+    expect(await db.select().from(labelClaim)).toEqual([]);
+    await seedServer({
       id: "old-writer-server",
       userId: "acct-b",
       name: "default",
@@ -577,19 +583,32 @@ describe("machine label assignment", () => {
 
     await expect(assignment).resolves.toBe("shared-atomic-2");
     expect(
-      db.select().from(server).where(eq(server.id, "old-writer-server")).get()
-        ?.subdomain,
+      (
+        await first(
+          db
+            .select()
+            .from(server)
+            .where(eq(server.id, "old-writer-server"))
+            .limit(1),
+        )
+      )?.subdomain,
     ).toBe("shared-atomic");
     expect(
-      db.select().from(machine).where(eq(machine.id, "machine-atomic")).get()
-        ?.subdomain,
+      (
+        await first(
+          db
+            .select()
+            .from(machine)
+            .where(eq(machine.id, "machine-atomic"))
+            .limit(1),
+        )
+      )?.subdomain,
     ).toBe("shared-atomic-2");
     expect(
-      db
+      await db
         .select({ label: labelClaim.label })
         .from(labelClaim)
-        .orderBy(labelClaim.label)
-        .all(),
+        .orderBy(labelClaim.label),
     ).toEqual([{ label: "shared-atomic" }, { label: "shared-atomic-2" }]);
   });
 });

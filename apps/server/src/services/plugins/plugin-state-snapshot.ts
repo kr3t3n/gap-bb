@@ -1,5 +1,7 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { constants } from "node:fs";
 import {
   copyFile,
   cp,
@@ -9,9 +11,11 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import { CORE_PLUGIN_DIRECTORIES } from "@bb/domain";
 import { z } from "zod";
-import { CURATED_MARKETPLACE_NAME } from "../plugin-catalog/marketplace-manifest.js";
+import { CURATED_PLUGIN_MARKETPLACE_NAME } from "@bb/server-contract";
 import {
   createPluginStateSnapshot,
   getInstalledPlugin,
@@ -25,6 +29,7 @@ import {
   type InstalledPluginRow,
   type PluginStateSnapshotRow,
 } from "@bb/db";
+import { pluginDirectory } from "./plugin-directory.js";
 
 const kvRowSchema = z.object({
   pluginId: z.string(),
@@ -62,8 +67,6 @@ const installedPluginRowFields = {
   sourceGitSubdirectory: z.string().nullable(),
   sourceGitRequestedRef: z.string().nullable(),
   sourceGitRefKind: z.enum(["branch", "tag", "commit"]).nullable(),
-  // Snapshots written before git ranges existed omit these; those rows all
-  // pinned one ref.
   sourceGitRange: z.string().nullable().default(null),
   sourceGitTagPrefix: z.string().nullable().default(null),
   sourceGitResolvedTag: z.string().nullable().default(null),
@@ -77,12 +80,14 @@ const installedPluginRowFields = {
   lastFailureVersion: z.string().nullable(),
   lastFailureAt: z.number().int().nullable(),
   lastFailureDetail: z.string().nullable(),
+  lastFailureLabel: z.string().nullable().default(null),
   activeArtifactId: z.string().nullable(),
   normalizationVersion: z.number().int(),
   rootDir: z.string(),
   version: z.string(),
   enabled: z.boolean(),
-  removedAt: z.number().int().nullable(),
+  enabledFollowsDefault: z.boolean().optional(),
+  removedAt: z.number().int().nullable().optional(),
   installedAt: z.number().int(),
   updatedAt: z.number().int(),
 } as const;
@@ -91,8 +96,6 @@ const installedPluginRowSchema = z
     ...installedPluginRowFields,
     provenance: z.enum(["builtin", "direct", "catalog"]),
     catalogEntryId: z.string().nullable(),
-    // Snapshots written before marketplaces were named omit this; those rows
-    // all came from the official catalog.
     catalogMarketplaceName: z.string().nullable().default(null),
   })
   .strict();
@@ -121,8 +124,21 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
-function pluginDataDir(dataDir: string, pluginId: string): string {
-  return join(dataDir, "plugins", pluginId);
+const execFileAsync = promisify(execFile);
+
+async function cloneTree(source: string, destination: string): Promise<void> {
+  if (process.platform === "darwin") {
+    await execFileAsync("/bin/cp", ["-cRp", source, destination]);
+    return;
+  }
+  await cp(source, destination, {
+    recursive: true,
+    mode: constants.COPYFILE_FICLONE,
+  });
+}
+
+function snapshotFilesPath(snapshotPath: string): string {
+  return join(snapshotPath, "files");
 }
 
 export async function createPluginStateSnapshotOnDisk(args: {
@@ -139,19 +155,28 @@ export async function createPluginStateSnapshotOnDisk(args: {
   const snapshotPath = join(
     args.dataDir,
     "plugins",
-    "snapshots",
+    CORE_PLUGIN_DIRECTORIES.stateSnapshots,
     args.pluginId,
     `${args.now}-${args.toArtifactId}-${id}`,
   );
-  const sourceDir = pluginDataDir(args.dataDir, args.pluginId);
-  const sourceDatabasePath = join(sourceDir, "data.db");
+  const sourceDatabasePath = pluginDirectory(
+    args.dataDir,
+    args.pluginId,
+    "data.db",
+  );
   const databasePath = join(snapshotPath, "data.db");
   const statePath = join(snapshotPath, "host-state.json");
   const registrationPath = join(snapshotPath, "previous-registration.json");
-  const sourceSecretsPath = join(sourceDir, "secrets");
+  const sourceSecretsPath = pluginDirectory(
+    args.dataDir,
+    args.pluginId,
+    "secrets",
+  );
   const secretsPath = join(snapshotPath, "secrets");
+  const sourceFilesPath = pluginDirectory(args.dataDir, args.pluginId, "files");
   const hasDatabase = await exists(sourceDatabasePath);
   const hasSecrets = await exists(sourceSecretsPath);
+  const hasFiles = await exists(sourceFilesPath);
   const record = createPluginStateSnapshot(args.db, {
     id,
     pluginId: args.pluginId,
@@ -164,6 +189,7 @@ export async function createPluginStateSnapshotOnDisk(args: {
     registrationPath,
     status: "pending",
     rollbackCandidateVersion: null,
+    rollbackCandidateLabel: null,
     rollbackSourceFingerprint: null,
     rollbackBbVersion: null,
     rollbackSdkVersion: null,
@@ -184,9 +210,10 @@ export async function createPluginStateSnapshotOnDisk(args: {
       await copyFile(sourceDatabasePath, databasePath);
     }
     if (hasSecrets) {
-      // Secret files are deliberately opaque: names and contents never enter
-      // the snapshot record, JSON state, or logs.
-      await cp(sourceSecretsPath, secretsPath, { recursive: true });
+      await cloneTree(sourceSecretsPath, secretsPath);
+    }
+    if (hasFiles) {
+      await cloneTree(sourceFilesPath, snapshotFilesPath(snapshotPath));
     }
     await writeFile(
       statePath,
@@ -231,9 +258,12 @@ export async function restorePluginStateSnapshot(args: {
     );
   }
   setPluginStateSnapshotStatus(args.db, snapshot.id, "restoring", args.now);
-  const targetDir = pluginDataDir(args.dataDir, snapshot.pluginId);
-  await mkdir(targetDir, { recursive: true });
-  const targetDatabasePath = join(targetDir, "data.db");
+  const targetDatabasePath = pluginDirectory(
+    args.dataDir,
+    snapshot.pluginId,
+    "data.db",
+  );
+  await mkdir(dirname(targetDatabasePath), { recursive: true });
   await rm(`${targetDatabasePath}-wal`, { force: true });
   await rm(`${targetDatabasePath}-shm`, { force: true });
   if (snapshot.databasePath === null) {
@@ -241,10 +271,24 @@ export async function restorePluginStateSnapshot(args: {
   } else {
     await copyFile(snapshot.databasePath, targetDatabasePath);
   }
-  const targetSecretsPath = join(targetDir, "secrets");
+  const targetSecretsPath = pluginDirectory(
+    args.dataDir,
+    snapshot.pluginId,
+    "secrets",
+  );
   await rm(targetSecretsPath, { recursive: true, force: true });
   if (snapshot.secretsPath !== null) {
-    await cp(snapshot.secretsPath, targetSecretsPath, { recursive: true });
+    await cloneTree(snapshot.secretsPath, targetSecretsPath);
+  }
+  const targetFilesPath = pluginDirectory(
+    args.dataDir,
+    snapshot.pluginId,
+    "files",
+  );
+  await rm(targetFilesPath, { recursive: true, force: true });
+  const filesPath = snapshotFilesPath(snapshot.snapshotPath);
+  if (await exists(filesPath)) {
+    await cloneTree(filesPath, targetFilesPath);
   }
   await restorePluginHostStateSnapshot({
     db: args.db,
@@ -269,13 +313,22 @@ export async function readPluginSnapshotRegistration(args: {
     await readFile(snapshot.registrationPath, "utf8"),
   );
   const current = installedPluginRowSchema.safeParse(json);
-  if (current.success) return current.data;
+  if (current.success) {
+    const { enabledFollowsDefault, removedAt, ...registration } = current.data;
+    return registration;
+  }
   const legacy = legacyInstalledPluginRowSchema.parse(json);
-  const { marketplaceId, marketplaceEntryId, ...registration } = legacy;
+  const {
+    marketplaceId,
+    marketplaceEntryId,
+    enabledFollowsDefault,
+    removedAt,
+    ...registration
+  } = legacy;
   const installed = getInstalledPlugin(args.db, legacy.id);
   if (
     legacy.provenance === "marketplace" &&
-    marketplaceId === CURATED_MARKETPLACE_NAME &&
+    marketplaceId === CURATED_PLUGIN_MARKETPLACE_NAME &&
     marketplaceEntryId !== null &&
     installed?.provenance === "catalog" &&
     installed.catalogEntryId === marketplaceEntryId
@@ -284,7 +337,7 @@ export async function readPluginSnapshotRegistration(args: {
       ...registration,
       provenance: "catalog",
       catalogEntryId: marketplaceEntryId,
-      catalogMarketplaceName: CURATED_MARKETPLACE_NAME,
+      catalogMarketplaceName: CURATED_PLUGIN_MARKETPLACE_NAME,
     };
   }
   return {

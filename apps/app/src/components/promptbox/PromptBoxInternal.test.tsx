@@ -1,28 +1,73 @@
 // @vitest-environment jsdom
+import { buildMessageClipboardHtml } from "@/lib/message-clipboard";
 
+import { focusPaneComposer } from "@/lib/pane-composer-focus";
+import {
+  AttachmentOpenerContext,
+  type OpenAttachmentRequest,
+} from "@/components/secondary-panel/AttachmentOpenerContext";
+import { registerComposerMenuPlugins } from "@/test/fixtures/composer-menu";
+import {
+  composerSearchQueries,
+  setComposerSearchResults,
+  testTypeaheadConfig,
+} from "@/test/fixtures/composer-search";
+import { resolveThreadMentionDropTarget } from "@/lib/thread-mention-drop";
+import { sdk } from "@/lib/sdk";
 import type { PromptTextMention } from "@bb/domain";
+import { createDeferredPromise } from "@bb/test-helpers";
+import type { TiptapEditorHTMLElement } from "@tiptap/core";
 import { TextSelection } from "@tiptap/pm/state";
+import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { EditorView } from "@tiptap/pm/view";
 import {
   createRef,
+  useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
-  type ComponentProps,
+  type ComponentType,
   type RefObject,
 } from "react";
 import {
   act,
   cleanup,
   fireEvent,
-  render,
+  render as renderWithoutProviders,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
-import { emptyPromptDraftState } from "@bb/client-core";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import {
+  clearLocalAttachmentPreviews,
+  registerLocalAttachmentPreview,
+} from "@/lib/attachment-local-previews";
+import { registerComposerPlugin } from "@/test/fixtures/composer-plugin";
+import { ComposerTestProviders } from "@/test/fixtures/composer-test-providers";
+import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
+import { ThreadContextWindowIndicator } from "@/components/thread/timeline/ThreadContextWindowIndicator";
+import {
+  emptyPromptDraftState,
+  promptInputToDraft,
+  type PromptDraftState,
+} from "@bb/client-core";
+import type { ComposerSubmitOptions } from "@get-bb/plugin-sdk/app";
+import { createCoreComposerActions } from "@/lib/plugin-composer-handle";
+import {
+  PaneContext,
+  type PaneContextValue,
+} from "@/views/thread-detail/PaneContext";
 import {
   getComposerInputLock,
   useComposer,
@@ -37,6 +82,7 @@ import {
   resetPluginThreadRowStatusesForTest,
 } from "@/lib/plugin-thread-row-status";
 import {
+  removePluginSlotRegistrations,
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginRegistrationSet,
@@ -46,48 +92,63 @@ import {
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
+import { getComposerEditorBridge } from "@/lib/composer-editor-registry";
 import { QueuedEditorTypeaheadLayoutContext } from "@/components/promptbox/queued-editor-typeahead-layout";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
 } from "@/lib/plugin-logos";
+import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import {
-  AUTOMATION_PROMPT_ACTION,
-  CREATE_PLUGIN_PROMPT_ACTION,
-} from "./PromptBoxActionsMenu";
-import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  PromptBoxInternal,
-  arePromptEditorValuesEqual,
-  suppressPromptEditorAnchorActivation,
+  ComposerBox,
   type PromptBoxAction,
   type PromptBoxHandle,
   type PromptVoiceConfig,
   type TypeaheadConfig,
-} from "./PromptBoxInternal";
+} from "./ComposerBox";
+import {
+  ControlledComposerBox,
+  type ControlledComposerBoxProps,
+} from "@/test/fixtures/controlled-composer-box";
+import {
+  composerDraft,
+  composerDraftStore,
+} from "@/test/fixtures/composer-draft";
+import type { ComposerDraftStore } from "@/components/plugin/plugin-composer-host";
+import {
+  promptMentionClipboardDataAttributes,
+  serializedTextForPromptMentionResource,
+} from "@bb/client-core";
 import type {
+  PromptDraftAttachment,
   PromptMentionSuggestion,
   ProviderCommandSuggestion,
 } from "@bb/client-core";
 
-type PromptBoxProps = ComponentProps<typeof PromptBoxInternal>;
+vi.mock("@/hooks/usePromptMentions", async () =>
+  (await import("@/test/fixtures/composer-search")).fakePromptMentionsModule(),
+);
+vi.mock("@/hooks/useCommandSuggestions", async () =>
+  (
+    await import("@/test/fixtures/composer-search")
+  ).fakeCommandSuggestionsModule(),
+);
+
+const render = (
+  ui: Parameters<typeof renderWithoutProviders>[0],
+  options?: Parameters<typeof renderWithoutProviders>[1],
+) => renderWithoutProviders(ui, { wrapper: ComposerTestProviders, ...options });
+
+type PromptBoxProps = ControlledComposerBoxProps;
 
 function pluginRegistrationSet(
   composerCustomizations: NonNullable<
     PluginRegistrationSet["composerCustomizations"]
   >,
 ): PluginRegistrationSet {
-  return {
-    homepageSections: [],
-    settingsSections: [],
-    navPanels: [],
-    threadPanelActions: [],
+  return makePluginRegistrationSet({
     composerCustomizations,
-    pendingInteractions: [],
-    sidebarFooterActions: [],
-    fileOpeners: [],
-    messageDirectives: [],
-  };
+  });
 }
 
 interface PromptChange {
@@ -107,9 +168,29 @@ const promptActions: readonly PromptBoxAction[] = [
     command: { trigger: "/", name: "goal", trailingText: " " },
     text: "/goal ",
   },
-  AUTOMATION_PROMPT_ACTION,
-  CREATE_PLUGIN_PROMPT_ACTION,
 ];
+
+function createVoiceConfig(
+  overrides: Partial<PromptVoiceConfig> = {},
+): PromptVoiceConfig {
+  return {
+    state: "idle",
+    delivery: "insert",
+    microphoneWarning: null,
+    isSupported: true,
+    stream: null,
+    levels: null,
+    failedRecordings: [],
+    start: vi.fn(),
+    stop: vi.fn(),
+    send: vi.fn(),
+    retry: vi.fn(),
+    discard: vi.fn(),
+    download: vi.fn(),
+    cancel: vi.fn(),
+    ...overrides,
+  };
+}
 
 function createPromptBoxProps(
   overrides: Partial<PromptBoxProps> = {},
@@ -119,78 +200,42 @@ function createPromptBoxProps(
     mentionRanges: [],
     onChange: vi.fn(),
     onSubmit: vi.fn(),
+    surface: "thread",
     mentionMenuPlacement: "bottom",
-    typeahead: {
-      mention: {
-        suggestions: [],
-        isLoading: false,
-        isError: false,
-        onQueryChange: vi.fn(),
-      },
-      command: INERT_TYPEAHEAD_COMMAND_CONFIG,
-    },
+    typeahead: testTypeaheadConfig(),
     ...overrides,
   };
 }
 
-function buildTypeaheadConfig({
-  mentionTriggers,
-  mentionSuggestions = [],
-  onMentionQueryChange = () => {},
-  commandSuggestions = [],
-  onCommandQueryChange = () => {},
-}: {
-  mentionTriggers?: TypeaheadConfig["mention"]["triggers"];
-  mentionSuggestions?: TypeaheadConfig["mention"]["suggestions"];
-  onMentionQueryChange?: TypeaheadConfig["mention"]["onQueryChange"];
-  commandSuggestions?: TypeaheadConfig["command"]["suggestions"];
-  onCommandQueryChange?: (query: string | null) => void;
-} = {}): TypeaheadConfig {
-  return {
-    mention: {
-      triggers: mentionTriggers,
-      suggestions: mentionSuggestions,
-      isLoading: false,
-      isError: false,
-      onQueryChange: onMentionQueryChange,
-    },
-    command: {
-      trigger: "/",
-      suggestions: commandSuggestions,
-      isLoading: false,
-      isError: false,
-      hasMore: false,
-      isLoadingMore: false,
-      loadMore: () => {},
-      onQueryChange: onCommandQueryChange,
-    },
-  };
+function buildTypeaheadConfig(
+  results: Parameters<typeof setComposerSearchResults>[0],
+): TypeaheadConfig {
+  setComposerSearchResults(results);
+  return testTypeaheadConfig({ commandTriggers: ["/"] });
 }
 
 function PromptBoxRaceHarness({
-  onChange,
-  value,
+  draft,
+  insertKey,
 }: {
-  onChange: PromptBoxProps["onChange"];
-  value: string;
+  draft: ComposerDraftStore;
+  insertKey: number;
 }) {
   const promptBoxRef = useRef<PromptBoxHandle | null>(null);
-  const insertedForValueRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    if (value === "" || insertedForValueRef.current === value) return;
-
-    insertedForValueRef.current = value;
-    promptBoxRef.current?.focusEnd();
-    promptBoxRef.current?.insertTextAtCursor("reply");
-  }, [value]);
+    if (insertKey === 0) return;
+    promptBoxRef.current?.voice?.deliverTranscript("reply", "insert");
+  }, [insertKey]);
 
   return (
-    <PromptBoxInternal
-      {...createPromptBoxProps({
-        onChange,
-        value,
-      })}
+    <ComposerBox
+      surface="thread"
+      draft={draft}
+      onSubmit={vi.fn()}
+      mentionMenuPlacement="bottom"
+      typeahead={testTypeaheadConfig()}
+      focusEndKey={insertKey}
       promptBoxRef={promptBoxRef}
     />
   );
@@ -204,7 +249,7 @@ function PromptBoxFocusOnMountHarness() {
   }, []);
 
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
       {...createPromptBoxProps()}
       promptBoxRef={promptBoxRef}
     />
@@ -219,7 +264,7 @@ function PromptBoxHistoryAutoFocusHarness({
   return (
     <>
       <button type="button">Outside focus target</button>
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           history: {
             currentDraft: emptyPromptDraftState(),
@@ -246,7 +291,7 @@ function PromptBoxHistoryAutoFocusAfterLayoutStealHarness({
 
   return (
     <>
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           history: {
             currentDraft: emptyPromptDraftState(),
@@ -263,91 +308,169 @@ function PromptBoxHistoryAutoFocusAfterLayoutStealHarness({
   );
 }
 
+function PromptBoxHistoryNavigationHarness({
+  entries,
+}: {
+  entries: PromptDraftState[];
+}) {
+  const [draft] = useState(() => composerDraftStore());
+  return (
+    <ComposerBox
+      surface="thread"
+      draft={draft}
+      onSubmit={vi.fn()}
+      mentionMenuPlacement="bottom"
+      typeahead={testTypeaheadConfig()}
+      attachments={{}}
+      history={{
+        entries,
+        onSelectEntry: (entry) =>
+          createCoreComposerActions({
+            ...draft,
+            focus: () => {},
+          }).restoreDraft(entry),
+        resetKey: "history",
+      }}
+    />
+  );
+}
+
 function renderPromptBox(
   initialValue: string,
   options: {
     initialMentionRanges?: PromptTextMention[];
     mentionTriggers?: TypeaheadConfig["mention"]["triggers"];
-    mentionSuggestions?: TypeaheadConfig["mention"]["suggestions"];
-    commandSuggestions?: TypeaheadConfig["command"]["suggestions"];
+    mentionSuggestions?: readonly PromptMentionSuggestion[];
+    commandSuggestions?: readonly ProviderCommandSuggestion[];
+    onAttachFiles?: (files: File[]) => Promise<PromptDraftAttachment[]>;
+    upload?: (files: File[]) => Promise<PromptDraftAttachment[]>;
+    initialAttachments?: PromptDraftAttachment[];
+    openAttachment?: (request: OpenAttachmentRequest) => void;
+    compact?: boolean;
+    props?: Partial<PromptBoxProps>;
   } = {},
 ) {
+  registerComposerMenuPlugins();
   const changes: PromptChange[] = [];
-  const onMentionQueryChange = vi.fn();
-  const onCommandQueryChange = vi.fn();
+  setComposerSearchResults({
+    mentionSuggestions: options.mentionSuggestions,
+    commandSuggestions: options.commandSuggestions,
+  });
   const onSubmit = vi.fn();
   const promptBoxRef = createRef<PromptBoxHandle>();
+  const attachmentState = { items: options.initialAttachments ?? [] };
 
   function PromptBoxHarness() {
     const [value, setValue] = useState(initialValue);
+    const [attachmentItems, setAttachmentItems] = useState(
+      attachmentState.items,
+    );
+    useEffect(() => {
+      attachmentState.items = attachmentItems;
+    }, [attachmentItems]);
+    const upload = options.upload;
     const [mentionRanges, setMentionRanges] = useState<PromptTextMention[]>(
       options.initialMentionRanges ?? [],
     );
+    const draft = useMemo(
+      () => ({ text: value, mentions: mentionRanges, attachments: [] }),
+      [value, mentionRanges],
+    );
+    const host = useMemo<PluginComposerHost>(
+      () => ({
+        scope: { kind: "new-thread", projectId: null },
+        textEffectKey: "prompt-action-composer",
+        getCurrent: () => draft,
+        subscribeDraft: () => () => {},
+        setDraft: (next) => {
+          changes.push({ value: next.text, mentions: next.mentions });
+          setValue(next.text);
+          setMentionRanges(next.mentions);
+        },
+        focus: () => getPromptEditorElement().focus(),
+      }),
+      [draft],
+    );
     return (
-      <PromptBoxInternal
-        value={value}
-        mentionRanges={mentionRanges}
-        onChange={(nextValue, nextMentions) => {
-          changes.push({ mentions: nextMentions, value: nextValue });
-          setValue(nextValue);
-          setMentionRanges(nextMentions);
-        }}
-        onSubmit={onSubmit}
-        typeahead={buildTypeaheadConfig({
-          mentionTriggers: options.mentionTriggers,
-          mentionSuggestions: options.mentionSuggestions,
-          onMentionQueryChange,
-          commandSuggestions: options.commandSuggestions,
-          onCommandQueryChange,
-        })}
-        mentionMenuPlacement="bottom"
-        attachments={{}}
-        promptActions={promptActions}
-        promptBoxRef={promptBoxRef}
-      />
+      <PluginComposerHostProvider value={host}>
+        <ControlledComposerBox
+          surface="thread"
+          value={value}
+          mentionRanges={mentionRanges}
+          onChange={(nextValue, nextMentions) => {
+            changes.push({ mentions: nextMentions, value: nextValue });
+            setValue(nextValue);
+            setMentionRanges(nextMentions);
+          }}
+          onSubmit={onSubmit}
+          typeahead={testTypeaheadConfig({
+            mentionTriggers: options.mentionTriggers,
+            commandTriggers: ["/"],
+          })}
+          mentionMenuPlacement="bottom"
+          attachments={
+            upload
+              ? {
+                  items: attachmentItems,
+                  onAttachFiles: async (files) => {
+                    const added = await upload(files);
+                    setAttachmentItems((current) => [...current, ...added]);
+                    return added;
+                  },
+                  onUpdate: (update) => setAttachmentItems(update),
+                }
+              : { onAttachFiles: options.onAttachFiles }
+          }
+          promptActions={promptActions}
+          promptBoxRef={promptBoxRef}
+          {...options.props}
+        />
+      </PluginComposerHostProvider>
     );
   }
 
-  render(<PromptBoxHarness />);
+  const ui = (
+    <AttachmentOpenerContext.Provider value={options.openAttachment ?? null}>
+      <PromptBoxHarness />
+    </AttachmentOpenerContext.Provider>
+  );
+  const view = render(
+    options.compact === undefined ? (
+      ui
+    ) : (
+      <CompactViewportOverrideProvider isCompactViewport={options.compact}>
+        {ui}
+      </CompactViewportOverrideProvider>
+    ),
+  );
   return {
+    view,
     changes,
-    onMentionQueryChange,
-    onCommandQueryChange,
+    onMentionQueryChange: composerSearchQueries.mention,
+    onCommandQueryChange: composerSearchQueries.command,
     onSubmit,
     promptBoxRef,
+    attachmentPaths: () => attachmentState.items.map((item) => item.path),
   };
 }
 
-function dispatchThroughEditorTarget({
-  eventName,
-  target,
-}: {
-  eventName: "auxclick" | "click";
-  target: HTMLElement;
-}) {
-  const editorRoot = document.createElement("div");
-  editorRoot.append(target);
-  document.body.append(editorRoot);
-
-  let suppressed = false;
-  editorRoot.addEventListener(eventName, (event) => {
-    suppressed = suppressPromptEditorAnchorActivation(event);
+function pressUndo({ redo = false }: { redo?: boolean } = {}) {
+  fireEvent.keyDown(getPromptEditorElement(), {
+    key: "z",
+    ctrlKey: true,
+    shiftKey: redo,
   });
+}
 
-  const event = new MouseEvent(eventName, {
-    bubbles: true,
-    cancelable: true,
-  });
-  const defaultAllowed = target.dispatchEvent(event);
-
-  editorRoot.remove();
-  return { defaultAllowed, event, suppressed };
+function uploadedAs(files: File[]): PromptDraftAttachment[] {
+  return files.map((file) => ({
+    type: "localFile",
+    path: `uploads/${file.name}`,
+    name: file.name,
+  }));
 }
 
 async function selectPromptAction(label: string) {
-  // The prompt schedules passive autofocus on its first animation frame. Let
-  // that settle before opening the portaled menu so the frame cannot move
-  // focus back to the editor while the menu item is being selected.
   await waitFor(() =>
     expect(document.activeElement).toBe(getPromptEditorElement()),
   );
@@ -360,9 +483,6 @@ async function selectPromptAction(label: string) {
   const menu = await screen.findByRole("menu", { name: "Prompt actions" });
   const menuItem = within(menu).getByRole("menuitem", { name: label });
   fireEvent.click(menuItem);
-  // Radix removes the portaled menu asynchronously. Let that close settle so
-  // a following test or second action cannot select an item from the stale
-  // closing portal.
   await waitFor(() =>
     expect(screen.queryByRole("menu", { name: "Prompt actions" })).toBeNull(),
   );
@@ -414,15 +534,20 @@ function pastePlainText(text: string) {
 }
 
 function pasteClipboard({
+  files = [],
   html = "",
   plainText = "",
 }: {
+  files?: File[];
   html?: string;
   plainText?: string;
 }) {
   fireEvent.paste(getPromptEditorElement(), {
     clipboardData: {
-      items: [],
+      items: files.map((file) => ({
+        kind: "file",
+        getAsFile: () => file,
+      })),
       getData: (type: string) => {
         if (type === "text/html") return html;
         if (type === "text/plain") return plainText;
@@ -504,10 +629,7 @@ function mockIPadOSWebKit(): () => void {
 
 afterEach(async () => {
   cleanup();
-  // TipTap's React hook defers editor destruction by 1 ms so a Strict Mode
-  // remount can reuse the instance. Let that teardown finish while this
-  // test's jsdom window is still alive instead of leaking it into the next
-  // test (or the environment shutdown after the final test).
+  fireEvent.pointerDown(document);
   await new Promise<void>((resolve) => setTimeout(resolve, 2));
   resetPluginLogoStoreForTest();
   resetPluginSlotStoreForTest();
@@ -516,88 +638,334 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
+beforeEach(async () => {
+  await registerComposerPlugin();
+});
+
 describe("suppressPromptEditorAnchorActivation", () => {
-  it("cancels anchor clicks inside the prompt editor", () => {
-    const anchor = document.createElement("a");
-    anchor.href = "https://example.com";
-    anchor.textContent = "https://example.com";
-
-    const result = dispatchThroughEditorTarget({
-      eventName: "click",
-      target: anchor,
+  it("restores the editor selection when pane navigation returns focus", async () => {
+    render(
+      <ControlledComposerBox
+        {...createPromptBoxProps({ value: "Retained draft" })}
+      />,
+    );
+    const element = getPromptEditorElement() as TiptapEditorHTMLElement;
+    const editor = element.editor;
+    if (!editor) throw new Error("Editor was not mounted");
+    act(() => {
+      editor.commands.setTextSelection({ from: 3, to: 7 });
     });
-
-    expect(result.suppressed).toBe(true);
-    expect(result.event.defaultPrevented).toBe(true);
-    expect(result.defaultAllowed).toBe(false);
-  });
-
-  it("cancels auxiliary anchor clicks inside the prompt editor", () => {
-    const anchor = document.createElement("a");
-    anchor.href = "https://example.com";
-    anchor.textContent = "https://example.com";
-
-    const result = dispatchThroughEditorTarget({
-      eventName: "auxclick",
-      target: anchor,
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    outside.focus();
+    act(() => {
+      expect(focusPaneComposer(document.body)).toBe(true);
     });
-
-    expect(result.suppressed).toBe(true);
-    expect(result.event.defaultPrevented).toBe(true);
-    expect(result.defaultAllowed).toBe(false);
-  });
-
-  it("does not cancel ordinary prompt editor clicks", () => {
-    const span = document.createElement("span");
-    span.textContent = "plain prompt text";
-
-    const result = dispatchThroughEditorTarget({
-      eventName: "click",
-      target: span,
-    });
-
-    expect(result.suppressed).toBe(false);
-    expect(result.event.defaultPrevented).toBe(false);
-    expect(result.defaultAllowed).toBe(true);
+    expect(document.activeElement).toBe(element);
+    expect(editor.state.selection.from).toBe(3);
+    expect(editor.state.selection.to).toBe(7);
+    expect(window.getSelection()?.toString()).toBe("tain");
+    expect(editor.getText()).toBe("Retained draft");
+    outside.remove();
   });
 });
 
-describe("PromptBoxInternal controlled value sync", () => {
-  it("compares cloned mention values without serializing the prompt text", () => {
-    const resource = {
-      kind: "path" as const,
-      source: "workspace" as const,
-      entryKind: "file" as const,
-      path: "src/a.ts",
-      label: "a.ts",
-    };
-    const mention: PromptTextMention = {
-      start: 4,
-      end: 10,
-      resource,
-    };
-    const left = { text: "see @a.ts", mentions: [mention] };
+describe("ComposerBox composer popups", () => {
+  function SavedPrompts() {
+    const composer = useComposer();
+    return (
+      <div>
+        <input aria-label="Search saved prompts" />
+        <button
+          type="button"
+          onClick={() => {
+            composer.insert("saved ");
+            composer.experimental_closePopup();
+          }}
+        >
+          Insert saved prompt
+        </button>
+        <button
+          type="button"
+          onClick={() => composer.experimental_openPopup("recent-files")}
+        >
+          Open recent files
+        </button>
+      </div>
+    );
+  }
 
-    expect(
-      arePromptEditorValuesEqual(left, {
-        text: left.text,
-        mentions: [{ ...mention, resource: { ...resource } }],
-      }),
-    ).toBe(true);
-    expect(
-      arePromptEditorValuesEqual(left, {
-        text: left.text,
-        mentions: [
-          {
-            ...mention,
-            resource: { ...resource, path: "src/b.ts" },
-          },
-        ],
-      }),
-    ).toBe(false);
+  function RecentFiles() {
+    const composer = useComposer();
+    return (
+      <div>
+        <input aria-label="Search recent files" />
+        <button
+          type="button"
+          onClick={() => composer.experimental_openPopup("saved-prompts")}
+        >
+          Open saved prompts
+        </button>
+      </div>
+    );
+  }
+
+  function registerPopup(
+    scopes?: readonly ("thread" | "new-thread")[],
+    opener?: ComponentType,
+  ) {
+    setPluginSlotRegistrations(
+      "saved-prompts",
+      pluginRegistrationSet([
+        {
+          id: "library",
+          scopes,
+          experimental_popups: [
+            {
+              id: "saved-prompts",
+              label: "Saved prompts",
+              component: SavedPrompts,
+            },
+            {
+              id: "recent-files",
+              label: "Recent files",
+              component: RecentFiles,
+            },
+          ],
+          plusMenu: [
+            {
+              id: "open",
+              label: "Saved prompts",
+              run: ({ composer }) => {
+                composer.experimental_openPopup("saved-prompts");
+              },
+            },
+          ],
+        },
+        ...(opener
+          ? [
+              {
+                id: "opener",
+                actions: [{ id: "open-popup", component: opener }],
+              },
+            ]
+          : []),
+      ]),
+    );
+  }
+
+  async function openPopupFromMenu() {
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Prompt actions" }),
+      { button: 0 },
+    );
+    const menu = await screen.findByRole("menu", { name: "Prompt actions" });
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: "Saved prompts" }),
+    );
+  }
+
+  it.each(["top", "bottom"] as const)(
+    "opens from a composer menu %s and inserts at the preserved cursor",
+    async (placement) => {
+      registerPopup();
+      renderPromptBox("hello world", {
+        props: { mentionMenuPlacement: placement },
+      });
+      await waitForPromptFocus();
+      const editor = (getPromptEditorElement() as TiptapEditorHTMLElement)
+        .editor;
+      if (!editor) throw new Error("Composer editor is missing");
+      act(() => {
+        editor.commands.setTextSelection(7);
+      });
+      await openPopupFromMenu();
+      const popup = await screen.findByRole("dialog", {
+        name: "Saved prompts",
+      });
+      expect(
+        popup.classList.contains(
+          placement === "top" ? "bottom-full" : "top-full",
+        ),
+      ).toBe(true);
+      await waitFor(() =>
+        expect(document.activeElement).toBe(within(popup).getByRole("textbox")),
+      );
+      fireEvent.click(
+        within(popup).getByRole("button", { name: "Insert saved prompt" }),
+      );
+      await waitFor(() => expect(editor.getText()).toBe("hello saved world"));
+      expect(
+        screen.queryByRole("dialog", { name: "Saved prompts" }),
+      ).toBeNull();
+      await waitForPromptFocus();
+    },
+  );
+
+  it("switches between popups in one customization by popup id", async () => {
+    registerPopup();
+    renderPromptBox("draft");
+    await waitForPromptFocus();
+    await openPopupFromMenu();
+    const saved = await screen.findByRole("dialog", { name: "Saved prompts" });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(saved).getByRole("textbox")),
+    );
+    fireEvent.click(
+      within(saved).getByRole("button", { name: "Open recent files" }),
+    );
+    const recent = await screen.findByRole("dialog", { name: "Recent files" });
+    expect(screen.queryByRole("dialog", { name: "Saved prompts" })).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(recent).getByRole("textbox")),
+    );
+    fireEvent.click(
+      within(recent).getByRole("button", { name: "Open saved prompts" }),
+    );
+    const reopened = await screen.findByRole("dialog", {
+      name: "Saved prompts",
+    });
+    expect(screen.queryByRole("dialog", { name: "Recent files" })).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        within(reopened).getByRole("textbox"),
+      ),
+    );
   });
 
-  it("suppresses and restores plugin customizations without remounting the editor", () => {
+  it("replaces suggestions and keeps their trigger dismissed through popup focus transfer", async () => {
+    registerPopup();
+    renderPromptBox("@");
+    await waitForPromptFocus();
+    await screen.findByText("Type to search mentions");
+    await openPopupFromMenu();
+    const search = await screen.findByRole("textbox", {
+      name: "Search saved prompts",
+    });
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    expect(screen.queryByText("Type to search mentions")).toBeNull();
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitForPromptFocus();
+    expect(screen.queryByRole("dialog", { name: "Saved prompts" })).toBeNull();
+    expect(screen.queryByText("Type to search mentions")).toBeNull();
+    const editor = (getPromptEditorElement() as TiptapEditorHTMLElement).editor;
+    if (!editor) throw new Error("Composer editor is missing");
+    act(() => {
+      editor.commands.setContent("next @");
+      editor.commands.setTextSelection(7);
+    });
+    await screen.findByText("Type to search mentions");
+    fireEvent.keyDown(editor.view.dom, { key: "Escape" });
+    expect(screen.queryByText("Type to search mentions")).toBeNull();
+  });
+
+  it("honors scope, rejects another plugin's close, and closes on plugin removal", async () => {
+    const openResult = vi.fn();
+    function OpenScopedPopup() {
+      const composer = useComposer();
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            openResult(composer.experimental_openPopup("saved-prompts"))
+          }
+        >
+          Open scoped popup
+        </button>
+      );
+    }
+    registerPopup(["thread"], OpenScopedPopup);
+    renderPromptBox("draft");
+    await waitForPromptFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Open scoped popup" }));
+    expect(openResult).toHaveBeenLastCalledWith(false);
+    act(() => registerPopup(undefined, OpenScopedPopup));
+    const foreignClose = vi.fn();
+    function OtherPlugin() {
+      const composer = useComposer();
+      return (
+        <button
+          type="button"
+          onClick={() => foreignClose(composer.experimental_closePopup())}
+        >
+          Other plugin close
+        </button>
+      );
+    }
+    act(() =>
+      setPluginSlotRegistrations(
+        "other-plugin",
+        pluginRegistrationSet([
+          {
+            id: "tools",
+            actions: [{ id: "close", component: OtherPlugin }],
+          },
+        ]),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open scoped popup" }));
+    expect(openResult).toHaveBeenLastCalledWith(true);
+    await screen.findByRole("dialog", { name: "Saved prompts" });
+    fireEvent.click(screen.getByRole("button", { name: "Other plugin close" }));
+    expect(foreignClose).toHaveBeenCalledWith(false);
+    expect(screen.getByRole("dialog", { name: "Saved prompts" })).toBeTruthy();
+    act(() => removePluginSlotRegistrations("saved-prompts"));
+    expect(screen.queryByRole("dialog", { name: "Saved prompts" })).toBeNull();
+  });
+
+  it("defers compact content and retains it without making the app root inert", async () => {
+    function OpenPopup() {
+      const composer = useComposer();
+      return (
+        <button
+          type="button"
+          onClick={() => composer.experimental_openPopup("saved-prompts")}
+        >
+          Open popup
+        </button>
+      );
+    }
+    registerPopup(undefined, OpenPopup);
+    const { view } = renderPromptBox("draft", { compact: true });
+    await waitForPromptFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Open popup" }));
+    expect(
+      screen.queryByRole("textbox", { name: "Search saved prompts" }),
+    ).toBeNull();
+    expect(
+      document.querySelector("[data-responsive-drawer-placeholder]"),
+    ).not.toBeNull();
+    const search = await screen.findByRole("textbox", {
+      name: "Search saved prompts",
+    });
+    expect(view.container.hasAttribute("inert")).toBe(false);
+    expect(view.container.hasAttribute("aria-hidden")).toBe(false);
+    fireEvent.change(search, { target: { value: "keep this" } });
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        document.querySelector(
+          "[data-persistent-drawer-content][data-state='closed']",
+        ),
+      ).not.toBeNull(),
+    );
+    expect(document.contains(search)).toBe(true);
+    await act(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open popup" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("textbox", { name: "Search saved prompts" }),
+      ).toBe(search),
+    );
+    expect(search).toHaveProperty("value", "keep this");
+  });
+});
+
+describe("ComposerBox controlled value sync", () => {
+  it("suppresses and restores plugin customizations without remounting the editor, keeping plus-menu rows", () => {
     setPluginSlotRegistrations(
       "pending-test",
       pluginRegistrationSet([
@@ -617,22 +985,22 @@ describe("PromptBoxInternal controlled value sync", () => {
       ]),
     );
     const props = createPromptBoxProps({ value: "Retained draft" });
-    const view = render(<PromptBoxInternal {...props} />);
+    const view = render(<ControlledComposerBox {...props} />);
     const editor = getPromptEditorElement();
 
     expect(screen.getByRole("button", { name: "Plugin action" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Prompt actions" })).toBeTruthy();
 
     view.rerender(
-      <PromptBoxInternal {...props} suppressPluginComposerCustomizations />,
+      <ControlledComposerBox {...props} suppressPluginComposerCustomizations />,
     );
 
     expect(screen.queryByRole("button", { name: "Plugin action" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Prompt actions" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Prompt actions" })).toBeTruthy();
     expect(getPromptEditorElement()).toBe(editor);
 
     view.rerender(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...props}
         suppressPluginComposerCustomizations={false}
       />,
@@ -641,38 +1009,6 @@ describe("PromptBoxInternal controlled value sync", () => {
     expect(screen.getByRole("button", { name: "Plugin action" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Prompt actions" })).toBeTruthy();
     expect(getPromptEditorElement()).toBe(editor);
-  });
-
-  it("decorates only draft text and removes the effect when cleared", async () => {
-    const props = createPromptBoxProps({ value: "Keep this draft readable" });
-    const view = render(
-      <PromptBoxInternal
-        {...props}
-        textEffects={[
-          {
-            pluginId: "test",
-            effect: { className: "test-text-effect" },
-            order: 0,
-          },
-        ]}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(
-        view.container.querySelector(".test-text-effect")?.textContent,
-      ).toBe("Keep this draft readable");
-    });
-    expect(
-      view.container
-        .querySelector("[data-promptbox]")
-        ?.classList.contains("test-text-effect"),
-    ).toBe(false);
-
-    view.rerender(<PromptBoxInternal {...props} textEffects={[]} />);
-    await waitFor(() => {
-      expect(view.container.querySelector(".test-text-effect")).toBeNull();
-    });
   });
 
   it("paints simultaneous imperative plugin effects and removes owners independently", async () => {
@@ -688,7 +1024,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       order: 2,
     } as const;
     const view = render(
-      <PromptBoxInternal {...props} textEffects={[alpha, zeta]} />,
+      <ControlledComposerBox {...props} textEffects={[alpha, zeta]} />,
     );
 
     await waitFor(() => {
@@ -699,7 +1035,7 @@ describe("PromptBoxInternal controlled value sync", () => {
         "Overlapping effects",
       );
     });
-    view.rerender(<PromptBoxInternal {...props} textEffects={[zeta]} />);
+    view.rerender(<ControlledComposerBox {...props} textEffects={[zeta]} />);
     await waitFor(() => {
       expect(view.container.querySelector(".alpha-effect")).toBeNull();
       expect(view.container.querySelector(".zeta-effect")?.textContent).toBe(
@@ -707,7 +1043,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       );
     });
 
-    view.rerender(<PromptBoxInternal {...props} textEffects={[]} />);
+    view.rerender(<ControlledComposerBox {...props} textEffects={[]} />);
     await waitFor(() => {
       expect(view.container.querySelector(".zeta-effect")).toBeNull();
     });
@@ -748,7 +1084,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       ]),
     );
     const props = createPromptBoxProps({ value: "Decorate this draft" });
-    const view = render(<PromptBoxInternal {...props} />);
+    const view = render(<ControlledComposerBox {...props} />);
     const editor = getPromptEditorElement();
 
     await waitFor(() => {
@@ -795,7 +1131,7 @@ describe("PromptBoxInternal controlled value sync", () => {
     expect(getPromptEditorElement()).toBe(editor);
 
     view.rerender(
-      <PromptBoxInternal {...props} suppressPluginComposerCustomizations />,
+      <ControlledComposerBox {...props} suppressPluginComposerCustomizations />,
     );
     await waitFor(() => {
       expect(
@@ -803,6 +1139,42 @@ describe("PromptBoxInternal controlled value sync", () => {
       ).toBeNull();
     });
     expect(getPromptEditorElement()).toBe(editor);
+  });
+
+  it("unregisters the previous composer when the prompt box switches drafts", () => {
+    const draft = emptyPromptDraftState();
+    const host = (queuedMessageId: string): PluginComposerHost => ({
+      scope: {
+        kind: "queued-message",
+        threadId: "thread-1",
+        queuedMessageId,
+        projectId: "proj_test",
+        environmentId: null,
+      },
+      textEffectKey: `queued-message:${queuedMessageId}`,
+      getCurrent: () => draft,
+      subscribeDraft: () => () => {},
+      setDraft: vi.fn(),
+      focus: vi.fn(),
+    });
+    const props = createPromptBoxProps({ value: "" });
+    const rendered = render(
+      <PluginComposerHostProvider value={host("message-1")}>
+        <ControlledComposerBox {...props} />
+      </PluginComposerHostProvider>,
+    );
+    expect(getComposerEditorBridge("queued-message:message-1")).not.toBeNull();
+
+    rendered.rerender(
+      <PluginComposerHostProvider value={host("message-2")}>
+        <ControlledComposerBox {...props} />
+      </PluginComposerHostProvider>,
+    );
+    expect(getComposerEditorBridge("queued-message:message-1")).toBeNull();
+    expect(getComposerEditorBridge("queued-message:message-2")).not.toBeNull();
+
+    rendered.unmount();
+    expect(getComposerEditorBridge("queued-message:message-2")).toBeNull();
   });
 
   it("refreshes draft observers when the composer scope identity changes", async () => {
@@ -826,6 +1198,8 @@ describe("PromptBoxInternal controlled value sync", () => {
         kind: "queued-message",
         threadId: "thread-1",
         queuedMessageId,
+        projectId: "proj_test",
+        environmentId: null,
       },
       textEffectKey: `queued-message:${queuedMessageId}`,
       getCurrent: () => draft,
@@ -836,7 +1210,7 @@ describe("PromptBoxInternal controlled value sync", () => {
     const props = createPromptBoxProps({ value: draft.text });
     const rendered = render(
       <PluginComposerHostProvider value={host("message-1")}>
-        <PromptBoxInternal {...props} />
+        <ControlledComposerBox {...props} />
       </PluginComposerHostProvider>,
     );
 
@@ -852,7 +1226,7 @@ describe("PromptBoxInternal controlled value sync", () => {
 
     rendered.rerender(
       <PluginComposerHostProvider value={host("message-2")}>
-        <PromptBoxInternal {...props} />
+        <ControlledComposerBox {...props} />
       </PluginComposerHostProvider>,
     );
 
@@ -962,7 +1336,7 @@ describe("PromptBoxInternal controlled value sync", () => {
     try {
       render(<PromptBoxFocusOnMountHarness />);
 
-      await waitForPromptFocus();
+      expect(document.activeElement).toBe(getPromptEditorElement());
     } finally {
       restoreMatchMedia();
     }
@@ -971,7 +1345,7 @@ describe("PromptBoxInternal controlled value sync", () => {
   it("skips passive autofocus on coarse pointers", async () => {
     const restoreMatchMedia = mockPointerCoarse(true);
     try {
-      render(<PromptBoxInternal {...createPromptBoxProps()} />);
+      render(<ControlledComposerBox {...createPromptBoxProps()} />);
 
       await waitFor(() =>
         expect(getPromptEditorElement()).toBeInstanceOf(HTMLElement),
@@ -982,14 +1356,93 @@ describe("PromptBoxInternal controlled value sync", () => {
     }
   });
 
+  it("leaves the caret alone when it mounts in an unfocused split pane", async () => {
+    const restoreMatchMedia = mockPointerCoarse(false);
+    const pane = (isFocused: boolean): PaneContextValue => ({
+      paneId: "pane-2",
+      isFocused,
+      isSplitPane: true,
+      secondaryPanelHost: null,
+      reservesWindowPanelToggle: false,
+      onRequestClose: null,
+      isMaximized: false,
+      onToggleMaximize: null,
+      isBoundedPane: true,
+      isTopRow: true,
+      ownsWindowTopLeft: false,
+      navigateInPane: () => undefined,
+    });
+    const props = createPromptBoxProps();
+    try {
+      const view = render(
+        <PaneContext.Provider value={pane(false)}>
+          <ControlledComposerBox {...props} />
+        </PaneContext.Provider>,
+      );
+      await waitFor(() =>
+        expect(getPromptEditorElement()).toBeInstanceOf(HTMLElement),
+      );
+      await act(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve()),
+          ),
+      );
+      expect(document.activeElement).not.toBe(getPromptEditorElement());
+
+      view.rerender(
+        <PaneContext.Provider value={pane(true)}>
+          <ControlledComposerBox {...props} />
+        </PaneContext.Provider>,
+      );
+      await act(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve()),
+          ),
+      );
+      expect(document.activeElement).not.toBe(getPromptEditorElement());
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it("preserves an active sidebar rename when composer autofocus starts", async () => {
+    const restoreMatchMedia = mockPointerCoarse(false);
+    const rename = document.createElement("span");
+    rename.setAttribute("data-sidebar-rename-editor", "");
+    const input = document.createElement("input");
+    rename.append(input);
+    document.body.append(rename);
+    try {
+      const props = createPromptBoxProps({ autoFocus: false });
+      const view = render(<ControlledComposerBox {...props} />);
+      await waitFor(() =>
+        expect(getPromptEditorElement()).toBeInstanceOf(HTMLElement),
+      );
+      input.focus();
+      view.rerender(<ControlledComposerBox {...props} autoFocus />);
+      await act(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve()),
+          ),
+      );
+      expect(document.activeElement).toBe(input);
+    } finally {
+      rename.remove();
+      restoreMatchMedia();
+    }
+  });
+
   it("releases passive editor focus when autofocus becomes blocked", async () => {
     const restoreMatchMedia = mockPointerCoarse(false);
     try {
       const baseProps = createPromptBoxProps();
-      const view = render(<PromptBoxInternal {...baseProps} />);
+      const view = render(<ControlledComposerBox {...baseProps} />);
 
       await waitForPromptFocus();
-      view.rerender(<PromptBoxInternal {...baseProps} autoFocus={false} />);
+      view.rerender(<ControlledComposerBox {...baseProps} autoFocus={false} />);
 
       await waitFor(() =>
         expect(document.activeElement).not.toBe(getPromptEditorElement()),
@@ -1007,14 +1460,14 @@ describe("PromptBoxInternal controlled value sync", () => {
         focusEndKey: 0,
         promptBoxRef,
       });
-      const view = render(<PromptBoxInternal {...baseProps} />);
+      const view = render(<ControlledComposerBox {...baseProps} />);
 
       await waitFor(() => expect(promptBoxRef.current).not.toBeNull());
       const outsideTarget = document.createElement("button");
       document.body.append(outsideTarget);
       outsideTarget.focus();
 
-      view.rerender(<PromptBoxInternal {...baseProps} focusEndKey={1} />);
+      view.rerender(<ControlledComposerBox {...baseProps} focusEndKey={1} />);
       promptBoxRef.current?.focusEnd();
 
       expect(document.activeElement).toBe(outsideTarget);
@@ -1030,7 +1483,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       const onChange = vi.fn();
       const promptBoxRef = createRef<PromptBoxHandle>();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({ onChange, promptBoxRef })}
         />,
       );
@@ -1040,7 +1493,9 @@ describe("PromptBoxInternal controlled value sync", () => {
       document.body.append(outsideTarget);
       outsideTarget.focus();
 
-      act(() => promptBoxRef.current?.insertTextAtCursor("transcript"));
+      act(() =>
+        promptBoxRef.current?.voice?.deliverTranscript("transcript", "insert"),
+      );
 
       expect(onChange).toHaveBeenLastCalledWith("transcript", []);
       expect(document.activeElement).toBe(outsideTarget);
@@ -1056,17 +1511,10 @@ describe("PromptBoxInternal controlled value sync", () => {
       const start = vi.fn();
       const promptBoxRef = createRef<PromptBoxHandle>();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             promptBoxRef,
-            voice: {
-              state: "idle",
-              isSupported: true,
-              stream: null,
-              start,
-              stop: vi.fn(),
-              cancel: vi.fn(),
-            },
+            voice: createVoiceConfig({ start }),
           })}
         />,
       );
@@ -1156,15 +1604,71 @@ describe("PromptBoxInternal controlled value sync", () => {
     }
   });
 
-  it("applies an added quote before focus-end insertion can edit the old document", () => {
-    const onChange = vi.fn();
-    const view = render(<PromptBoxRaceHarness onChange={onChange} value="" />);
+  it("keeps cycling history past entries with attachments and mentions", async () => {
+    const newest = promptInputToDraft([
+      {
+        type: "text",
+        text: "@Fix search with a screenshot",
+        mentions: [
+          {
+            start: 0,
+            end: 11,
+            resource: {
+              kind: "thread",
+              threadId: "thr_1",
+              projectId: "proj_1",
+              label: "Fix search",
+            },
+          },
+        ],
+      },
+      {
+        type: "localImage",
+        path: "attachments/screenshot.png",
+        sourceProjectId: "proj_1",
+      },
+      {
+        type: "localFile",
+        path: "attachments/spec.txt",
+        sourceProjectId: "proj_1",
+        name: "spec.txt",
+        sizeBytes: 12,
+        mimeType: "text/plain",
+      },
+    ]);
+    const older = promptInputToDraft([
+      { type: "text", text: "older prompt", mentions: [] },
+    ]);
+    render(<PromptBoxHistoryNavigationHarness entries={[newest, older]} />);
+    await waitForPromptFocus();
 
-    view.rerender(
-      <PromptBoxRaceHarness onChange={onChange} value={"> selected text\n"} />,
+    fireEvent.keyDown(getPromptEditorElement(), { key: "ArrowUp" });
+    await waitFor(() =>
+      expect(getPromptEditorElement().textContent).toContain(
+        "with a screenshot",
+      ),
+    );
+    await act(
+      () =>
+        new Promise((resolve) => requestAnimationFrame(() => resolve(null))),
     );
 
-    expect(onChange).toHaveBeenLastCalledWith("> selected text\n\nreply", []);
+    fireEvent.keyDown(getPromptEditorElement(), { key: "ArrowUp" });
+    await waitFor(() =>
+      expect(getPromptEditorElement().textContent).toBe("older prompt"),
+    );
+  });
+
+  it("applies an added quote before focus-end insertion can edit the old document", () => {
+    const draft = composerDraftStore();
+    const view = render(<PromptBoxRaceHarness draft={draft} insertKey={0} />);
+
+    act(() => {
+      draft.setDraft(composerDraft("> selected text\n"));
+      view.rerender(<PromptBoxRaceHarness draft={draft} insertKey={1} />);
+    });
+
+    expect(draft.getCurrent().text).toBe("> selected text\n\nreply");
   });
 
   it("places focus-end insertion below an added quote", async () => {
@@ -1176,10 +1680,10 @@ describe("PromptBoxInternal controlled value sync", () => {
       value: "",
       focusEndKey: 0,
     });
-    const view = render(<PromptBoxInternal {...baseProps} />);
+    const view = render(<ControlledComposerBox {...baseProps} />);
 
     view.rerender(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...baseProps}
         value={"> selected text\n"}
         focusEndKey={1}
@@ -1188,45 +1692,217 @@ describe("PromptBoxInternal controlled value sync", () => {
 
     await waitForPromptFocus();
     await act(async () => {
-      promptBoxRef.current?.insertTextAtCursor("reply");
+      promptBoxRef.current?.voice?.deliverTranscript("reply", "insert");
     });
 
     expect(onChange).toHaveBeenLastCalledWith("> selected text\n\nreply", []);
   });
 });
 
-describe("PromptBoxInternal submit shortcuts", () => {
-  it("exposes the disabled submit reason as its label and hover tooltip", async () => {
-    const reason = "Loading models from the selected machine...";
+describe("ComposerBox programmatic submit", () => {
+  const COMBINED_SEND_AT = Date.now() + 60 * 60 * 1000;
+
+  function renderThreadComposerWithSubmitter({
+    swapSubmitActions,
+    send = vi.fn(),
+    running = true,
+    text = "Ship it",
+  }: {
+    swapSubmitActions: boolean;
+    send?: () => void | Promise<void>;
+    running?: boolean;
+    text?: string;
+  }) {
+    const steer = vi.fn();
+    const submitted: string[] = [];
+    const rejected: string[] = [];
+    function Submitter() {
+      const composer = useComposer();
+      const submitButton = (
+        label: string,
+        result: string,
+        options?: ComposerSubmitOptions,
+      ) => (
+        <button
+          type="button"
+          onClick={() => {
+            void composer.submit(options).then(
+              () => submitted.push(result),
+              (error: Error) => rejected.push(error.message),
+            );
+          }}
+        >
+          {label}
+        </button>
+      );
+      return (
+        <>
+          {submitButton("Plugin submit", "enter")}
+          {submitButton("Plugin queue", "queue", {
+            experimental_mode: "queue-if-active",
+          })}
+          {submitButton("Plugin steer", "steer", {
+            experimental_mode: "steer-if-active",
+          })}
+          {submitButton("Plugin scheduled steer", "scheduled steer", {
+            experimental_mode: "steer-if-active",
+            sendAt: COMBINED_SEND_AT,
+            experimental_data: { kind: "note" },
+          })}
+        </>
+      );
+    }
+    setPluginSlotRegistrations(
+      "submitter",
+      pluginRegistrationSet([
+        {
+          id: "tools",
+          actions: [{ id: "submit", component: Submitter }],
+        },
+      ]),
+    );
+    const draft = { ...emptyPromptDraftState(), text };
+    const host: PluginComposerHost = {
+      scope: {
+        kind: "thread",
+        threadId: "thread-1",
+        projectId: "proj_test",
+        environmentId: null,
+      },
+      textEffectKey: "promptbox-submit-test",
+      getCurrent: () => draft,
+      subscribeDraft: () => () => {},
+      setDraft: vi.fn(),
+      focus: vi.fn(),
+      sendsOnEnter: true,
+    };
     render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          value: "Investigate this",
-          submission: { disabled: true, disabledReason: reason },
-        })}
-      />,
+      <PluginComposerHostProvider value={host}>
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            value: text,
+            onSubmit: send,
+            submission: running
+              ? {
+                  isRunning: true,
+                  onModifierSubmit: steer,
+                  swapSubmitActions,
+                  showModifierSubmitAction: true,
+                }
+              : {},
+          })}
+        />
+      </PluginComposerHostProvider>,
     );
+    return { send, steer, submitted, rejected };
+  }
 
-    const submit = screen.getByRole("button", { name: reason });
-    expect(submit.hasAttribute("disabled")).toBe(true);
+  it("runs Enter's action without an action and the chosen one with it", async () => {
+    const { send, steer, submitted } = renderThreadComposerWithSubmitter({
+      swapSubmitActions: true,
+    });
 
-    const tooltipTrigger = submit.closest(
-      "[data-promptbox-submit-disabled-reason]",
+    fireEvent.click(screen.getByRole("button", { name: "Plugin submit" }));
+    await waitFor(() => expect(submitted).toEqual(["enter"]));
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin queue" }));
+    await waitFor(() => expect(submitted).toEqual(["enter", "queue"]));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(steer).toHaveBeenCalledTimes(1);
+  });
+
+  it("steers on request when Enter queues", async () => {
+    const { send, steer, submitted } = renderThreadComposerWithSubmitter({
+      swapSubmitActions: false,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin submit" }));
+    await waitFor(() => expect(submitted).toEqual(["enter"]));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(steer).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin steer" }));
+    await waitFor(() => expect(submitted).toEqual(["enter", "steer"]));
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes sendAt and plugin data to the chosen action", async () => {
+    const { send, steer, submitted } = renderThreadComposerWithSubmitter({
+      swapSubmitActions: false,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Plugin scheduled steer" }),
     );
-    expect(tooltipTrigger).not.toBeNull();
-    fireEvent.pointerMove(tooltipTrigger!, { pointerType: "mouse" });
-
-    await waitFor(() => {
-      expect(screen.getByRole("tooltip").textContent).toBe(reason);
+    await waitFor(() => expect(submitted).toEqual(["scheduled steer"]));
+    expect(send).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledWith({
+      sendAt: COMBINED_SEND_AT,
+      pluginSubmission: { pluginId: "submitter", data: { kind: "note" } },
     });
   });
 
+  it("rejects an empty draft where Enter would steer the next queued message", async () => {
+    const { send, steer, rejected } = renderThreadComposerWithSubmitter({
+      swapSubmitActions: true,
+      text: "",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin submit" }));
+    await waitFor(() => expect(rejected).toEqual(["Type a message first."]));
+
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    await waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("starts a turn for a steer when there is nothing to steer", async () => {
+    const { send, submitted } = renderThreadComposerWithSubmitter({
+      swapSubmitActions: false,
+      running: false,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin steer" }));
+    await waitFor(() => expect(submitted).toEqual(["steer"]));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with Enter's failure while Enter itself ignores it", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      let sendCalls = 0;
+      const { rejected } = renderThreadComposerWithSubmitter({
+        swapSubmitActions: false,
+        send: async () => {
+          sendCalls += 1;
+          throw new Error("Failed to send message");
+        },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Plugin submit" }));
+      await waitFor(() => expect(rejected).toEqual(["Failed to send message"]));
+
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+      await waitFor(() => expect(sendCalls).toBe(2));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+});
+
+describe("ComposerBox submit shortcuts", () => {
   it("continues to submit unmodified Enter on a fine-pointer device", () => {
     const restoreMatchMedia = mockPointerCoarse(false);
     try {
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "Run this",
             onSubmit,
@@ -1252,12 +1928,11 @@ describe("PromptBoxInternal submit shortcuts", () => {
       const onChange = vi.fn();
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "Run this",
             onChange,
             onSubmit,
-            blurOnPointerSubmit: true,
           })}
         />,
       );
@@ -1280,34 +1955,36 @@ describe("PromptBoxInternal submit shortcuts", () => {
     }
   });
 
-  it("keeps software-keyboard Enter as a newline on coarse-pointer iPadOS WebKit", async () => {
-    const restoreMatchMedia = mockPointerCoarse(true);
-    const restoreNavigator = mockIPadOSWebKit();
-    try {
-      const onChange = vi.fn();
-      const onSubmit = vi.fn();
-      render(
-        <PromptBoxInternal
-          {...createPromptBoxProps({
-            value: "First line",
-            onChange,
-            onSubmit,
-          })}
-        />,
-      );
+  it("submits Android Control+Enter on a coarse pointer without a secondary action", () => {
+    onTestFinished(mockPointerCoarse(true));
+    onTestFinished(
+      mockNavigatorIdentity({
+        userAgent:
+          "Mozilla/5.0 (Linux; Android 15; Pixel Tablet) " +
+          "AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+        vendor: "Google Inc.",
+        platform: "Linux armv8l",
+        maxTouchPoints: 5,
+      }),
+    );
 
-      const editor = getPromptEditorElement();
-      fireEvent.keyDown(editor, { key: "Enter", code: "" });
+    const onSubmit = vi.fn();
+    render(
+      <ControlledComposerBox
+        {...createPromptBoxProps({ value: "Follow up", onSubmit })}
+      />,
+    );
 
-      expect(editor.getAttribute("enterkeyhint")).toBe("enter");
-      expect(onSubmit).not.toHaveBeenCalled();
-      await waitFor(() =>
-        expect(onChange).toHaveBeenLastCalledWith("First line\n", []),
-      );
-    } finally {
-      restoreNavigator();
-      restoreMatchMedia();
-    }
+    const editor = getPromptEditorElement();
+    act(() => editor.focus());
+    const wasNotCanceled = fireEvent.keyDown(editor, {
+      key: "Enter",
+      code: "Enter",
+      ctrlKey: true,
+    });
+
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(wasNotCanceled).toBe(false);
   });
 
   it("keeps software code=Enter as a newline on an Android coarse pointer", async () => {
@@ -1324,7 +2001,7 @@ describe("PromptBoxInternal submit shortcuts", () => {
       const onChange = vi.fn();
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "First line",
             onChange,
@@ -1362,7 +2039,7 @@ describe("PromptBoxInternal submit shortcuts", () => {
       const onChange = vi.fn();
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "First line",
             onChange,
@@ -1393,7 +2070,7 @@ describe("PromptBoxInternal submit shortcuts", () => {
       const onChange = vi.fn();
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "First line",
             onChange,
@@ -1418,6 +2095,307 @@ describe("PromptBoxInternal submit shortcuts", () => {
     }
   });
 
+  describe.each([false, true])(
+    "swapped submit actions: %s",
+    (swapSubmitActions) => {
+      it.each(["", "Follow up"])(
+        "sends with the same action and queues only draft input (%j)",
+        (value) => {
+          const onSubmit = vi.fn();
+          const onModifierSubmit = vi.fn();
+          const onStop = vi.fn();
+          render(
+            <ControlledComposerBox
+              {...createPromptBoxProps({
+                value,
+                onSubmit,
+                submission: {
+                  onModifierSubmit,
+                  swapSubmitActions,
+                  isRunning: true,
+                  onStop,
+                },
+              })}
+            />,
+          );
+
+          const editor = getPromptEditorElement();
+          fireEvent.keyDown(editor, {
+            key: "Enter",
+            metaKey: !swapSubmitActions,
+          });
+          expect(onModifierSubmit).toHaveBeenCalledOnce();
+          expect(onSubmit).not.toHaveBeenCalled();
+
+          fireEvent.keyDown(editor, {
+            key: "Enter",
+            metaKey: swapSubmitActions,
+          });
+          expect(onSubmit).toHaveBeenCalledTimes(value ? 1 : 0);
+          expect(onModifierSubmit).toHaveBeenCalledOnce();
+          if (!value) {
+            fireEvent.click(screen.getByRole("button", { name: "Stop run" }));
+            expect(onStop).toHaveBeenCalledOnce();
+          }
+        },
+      );
+    },
+  );
+
+  it.each([
+    { swapSubmitActions: false, touch: true },
+    { swapSubmitActions: true, touch: true },
+    { swapSubmitActions: false, touch: false },
+    { swapSubmitActions: true, touch: false },
+  ])(
+    "offers alternate send actions and existing draft/scheduling registrations (Enter steers: $swapSubmitActions, touch: $touch)",
+    ({ swapSubmitActions, touch: isTouch }) => {
+      const restoreMatchMedia = mockPointerCoarse(isTouch);
+      vi.useFakeTimers();
+      try {
+        const onSubmit = vi.fn();
+        const onModifierSubmit = vi.fn();
+        const schedule = vi.fn();
+        const saveDraft = vi.fn();
+        setPluginSlotRegistrations(
+          "scheduled-send",
+          pluginRegistrationSet([
+            {
+              id: "send-later",
+              plusMenu: [{ id: "other", label: "Other action", run: vi.fn() }],
+              sendMenu: [
+                {
+                  id: "send-later",
+                  label: "Send later",
+                  run: schedule,
+                },
+              ],
+            },
+          ]),
+        );
+        setPluginSlotRegistrations(
+          "drafts",
+          pluginRegistrationSet([
+            {
+              id: "drafts",
+              sendMenu: [{ id: "drafts", label: "Save draft", run: saveDraft }],
+            },
+          ]),
+        );
+        const draft = { ...emptyPromptDraftState(), text: "Follow up" };
+        const host: PluginComposerHost = {
+          scope: {
+            kind: "thread",
+            threadId: "thread-1",
+            projectId: "proj_test",
+            environmentId: null,
+          },
+          textEffectKey: "send-menu-test",
+          getCurrent: () => draft,
+          subscribeDraft: () => () => {},
+          setDraft: vi.fn(),
+          focus: vi.fn(),
+        };
+        const renderComposer = (value: string, disabled = false) => (
+          <PluginComposerHostProvider value={host}>
+            <ControlledComposerBox
+              {...createPromptBoxProps({
+                value,
+                onSubmit,
+                submission: {
+                  onModifierSubmit,
+                  swapSubmitActions,
+                  disabled,
+                  showModifierSubmitAction: true,
+                },
+                compact: { when: "always", placeholder: "Ask a follow-up" },
+              })}
+            />
+          </PluginComposerHostProvider>
+        );
+        const { rerender } = render(renderComposer("Follow up"));
+        const touch = {
+          button: 0,
+          pointerType: "touch",
+          pointerId: 1,
+          isPrimary: true,
+          clientX: 20,
+          clientY: 20,
+        };
+        const openMenu = () => {
+          if (!isTouch) {
+            fireEvent.pointerDown(
+              screen.getByRole("button", { name: "Send options" }),
+              { button: 0, ctrlKey: false, pointerType: "mouse" },
+            );
+            return;
+          }
+          const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+          vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+            new DOMRect(0, 0, 40, 40),
+          );
+          fireEvent.pointerDown(submit, touch);
+          act(() => {
+            vi.advanceTimersByTime(700);
+          });
+          act(() => {
+            vi.advanceTimersByTime(500);
+          });
+          fireEvent.pointerUp(submit, touch);
+          fireEvent.click(submit, { detail: 1 });
+        };
+        openMenu();
+        expect(onSubmit).not.toHaveBeenCalled();
+        expect(onModifierSubmit).not.toHaveBeenCalled();
+        expect(
+          screen.getAllByRole("menuitem").map((item) => item.textContent),
+        ).toEqual([
+          swapSubmitActions ? "Queue" : "Steer",
+          "Save draft",
+          "Send later",
+        ]);
+        const alternateAction = screen.getByRole("menuitem", {
+          name: swapSubmitActions ? "Queue" : "Steer",
+        });
+        expect(
+          alternateAction.querySelector(
+            `[data-icon="${swapSubmitActions ? "ListEnd" : "CornerDownRight"}"]`,
+          ),
+        ).not.toBeNull();
+        expect(getPromptEditorElement().textContent).toBe("Follow up");
+        fireEvent.click(alternateAction);
+        expect(onSubmit).toHaveBeenCalledTimes(swapSubmitActions ? 1 : 0);
+        expect(onModifierSubmit).toHaveBeenCalledTimes(
+          swapSubmitActions ? 0 : 1,
+        );
+
+        openMenu();
+        fireEvent.click(screen.getByRole("menuitem", { name: "Save draft" }));
+        expect(saveDraft).toHaveBeenCalledOnce();
+        expect(saveDraft.mock.calls[0]?.[0].view.draft.text).toBe("Follow up");
+
+        openMenu();
+        fireEvent.click(screen.getByRole("menuitem", { name: "Send later" }));
+        expect(schedule).toHaveBeenCalledOnce();
+        expect(schedule.mock.calls[0]?.[0].view.draft.text).toBe("Follow up");
+        expect(onSubmit).toHaveBeenCalledTimes(swapSubmitActions ? 1 : 0);
+        expect(onModifierSubmit).toHaveBeenCalledTimes(
+          swapSubmitActions ? 0 : 1,
+        );
+
+        openMenu();
+        rerender(renderComposer(""));
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+        expect(screen.queryByRole("menuitem")).toBeNull();
+        expect(
+          screen
+            .getByRole("button", { name: "Submit (Enter)" })
+            .hasAttribute("disabled"),
+        ).toBe(true);
+        expect(
+          screen.queryByRole("button", { name: "Send options" }),
+        ).toBeNull();
+        if (isTouch) {
+          openMenu();
+          expect(screen.queryByRole("menuitem")).toBeNull();
+        }
+
+        rerender(renderComposer("Follow up", true));
+        openMenu();
+        expect(screen.queryByRole("menuitem")).toBeNull();
+
+        rerender(renderComposer("Follow up"));
+        expect(screen.queryByRole("menuitem")).toBeNull();
+        openMenu();
+        expect(screen.getAllByRole("menuitem")).toHaveLength(3);
+      } finally {
+        vi.useRealTimers();
+        restoreMatchMedia();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "keeps save shortcuts without advertising steering in an editor (touch: %s)",
+    (isTouch) => {
+      const restoreMatchMedia = mockPointerCoarse(isTouch);
+      vi.useFakeTimers();
+      try {
+        const save = vi.fn();
+        render(
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value: "Edit the queued message",
+              onSubmit: save,
+              submission: { onModifierSubmit: save },
+              compact: { when: "always", placeholder: "Edit message" },
+            })}
+          />,
+        );
+        expect(
+          screen.queryByRole("button", { name: "Send options" }),
+        ).toBeNull();
+        const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+        vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+          new DOMRect(0, 0, 40, 40),
+        );
+        fireEvent.pointerDown(submit, {
+          button: 0,
+          pointerType: "touch",
+          pointerId: 1,
+          isPrimary: true,
+          clientX: 20,
+          clientY: 20,
+        });
+        act(() => {
+          vi.advanceTimersByTime(700);
+        });
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+        expect(screen.queryByRole("menuitem")).toBeNull();
+        expect(save).not.toHaveBeenCalled();
+        if (!isTouch) {
+          fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+          fireEvent.keyDown(getPromptEditorElement(), {
+            key: "Enter",
+            metaKey: true,
+          });
+          expect(save).toHaveBeenCalledTimes(2);
+        }
+      } finally {
+        vi.useRealTimers();
+        restoreMatchMedia();
+      }
+    },
+  );
+
+  it("blocks both swapped actions while disabled", () => {
+    const onSubmit = vi.fn();
+    const onModifierSubmit = vi.fn();
+    render(
+      <ControlledComposerBox
+        {...createPromptBoxProps({
+          value: "Follow up",
+          onSubmit,
+          submission: {
+            onModifierSubmit,
+            swapSubmitActions: true,
+            disabled: true,
+          },
+        })}
+      />,
+    );
+
+    const editor = getPromptEditorElement();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onModifierSubmit).not.toHaveBeenCalled();
+  });
+
   it("routes Magic Keyboard Command+Enter to modifier submit on coarse-pointer iPadOS WebKit", () => {
     const restoreMatchMedia = mockPointerCoarse(true);
     const restoreNavigator = mockIPadOSWebKit();
@@ -1425,12 +2403,11 @@ describe("PromptBoxInternal submit shortcuts", () => {
       const onModifierSubmit = vi.fn();
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "Follow up",
             onSubmit,
             submission: { onModifierSubmit },
-            blurOnPointerSubmit: true,
           })}
         />,
       );
@@ -1452,32 +2429,73 @@ describe("PromptBoxInternal submit shortcuts", () => {
     }
   });
 
-  it("does not submit a hardware Enter that is committing IME composition", () => {
-    const restoreMatchMedia = mockPointerCoarse(true);
-    const restoreNavigator = mockIPadOSWebKit();
+  it("routes Control+Enter to modifier submit and labels the shortcut for the platform", () => {
+    const platformMock = vi
+      .spyOn(navigator, "platform", "get")
+      .mockReturnValue("Linux x86_64");
     try {
+      const onModifierSubmit = vi.fn();
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
-            value: "Composing",
+            value: "Follow up",
             onSubmit,
+            submission: { onModifierSubmit },
           })}
         />,
       );
 
-      fireEvent.keyDown(getPromptEditorElement(), {
+      const editor = getPromptEditorElement();
+      expect(editor.getAttribute("aria-keyshortcuts")).toBe("Control+Enter");
+      act(() => editor.focus());
+      fireEvent.keyDown(editor, {
         key: "Enter",
         code: "Enter",
-        isComposing: true,
+        ctrlKey: true,
       });
 
+      expect(onModifierSubmit).toHaveBeenCalledOnce();
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
-      restoreNavigator();
-      restoreMatchMedia();
+      platformMock.mockRestore();
     }
   });
+
+  it.each([
+    { signal: "isComposing", coarse: true, init: { isComposing: true } },
+    { signal: "isComposing", coarse: false, init: { isComposing: true } },
+    { signal: "keyCode 229", coarse: true, init: { keyCode: 229 } },
+    { signal: "keyCode 229", coarse: false, init: { keyCode: 229 } },
+  ])(
+    "does not submit a hardware Enter that is committing IME composition ($signal, coarse pointer: $coarse)",
+    ({ coarse, init }) => {
+      const restoreMatchMedia = mockPointerCoarse(coarse);
+      const restoreNavigator = mockIPadOSWebKit();
+      try {
+        const onSubmit = vi.fn();
+        render(
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value: "Composing",
+              onSubmit,
+            })}
+          />,
+        );
+
+        fireEvent.keyDown(getPromptEditorElement(), {
+          key: "Enter",
+          code: "Enter",
+          ...init,
+        });
+
+        expect(onSubmit).not.toHaveBeenCalled();
+      } finally {
+        restoreNavigator();
+        restoreMatchMedia();
+      }
+    },
+  );
 
   it("does not submit the Enter keydown immediately following compositionend", () => {
     const restoreMatchMedia = mockPointerCoarse(true);
@@ -1485,7 +2503,7 @@ describe("PromptBoxInternal submit shortcuts", () => {
     try {
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "Composed candidate",
             onSubmit,
@@ -1515,7 +2533,7 @@ describe("PromptBoxInternal submit shortcuts", () => {
     try {
       const onSubmit = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "Run this",
             onSubmit,
@@ -1523,10 +2541,6 @@ describe("PromptBoxInternal submit shortcuts", () => {
         />,
       );
 
-      // A `compositionend` with no matching `compositionstart` leaves the view
-      // outside a composition. ProseMirror ignores that event, so the 500 ms
-      // guard must ignore it too, or it would swallow a real Magic Keyboard
-      // Enter.
       const editor = getPromptEditorElement();
       fireEvent.compositionEnd(editor, { data: "候補" });
       fireEvent.keyDown(editor, {
@@ -1543,29 +2557,12 @@ describe("PromptBoxInternal submit shortcuts", () => {
   });
 });
 
-describe("PromptBoxInternal escape", () => {
-  it("blurs the editor when no host Escape action is provided", async () => {
-    const promptBoxRef = createRef<PromptBoxHandle>();
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({ value: "Follow-up message" })}
-        promptBoxRef={promptBoxRef}
-      />,
-    );
-    await focusPromptEnd(promptBoxRef);
-    const editor = getPromptEditorElement();
-
-    const wasNotCanceled = fireEvent.keyDown(editor, { key: "Escape" });
-
-    expect(wasNotCanceled).toBe(false);
-    expect(document.activeElement).not.toBe(editor);
-  });
-
+describe("ComposerBox escape", () => {
   it("routes Escape to onEscape instead of blurring the editor", async () => {
     const onEscape = vi.fn();
     const promptBoxRef = createRef<PromptBoxHandle>();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({ onEscape, value: "Edited message" })}
         promptBoxRef={promptBoxRef}
       />,
@@ -1578,7 +2575,6 @@ describe("PromptBoxInternal escape", () => {
 
     expect(onEscape).toHaveBeenCalledTimes(1);
     expect(wasNotCanceled).toBe(false);
-    // The cancel action owns what happens next; the editor must not also blur.
     expect(document.activeElement).toBe(getPromptEditorElement());
   });
 
@@ -1586,7 +2582,7 @@ describe("PromptBoxInternal escape", () => {
     const onEscape = vi.fn();
     const promptBoxRef = createRef<PromptBoxHandle>();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           onEscape,
           value: "/re",
@@ -1599,6 +2595,7 @@ describe("PromptBoxInternal escape", () => {
                 origin: "user",
                 description: null,
                 argumentHint: null,
+                submitOnSelect: false,
               },
             ],
           }),
@@ -1621,50 +2618,7 @@ describe("PromptBoxInternal escape", () => {
   });
 });
 
-describe("PromptBoxInternal size controls", () => {
-  it.each([
-    ["thread", "calc(50dvh - 3rem)"],
-    ["root-compose", "calc(70dvh - 3rem)"],
-  ] as const)(
-    "caps the %s editor at its intended viewport height",
-    (layout, maxHeight) => {
-      render(
-        <PromptBoxInternal
-          {...createPromptBoxProps({ editorLayout: layout })}
-        />,
-      );
-
-      const editorScroll = document.querySelector<HTMLElement>(
-        "[data-promptbox-editor-scroll]",
-      );
-      expect(editorScroll?.style.maxHeight).toBe(maxHeight);
-    },
-  );
-
-  it("offers only the collapse action and releases editor focus", async () => {
-    const onCollapse = vi.fn();
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          onCollapse,
-        })}
-      />,
-    );
-    await waitForPromptFocus();
-
-    expect(
-      screen.queryByRole("button", { name: /Make prompt box/u }),
-    ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Collapse prompt box" }),
-    );
-
-    expect(onCollapse).toHaveBeenCalledOnce();
-    expect(document.activeElement).not.toBe(getPromptEditorElement());
-  });
-});
-
-describe("PromptBoxInternal plugin composer actions", () => {
+describe("ComposerBox plugin composer actions", () => {
   it("mounts scope-matched actions in deterministic order before voice", () => {
     setPluginSlotRegistrations(
       "zeta",
@@ -1699,16 +2653,9 @@ describe("PromptBoxInternal plugin composer actions", () => {
     );
 
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
-          voice: {
-            state: "idle",
-            isSupported: true,
-            stream: null,
-            start: vi.fn(),
-            stop: vi.fn(),
-            cancel: vi.fn(),
-          },
+          voice: createVoiceConfig(),
         })}
       />,
     );
@@ -1753,7 +2700,12 @@ describe("PromptBoxInternal plugin composer actions", () => {
 
     const draft = emptyPromptDraftState();
     const host: PluginComposerHost = {
-      scope: { kind: "thread", threadId: "crashing-action-thread" },
+      scope: {
+        kind: "thread",
+        threadId: "crashing-action-thread",
+        projectId: "proj_test",
+        environmentId: null,
+      },
       textEffectKey: "crashing-action-composer",
       getCurrent: () => draft,
       subscribeDraft: () => () => {},
@@ -1763,14 +2715,12 @@ describe("PromptBoxInternal plugin composer actions", () => {
     function Harness() {
       const textEffects = useComposerTextEffects(host.textEffectKey);
       return (
-        <MemoryRouter>
-          <PluginComposerHostProvider value={host}>
-            <PromptBoxInternal
-              {...createPromptBoxProps({ value: "Native draft" })}
-              textEffects={textEffects}
-            />
-          </PluginComposerHostProvider>
-        </MemoryRouter>
+        <PluginComposerHostProvider value={host}>
+          <ControlledComposerBox
+            {...createPromptBoxProps({ value: "Native draft" })}
+            textEffects={textEffects}
+          />
+        </PluginComposerHostProvider>
       );
     }
 
@@ -1840,7 +2790,12 @@ describe("PromptBoxInternal plugin composer actions", () => {
     );
     const draft = emptyPromptDraftState();
     const host: PluginComposerHost = {
-      scope: { kind: "thread", threadId: "thread-1" },
+      scope: {
+        kind: "thread",
+        threadId: "thread-1",
+        projectId: "proj_test",
+        environmentId: null,
+      },
       textEffectKey: "promptbox-lock-test",
       getCurrent: () => draft,
       subscribeDraft: () => () => {},
@@ -1848,13 +2803,11 @@ describe("PromptBoxInternal plugin composer actions", () => {
       focus: vi.fn(),
     };
     render(
-      <MemoryRouter>
-        <PluginComposerHostProvider value={host}>
-          <PromptBoxInternal
-            {...createPromptBoxProps({ value: "Thread draft" })}
-          />
-        </PluginComposerHostProvider>
-      </MemoryRouter>,
+      <PluginComposerHostProvider value={host}>
+        <ControlledComposerBox
+          {...createPromptBoxProps({ value: "Thread draft" })}
+        />
+      </PluginComposerHostProvider>,
     );
     const editor = getPromptEditorElement();
     expect(editor.getAttribute("contenteditable")).toBe("true");
@@ -1929,7 +2882,12 @@ describe("PromptBoxInternal plugin composer actions", () => {
     );
     const draft = emptyPromptDraftState();
     const host = (threadId: string): PluginComposerHost => ({
-      scope: { kind: "thread", threadId },
+      scope: {
+        kind: "thread",
+        threadId,
+        projectId: "proj_test",
+        environmentId: null,
+      },
       textEffectKey: `scope-action:${threadId}`,
       getCurrent: () => draft,
       subscribeDraft: () => () => {},
@@ -1940,22 +2898,18 @@ describe("PromptBoxInternal plugin composer actions", () => {
     const secondHost = host("two");
     const props = createPromptBoxProps({ value: "Scoped draft" });
     const rendered = render(
-      <MemoryRouter>
-        <PluginComposerHostProvider value={firstHost}>
-          <PromptBoxInternal {...props} />
-        </PluginComposerHostProvider>
-      </MemoryRouter>,
+      <PluginComposerHostProvider value={firstHost}>
+        <ControlledComposerBox {...props} />
+      </PluginComposerHostProvider>,
     );
     expect(mounted).toHaveBeenCalledTimes(1);
     expect(getComposerInputLock(firstHost.textEffectKey)).toBe(true);
     expect(getComposerTextEffects(firstHost.textEffectKey)).toHaveLength(1);
 
     rendered.rerender(
-      <MemoryRouter>
-        <PluginComposerHostProvider value={secondHost}>
-          <PromptBoxInternal {...props} />
-        </PluginComposerHostProvider>
-      </MemoryRouter>,
+      <PluginComposerHostProvider value={secondHost}>
+        <ControlledComposerBox {...props} />
+      </PluginComposerHostProvider>,
     );
     expect(cleaned).toHaveBeenCalledTimes(1);
     expect(mounted).toHaveBeenCalledTimes(2);
@@ -1966,209 +2920,68 @@ describe("PromptBoxInternal plugin composer actions", () => {
     completions[0]?.();
     expect(staleWrite).not.toHaveBeenCalled();
   });
+});
 
-  it("does not mount plugin actions in compact layout", () => {
-    setPluginSlotRegistrations(
-      "compact",
-      pluginRegistrationSet([
-        {
-          id: "tools",
-          actions: [
-            { id: "hidden", component: () => <button>Plugin action</button> },
-          ],
-        },
-      ]),
+describe("ComposerBox attachment previews", () => {
+  afterEach(() => {
+    clearLocalAttachmentPreviews();
+    Reflect.deleteProperty(URL, "createObjectURL");
+    Reflect.deleteProperty(URL, "revokeObjectURL");
+  });
+
+  it("releases a local preview once its attachment leaves the draft", () => {
+    const revoked: string[] = [];
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: () => "blob:local-photo",
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: (url: string) => revoked.push(url),
+    });
+    registerLocalAttachmentPreview(
+      "photo-1-abc.png",
+      new Blob([new Uint8Array([1])], { type: "image/png" }),
     );
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({ compact: { isCompact: true } })}
+    const photo = {
+      type: "localImage" as const,
+      path: "photo-1-abc.png",
+      name: "photo.png",
+      mimeType: "image/png",
+      sizeBytes: 1,
+    };
+    const props = createPromptBoxProps({
+      attachments: { items: [photo], onUpdate: vi.fn() },
+    });
+    const { rerender } = render(<ControlledComposerBox {...props} />);
+    expect(
+      screen.getByRole("img", { name: "photo.png" }).getAttribute("src"),
+    ).toBe("blob:local-photo");
+    expect(revoked).toEqual([]);
+
+    rerender(
+      <ControlledComposerBox
+        {...props}
+        attachments={{ ...props.attachments, items: [] }}
       />,
     );
-
-    expect(screen.queryByRole("button", { name: "Plugin action" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Submit (Enter)" })).toBeTruthy();
+    expect(revoked).toEqual(["blob:local-photo"]);
   });
 });
 
-describe("PromptBoxInternal compact layout", () => {
-  it("publishes the container-compact placeholder for CSS", () => {
-    const baseProps = createPromptBoxProps();
-    const view = render(
-      <PromptBoxInternal
-        {...baseProps}
-        containerCompactPlaceholder="Reconnecting..."
-      />,
-    );
-    const form = document.querySelector("[data-promptbox]");
-    if (!(form instanceof HTMLFormElement)) {
-      throw new Error("Prompt box form was not rendered");
-    }
-
-    expect(
-      form.style.getPropertyValue("--promptbox-container-compact-placeholder"),
-    ).toBe('"Reconnecting..."');
-
-    view.rerender(<PromptBoxInternal {...baseProps} />);
-    expect(
-      form.style.getPropertyValue("--promptbox-container-compact-placeholder"),
-    ).toBe("");
-  });
-
-  it("animates between compact and full layouts", async () => {
-    const promptBoxRef = createRef<PromptBoxHandle>();
-    const baseProps = createPromptBoxProps({ promptBoxRef });
-    const view = render(
-      <PromptBoxInternal
-        {...baseProps}
-        compact={{ isCompact: true, placeholder: "Ask a follow-up" }}
-      />,
-    );
-    const form = document.querySelector("[data-promptbox]");
-    if (!(form instanceof HTMLFormElement)) {
-      throw new Error("Prompt box form was not rendered");
-    }
-    vi.spyOn(form, "getBoundingClientRect")
-      .mockReturnValueOnce(new DOMRect(0, 0, 320, 48))
-      .mockReturnValueOnce(new DOMRect(0, 0, 320, 144))
-      .mockReturnValue(new DOMRect(0, 0, 320, 144));
-
-    act(() => promptBoxRef.current?.captureHeightForLayoutChange());
-    view.rerender(
-      <PromptBoxInternal
-        {...baseProps}
-        compact={{ isCompact: false, placeholder: "Ask a follow-up" }}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(form.style.transition).toContain("height 240ms");
-      expect(form.style.height).toBe("144px");
-      expect(form.style.overflow).toBe("hidden");
-    });
-    fireEvent.transitionEnd(form, { propertyName: "height" });
-    expect(form.style.overflow).toBe("");
-  });
-
-  it("animates an externally driven layout change", async () => {
-    const promptBoxRef = createRef<PromptBoxHandle>();
-    const baseProps = createPromptBoxProps({ promptBoxRef });
-    const view = render(
-      <PromptBoxInternal {...baseProps} heightAnimationKey="compact" />,
-    );
-    const form = document.querySelector("[data-promptbox]");
-    if (!(form instanceof HTMLFormElement)) {
-      throw new Error("Prompt box form was not rendered");
-    }
-    vi.spyOn(form, "getBoundingClientRect")
-      .mockReturnValueOnce(new DOMRect(0, 0, 320, 48))
-      .mockReturnValueOnce(new DOMRect(0, 0, 320, 144))
-      .mockReturnValue(new DOMRect(0, 0, 320, 144));
-
-    act(() => promptBoxRef.current?.captureHeightForLayoutChange());
-    view.rerender(
-      <PromptBoxInternal {...baseProps} heightAnimationKey="expanded" />,
-    );
-
-    await waitFor(() => {
-      expect(form.style.transition).toContain("height 240ms");
-      expect(form.style.height).toBe("144px");
-    });
-    fireEvent.transitionEnd(form, { propertyName: "height" });
-  });
-
-  it("skips an external layout animation when the height did not change", () => {
-    const promptBoxRef = createRef<PromptBoxHandle>();
-    const baseProps = createPromptBoxProps({ promptBoxRef });
-    const view = render(
-      <PromptBoxInternal {...baseProps} heightAnimationKey="compact" />,
-    );
-    const form = document.querySelector("[data-promptbox]");
-    if (!(form instanceof HTMLFormElement)) {
-      throw new Error("Prompt box form was not rendered");
-    }
-    vi.spyOn(form, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(0, 0, 320, 144),
-    );
-
-    act(() => promptBoxRef.current?.captureHeightForLayoutChange());
-    view.rerender(
-      <PromptBoxInternal {...baseProps} heightAnimationKey="expanded" />,
-    );
-
-    expect(form.style.transition).toBe("");
-    expect(form.style.height).toBe("");
-  });
-
-  it("keeps only the one-line editor and primary action", () => {
-    const voice: PromptVoiceConfig = {
-      state: "idle",
-      isSupported: true,
-      stream: null,
-      start: vi.fn(),
-      stop: vi.fn(),
-      cancel: vi.fn(),
-    };
-
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          value:
-            "A compact follow-up that is much wider than the available mobile space\nA hidden second line",
-          attachments: { onAttachFiles: vi.fn() },
-          footerStart: <button type="button">Model selector</button>,
-          compact: {
-            isCompact: true,
-            placeholder: "Ask a follow-up",
-          },
-          promptActions,
-          voice,
-        })}
-      />,
-    );
-
-    const form = document.querySelector("[data-promptbox]");
-    expect(form?.getAttribute("data-promptbox-compact")).toBe("");
-    expect(screen.getByRole("button", { name: "Submit (Enter)" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Prompt actions" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Model selector" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Attach files" })).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Start voice input" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: /Make prompt box/u }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Collapse prompt box" }),
-    ).toBeNull();
-    expect(getPromptEditorElement().getAttribute("data-placeholder")).toBe(
-      "Ask a follow-up",
-    );
-    const compactContent = document.querySelector(
-      "[data-promptbox-compact-content]",
-    );
-    expect(compactContent).toBeTruthy();
-  });
-
+describe("ComposerBox compact layout", () => {
   it("uses voice as the primary action for an empty coarse-pointer prompt", () => {
     const restoreMatchMedia = mockPointerCoarse(true);
     try {
       const start = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             compact: {
-              isCompact: true,
+              when: "always",
               placeholder: "Ask a follow-up",
             },
-            voice: {
-              state: "idle",
-              isSupported: true,
-              stream: null,
-              start,
-              stop: vi.fn(),
-              cancel: vi.fn(),
-            },
+            voice: createVoiceConfig({ start }),
           })}
         />,
       );
@@ -2198,15 +3011,450 @@ describe("PromptBoxInternal compact layout", () => {
     }
   });
 
+  it.each([false, true])(
+    "keeps voice input available beside stop while running (compact: %s)",
+    (isCompact) => {
+      const restoreMatchMedia = mockPointerCoarse(true);
+      try {
+        const start = vi.fn();
+        const onStop = vi.fn();
+        render(
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              submission: { isRunning: true, onStop },
+              compact: isCompact
+                ? { when: "always", placeholder: "Ask a follow-up" }
+                : undefined,
+              voice: createVoiceConfig({ start }),
+            })}
+          />,
+        );
+
+        const voiceButton = screen.getByRole("button", {
+          name: "Start voice input",
+        });
+        const stopButton = screen.getByRole("button", { name: "Stop run" });
+        expect(voiceButton.hasAttribute("disabled")).toBe(false);
+        fireEvent.pointerDown(voiceButton, {
+          button: 0,
+          pointerType: "touch",
+        });
+        fireEvent.click(voiceButton, { detail: 1 });
+        expect(start).toHaveBeenCalledOnce();
+        expect(onStop).not.toHaveBeenCalled();
+
+        fireEvent.pointerDown(stopButton, {
+          button: 0,
+          pointerType: "touch",
+        });
+        fireEvent.click(stopButton, { detail: 1 });
+        expect(onStop).toHaveBeenCalledOnce();
+      } finally {
+        restoreMatchMedia();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "dictates into a compact draft without submitting (running: %s)",
+    (isRunning) => {
+      const restoreMatchMedia = mockPointerCoarse(true);
+      try {
+        const start = vi.fn();
+        const onSubmit = vi.fn();
+        render(
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value: "Please also check the mobile layout.",
+              onSubmit,
+              submission: { isRunning, onStop: vi.fn() },
+              compact: { when: "always", placeholder: "Ask a follow-up" },
+              voice: createVoiceConfig({ start }),
+            })}
+          />,
+        );
+
+        const voiceButton = screen.getByRole("button", {
+          name: "Start voice input",
+        });
+        expect(
+          screen.getByRole("button", { name: "Submit (Enter)" }),
+        ).toBeTruthy();
+        fireEvent.pointerDown(voiceButton, {
+          button: 0,
+          pointerType: "touch",
+        });
+        fireEvent.click(voiceButton, { detail: 1 });
+        expect(start).toHaveBeenCalledOnce();
+        expect(onSubmit).not.toHaveBeenCalled();
+        expect(getPromptEditorElement().textContent).toBe(
+          "Please also check the mobile layout.",
+        );
+      } finally {
+        restoreMatchMedia();
+      }
+    },
+  );
+
+  it("does not start voice input from the trailing click of a touch submit", () => {
+    const restoreMatchMedia = mockPointerCoarse(true);
+    try {
+      const start = vi.fn();
+      const voice = createVoiceConfig({ start });
+      const onSubmit = vi.fn();
+      const { rerender } = render(
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            value: "Send this",
+            onSubmit,
+            voice,
+            compact: { when: "always", placeholder: "Ask a follow-up" },
+          })}
+        />,
+      );
+
+      const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+      vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 40, 40),
+      );
+      const touch = {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 1,
+        isPrimary: true,
+        clientX: 20,
+        clientY: 20,
+      };
+      fireEvent.pointerDown(submit, touch);
+      fireEvent.pointerUp(submit, touch);
+      expect(onSubmit).toHaveBeenCalledOnce();
+
+      rerender(
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            value: "",
+            onSubmit,
+            voice,
+            compact: { when: "always", placeholder: "Ask a follow-up" },
+          })}
+        />,
+      );
+
+      const replacement = screen.getByRole("button", {
+        name: "Start voice input",
+      });
+      expect(replacement).not.toBe(submit);
+
+      fireEvent.click(replacement, { detail: 1 });
+
+      expect(start).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledOnce();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it.each([false, true])(
+    "does not stop from the trailing click of a touch submit (already running: %s)",
+    (isRunning) => {
+      const restoreMatchMedia = mockPointerCoarse(true);
+      try {
+        const onSubmit = vi.fn();
+        const onStop = vi.fn();
+        const props = createPromptBoxProps({
+          value: "Send this follow-up",
+          onSubmit,
+          submission: { isRunning, onStop },
+          compact: { when: "always", placeholder: "Ask a follow-up" },
+        });
+        const { rerender } = render(<ControlledComposerBox {...props} />);
+        const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+        vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+          new DOMRect(0, 0, 40, 40),
+        );
+        const touch = {
+          button: 0,
+          pointerType: "touch",
+          pointerId: 1,
+          isPrimary: true,
+          clientX: 20,
+          clientY: 20,
+        };
+        fireEvent.pointerDown(submit, touch);
+        fireEvent.pointerUp(submit, touch);
+        expect(onSubmit).toHaveBeenCalledOnce();
+
+        rerender(
+          <ControlledComposerBox
+            {...props}
+            value=""
+            submission={{ isRunning: true, onStop }}
+          />,
+        );
+        const stop = screen.getByRole("button", { name: "Stop run" });
+        expect(stop).not.toBe(submit);
+        fireEvent.click(stop, { detail: 1 });
+        expect(onStop).not.toHaveBeenCalled();
+        expect(onSubmit).toHaveBeenCalledOnce();
+
+        fireEvent.pointerDown(stop, touch);
+        fireEvent.pointerUp(stop, touch);
+        fireEvent.click(stop, { detail: 1 });
+        expect(onStop).toHaveBeenCalledOnce();
+      } finally {
+        restoreMatchMedia();
+      }
+    },
+  );
+
+  it("starts voice input once for a deliberate touch tap on the voice action", () => {
+    const restoreMatchMedia = mockPointerCoarse(true);
+    try {
+      const start = vi.fn();
+      render(
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            compact: { when: "always", placeholder: "Ask a follow-up" },
+            voice: createVoiceConfig({ start }),
+          })}
+        />,
+      );
+
+      const voiceButton = screen.getByRole("button", {
+        name: "Start voice input",
+      });
+      const touch = {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 1,
+        isPrimary: true,
+      };
+      fireEvent.pointerDown(voiceButton, touch);
+      fireEvent.pointerUp(voiceButton, touch);
+      fireEvent.click(voiceButton, { detail: 1 });
+
+      expect(start).toHaveBeenCalledOnce();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it("keeps an unfocused compact submit stable on coarse pointers", () => {
+    const restoreMatchMedia = mockPointerCoarse(true);
+    try {
+      const onSubmit = vi.fn();
+      render(
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            value: "Transcript ready to send",
+            onSubmit,
+            compact: {
+              when: "always",
+              placeholder: "Ask a follow-up",
+            },
+          })}
+        />,
+      );
+
+      expect(document.activeElement).not.toBe(getPromptEditorElement());
+      const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+      expect(
+        fireEvent.pointerDown(submit, {
+          button: 0,
+          pointerType: "touch",
+        }),
+      ).toBe(false);
+      fireEvent.click(submit, { detail: 1 });
+      expect(onSubmit).toHaveBeenCalledOnce();
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it("sends before dismissing the keyboard when a touch synthesizes mousedown", () => {
+    const restoreMatchMedia = mockPointerCoarse(true);
+    try {
+      const onSubmit = vi.fn(() => {
+        expect(document.activeElement).toBe(getPromptEditorElement());
+      });
+      render(
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            value: "Send with the keyboard open",
+            onSubmit,
+          })}
+        />,
+      );
+
+      const editor = getPromptEditorElement();
+      act(() => editor.focus());
+      const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+      fireEvent.pointerDown(submit, { button: 0, pointerType: "touch" });
+      fireEvent.pointerUp(submit, { button: 0, pointerType: "touch" });
+
+      const allowsFocusChange = fireEvent.mouseDown(submit, { button: 0 });
+      if (allowsFocusChange) act(() => editor.blur());
+      expect(allowsFocusChange).toBe(false);
+      fireEvent.mouseUp(submit, { button: 0 });
+      fireEvent.click(submit, { detail: 1 });
+
+      expect(onSubmit).toHaveBeenCalledOnce();
+      expect(document.activeElement).not.toBe(editor);
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it("submits on touch release without waiting for or duplicating the click", () => {
+    onTestFinished(mockPointerCoarse(true));
+    const onSubmit = vi.fn();
+    render(
+      <ControlledComposerBox
+        {...createPromptBoxProps({
+          value: "Send immediately",
+          onSubmit,
+        })}
+      />,
+    );
+    const editor = getPromptEditorElement();
+    act(() => editor.focus());
+    const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+    vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 40, 40),
+    );
+    const touch = {
+      button: 0,
+      pointerType: "touch",
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 20,
+      clientY: 20,
+    };
+
+    fireEvent.pointerDown(submit, touch);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(editor);
+    fireEvent.pointerUp(submit, touch);
+    expect(onSubmit).toHaveBeenCalledOnce();
+    expect(document.activeElement).not.toBe(editor);
+    fireEvent.click(submit, { detail: 1 });
+    expect(onSubmit).toHaveBeenCalledOnce();
+
+    fireEvent.click(submit, { detail: 0 });
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    fireEvent.pointerDown(submit, touch);
+    fireEvent.pointerUp(submit, touch);
+    expect(onSubmit).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not open context usage when a submit touch's click lands on the donut", () => {
+    const restoreMatchMedia = mockPointerCoarse(true);
+    const onSubmit = vi.fn();
+    function Harness() {
+      const [value, setValue] = useState("Send this follow-up");
+      return (
+        <CompactViewportOverrideProvider isCompactViewport>
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value,
+              onSubmit: () => {
+                onSubmit();
+                setValue("");
+              },
+            })}
+          />
+          <ThreadContextWindowIndicator
+            usage={{
+              usedTokens: 1000,
+              modelContextWindow: 10000,
+              estimated: false,
+            }}
+          />
+        </CompactViewportOverrideProvider>
+      );
+    }
+    try {
+      render(<Harness />);
+      act(() => getPromptEditorElement().focus());
+      const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+      vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 40, 40),
+      );
+      const touch = {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 1,
+        isPrimary: true,
+        clientX: 20,
+        clientY: 20,
+      };
+      fireEvent.pointerDown(submit, touch);
+      fireEvent.pointerUp(submit, touch);
+      expect(onSubmit).toHaveBeenCalledOnce();
+      expect(document.activeElement).not.toBe(getPromptEditorElement());
+
+      const donut = screen.getByRole("button", {
+        name: "Context window 10% used",
+      });
+      fireEvent.click(donut, { detail: 1 });
+      expect(
+        screen.queryByRole("dialog", { name: "Context window" }),
+      ).toBeNull();
+      expect(donut.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.pointerDown(donut, touch);
+      fireEvent.pointerUp(donut, touch);
+      fireEvent.click(donut, { detail: 1 });
+      expect(donut.getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      restoreMatchMedia();
+    }
+  });
+
+  it.each(["cancel", "drag", "outside"])(
+    "does not send after a touch %s",
+    (gesture) => {
+      const onSubmit = vi.fn();
+      render(
+        <ControlledComposerBox
+          {...createPromptBoxProps({ value: "Keep this draft", onSubmit })}
+        />,
+      );
+      const submit = screen.getByRole("button", { name: "Submit (Enter)" });
+      vi.spyOn(submit, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 40, 40),
+      );
+      const touch = {
+        button: 0,
+        pointerType: "touch",
+        pointerId: 1,
+        isPrimary: true,
+        clientX: 38,
+        clientY: 20,
+      };
+      fireEvent.pointerDown(submit, touch);
+      if (gesture === "cancel") fireEvent.pointerCancel(submit, touch);
+      if (gesture === "drag") {
+        fireEvent.pointerMove(submit, { ...touch, clientX: 60 });
+      }
+      fireEvent.pointerUp(submit, {
+        ...touch,
+        clientX: gesture === "outside" ? 42 : touch.clientX,
+      });
+      fireEvent.click(submit, { detail: 1 });
+      expect(onSubmit).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps the editor focused through a pointer submit", async () => {
     const onSubmit = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           value: "Send this follow-up",
           onSubmit,
           compact: {
-            isCompact: true,
+            when: "always",
             placeholder: "Ask a follow-up",
           },
         })}
@@ -2229,7 +3477,7 @@ describe("PromptBoxInternal compact layout", () => {
 
   it("keeps DOM focus through submit when TipTap focus state is stale", async () => {
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({ value: "Send this follow-up" })}
       />,
     );
@@ -2238,9 +3486,6 @@ describe("PromptBoxInternal compact layout", () => {
     const editor = getPromptEditorElement();
     const submit = screen.getByRole("button", { name: "Submit (Enter)" });
 
-    // TipTap derives isFocused from focus and blur events. Model the iOS
-    // window where its blur event has arrived but the contenteditable still
-    // owns native focus and therefore still controls the software keyboard.
     editor.dispatchEvent(new FocusEvent("blur"));
     expect(document.activeElement).toBe(editor);
 
@@ -2250,24 +3495,24 @@ describe("PromptBoxInternal compact layout", () => {
     expect(document.activeElement).toBe(editor);
   });
 
-  it("blurs the editor after a pointer submit when requested", async () => {
+  it("blurs the editor after a pointer submit on a phone", async () => {
+    onTestFinished(mockPointerCoarse(true));
     const onSubmit = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           value: "Send this follow-up",
           onSubmit,
-          blurOnPointerSubmit: true,
           compact: {
-            isCompact: true,
+            when: "always",
             placeholder: "Ask a follow-up",
           },
         })}
       />,
     );
 
-    await waitForPromptFocus();
     const editor = getPromptEditorElement();
+    act(() => editor.focus());
     const submit = screen.getByRole("button", { name: "Submit (Enter)" });
 
     expect(
@@ -2292,7 +3537,7 @@ describe("PromptBoxInternal compact layout", () => {
     const mentionStart = value.indexOf(mentionToken);
 
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           value,
           mentionRanges: [
@@ -2309,7 +3554,7 @@ describe("PromptBoxInternal compact layout", () => {
             },
           ],
           compact: {
-            isCompact: true,
+            when: "always",
             placeholder: "Ask a follow-up",
           },
         })}
@@ -2330,42 +3575,11 @@ describe("PromptBoxInternal compact layout", () => {
     expect(editor.textContent).toContain("A hidden paragraph after the quote");
   });
 
-  it("anchors only the primary action during a container-driven reveal", () => {
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          voice: {
-            state: "idle",
-            isSupported: true,
-            stream: null,
-            start: vi.fn(),
-            stop: vi.fn(),
-            cancel: vi.fn(),
-          },
-        })}
-      />,
-    );
-
-    const submitGroup = document.querySelector("[data-promptbox-submit-group]");
-    const submit = screen.getByRole("button", { name: "Submit (Enter)" });
-    const voice = screen.getByRole("button", { name: "Start voice input" });
-
-    expect(submitGroup?.contains(submit)).toBe(true);
-    expect(submitGroup?.contains(voice)).toBe(false);
-  });
-
   it("keeps the existing prompt content when voice recording activates", () => {
     const onChange = vi.fn();
-    const voice = {
-      state: "idle" as const,
-      isSupported: true,
-      stream: null,
-      start: vi.fn(),
-      stop: vi.fn(),
-      cancel: vi.fn(),
-    };
+    const voice = createVoiceConfig();
     const view = render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           value: "Keep this prompt visible while I dictate",
           onChange,
@@ -2378,7 +3592,7 @@ describe("PromptBoxInternal compact layout", () => {
     expect(editor.textContent).toBe("Keep this prompt visible while I dictate");
 
     view.rerender(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           value: "Keep this prompt visible while I dictate",
           onChange,
@@ -2402,18 +3616,11 @@ describe("PromptBoxInternal compact layout", () => {
     async (state) => {
       const onChange = vi.fn();
       render(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "Keep this prompt unchanged",
             onChange,
-            voice: {
-              state,
-              isSupported: true,
-              stream: null,
-              start: vi.fn(),
-              stop: vi.fn(),
-              cancel: vi.fn(),
-            },
+            voice: createVoiceConfig({ state }),
           })}
         />,
       );
@@ -2449,57 +3656,125 @@ describe("PromptBoxInternal compact layout", () => {
     },
   );
 
-  it("keeps the prompt editor visible while the waveform occupies the action row", () => {
-    const stop = vi.fn();
-    const cancel = vi.fn();
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          value: "Keep this prompt visible while I dictate",
-          voice: {
-            state: "recording",
-            isSupported: true,
-            stream: null,
-            start: vi.fn(),
-            stop,
-            cancel,
-          },
-        })}
-      />,
+  it("submits the updated draft in the same commit as the voice transcript, before voice state settles", () => {
+    const promptBoxRef = createRef<PromptBoxHandle>();
+    const onSubmit = vi.fn();
+    function Harness() {
+      const [value, setValue] = useState("Existing prompt");
+      const [state, setState] = useState<"transcribing" | "idle">(
+        "transcribing",
+      );
+      return (
+        <>
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value,
+              onChange: (next) => setValue(next),
+              onSubmit: () => onSubmit(value),
+              voice: createVoiceConfig({ state }),
+            })}
+            promptBoxRef={promptBoxRef}
+          />
+          <button type="button" onClick={() => setState("idle")}>
+            Finish transcription
+          </button>
+        </>
+      );
+    }
+    render(<Harness />);
+    act(() =>
+      promptBoxRef.current?.voice?.deliverTranscript("more words", "send"),
     );
-
-    const main = document.querySelector("[data-promptbox-main]");
-    const layout = document.querySelector<HTMLElement>(
-      "[data-promptbox-layout]",
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+      "Existing prompt more words",
     );
-    const actionRow = document.querySelector("[data-promptbox-action-row]");
-    const waveform = document.querySelector("canvas[aria-hidden]");
-
-    expect(main?.classList.contains("opacity-0")).toBe(false);
-    expect(main?.classList.contains("pointer-events-none")).toBe(true);
-    expect(layout?.style.gridTemplateRows).toBe("1fr");
-    expect(getPromptEditorElement().textContent).toBe(
-      "Keep this prompt visible while I dictate",
+    fireEvent.click(
+      screen.getByRole("button", { name: "Finish transcription" }),
     );
-    expect(waveform).toBeTruthy();
-    expect(actionRow?.contains(waveform)).toBe(true);
-    const confirm = screen.getByRole("button", {
-      name: "Stop and transcribe recording",
-    });
-    const cancelButton = screen.getByRole("button", {
-      name: "Cancel recording",
-    });
-    const voiceControls = document.querySelector(
-      "[data-promptbox-voice-controls]",
-    );
-    expect(voiceControls?.classList.contains("pointer-events-auto")).toBe(true);
-    expect(voiceControls?.contains(confirm)).toBe(true);
-    expect(voiceControls?.contains(cancelButton)).toBe(true);
-    fireEvent.click(confirm);
-    fireEvent.click(cancelButton);
-    expect(stop).toHaveBeenCalledOnce();
-    expect(cancel).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledOnce();
   });
+
+  it("keeps the transcribed draft without submitting when primary submission is unavailable", async () => {
+    const promptBoxRef = createRef<PromptBoxHandle>();
+    const onSubmit = vi.fn();
+    function Harness() {
+      const [value, setValue] = useState("Existing prompt");
+      const [state, setState] = useState<"transcribing" | "idle">(
+        "transcribing",
+      );
+      return (
+        <>
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value,
+              onChange: (next) => setValue(next),
+              onSubmit,
+              submission: { disabled: true },
+              voice: createVoiceConfig({ state }),
+            })}
+            promptBoxRef={promptBoxRef}
+          />
+          <button type="button" onClick={() => setState("idle")}>
+            Finish transcription
+          </button>
+        </>
+      );
+    }
+    render(<Harness />);
+    act(() =>
+      promptBoxRef.current?.voice?.deliverTranscript("more words", "send"),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Finish transcription" }),
+    );
+    await waitFor(() =>
+      expect(getPromptEditorElement().textContent).toBe(
+        "Existing prompt more words",
+      ),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each(["recording", "transcribing"] as const)(
+    "keeps empty compact drafts compact while %s and reveals existing draft content",
+    (state) => {
+      const props = createPromptBoxProps({
+        compact: { when: "always", placeholder: "Ask a follow-up" },
+        voice: createVoiceConfig({ state }),
+      });
+      const view = render(<ControlledComposerBox {...props} />);
+      const form = document.querySelector("[data-promptbox]");
+      expect(form?.hasAttribute("data-promptbox-compact")).toBe(true);
+      expect(
+        screen.getByRole("button", { name: "Send voice input" }),
+      ).toBeTruthy();
+      expect(screen.queryByRole("textbox")).toBeNull();
+
+      view.rerender(
+        <ControlledComposerBox {...props} value="Existing draft" />,
+      );
+      expect(form?.hasAttribute("data-promptbox-compact")).toBe(false);
+      expect(screen.getByRole("textbox").textContent).toBe("Existing draft");
+
+      view.rerender(
+        <ControlledComposerBox
+          {...props}
+          attachments={{
+            items: [
+              {
+                type: "localFile",
+                name: "notes.txt",
+                path: "notes.txt",
+                sizeBytes: 1,
+              },
+            ],
+          }}
+        />,
+      );
+      expect(form?.hasAttribute("data-promptbox-compact")).toBe(false);
+      expect(screen.getByText("notes.txt")).toBeTruthy();
+    },
+  );
 
   it("keeps newly mounted voice controls entering until the reveal frame", () => {
     let nextFrameId = 1;
@@ -2517,20 +3792,15 @@ describe("PromptBoxInternal compact layout", () => {
         pendingFrames.delete(frameId);
       });
     try {
-      const idleVoice: PromptVoiceConfig = {
-        state: "idle",
-        isSupported: true,
-        stream: null,
-        start: vi.fn(),
-        stop: vi.fn(),
-        cancel: vi.fn(),
-      };
+      const idleVoice = createVoiceConfig();
       const view = render(
-        <PromptBoxInternal {...createPromptBoxProps({ voice: idleVoice })} />,
+        <ControlledComposerBox
+          {...createPromptBoxProps({ voice: idleVoice })}
+        />,
       );
 
       view.rerender(
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             voice: { ...idleVoice, state: "recording" },
           })}
@@ -2556,229 +3826,9 @@ describe("PromptBoxInternal compact layout", () => {
       cancelFrame.mockRestore();
     }
   });
-
-  it("finishes the voice exit transition before a ready transcript can be inserted", async () => {
-    vi.useFakeTimers();
-    try {
-      const promptBoxRef = createRef<PromptBoxHandle>();
-      render(
-        <PromptBoxInternal
-          {...createPromptBoxProps({
-            promptBoxRef,
-            value: "Existing draft",
-            voice: {
-              state: "transcribing",
-              isSupported: true,
-              stream: null,
-              start: vi.fn(),
-              stop: vi.fn(),
-              cancel: vi.fn(),
-            },
-          })}
-        />,
-      );
-
-      let transitionFinished = false;
-      let transition: Promise<void> | undefined;
-      act(() => {
-        transition = promptBoxRef.current?.playVoiceCompletionTransition();
-        void transition?.then(() => {
-          transitionFinished = true;
-        });
-      });
-
-      expect(
-        document
-          .querySelector("[data-promptbox-voice-controls]")
-          ?.getAttribute("data-voice-transition"),
-      ).toBe("exiting");
-
-      const voiceControls = document.querySelector<HTMLElement>(
-        "[data-promptbox-voice-controls]",
-      );
-      expect(voiceControls?.hasAttribute("inert")).toBe(true);
-      expect(voiceControls?.getAttribute("aria-hidden")).toBe("true");
-      expect(
-        voiceControls?.querySelector('[aria-label="Cancel transcription"]'),
-      ).toBeTruthy();
-      expect(
-        screen.queryByRole("button", { name: "Cancel transcription" }),
-      ).toBeNull();
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(179);
-      });
-      expect(transitionFinished).toBe(false);
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
-        await transition;
-      });
-      expect(transitionFinished).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("cancels immediately while retaining the voice bar for its exit transition", async () => {
-    vi.useFakeTimers();
-    try {
-      const cancel = vi.fn();
-      const recordingVoice: PromptVoiceConfig = {
-        state: "recording",
-        isSupported: true,
-        stream: null,
-        start: vi.fn(),
-        stop: vi.fn(),
-        cancel,
-      };
-      const view = render(
-        <PromptBoxInternal
-          {...createPromptBoxProps({ voice: recordingVoice })}
-        />,
-      );
-
-      fireEvent.click(screen.getByRole("button", { name: "Cancel recording" }));
-      expect(cancel).toHaveBeenCalledOnce();
-
-      view.rerender(
-        <PromptBoxInternal
-          {...createPromptBoxProps({
-            voice: { ...recordingVoice, state: "idle" },
-          })}
-        />,
-      );
-      expect(
-        document
-          .querySelector("[data-promptbox-voice-controls]")
-          ?.getAttribute("data-voice-transition"),
-      ).toBe("exiting");
-      const voiceControls = document.querySelector<HTMLElement>(
-        "[data-promptbox-voice-controls]",
-      );
-      expect(voiceControls?.hasAttribute("inert")).toBe(true);
-      expect(voiceControls?.getAttribute("aria-hidden")).toBe("true");
-      expect(
-        voiceControls?.querySelector('[aria-label="Cancel recording"]'),
-      ).toBeTruthy();
-      expect(
-        voiceControls?.querySelector('[aria-label="Cancel transcription"]'),
-      ).toBeNull();
-      expect(
-        screen.queryByRole("button", { name: "Cancel recording" }),
-      ).toBeNull();
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(180);
-      });
-      expect(
-        document.querySelector("[data-promptbox-voice-controls]"),
-      ).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not delay transcript insertion while the document is hidden", async () => {
-    const originalVisibilityState = Object.getOwnPropertyDescriptor(
-      document,
-      "visibilityState",
-    );
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "hidden",
-    });
-    try {
-      const promptBoxRef = createRef<PromptBoxHandle>();
-      render(
-        <PromptBoxInternal
-          {...createPromptBoxProps({
-            promptBoxRef,
-            voice: {
-              state: "transcribing",
-              isSupported: true,
-              stream: null,
-              start: vi.fn(),
-              stop: vi.fn(),
-              cancel: vi.fn(),
-            },
-          })}
-        />,
-      );
-
-      await expect(
-        promptBoxRef.current?.playVoiceCompletionTransition(),
-      ).resolves.toBeUndefined();
-    } finally {
-      if (originalVisibilityState) {
-        Object.defineProperty(
-          document,
-          "visibilityState",
-          originalVisibilityState,
-        );
-      } else {
-        Reflect.deleteProperty(document, "visibilityState");
-      }
-    }
-  });
-
-  it("does not delay transcript insertion for reduced motion", async () => {
-    const originalMatchMedia = window.matchMedia;
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      matches: query === "(prefers-reduced-motion: reduce)",
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      dispatchEvent: () => false,
-    }));
-    try {
-      const promptBoxRef = createRef<PromptBoxHandle>();
-      render(
-        <PromptBoxInternal
-          {...createPromptBoxProps({
-            promptBoxRef,
-            voice: {
-              state: "transcribing",
-              isSupported: true,
-              stream: null,
-              start: vi.fn(),
-              stop: vi.fn(),
-              cancel: vi.fn(),
-            },
-          })}
-        />,
-      );
-
-      await expect(
-        promptBoxRef.current?.playVoiceCompletionTransition(),
-      ).resolves.toBeUndefined();
-    } finally {
-      window.matchMedia = originalMatchMedia;
-    }
-  });
-
-  it("does not expose size controls in the full mobile layout", () => {
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          attachments: { onAttachFiles: vi.fn() },
-          compact: { isCompact: false },
-          promptActions,
-        })}
-      />,
-    );
-
-    expect(
-      screen.queryByRole("button", { name: /Make prompt box/u }),
-    ).toBeNull();
-    expect(screen.getByRole("button", { name: "Prompt actions" })).toBeTruthy();
-  });
 });
 
-describe("PromptBoxInternal mention triggers", () => {
+describe("ComposerBox mention triggers", () => {
   const githubIssueSuggestion: PromptMentionSuggestion = {
     kind: "plugin",
     pluginId: "github",
@@ -2790,6 +3840,399 @@ describe("PromptBoxInternal mention triggers", () => {
     icon: null,
     replacement: "#42 Fix login bug",
   };
+
+  it("applies the first result with Enter for a multiword mention query", async () => {
+    const { changes, onMentionQueryChange, onSubmit, promptBoxRef } =
+      renderPromptBox("Ask @fix login", {
+        mentionSuggestions: [githubIssueSuggestion],
+      });
+
+    await focusPromptEnd(promptBoxRef);
+    await waitFor(() =>
+      expect(onMentionQueryChange).toHaveBeenCalledWith("fix login", "@"),
+    );
+    await screen.findByRole("button", { name: /Fix login bug/u });
+
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+
+    await waitFor(() =>
+      expect(latestValue(changes)).toBe("Ask @#42 Fix login bug "),
+    );
+    expect(latestChange(changes)?.mentions).toHaveLength(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("ends an unmatched multiword mention occurrence without changing prose", async () => {
+    const text = "Notes @unlisted topic";
+    const { changes, onMentionQueryChange, promptBoxRef } =
+      renderPromptBox(text);
+
+    await focusPromptEnd(promptBoxRef);
+    await waitFor(() =>
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith(null, null),
+    );
+    expect(screen.queryByText("No matching mentions")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Close suggestions" }),
+    ).toBeNull();
+    expect(getPromptEditorElement().textContent).toBe(text);
+
+    onMentionQueryChange.mockClear();
+    await act(async () =>
+      promptBoxRef.current?.voice?.deliverTranscript("continues", "insert"),
+    );
+
+    await waitFor(() => expect(latestValue(changes)).toBe(`${text} continues`));
+    expect(
+      onMentionQueryChange.mock.calls.every(([query]) => query === null),
+    ).toBe(true);
+    expect(
+      screen.queryByRole("button", { name: "Close suggestions" }),
+    ).toBeNull();
+    expect(latestChange(changes)?.mentions).toEqual([]);
+  });
+
+  it("keeps unmatched single-word mention queries open", async () => {
+    const { onMentionQueryChange, promptBoxRef } =
+      renderPromptBox("Notes @unlisted");
+
+    await focusPromptEnd(promptBoxRef);
+
+    expect(await screen.findByText("No matching mentions")).not.toBeNull();
+    expect(onMentionQueryChange).toHaveBeenLastCalledWith("unlisted", "@");
+  });
+
+  it.each(["loading", "refreshing", "error"] as const)(
+    "does not end a multiword mention while search is %s",
+    async (initialState) => {
+      const mentionModule = await import("@/hooks/usePromptMentions");
+      const originalSearch = mentionModule.usePromptMentions;
+      let settled = false;
+      const search = vi
+        .spyOn(mentionModule, "usePromptMentions")
+        .mockImplementation((...args) => ({
+          ...originalSearch(...args),
+          isLoading: !settled && initialState === "loading",
+          isRefreshing: !settled && initialState === "refreshing",
+          isError: !settled && initialState === "error",
+        }));
+      onTestFinished(() => search.mockRestore());
+      const { onMentionQueryChange, promptBoxRef } =
+        renderPromptBox("Notes @fix login");
+
+      await focusPromptEnd(promptBoxRef);
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith("fix login", "@");
+      expect(
+        document.querySelector("[data-promptbox-typeahead-menu]"),
+      ).not.toBeNull();
+
+      settled = true;
+      setComposerSearchResults({ mentionSuggestions: [githubIssueSuggestion] });
+      await act(async () =>
+        promptBoxRef.current?.voice?.deliverTranscript("bug", "insert"),
+      );
+
+      expect(
+        await screen.findByRole("button", { name: /Fix login bug/u }),
+      ).not.toBeNull();
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith(
+        "fix login bug",
+        "@",
+      );
+    },
+  );
+
+  it("keeps a multiword attachment match when remote mention results are empty", async () => {
+    const { promptBoxRef } = renderPromptBox("Read @Design notes", {
+      upload: async (files) => uploadedAs(files),
+      initialAttachments: [
+        {
+          type: "localFile",
+          path: "uploads/Design notes.txt",
+          name: "Design notes.txt",
+        },
+      ],
+    });
+
+    await focusPromptEnd(promptBoxRef);
+
+    expect(
+      await screen.findByTitle("Attachment: Design notes.txt"),
+    ).not.toBeNull();
+  });
+
+  async function mockFixLoginPrefixSearch() {
+    const mentionModule = await import("@/hooks/usePromptMentions");
+    const { orderPromptMentionSuggestions } =
+      await import("@/hooks/promptMentionCandidates");
+    const originalSearch = mentionModule.usePromptMentions;
+    const searchState = { pending: false };
+    const search = vi
+      .spyOn(mentionModule, "usePromptMentions")
+      .mockImplementation((source, mention) => {
+        const result = originalSearch(source, mention);
+        const query = mention?.text.trim().toLowerCase() ?? "";
+        if (!searchState.pending && "fix login bug".startsWith(query))
+          return result;
+        return {
+          ...result,
+          results: orderPromptMentionSuggestions({ query, suggestions: [] }),
+          isLoading: searchState.pending,
+        };
+      });
+    onTestFinished(() => search.mockRestore());
+    return searchState;
+  }
+
+  function deleteBeforeCaret(count: number) {
+    const editor = (getPromptEditorElement() as TiptapEditorHTMLElement).editor;
+    if (!editor) throw new Error("Composer editor is missing");
+    const caret = editor.state.selection.from;
+    act(() => {
+      editor.commands.deleteRange({ from: caret - count, to: caret });
+    });
+  }
+
+  function typeaheadMenu() {
+    return document.querySelector("[data-promptbox-typeahead-menu]");
+  }
+
+  it("reopens an unmatched multiword mention when deleting back to a match", async () => {
+    await mockFixLoginPrefixSearch();
+    const { onMentionQueryChange, promptBoxRef } = renderPromptBox(
+      "Notes @fix login now",
+      { mentionSuggestions: [githubIssueSuggestion] },
+    );
+
+    await focusPromptEnd(promptBoxRef);
+    await waitFor(() =>
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith(null, null),
+    );
+    expect(typeaheadMenu()).toBeNull();
+
+    deleteBeforeCaret(4);
+
+    expect(
+      await screen.findByRole("button", { name: /Fix login bug/u }),
+    ).not.toBeNull();
+    expect(onMentionQueryChange).toHaveBeenLastCalledWith("fix login", "@");
+  });
+
+  it("keeps a reopened mention hidden while its search is pending or empty", async () => {
+    const searchState = await mockFixLoginPrefixSearch();
+    const { onMentionQueryChange, promptBoxRef } = renderPromptBox(
+      "Notes @fix login now please",
+      { mentionSuggestions: [githubIssueSuggestion] },
+    );
+
+    await focusPromptEnd(promptBoxRef);
+    await waitFor(() =>
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith(null, null),
+    );
+
+    searchState.pending = true;
+    deleteBeforeCaret(1);
+    expect(onMentionQueryChange).toHaveBeenLastCalledWith(
+      "fix login now pleas",
+      "@",
+    );
+    expect(typeaheadMenu()).toBeNull();
+
+    searchState.pending = false;
+    deleteBeforeCaret(1);
+    await waitFor(() =>
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith(null, null),
+    );
+    expect(typeaheadMenu()).toBeNull();
+    expect(screen.queryByText("No matching mentions")).toBeNull();
+  });
+
+  it("keeps an escaped mention closed when deleting back through its query", async () => {
+    const { onMentionQueryChange, promptBoxRef } = renderPromptBox(
+      "Notes @fix login",
+      { mentionSuggestions: [githubIssueSuggestion] },
+    );
+    await focusPromptEnd(promptBoxRef);
+    await screen.findByRole("button", { name: /Fix login bug/u });
+
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Escape" });
+    deleteBeforeCaret(3);
+
+    expect(onMentionQueryChange).toHaveBeenLastCalledWith(null, null);
+    expect(typeaheadMenu()).toBeNull();
+  });
+
+  it("offers the draft's file attachments on a bare @ and mentions the picked one", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("Read @", {
+      upload: async (files) => uploadedAs(files),
+      initialAttachments: [
+        {
+          type: "localFile",
+          path: "uploads/Pasted text.txt",
+          name: "Pasted text.txt",
+        },
+        {
+          type: "localImage",
+          path: "uploads/photo.png",
+          name: "photo.png",
+          mimeType: "image/png",
+        },
+      ],
+    });
+
+    await focusPromptEnd(promptBoxRef);
+    await screen.findByTitle("Attachment: Pasted text.txt");
+    expect(screen.queryByTitle("Attachment: photo.png")).toBeNull();
+
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+
+    await waitFor(() =>
+      expect(latestValue(changes)).toBe("Read @Pasted text.txt "),
+    );
+    expect(latestChange(changes)?.mentions).toEqual([
+      {
+        start: 5,
+        end: 21,
+        resource: {
+          kind: "attachment",
+          path: "uploads/Pasted text.txt",
+          label: "Pasted text.txt",
+        },
+      },
+    ]);
+  });
+
+  it("opens an attachment mention from the attachment's source project", async () => {
+    const openAttachment = vi.fn();
+    renderPromptBox("Read @spec.txt", {
+      upload: async (files) => uploadedAs(files),
+      initialAttachments: [
+        {
+          type: "localFile",
+          path: "uploads/spec.txt",
+          name: "spec.txt",
+          sourceProjectId: "proj_source",
+        },
+      ],
+      initialMentionRanges: [
+        {
+          start: 5,
+          end: 14,
+          resource: {
+            kind: "attachment",
+            path: "uploads/spec.txt",
+            label: "spec.txt",
+          },
+        },
+      ],
+      openAttachment,
+    });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^Open .*spec\.txt/u }),
+    );
+
+    expect(openAttachment).toHaveBeenCalledWith({
+      name: "spec.txt",
+      path: "uploads/spec.txt",
+      projectId: "proj_source",
+    });
+  });
+
+  it("keeps a dismissed multiword occurrence closed as its query extends", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("@asdf qwe", {
+      mentionSuggestions: [githubIssueSuggestion],
+    });
+    await focusPromptEnd(promptBoxRef);
+    await screen.findByRole("button", { name: /Fix login bug/u });
+
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Escape" });
+    await act(async () =>
+      promptBoxRef.current?.voice?.deliverTranscript("rt", "insert"),
+    );
+
+    await waitFor(() => expect(latestValue(changes)).toBe("@asdf qwe rt"));
+    expect(screen.queryByRole("button", { name: /Fix login bug/u })).toBeNull();
+  });
+
+  it("dismisses a coarse-pointer occurrence from a 44px close target", async () => {
+    const restorePointer = mockPointerCoarse(true);
+    try {
+      const { onMentionQueryChange } = renderPromptBox("@fix", {
+        mentionSuggestions: [githubIssueSuggestion],
+      });
+
+      const closeButton = await screen.findByRole("button", {
+        name: "Close suggestions",
+      });
+      expect(closeButton.classList).toContain("size-11");
+      expect(closeButton.parentElement?.classList).toContain("h-11");
+      expect(closeButton.parentElement?.classList).not.toContain("absolute");
+
+      fireEvent.click(closeButton);
+
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: /Fix login bug/u }),
+        ).toBeNull(),
+      );
+      expect(getPromptEditorElement().textContent).toBe("@fix");
+      expect(onMentionQueryChange).toHaveBeenLastCalledWith(null, null);
+    } finally {
+      restorePointer();
+    }
+  });
+
+  it("reopens after a touch-dismissed occurrence is removed and retyped", async () => {
+    const restorePointer = mockPointerCoarse(true);
+    const promptBoxRef = createRef<PromptBoxHandle>();
+
+    function RetriggerHarness() {
+      const [value, setValue] = useState("@fix");
+      return (
+        <>
+          <button type="button" onClick={() => setValue("")}>
+            Remove occurrence
+          </button>
+          <button type="button" onClick={() => setValue("@fix")}>
+            Retype occurrence
+          </button>
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value,
+              onChange: (nextValue) => setValue(nextValue),
+              typeahead: buildTypeaheadConfig({
+                mentionSuggestions: [githubIssueSuggestion],
+              }),
+            })}
+            promptBoxRef={promptBoxRef}
+          />
+        </>
+      );
+    }
+
+    try {
+      render(<RetriggerHarness />);
+      await screen.findByRole("button", { name: /Fix login bug/u });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Close suggestions" }),
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Remove occurrence" }),
+      );
+      await waitFor(() =>
+        expect(getPromptEditorElement().textContent).toBe(""),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Retype occurrence" }),
+      );
+
+      await screen.findByRole("button", { name: /Fix login bug/u });
+    } finally {
+      restorePointer();
+    }
+  });
 
   it("reports the queued editor typeahead's open state and measured height", async () => {
     const layouts: Array<{ height: number; isOpen: boolean }> = [];
@@ -2809,7 +4252,7 @@ describe("PromptBoxInternal mention triggers", () => {
       <QueuedEditorTypeaheadLayoutContext.Provider
         value={(layout) => layouts.push(layout)}
       >
-        <PromptBoxInternal
+        <ControlledComposerBox
           {...createPromptBoxProps({
             value: "@fix",
             typeahead: buildTypeaheadConfig({
@@ -2833,61 +4276,52 @@ describe("PromptBoxInternal mention triggers", () => {
     rectSpy.mockRestore();
   });
 
-  it("renders a plugin mention's named icon hint", async () => {
-    const suggestion = { ...githubIssueSuggestion, icon: "FileText" };
-    const { promptBoxRef } = renderPromptBox("@fix", {
-      mentionSuggestions: [suggestion],
-    });
-
-    await focusPromptEnd(promptBoxRef);
-    const row = await screen.findByRole("button", { name: /Fix login bug/u });
-    expect(row.querySelector('[data-icon="FileText"]')).not.toBeNull();
-  });
-
-  it("keeps a plugin mention's named icon hint in the inserted pill", async () => {
-    setPluginLogoUrls(new Map());
-    const suggestion = { ...githubIssueSuggestion, icon: "FileText" };
-    const { promptBoxRef } = renderPromptBox("@fix", {
-      mentionSuggestions: [suggestion],
-    });
-
-    await focusPromptEnd(promptBoxRef);
-    fireEvent.mouseDown(
-      await screen.findByRole("button", { name: /Fix login bug/u }),
-      { button: 0 },
+  it("resolves title mentions inside an existing thread chip without changing its target", async () => {
+    const value = "Continue from @thread:thr_handoff";
+    render(
+      <ThreadTitleMentionResourcesProvider
+        sectionNamesById={new Map()}
+        projectNamesById={new Map()}
+        threadById={
+          new Map([
+            [
+              "thr_source",
+              {
+                id: "thr_source",
+                projectId: "proj_test",
+                title: "test",
+                titleFallback: null,
+              },
+            ],
+          ])
+        }
+      >
+        <ControlledComposerBox
+          {...createPromptBoxProps({
+            value,
+            mentionRanges: [
+              {
+                start: "Continue from ".length,
+                end: value.length,
+                resource: {
+                  kind: "thread",
+                  projectId: "proj_test",
+                  threadId: "thr_handoff",
+                  label: "Continue from @thread:thr_source",
+                },
+              },
+            ],
+          })}
+        />
+      </ThreadTitleMentionResourcesProvider>,
     );
 
-    await waitFor(() =>
-      expect(
-        getPromptEditorElement().querySelector('[data-icon="FileText"]'),
-      ).not.toBeNull(),
-    );
-  });
-
-  it("reports hash mention queries with the active trigger", async () => {
-    const { onMentionQueryChange, promptBoxRef } = renderPromptBox("#42", {
-      mentionTriggers: ["@", "#"],
+    await waitFor(() => {
+      const chip = getPromptEditorElement().querySelector(
+        '[data-prompt-mention-serialized-text="@thread:thr_handoff"]',
+      );
+      expect(chip?.textContent).toBe("Continue from test");
     });
-
-    await focusPromptEnd(promptBoxRef);
-
-    await waitFor(() =>
-      expect(onMentionQueryChange).toHaveBeenCalledWith("42", "#"),
-    );
-  });
-
-  it("does not open the menu for a bare non-at mention trigger", async () => {
-    const { onMentionQueryChange, promptBoxRef } = renderPromptBox("#", {
-      mentionTriggers: ["@", "#"],
-      mentionSuggestions: [githubIssueSuggestion],
-    });
-
-    await focusPromptEnd(promptBoxRef);
-
-    await waitFor(() =>
-      expect(onMentionQueryChange).toHaveBeenCalledWith("", "#"),
-    );
-    expect(screen.queryByText("GitHub issues")).toBeNull();
   });
 
   it("inserts hash-triggered plugin mentions without duplicating the prefix", async () => {
@@ -2901,16 +4335,23 @@ describe("PromptBoxInternal mention triggers", () => {
             compactIconUrl: null,
             logoUrl: "/api/v1/plugins/github/assets/logo?h=abc",
             logoDarkUrl: null,
+            icons: new Map(),
           },
         ],
       ]),
     );
-    const { changes, promptBoxRef } = renderPromptBox("#42", {
-      mentionTriggers: ["@", "#"],
-      mentionSuggestions: [githubIssueSuggestion],
-    });
+    const { changes, onMentionQueryChange, promptBoxRef } = renderPromptBox(
+      "#42",
+      {
+        mentionTriggers: ["@", "#"],
+        mentionSuggestions: [githubIssueSuggestion],
+      },
+    );
 
     await focusPromptEnd(promptBoxRef);
+    await waitFor(() =>
+      expect(onMentionQueryChange).toHaveBeenCalledWith("42", "#"),
+    );
     const suggestion = await screen.findByRole("button", {
       name: /#42 Fix login bug/u,
     });
@@ -2934,7 +4375,45 @@ describe("PromptBoxInternal mention triggers", () => {
     ]);
     const promptEditor = getPromptEditorElement();
     expect(promptEditor.querySelector('[data-icon="Zap"]')).toBeTruthy();
-    expect(promptEditor.querySelector("img")).toBeNull();
+    expect(
+      promptEditor.querySelector("img:not(.ProseMirror-separator)"),
+    ).toBeNull();
+  });
+
+  it("offers a second file mention after picking one before existing whitespace", async () => {
+    const { changes } = renderPromptBox("Compare before merging", {
+      mentionSuggestions: ["App.tsx", "Login.tsx"].map((name) => ({
+        kind: "path",
+        source: "workspace",
+        entryKind: "file",
+        name,
+        path: `src/${name}`,
+        replacement: `src/${name}`,
+      })),
+    });
+    await waitForPromptFocus();
+    const editor = (getPromptEditorElement() as TiptapEditorHTMLElement).editor;
+    if (!editor) throw new Error("Composer editor is missing");
+
+    act(() => {
+      editor.commands.setTextSelection("Compare".length + 1);
+      editor.commands.insertContent(" @app");
+    });
+    fireEvent.mouseDown(await screen.findByTitle("Folder: src/App.tsx"));
+    await act(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
+    expect(typeaheadMenu()).toBeNull();
+
+    act(() => {
+      editor.commands.insertContent(" and @log");
+    });
+    fireEvent.mouseDown(await screen.findByTitle("Folder: src/Login.tsx"));
+    expect(latestValue(changes)).toBe(
+      "Compare @src/App.tsx and @src/Login.tsx before merging",
+    );
+    expect(latestChange(changes)?.mentions).toHaveLength(2);
   });
 
   it("keeps path-first mention results in keyboard navigation order", async () => {
@@ -2954,13 +4433,14 @@ describe("PromptBoxInternal mention triggers", () => {
       projectName: "App",
       threadId: "thr_app",
       title: "App thread",
+      relation: null,
     };
     const { promptBoxRef } = renderPromptBox("@src/", {
       mentionSuggestions: [pathSuggestion, threadSuggestion],
     });
 
     await focusPromptEnd(promptBoxRef);
-    const workspaceLabel = await screen.findByText("Workspace");
+    const workspaceLabel = await screen.findByText("Folder");
     const menu = workspaceLabel.closest(".overflow-hidden");
     if (!(menu instanceof HTMLElement)) {
       throw new Error("Expected mention menu");
@@ -2976,9 +4456,96 @@ describe("PromptBoxInternal mention triggers", () => {
       expect(threadButton.className).toContain("bg-state-active"),
     );
   });
+
+  it("keeps the keyboard-selected mention when a stronger delayed result arrives", async () => {
+    const threadSuggestion: PromptMentionSuggestion = {
+      kind: "thread",
+      path: "thread:thr_atlas",
+      replacement: "Atlas launch notes",
+      projectId: "proj_atlas",
+      projectName: "Atlas",
+      threadId: "thr_atlas",
+      title: "Atlas launch notes",
+      relation: null,
+    };
+    const sectionSuggestion: PromptMentionSuggestion = {
+      kind: "section",
+      path: "section:sec_atlas_planning",
+      replacement: "Atlas planning",
+      sectionId: "sec_atlas_planning",
+      name: "Atlas planning",
+    };
+    const delayedExactSuggestion: PromptMentionSuggestion = {
+      kind: "plugin",
+      pluginId: "installed",
+      providerId: "plugins",
+      itemId: "plugins:atlas",
+      providerLabel: "Installed",
+      title: "Atlas",
+      subtitle: null,
+      icon: null,
+      replacement: "Atlas",
+    };
+    const changes: PromptChange[] = [];
+    const promptBoxRef = createRef<PromptBoxHandle>();
+
+    function Harness() {
+      const [value, setValue] = useState("@atlas");
+      const [mentionRanges, setMentionRanges] = useState<PromptTextMention[]>(
+        [],
+      );
+      return (
+        <ControlledComposerBox
+          surface="thread"
+          value={value}
+          mentionRanges={mentionRanges}
+          onChange={(nextValue, nextMentions) => {
+            changes.push({ mentions: nextMentions, value: nextValue });
+            setValue(nextValue);
+            setMentionRanges(nextMentions);
+          }}
+          onSubmit={vi.fn()}
+          typeahead={testTypeaheadConfig()}
+          mentionMenuPlacement="bottom"
+          promptBoxRef={promptBoxRef}
+        />
+      );
+    }
+
+    const initialSuggestions = [threadSuggestion, sectionSuggestion];
+    setComposerSearchResults({ mentionSuggestions: initialSuggestions });
+    render(<Harness />);
+    await focusPromptEnd(promptBoxRef);
+
+    const sectionButton = await screen.findByRole("button", {
+      name: "Atlas planning",
+    });
+    fireEvent.keyDown(getPromptEditorElement(), { key: "ArrowDown" });
+    await waitFor(() =>
+      expect(sectionButton.className).toContain("bg-state-active"),
+    );
+
+    act(() =>
+      setComposerSearchResults({
+        mentionSuggestions: [...initialSuggestions, delayedExactSuggestion],
+      }),
+    );
+    await screen.findByRole("button", { name: "Atlas" });
+    await waitFor(() =>
+      expect(sectionButton.className).toContain("bg-state-active"),
+    );
+
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+
+    await waitFor(() => expect(latestValue(changes)).toBe("@Atlas planning "));
+    expect(latestChange(changes)?.mentions[0]?.resource).toMatchObject({
+      kind: "section",
+      sectionId: "sec_atlas_planning",
+    });
+  });
 });
 
-describe("PromptBoxInternal selection reveal", () => {
+describe("ComposerBox selection reveal", () => {
   async function nextAnimationFrame() {
     await act(
       () =>
@@ -2990,20 +4557,12 @@ describe("PromptBoxInternal selection reveal", () => {
     const lines = Array.from({ length: 40 }, (_, index) => `line ${index}`);
     const { promptBoxRef } = renderPromptBox(lines.join("\n"));
 
-    await focusPromptEnd(promptBoxRef);
-    await nextAnimationFrame();
-
     const scrollContainer = document.querySelector(
       "[data-promptbox-editor-scroll]",
     );
     if (!(scrollContainer instanceof HTMLElement)) {
       throw new Error("Prompt editor scroll container was not rendered");
     }
-    // jsdom does not lay out, so emulate a 100px viewport scrolled to the
-    // middle of the document. The selection anchor sits below the viewport
-    // (where the drag started) and the head sits above it (where the pointer
-    // is now). The browser's own drag autoscroll has already moved the
-    // viewport up toward the head.
     let scrollTop = 500;
     Object.defineProperty(scrollContainer, "scrollTop", {
       configurable: true,
@@ -3028,10 +4587,15 @@ describe("PromptBoxInternal selection reveal", () => {
       });
 
     try {
-      await waitFor(() => expect(view).not.toBeNull());
-      const liveView = view as unknown as EditorView;
+      await focusPromptEnd(promptBoxRef);
+      await nextAnimationFrame();
+
+      expect(view).not.toBeNull();
+      if (view === null) {
+        throw new Error("Expected focus reveal to capture the editor view");
+      }
+      const liveView: EditorView = view;
       const { doc } = liveView.state;
-      // The focusEnd reveal above captured `view`; reset the baseline it set.
       scrollTop = 500;
       await act(async () => {
         liveView.dispatch(
@@ -3042,9 +4606,6 @@ describe("PromptBoxInternal selection reveal", () => {
       });
       await nextAnimationFrame();
 
-      // The reveal must follow the head upward (scrollTop decreases). Before
-      // the fix it revealed `selection.to` (the anchor) and yanked the
-      // viewport back down, fighting the drag autoscroll on every pointer move.
       expect(scrollTop).toBeLessThan(500);
     } finally {
       coordsAtPosSpy.mockRestore();
@@ -3053,15 +4614,7 @@ describe("PromptBoxInternal selection reveal", () => {
   });
 });
 
-describe("PromptBoxInternal prompt actions", () => {
-  it("keeps the action row out of text selection while the editor stays selectable", () => {
-    renderPromptBox("");
-
-    const actionRow = document.querySelector("[data-promptbox-action-row]");
-    expect(actionRow?.classList.contains("select-none")).toBe(true);
-    expect(getPromptEditorElement().closest(".select-none")).toBeNull();
-  });
-
+describe("ComposerBox prompt actions", () => {
   it("keeps the custom caret reveal for composer-handled text pastes", async () => {
     const { changes, promptBoxRef } = renderPromptBox("");
 
@@ -3109,56 +4662,482 @@ describe("PromptBoxInternal prompt actions", () => {
     }
   });
 
-  it("preserves blockquote structure when pasting copied blockquote html", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
+  it("pastes clipboard text and attaches the clipboard image", async () => {
+    const onAttachFiles = vi.fn().mockResolvedValue([]);
+    const { changes, promptBoxRef } = renderPromptBox("Before ", {
+      onAttachFiles,
+    });
+    const image = new File(["image"], "photo.png", { type: "image/png" });
+
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({ files: [image], plainText: "A photo" });
+
+    await waitFor(() => expect(latestValue(changes)).toBe("Before A photo"));
+    expect(onAttachFiles).toHaveBeenCalledWith([image]);
+  });
+
+  it("attaches pasted text of 5,000 characters as a file and keeps the draft", async () => {
+    const onAttachFiles = vi.fn().mockResolvedValue([]);
+    const { changes, promptBoxRef } = renderPromptBox("Before ", {
+      onAttachFiles,
+    });
+    const text = `${"log line\r\n".repeat(499)}\t    tail\n`;
+    expect(text).toHaveLength(5_000);
+
+    await focusPromptEnd(promptBoxRef);
+    pastePlainText(text);
+
+    await waitFor(() => expect(onAttachFiles).toHaveBeenCalledTimes(1));
+    const [file] = onAttachFiles.mock.calls[0]![0] as File[];
+    expect(file!.name).toBe("Pasted text.txt");
+    expect(await file!.text()).toBe(text);
+    expect(latestValue(changes) ?? "Before ").toBe("Before ");
+  });
+
+  it("undoes and redoes a pasted file without uploading it again", async () => {
+    const upload = vi.fn(async (files: File[]) => uploadedAs(files));
+    const { attachmentPaths, promptBoxRef } = renderPromptBox("", { upload });
+    const image = new File(["image"], "photo.png", { type: "image/png" });
+
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({ files: [image] });
+    await waitFor(() =>
+      expect(attachmentPaths()).toEqual(["uploads/photo.png"]),
+    );
+
+    pressUndo();
+    await waitFor(() => expect(attachmentPaths()).toEqual([]));
+    pressUndo({ redo: true });
+    await waitFor(() =>
+      expect(attachmentPaths()).toEqual(["uploads/photo.png"]),
+    );
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("undoes a large paste into its text, then to before the paste", async () => {
+    const upload = vi.fn(async (files: File[]) => uploadedAs(files));
+    const { attachmentPaths, changes, promptBoxRef } = renderPromptBox(
+      "Before ",
+      { upload },
+    );
+    const text = "log line\n".repeat(600).trimEnd();
+
+    await focusPromptEnd(promptBoxRef);
+    pastePlainText(text);
+    await waitFor(() =>
+      expect(attachmentPaths()).toEqual(["uploads/Pasted text.txt"]),
+    );
+    expect(latestValue(changes) ?? "Before ").toBe("Before ");
+
+    pressUndo();
+    await waitFor(() => expect(latestValue(changes)).toBe(`Before ${text}`));
+    expect(attachmentPaths()).toEqual([]);
+
+    pressUndo();
+    await waitFor(() => expect(latestValue(changes)).toBe("Before "));
+    expect(attachmentPaths()).toEqual([]);
+
+    pressUndo({ redo: true });
+    await waitFor(() => expect(latestValue(changes)).toBe(`Before ${text}`));
+    pressUndo({ redo: true });
+    await waitFor(() => expect(latestValue(changes)).toBe("Before "));
+    expect(attachmentPaths()).toEqual(["uploads/Pasted text.txt"]);
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a removed attachment to its original position", async () => {
+    const { attachmentPaths, promptBoxRef } = renderPromptBox("", {
+      upload: async (files) => uploadedAs(files),
+      initialAttachments: uploadedAs([
+        new File(["a"], "a.txt"),
+        new File(["b"], "b.txt"),
+        new File(["c"], "c.txt"),
+      ]),
+    });
+
+    await focusPromptEnd(promptBoxRef);
+    fireEvent.click(screen.getByRole("button", { name: "Remove b.txt" }));
+    await waitFor(() =>
+      expect(attachmentPaths()).toEqual(["uploads/a.txt", "uploads/c.txt"]),
+    );
+
+    pressUndo();
+    await waitFor(() =>
+      expect(attachmentPaths()).toEqual([
+        "uploads/a.txt",
+        "uploads/b.txt",
+        "uploads/c.txt",
+      ]),
+    );
+  });
+
+  it("keeps a file undone during its upload out of the draft until redo", async () => {
+    const pending = createDeferredPromise<PromptDraftAttachment[]>();
+    const { attachmentPaths, promptBoxRef } = renderPromptBox("", {
+      upload: () => pending.promise,
+    });
+    const file = new File(["log"], "server.log");
+
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({ files: [file] });
+    pressUndo();
+    await act(async () => pending.resolve(uploadedAs([file])));
+    await waitFor(() => expect(attachmentPaths()).toEqual([]));
+
+    pressUndo({ redo: true });
+    await waitFor(() =>
+      expect(attachmentPaths()).toEqual(["uploads/server.log"]),
+    );
+  });
+
+  it("names pasted text after the attached and uploading pastes", async () => {
+    const onAttachFiles = vi.fn().mockResolvedValue([]);
+    const { promptBoxRef } = renderPromptBox("", {
+      props: {
+        attachments: {
+          onAttachFiles,
+          items: [
+            {
+              type: "localFile",
+              path: "Pasted-text-1.txt",
+              name: "Pasted text.txt",
+            },
+          ],
+          pendingUploads: [
+            { id: "upload", file: new File(["x"], "Pasted text 2.txt") },
+          ],
+        },
+      },
+    });
+
+    await focusPromptEnd(promptBoxRef);
+    pastePlainText("x".repeat(5_000));
+
+    await waitFor(() => expect(onAttachFiles).toHaveBeenCalledTimes(1));
+    const [file] = onAttachFiles.mock.calls[0]![0] as File[];
+    expect(file!.name).toBe("Pasted text 3.txt");
+  });
+
+  it("gives every attached file a name unique within the draft", async () => {
+    const onAttachFiles = vi.fn().mockResolvedValue([]);
+    const { promptBoxRef } = renderPromptBox("", {
+      props: {
+        attachments: {
+          onAttachFiles,
+          items: [
+            { type: "localFile", path: "notes-1.txt", name: "notes.txt" },
+          ],
+        },
+      },
+    });
 
     await focusPromptEnd(promptBoxRef);
     pasteClipboard({
-      html: "<blockquote><p>quoted</p></blockquote>",
-      plainText: "> quoted",
+      files: [
+        new File(["a"], "notes.txt", { type: "text/plain" }),
+        new File(["b"], "notes.txt", { type: "text/plain" }),
+        new File(["c"], "README", { type: "text/plain" }),
+      ],
     });
 
-    await waitFor(() => expect(latestValue(changes)).toBe("> quoted"));
-    expect(getPromptEditorElement().querySelector("blockquote")).not.toBeNull();
+    await waitFor(() => expect(onAttachFiles).toHaveBeenCalledTimes(1));
+    const files = onAttachFiles.mock.calls[0]![0] as File[];
+    expect(files.map((file) => file.name)).toEqual([
+      "notes 2.txt",
+      "notes 3.txt",
+      "README",
+    ]);
+    expect(await files[1]!.text()).toBe("b");
   });
 
-  it("opens the file picker from the prompt actions menu", async () => {
-    const onAttachFiles = vi.fn();
-    render(
-      <PromptBoxInternal
-        {...createPromptBoxProps({
-          attachments: { onAttachFiles },
-          promptActions,
-        })}
-      />,
-    );
+  it.each([
+    ["shorter pasted text", "x".repeat(4_999), []],
+    [
+      "large pasted text beside a clipboard image",
+      "x".repeat(5_000),
+      [new File(["image"], "sheet.png", { type: "image/png" })],
+    ],
+  ])("keeps %s inline", async (_label, text, files) => {
+    const onAttachFiles = vi.fn().mockResolvedValue([]);
+    const { changes, promptBoxRef } = renderPromptBox("Before ", {
+      onAttachFiles,
+    });
 
-    const attachmentInput = document.querySelector('input[type="file"]');
-    if (!(attachmentInput instanceof HTMLInputElement)) {
-      throw new Error("Attachment input was not rendered");
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({ files, plainText: text });
+
+    await waitFor(() => expect(latestValue(changes)).toBe(`Before ${text}`));
+    expect(onAttachFiles.mock.calls).toEqual(files.length ? [[files]] : []);
+  });
+
+  it.each(["available", "unavailable", "removed editor"])(
+    "preserves marked HTML text while the image is %s",
+    async (state) => {
+      const onAttachFiles = vi.fn().mockResolvedValue([]);
+      let resolveImage: (response: Response) => void = () => {};
+      const fetchImage = vi.fn().mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveImage = resolve;
+          }),
+      );
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = fetchImage;
+      try {
+        const { changes, promptBoxRef, view } = renderPromptBox("Before ", {
+          onAttachFiles,
+        });
+        await focusPromptEnd(promptBoxRef);
+        const imageUrl = new URL("/attachments/photo.png", window.location.href)
+          .href;
+        pasteClipboard({
+          plainText: 'A <photo> & "caption"\nNext',
+          html: buildMessageClipboardHtml(
+            'A <photo> & "caption"\nNext',
+            imageUrl,
+          ),
+        });
+        await waitFor(() =>
+          expect(latestValue(changes)).toBe(
+            'Before A <photo> & "caption"\nNext',
+          ),
+        );
+        expect(fetchImage).toHaveBeenCalledOnce();
+        if (state === "removed editor") view.unmount();
+        await act(async () => {
+          resolveImage(
+            new Response(
+              state === "unavailable"
+                ? "Not found"
+                : new Uint8Array([137, 80, 78, 71]),
+              {
+                status: state === "unavailable" ? 404 : 200,
+                headers: {
+                  "content-type":
+                    state === "unavailable" ? "text/plain" : "image/png",
+                },
+              },
+            ),
+          );
+        });
+        if (state === "available") {
+          await waitFor(() =>
+            expect(onAttachFiles).toHaveBeenCalledWith([
+              expect.objectContaining({
+                name: "photo.png",
+                type: "image/png",
+                size: 4,
+              }),
+            ]),
+          );
+        } else {
+          expect(onAttachFiles).not.toHaveBeenCalled();
+        }
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    },
+  );
+
+  it.each([
+    {
+      label: "drops the quote from part of a quoted line",
+      selection: { from: 1, to: 6 },
+      copiedText: "ello ",
+      value: "> hello world\n\nafterello ",
+      blockquotes: 1,
+    },
+    {
+      label: "keeps the quote on a whole quoted line",
+      selection: { from: 0, to: 11 },
+      copiedText: "> hello world",
+      value: "> hello world\n\nafter\n> hello world",
+      blockquotes: 2,
+    },
+  ])(
+    "$label when copying and pasting",
+    async ({ selection, copiedText, value, blockquotes }) => {
+      const { changes, promptBoxRef } = renderPromptBox(
+        "> hello world\n\nafter",
+      );
+
+      await focusPromptEnd(promptBoxRef);
+      const editor = (getPromptEditorElement() as TiptapEditorHTMLElement)
+        .editor;
+      if (!editor) {
+        throw new Error("Prompt editor was not mounted");
+      }
+      const quoteTextStart = 2;
+      act(() => {
+        editor.view.dispatch(
+          editor.state.tr.setSelection(
+            TextSelection.create(
+              editor.state.doc,
+              quoteTextStart + selection.from,
+              quoteTextStart + selection.to,
+            ),
+          ),
+        );
+      });
+      const copied = new Map<string, string>();
+      fireEvent.copy(getPromptEditorElement(), {
+        clipboardData: {
+          clearData: () => copied.clear(),
+          setData: (type: string, data: string) => copied.set(type, data),
+        },
+      });
+      expect(copied.get("text/plain")).toBe(copiedText);
+
+      await focusPromptEnd(promptBoxRef);
+      pasteClipboard({
+        html: copied.get("text/html") ?? "",
+        plainText: copied.get("text/plain") ?? "",
+      });
+
+      await waitFor(() => expect(latestValue(changes)).toBe(value));
+      expect(
+        getPromptEditorElement().querySelectorAll("blockquote"),
+      ).toHaveLength(blockquotes);
+    },
+  );
+
+  it.each(["editor", "footer"])(
+    "inserts a sidebar thread dropped on the %s as a serialized mention pill",
+    async (dropArea) => {
+      const changes: PromptChange[] = [];
+      const promptBoxRef = createRef<PromptBoxHandle>();
+      const { container } = render(
+        <div data-promptbox-shell="">
+          <ControlledComposerBox
+            {...createPromptBoxProps({
+              value: "Review ",
+              onChange: (value, mentions) => changes.push({ value, mentions }),
+            })}
+            promptBoxRef={promptBoxRef}
+          />
+          <div data-new-thread-footer="">Composer footer</div>
+        </div>,
+      );
+      await focusPromptEnd(promptBoxRef);
+      const editorElement = getPromptEditorElement();
+      const previous = document.elementsFromPoint;
+      const hit =
+        dropArea === "editor"
+          ? editorElement
+          : container.querySelector<HTMLElement>("[data-new-thread-footer]")!;
+      document.elementsFromPoint = () => [hit];
+      const position = vi
+        .spyOn(EditorView.prototype, "posAtCoords")
+        .mockReturnValue(null);
+      try {
+        const target = resolveThreadMentionDropTarget(100, 100, [
+          {
+            threadId: "thr_dropped",
+            label: "Dropped thread",
+          },
+        ]);
+        expect(target).not.toBeNull();
+        act(() => target?.drop());
+        await waitFor(() =>
+          expect(latestValue(changes)).toBe("Review @thread:thr_dropped "),
+        );
+        expect(latestChange(changes)?.mentions[0]?.resource).toEqual({
+          kind: "thread",
+          threadId: "thr_dropped",
+          label: "Dropped thread",
+        });
+        expect(editorElement.textContent).toContain("Dropped thread");
+      } finally {
+        document.elementsFromPoint = previous;
+        position.mockRestore();
+      }
+    },
+  );
+
+  it("keeps list markers attached to their item text when pasting mentioned list html", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("");
+    const resource = {
+      kind: "thread" as const,
+      threadId: "thr_office",
+      label: "Agent office visualization",
+    };
+    const serializedText = serializedTextForPromptMentionResource(resource);
+    const pill = document.createElement("span");
+    for (const [name, value] of Object.entries(
+      promptMentionClipboardDataAttributes({ resource, serializedText }),
+    )) {
+      pill.setAttribute(name, value);
     }
-    const clickFileInput = vi
-      .spyOn(attachmentInput, "click")
-      .mockImplementation(() => {});
+    pill.textContent = resource.label;
 
-    await selectPromptAction("Attach files");
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({
+      html: `<p>Findings:</p><ul><li><p>Reproduced on ${pill.outerHTML} today</p></li><li><p>Second finding</p></li></ul>`,
+      plainText:
+        "Findings:\n\nReproduced on Agent office visualization today\nSecond finding",
+    });
 
-    expect(clickFileInput).toHaveBeenCalledOnce();
     await waitFor(() =>
-      expect(screen.queryByRole("menu", { name: "Prompt actions" })).toBeNull(),
+      expect(latestValue(changes)).toBe(
+        `Findings:\n- Reproduced on ${serializedText} today\n- Second finding`,
+      ),
+    );
+    const mention = latestChange(changes)?.mentions.at(0);
+    expect(latestValue(changes)?.slice(mention?.start, mention?.end)).toBe(
+      serializedText,
     );
   });
 
-  it("inserts the skills trigger with no trailing space", async () => {
-    const { changes, onCommandQueryChange } = renderPromptBox("");
+  it("keeps multiple pasted plugin references as distinct pills", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("");
+    const reference = (id: string, label: string) => {
+      const resource = {
+        kind: "plugin" as const,
+        pluginId: "plugin-api-docs",
+        icon: null,
+        itemId: `surface:${id}`,
+        label,
+      };
+      const serializedText = serializedTextForPromptMentionResource(resource);
+      const pill = document.createElement("span");
+      for (const [name, value] of Object.entries(
+        promptMentionClipboardDataAttributes({ resource, serializedText }),
+      )) {
+        pill.setAttribute(name, value);
+      }
+      pill.textContent = serializedText;
+      return {
+        text: `Build a plugin capability like ${serializedText} using bb's Plugin Guide. `,
+        html: `Build a plugin capability like ${pill.outerHTML} using bb's Plugin Guide. `,
+      };
+    };
 
-    await selectPromptAction("Skills");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/"));
+    await focusPromptEnd(promptBoxRef);
+    const actions = reference("composer-actions", "Inline actions");
+    pasteClipboard({ html: actions.html, plainText: actions.text });
     await waitFor(() =>
-      expect(document.activeElement).toBe(getPromptEditorElement()),
+      expect(latestChange(changes)?.mentions).toHaveLength(1),
     );
-    expect(onCommandQueryChange).toHaveBeenCalledWith("");
+
+    const panels = reference("thread-panel", "Thread side-panel tabs");
+    pasteClipboard({ html: panels.html, plainText: panels.text });
+
+    await waitFor(() =>
+      expect(latestChange(changes)?.mentions).toHaveLength(2),
+    );
+    expect(
+      latestChange(changes)?.mentions.map((mention) => mention.resource),
+    ).toEqual([
+      expect.objectContaining({ itemId: "surface:composer-actions" }),
+      expect.objectContaining({ itemId: "surface:thread-panel" }),
+    ]);
+    expect(
+      getPromptEditorElement().querySelectorAll(".prompt-mention-pill"),
+    ).toHaveLength(2);
+    expect(latestValue(changes)).toBe(
+      "Build a plugin capability like @Inline actions using bb's Plugin Guide. " +
+        "Build a plugin capability like @Thread side-panel tabs using bb's Plugin Guide. ",
+    );
   });
 
   it("does not duplicate the skills trigger when it is already active", async () => {
@@ -3168,70 +5147,6 @@ describe("PromptBoxInternal prompt actions", () => {
 
     expect(changes).toHaveLength(0);
   });
-
-  it("replaces an active skills command token with plan mode", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("Start /");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Plan");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("Start /plan "));
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: "Start ".length,
-        end: "Start /plan".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "plan",
-          source: "command",
-          origin: "user",
-          label: "plan",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it("replaces an active partial skills command token with plan mode", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("Start /pl");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Plan");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("Start /plan "));
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: "Start ".length,
-        end: "Start /plan".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "plan",
-          source: "command",
-          origin: "user",
-          label: "plan",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it.each([
-    ["Start /", "Plan", "Start /plan "],
-    ["Start /p", "Plan", "Start /plan "],
-    ["Start /g", "Goal", "Start /goal "],
-  ])(
-    "replaces an active partial slash token %s with %s",
-    async (initialValue, actionLabel, expectedValue) => {
-      const { changes, promptBoxRef } = renderPromptBox(initialValue);
-
-      await focusPromptEnd(promptBoxRef);
-      await selectPromptAction(actionLabel);
-
-      await waitFor(() => expect(latestValue(changes)).toBe(expectedValue));
-    },
-  );
 
   it("inserts goal mode as a command pill", async () => {
     const { changes, promptBoxRef } = renderPromptBox("");
@@ -3260,91 +5175,20 @@ describe("PromptBoxInternal prompt actions", () => {
     ]);
   });
 
-  it("inserts automation mode as a command pill", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Automation");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/automation "));
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: 0,
-        end: "/automation".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "automation",
-          source: "command",
-          origin: "user",
-          label: "automation",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it("seeds the plugin prompt as plain text and returns focus", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Plugin");
-
-    await waitFor(() =>
-      expect(latestValue(changes)).toBe(CREATE_PLUGIN_PROMPT_ACTION.text),
-    );
-    // The seed is a sentence opener, not a command, so it carries no pill.
-    expect(latestChange(changes)?.mentions).toEqual([]);
-  });
-
-  it("does not duplicate command text immediately before the cursor", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("Start /goal ");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Goal");
-
-    expect(changes).toHaveLength(0);
-  });
-
-  it("replaces a just-selected plan action with goal at the cursor", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
+  it("puts plan before existing text and keeps later pills on their text", async () => {
+    const project = {
+      kind: "project",
+      projectId: "proj_1",
+      label: "bb",
+    } as const;
+    const { changes, promptBoxRef } = renderPromptBox("fix @bb", {
+      initialMentionRanges: [{ start: 4, end: 7, resource: project }],
+    });
 
     await focusPromptEnd(promptBoxRef);
     await selectPromptAction("Plan");
-    await waitFor(() => expect(latestValue(changes)).toBe("/plan "));
-    await waitForPromptFocus();
 
-    await selectPromptAction("Goal");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/goal "));
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: 0,
-        end: "/goal".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "goal",
-          source: "command",
-          origin: "user",
-          label: "goal",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it("replaces a just-selected skills trigger with plan at the cursor", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Skills");
-    await waitFor(() => expect(latestValue(changes)).toBe("/"));
-    await waitForPromptFocus();
-
-    await selectPromptAction("Plan");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/plan "));
+    await waitFor(() => expect(latestValue(changes)).toBe("/plan fix @bb"));
     expect(latestChange(changes)?.mentions).toEqual([
       {
         start: 0,
@@ -3359,13 +5203,40 @@ describe("PromptBoxInternal prompt actions", () => {
           argumentHint: null,
         },
       },
+      {
+        start: "/plan fix ".length,
+        end: "/plan fix @bb".length,
+        resource: project,
+      },
     ]);
   });
 
-  it("pastes prompt action command tokens as goal, plan, and automation pills", async () => {
+  it("replaces a leading command with the plugin prompt once", async () => {
     const { changes, promptBoxRef } = renderPromptBox("");
-    const text =
-      "/plan inspect first\n/goal finish the change\n/automation keep checking";
+
+    await focusPromptEnd(promptBoxRef);
+    await selectPromptAction("Plan");
+    await waitFor(() => expect(latestValue(changes)).toBe("/plan "));
+    await waitForPromptFocus();
+    await act(async () => {
+      promptBoxRef.current?.voice?.deliverTranscript("wraps CI", "insert");
+    });
+    await waitFor(() => expect(latestValue(changes)).toBe("/plan wraps CI"));
+
+    await selectPromptAction("Plugin");
+    await waitFor(() =>
+      expect(latestValue(changes)).toBe("Create a new bb plugin that wraps CI"),
+    );
+    expect(latestChange(changes)?.mentions).toEqual([]);
+
+    await selectPromptAction("Plugin");
+
+    expect(latestValue(changes)).toBe("Create a new bb plugin that wraps CI");
+  });
+
+  it("pastes prompt action command tokens as plan and goal pills", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("");
+    const text = "/plan inspect first\n/goal finish the change";
 
     await focusPromptEnd(promptBoxRef);
     pastePlainText(text);
@@ -3398,96 +5269,6 @@ describe("PromptBoxInternal prompt actions", () => {
           argumentHint: null,
         },
       },
-      {
-        start: "/plan inspect first\n/goal finish the change\n".length,
-        end: "/plan inspect first\n/goal finish the change\n/automation".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "automation",
-          source: "command",
-          origin: "user",
-          label: "automation",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it("replaces a just-selected goal action with skills at the cursor", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Goal");
-    await waitFor(() => expect(latestValue(changes)).toBe("/goal "));
-    await waitForPromptFocus();
-
-    await selectPromptAction("Skills");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/"));
-    expect(latestChange(changes)?.mentions).toEqual([]);
-  });
-
-  it("replaces a just-selected goal action with automation at the cursor", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("");
-
-    await focusPromptEnd(promptBoxRef);
-    await selectPromptAction("Goal");
-    await waitFor(() => expect(latestValue(changes)).toBe("/goal "));
-    await waitForPromptFocus();
-
-    await selectPromptAction("Automation");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/automation "));
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: 0,
-        end: "/automation".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "automation",
-          source: "command",
-          origin: "user",
-          label: "automation",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it("selects automation from slash typeahead as a command pill", async () => {
-    const { changes, promptBoxRef } = renderPromptBox("/auto", {
-      commandSuggestions: [
-        {
-          kind: "command",
-          name: "automation",
-          source: "command",
-          origin: "user",
-          description: null,
-          argumentHint: null,
-        },
-      ],
-    });
-
-    await focusPromptEnd(promptBoxRef);
-    await selectCommandSuggestion("automation");
-
-    await waitFor(() => expect(latestValue(changes)).toBe("/automation "));
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: 0,
-        end: "/automation".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "automation",
-          source: "command",
-          origin: "user",
-          label: "automation",
-          argumentHint: null,
-        },
-      },
     ]);
   });
 
@@ -3501,6 +5282,7 @@ describe("PromptBoxInternal prompt actions", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
       ],
     });
@@ -3526,7 +5308,7 @@ describe("PromptBoxInternal prompt actions", () => {
     ]);
   });
 
-  it("keeps typed content after a prompt action when selecting another action", async () => {
+  it("keeps typed content when another command replaces the leading one", async () => {
     const { changes, promptBoxRef } = renderPromptBox("");
 
     await focusPromptEnd(promptBoxRef);
@@ -3535,34 +5317,65 @@ describe("PromptBoxInternal prompt actions", () => {
     await waitForPromptFocus();
 
     await act(async () => {
-      promptBoxRef.current?.insertTextAtCursor("clean up");
+      promptBoxRef.current?.voice?.deliverTranscript("clean up", "insert");
     });
     await waitFor(() => expect(latestValue(changes)).toBe("/plan clean up"));
 
     await selectPromptAction("Goal");
 
-    await waitFor(() => expect(latestValue(changes)).toContain("clean up"));
-    expect(latestValue(changes)).not.toBe("/goal ");
+    await waitFor(() => expect(latestValue(changes)).toBe("/goal clean up"));
+    expect(latestChange(changes)?.mentions).toEqual([
+      {
+        start: 0,
+        end: "/goal".length,
+        resource: {
+          kind: "command",
+          trigger: "/",
+          name: "goal",
+          source: "command",
+          origin: "user",
+          label: "goal",
+          argumentHint: null,
+        },
+      },
+    ]);
   });
 });
 
-describe("PromptBoxInternal command typeahead submit", () => {
-  const compactSuggestion: ProviderCommandSuggestion = {
-    kind: "command",
-    name: "compact",
-    source: "command",
-    origin: "builtin",
-    description: "Compact context",
-    argumentHint: null,
-  };
-  const userSkillSuggestion: ProviderCommandSuggestion = {
-    kind: "command",
-    name: "review",
-    source: "skill",
-    origin: "user",
-    description: "Review a PR",
-    argumentHint: null,
-  };
+describe("ComposerBox command typeahead submit", () => {
+  function commandSuggestion(
+    name: string,
+    origin: ProviderCommandSuggestion["origin"],
+    submitOnSelect: boolean,
+  ): ProviderCommandSuggestion {
+    return {
+      kind: "command",
+      name,
+      source: "command",
+      origin,
+      description: null,
+      argumentHint: null,
+      submitOnSelect,
+    };
+  }
+
+  const selectionCases = [
+    {
+      label: "a submit-on-select command",
+      suggestion: commandSuggestion("compact", "builtin", true),
+      sends: true,
+    },
+    {
+      label: "a provider builtin command",
+      suggestion: commandSuggestion("goal", "builtin", false),
+      sends: false,
+    },
+    {
+      label: "a user command",
+      suggestion: commandSuggestion("review", "user", false),
+      sends: false,
+    },
+  ] as const;
 
   function renderCommandPromptBox(suggestion: ProviderCommandSuggestion) {
     const onSubmit = vi.fn();
@@ -3575,7 +5388,8 @@ describe("PromptBoxInternal command typeahead submit", () => {
         [],
       );
       return (
-        <PromptBoxInternal
+        <ControlledComposerBox
+          surface="thread"
           value={value}
           mentionRanges={mentionRanges}
           onChange={(nextValue, nextMentions) => {
@@ -3584,100 +5398,111 @@ describe("PromptBoxInternal command typeahead submit", () => {
             setMentionRanges(nextMentions);
           }}
           onSubmit={onSubmit}
-          typeahead={{
-            mention: {
-              suggestions: [],
-              isLoading: false,
-              isError: false,
-              onQueryChange: () => {},
-            },
-            command: {
-              trigger: "/",
-              suggestions: [suggestion],
-              isLoading: false,
-              isError: false,
-              hasMore: false,
-              isLoadingMore: false,
-              loadMore: () => {},
-              onQueryChange: () => {},
-            },
-          }}
+          typeahead={testTypeaheadConfig({ commandTriggers: ["/"] })}
           mentionMenuPlacement="bottom"
           promptBoxRef={promptBoxRef}
         />
       );
     }
 
+    setComposerSearchResults({ commandSuggestions: [suggestion] });
     render(<Harness />);
     return { changes, onSubmit, promptBoxRef };
   }
 
   async function openCommandMenu(
     promptBoxRef: RefObject<PromptBoxHandle | null>,
-    token: string,
     name: string,
   ) {
     await focusPromptEnd(promptBoxRef);
     await act(async () => {
-      promptBoxRef.current?.insertTextAtCursor(token);
+      promptBoxRef.current?.voice?.deliverTranscript(`/${name}`, "insert");
     });
     await act(async () => {});
     await waitFor(() => expect(screen.queryByText(name)).not.toBeNull());
   }
 
-  it("submits when a built-in command is selected with Enter", async () => {
-    const { changes, onSubmit, promptBoxRef } =
-      renderCommandPromptBox(compactSuggestion);
-    await openCommandMenu(promptBoxRef, "/compact", "compact");
-
-    await act(async () => {
-      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
-    });
-    await act(async () => {});
-
-    expect(onSubmit).toHaveBeenCalledTimes(1);
-    // The command mention is applied (and therefore submitted), not left as
-    // bare text — Codex reads the mention to trigger compaction and Claude
-    // sends the `/compact` text as-is.
-    expect(latestChange(changes)?.mentions).toEqual([
-      {
-        start: 0,
-        end: "/compact".length,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "compact",
-          source: "command",
-          origin: "builtin",
-          label: "compact",
-          argumentHint: null,
-        },
-      },
-    ]);
-  });
-
-  it("does not submit when a non-built-in command is selected with Enter", async () => {
-    const { changes, onSubmit, promptBoxRef } =
-      renderCommandPromptBox(userSkillSuggestion);
-    await openCommandMenu(promptBoxRef, "/review", "review");
-
-    await act(async () => {
-      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
-    });
-    await act(async () => {});
-
-    expect(onSubmit).not.toHaveBeenCalled();
-    // The pill is still inserted so the user can add arguments before sending.
+  function expectInsertedCommand(
+    changes: readonly PromptChange[],
+    suggestion: ProviderCommandSuggestion,
+  ) {
+    expect(latestChange(changes)?.value).toBe(`/${suggestion.name} `);
     expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({
-      name: "review",
-      origin: "user",
+      kind: "command",
+      name: suggestion.name,
+      origin: suggestion.origin,
     });
-  });
+  }
 
-  it("does not submit when a built-in command is selected with Tab", async () => {
-    const { onSubmit, promptBoxRef } =
-      renderCommandPromptBox(compactSuggestion);
-    await openCommandMenu(promptBoxRef, "/compact", "compact");
+  it.each(selectionCases)(
+    "selecting $label with Enter submits: $sends",
+    async ({ suggestion, sends }) => {
+      const { changes, onSubmit, promptBoxRef } =
+        renderCommandPromptBox(suggestion);
+      await openCommandMenu(promptBoxRef, suggestion.name);
+
+      await act(async () => {
+        fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+      });
+      await act(async () => {});
+
+      expect(onSubmit).toHaveBeenCalledTimes(sends ? 1 : 0);
+      expectInsertedCommand(changes, suggestion);
+    },
+  );
+
+  it.each(selectionCases)(
+    "clicking $label in the menu submits: $sends",
+    async ({ suggestion, sends }) => {
+      const { changes, onSubmit, promptBoxRef } =
+        renderCommandPromptBox(suggestion);
+      await openCommandMenu(promptBoxRef, suggestion.name);
+
+      await act(async () => {
+        fireEvent.mouseDown(
+          screen.getByRole("button", { name: new RegExp(suggestion.name) }),
+        );
+      });
+      await act(async () => {});
+
+      expect(onSubmit).toHaveBeenCalledTimes(sends ? 1 : 0);
+      expectInsertedCommand(changes, suggestion);
+    },
+  );
+
+  it.each(selectionCases)(
+    "tapping $label on a coarse pointer submits: $sends",
+    async ({ suggestion, sends }) => {
+      const restoreMatchMedia = mockPointerCoarse(true);
+      try {
+        const { changes, onSubmit, promptBoxRef } =
+          renderCommandPromptBox(suggestion);
+        await openCommandMenu(promptBoxRef, suggestion.name);
+
+        const button = screen.getByRole("button", {
+          name: new RegExp(suggestion.name),
+        });
+        await act(async () => {
+          fireEvent.pointerDown(button, { button: 0, pointerType: "touch" });
+          fireEvent.mouseDown(button);
+          fireEvent.pointerUp(button, { button: 0, pointerType: "touch" });
+          fireEvent.click(button);
+        });
+        await act(async () => {});
+
+        expect(onSubmit).toHaveBeenCalledTimes(sends ? 1 : 0);
+        expectInsertedCommand(changes, suggestion);
+      } finally {
+        restoreMatchMedia();
+      }
+    },
+  );
+
+  it("does not submit a submit-on-select command selected with Tab", async () => {
+    const suggestion = commandSuggestion("compact", "builtin", true);
+    const { changes, onSubmit, promptBoxRef } =
+      renderCommandPromptBox(suggestion);
+    await openCommandMenu(promptBoxRef, suggestion.name);
 
     await act(async () => {
       fireEvent.keyDown(getPromptEditorElement(), { key: "Tab" });
@@ -3685,10 +5510,11 @@ describe("PromptBoxInternal command typeahead submit", () => {
     await act(async () => {});
 
     expect(onSubmit).not.toHaveBeenCalled();
+    expectInsertedCommand(changes, suggestion);
   });
 });
 
-describe("PromptBoxInternal command typeahead navigation", () => {
+describe("ComposerBox command typeahead navigation", () => {
   it("uses the rendered section order for Arrow keys and Enter", async () => {
     const { changes, promptBoxRef } = renderPromptBox("/", {
       commandSuggestions: [
@@ -3699,6 +5525,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3707,6 +5534,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3715,6 +5543,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "builtin",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3723,6 +5552,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3731,6 +5561,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "project",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
       ],
     });
@@ -3743,36 +5574,33 @@ describe("PromptBoxInternal command typeahead navigation", () => {
     }
     const buttons = within(menu).getAllByRole("button");
     expect(buttons.map((button) => button.textContent)).toEqual([
-      "compact",
       "review",
       "deploy",
       "plan",
       "interview",
+      "compact",
     ]);
 
     const editor = getPromptEditorElement();
-    for (const name of ["compact", "review", "deploy", "plan", "interview"]) {
+    for (const name of ["review", "deploy", "plan", "interview", "compact"]) {
       const button = within(menu).getByRole("button", { name });
       await waitFor(() =>
         expect(button.className).toContain("bg-state-active"),
       );
-      if (name !== "interview") {
+      if (name !== "compact") {
         fireEvent.keyDown(editor, { key: "ArrowDown" });
       }
     }
     fireEvent.keyDown(editor, { key: "Enter" });
 
-    await waitFor(() => expect(latestValue(changes)).toBe("/interview "));
+    await waitFor(() => expect(latestValue(changes)).toBe("/compact "));
     expect(latestChange(changes)?.mentions[0]?.resource).toMatchObject({
       kind: "command",
-      name: "interview",
+      name: "compact",
     });
   });
 
   it("hoists an exactly-named user command above the skills section", async () => {
-    // Suggestions arrive in section order (skills first), the way the server
-    // hands them back — the exact-match hoist is PromptBoxInternal's job, so
-    // every composer that renders through it gets the same order.
     const { changes, promptBoxRef } = renderPromptBox("/plan", {
       commandSuggestions: [
         {
@@ -3782,6 +5610,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3790,6 +5619,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3798,6 +5628,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3806,6 +5637,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           kind: "command",
@@ -3814,6 +5646,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
       ],
     });
@@ -3824,9 +5657,6 @@ describe("PromptBoxInternal command typeahead navigation", () => {
     if (!(menu instanceof HTMLElement)) {
       throw new Error("Expected command menu");
     }
-    // The exact match leads, and its section stays whole rather than splitting
-    // around the skills — one header per section keeps rendered order equal to
-    // the array Arrow/Enter walk.
     expect(
       within(menu)
         .getAllByRole("button")
@@ -3859,15 +5689,7 @@ describe("voice recording escape", () => {
   function voiceConfig(
     overrides: Partial<PromptVoiceConfig> = {},
   ): PromptVoiceConfig {
-    return {
-      state: "recording",
-      isSupported: true,
-      stream: null,
-      start: vi.fn(),
-      stop: vi.fn(),
-      cancel: vi.fn(),
-      ...overrides,
-    };
+    return createVoiceConfig({ state: "recording", ...overrides });
   }
 
   function pressEscape(): KeyboardEvent {
@@ -3885,12 +5707,11 @@ describe("voice recording escape", () => {
   it("cancels the recording on Escape and consumes the event before the composer's dismiss", () => {
     const cancel = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({ voice: voiceConfig({ cancel }) })}
       />,
     );
 
-    // Stand in for the composer's own bubble-phase Escape-to-dismiss listener.
     const dismiss = vi.fn();
     const onWindowEscape = (event: Event) => {
       if ((event as KeyboardEvent).key === "Escape") dismiss();
@@ -3907,7 +5728,7 @@ describe("voice recording escape", () => {
   it("cancels on Escape while transcribing too", () => {
     const cancel = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           voice: voiceConfig({ state: "transcribing", cancel }),
         })}
@@ -3921,7 +5742,7 @@ describe("voice recording escape", () => {
   it("leaves Escape alone when not recording", () => {
     const cancel = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
         {...createPromptBoxProps({
           voice: voiceConfig({ state: "idle", cancel }),
         })}
@@ -3930,5 +5751,207 @@ describe("voice recording escape", () => {
 
     expect(pressEscape().defaultPrevented).toBe(false);
     expect(cancel).not.toHaveBeenCalled();
+  });
+});
+
+describe("thread URL clipboard paste", () => {
+  const threadId = "thr_86mb5jjzi9";
+  const projectId = "proj_khiw2za95v";
+  const url = `${window.location.origin}/projects/${projectId}/threads/${threadId}`;
+  const resolved = {
+    threadId,
+    projectId,
+    label: "Composer paste improvements",
+  };
+
+  beforeAll(async () => {
+    await import("../../../../../plugins/composer/src/mentions/pasted-thread-links");
+  });
+
+  it("keeps HTML code and authored links literal while converting repeated URLs in prose", async () => {
+    const lookup = vi
+      .spyOn(sdk.threads, "resolveMentions")
+      .mockResolvedValue([resolved]);
+    try {
+      const { changes, promptBoxRef } = renderPromptBox("");
+      await focusPromptEnd(promptBoxRef);
+      pasteClipboard({
+        plainText: `${url}\n${url}\n${url}\n${url}`,
+        html: `<p>${url}</p><pre><code>${url}</code></pre><p><a href="https://example.com">${url}</a></p><p><a href="${url}">${url}</a></p>`,
+      });
+      await waitFor(() =>
+        expect(latestChange(changes)?.mentions).toHaveLength(2),
+      );
+      expect(latestValue(changes)).toBe(
+        `@thread:${threadId}\n${url}\n${url}\n@thread:${threadId}`,
+      );
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it.each([
+    { modifier: "ctrlKey", key: "V" },
+    { modifier: "metaKey", key: "V" },
+    { modifier: "ctrlKey", key: "\u041c" },
+  ])(
+    "keeps $modifier+Shift+V ($key) literal and converts the next normal clipboard paste through the SDK",
+    async ({ modifier, key }) => {
+      const lookup = vi
+        .spyOn(sdk.threads, "resolveMentions")
+        .mockResolvedValue([resolved]);
+      try {
+        const { changes, promptBoxRef } = renderPromptBox("");
+        await focusPromptEnd(promptBoxRef);
+        fireEvent.keyDown(getPromptEditorElement(), {
+          key,
+          code: "KeyV",
+          shiftKey: true,
+          [modifier]: true,
+        });
+        pastePlainText(url);
+        fireEvent.keyUp(getPromptEditorElement(), {
+          key,
+          code: "KeyV",
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(latestChange(changes)).toEqual({ value: url, mentions: [] });
+        expect(lookup).not.toHaveBeenCalled();
+
+        pastePlainText(` ${url}`);
+        await waitFor(() =>
+          expect(latestValue(changes)).toBe(`${url} @thread:${threadId}`),
+        );
+        expect(latestChange(changes)?.mentions).toEqual([
+          {
+            start: url.length + 1,
+            end: url.length + 1 + `@thread:${threadId}`.length,
+            resource: { kind: "thread", ...resolved },
+          },
+        ]);
+        expect(
+          getPromptEditorElement().querySelector(
+            `[data-prompt-mention-serialized-text="@thread:${threadId}"]`,
+          )?.textContent,
+        ).toBe(resolved.label);
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expect(lookup.mock.calls[0]?.[0].threadIds).toEqual([threadId]);
+      } finally {
+        lookup.mockRestore();
+      }
+    },
+  );
+
+  it.each(["submit", "replace draft"])(
+    "does not apply a delayed resolution after the real %s handler",
+    async (action) => {
+      let finishLookup!: (
+        result: Awaited<ReturnType<typeof sdk.threads.resolveMentions>>,
+      ) => void;
+      const lookup = vi
+        .spyOn(sdk.threads, "resolveMentions")
+        .mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              finishLookup = resolve;
+            }),
+        );
+      const changes: PromptChange[] = [];
+      const submitted = vi.fn();
+      const promptBoxRef = createRef<PromptBoxHandle>();
+      const props = createPromptBoxProps({
+        onChange: (value, mentions) => changes.push({ value, mentions }),
+        onSubmit: submitted,
+      });
+      const content = (value: string) => (
+        <ControlledComposerBox
+          {...props}
+          value={value}
+          promptBoxRef={promptBoxRef}
+        />
+      );
+      try {
+        const view = render(content(""));
+        await focusPromptEnd(promptBoxRef);
+        pastePlainText(url);
+        await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
+        expect(latestChange(changes)).toEqual({ value: url, mentions: [] });
+        view.rerender(content(url));
+        if (action === "submit")
+          fireEvent.click(
+            screen.getByRole("button", { name: "Submit (Enter)" }),
+          );
+        else view.rerender(content("Replacement draft"));
+        const expected = action === "submit" ? url : "Replacement draft";
+        expect(lookup.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+        if (action === "submit") {
+          expect(submitted).toHaveBeenCalledOnce();
+        }
+        const countBeforeResolution = changes.length;
+        await act(async () => {
+          finishLookup([resolved]);
+          await Promise.resolve();
+        });
+        expect(getPromptEditorElement().textContent).toBe(expected);
+        expect(changes).toHaveLength(countBeforeResolution);
+        expect(
+          getPromptEditorElement().querySelector("[data-prompt-mention]"),
+        ).toBeNull();
+      } finally {
+        lookup.mockRestore();
+      }
+    },
+  );
+});
+
+describe("ComposerBox pill word boundaries", () => {
+  const restoredText = "I am lost. /poteto-mode";
+  const skillMention: PromptTextMention = {
+    start: "I am lost. ".length,
+    end: restoredText.length,
+    resource: {
+      kind: "command",
+      trigger: "/",
+      name: "poteto-mode",
+      source: "skill",
+      origin: "user",
+      label: "poteto-mode",
+      argumentHint: null,
+    },
+  };
+
+  it("separates text typed right after a restored trailing pill", async () => {
+    const { changes, promptBoxRef } = renderPromptBox(restoredText, {
+      initialMentionRanges: [skillMention],
+    });
+    await focusPromptEnd(promptBoxRef);
+    const editor = (getPromptEditorElement() as TiptapEditorHTMLElement).editor;
+    if (!editor) throw new Error("Composer editor is missing");
+
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.insertText("Also testing"));
+    });
+
+    expect(changes.at(-1)).toEqual({
+      value: "I am lost. /poteto-mode Also testing",
+      mentions: [skillMention],
+    });
+  });
+
+  it("separates a voice transcript inserted after a trailing pill", async () => {
+    const { changes, promptBoxRef } = renderPromptBox(restoredText, {
+      initialMentionRanges: [skillMention],
+    });
+    await focusPromptEnd(promptBoxRef);
+
+    await act(async () =>
+      promptBoxRef.current?.voice?.deliverTranscript("Also testing", "insert"),
+    );
+
+    await waitFor(() =>
+      expect(latestValue(changes)).toBe("I am lost. /poteto-mode Also testing"),
+    );
   });
 });

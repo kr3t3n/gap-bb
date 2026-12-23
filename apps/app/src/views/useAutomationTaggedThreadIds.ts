@@ -19,10 +19,11 @@ export function useAutomationTaggedThreadIds(
     retry: false,
     queryFn: async ({ signal }) => {
       const result = await callPluginRpc(
-        (input, init) => fetch(input, { ...init, signal }),
+        fetch,
         LABELS_PLUGIN_ID,
         "listThreadsByLabel",
         { labelName: "automation" },
+        signal,
       );
       return assignmentsSchema.parse(result).threadIds;
     },

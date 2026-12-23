@@ -1,14 +1,9 @@
+import * as voiceInputTextarea from "@bb/shared-ui/voice-input-textarea";
 import * as react from "react";
 import * as reactDom from "react-dom";
 import * as reactDomClient from "react-dom/client";
 import * as jsxRuntime from "react/jsx-runtime";
 import * as jsxDevRuntime from "react/jsx-dev-runtime";
-// Shared-singleton packages (plugin design §5.5): the portaling radix
-// families + sonner + vaul. Vendored plugin components import these
-// specifiers; `bb plugin build` shims them to the slots installed below, so
-// plugin overlays live in the host's dismissable-layer/focus/scroll-lock
-// world and plugin toast() reaches the host toaster. Importing them here
-// (menubar/hover-card/etc. included) is what puts them in the host bundle.
 import * as radixAlertDialog from "@radix-ui/react-alert-dialog";
 import * as radixContextMenu from "@radix-ui/react-context-menu";
 import * as radixDialog from "@radix-ui/react-dialog";
@@ -21,40 +16,91 @@ import * as radixSelect from "@radix-ui/react-select";
 import * as radixTooltip from "@radix-ui/react-tooltip";
 import * as sonner from "sonner";
 import * as vaul from "vaul";
-import * as pierreDiffs from "@pierre/diffs";
-// Host-resident libraries (RUNTIME_SLOT_BY_SPECIFIER rule 2): no singleton
-// semantics, but every plugin app used to bundle its own copy — the
-// shared-ui Icon alone carries the hugeicons map. The host already ships
-// all of them, so plugins read them from here. Anything slotted here is
-// exposed as a whole namespace, which keeps rolldown from tree-shaking it
-// out of the boot chunk: that is why zod (mostly unused by the app) is
-// deliberately not a slot.
 import * as clsx from "clsx";
 import * as tailwindMerge from "tailwind-merge";
 import * as classVarianceAuthority from "class-variance-authority";
 import * as sharedUiIcon from "@bb/shared-ui/icon";
 import { createDebouncedCallbackScheduler } from "@bb/domain";
+import { isCancelledError, type QueryClient } from "@tanstack/react-query";
+import { markPluginShellSummaryStale } from "@/hooks/cache-owners/plugin-cache-owner";
+import { pluginShellSummaryQueryOptions } from "@/hooks/queries/plugin-shell-summary-queries";
+import { isPluginAccessDenied } from "@/lib/plugin-shell-access";
+import { toast as pluginToast } from "@/lib/plugin-sonner";
+import { isOfficialPlugin } from "@/lib/official-plugins";
+import {
+  focusedPluginActions,
+  useBindPluginActionContext,
+} from "./plugin-action-context-provider";
+import { useAppNavigationHost } from "./app-navigation-host";
+import {
+  appRealtime,
+  appActions,
+  scopeAppActions,
+  createClientRegistry,
+} from "@get-bb/plugin-sdk/internal/plugin-app-collector";
+import { appQueryClient } from "./app-query-client";
+import { wsManager } from "./ws";
+import { createAppWorkspace, createAppResources } from "./app-resources";
+import { createAppThreads } from "./app-threads";
+import {
+  setServerPluginsStarting,
+  setPluginFrontendReconcilePending,
+  setPluginFrontendLoadFailed,
+} from "./plugin-frontend-boot-state";
 import type {
   PluginContentScriptDisposer,
   PluginContentScriptRegistration,
   PluginSdkApp,
 } from "@get-bb/plugin-sdk";
 import { normalizePluginThreadRowStatus } from "@get-bb/plugin-sdk/internal/composer-customization-validation";
+import { usePluginId } from "@/components/plugin/plugin-context";
+import { createAppOutlet } from "@/components/plugin/AppOutlet";
 import { resetCrashedPluginSlots } from "@/components/plugin/PluginSlotMount";
 import { runWithPluginDomIsolationAsync } from "./foreign-dom-mutation-guard";
-import { applyPluginCss, retainPluginCss } from "./plugin-css";
+import {
+  applyPluginCss,
+  prefetchPluginCss,
+  retainPluginCss,
+} from "./plugin-css";
+import { frontendPriorityPluginIds } from "./plugin-surface-providers";
+import { prefetchPluginModule } from "./plugin-module-preload";
 import {
   collectPluginAppRegistrations,
   isPluginAppDefinition,
 } from "./plugin-app-definition";
+import { setPluginAssetIcons } from "@bb/shared-ui/icon-registry";
 import { setPluginLogoUrls, type PluginLogoUrls } from "./plugin-logos";
-import { createGatedPierreDiffsReact } from "./plugin-pierre-diffs-react";
-import { getPluginPanelRoutePluginId } from "./route-paths";
-import { pluginSdkAppImplementation } from "./plugin-sdk-app-impl";
 import {
+  pluginRuntimeGroupsFor,
+  warmPluginRuntimeGroups,
+} from "./plugin-runtime-groups";
+import { queueSplitPreload } from "./split-prefetch";
+import { loadLazyComponents, ORDERED_REVEAL_BOUND_MS } from "./lazy-parts";
+import { startRestoredCoreContributionParts } from "./core-contribution-parts";
+import {
+  holdsPage,
+  namesPlugin,
+  restoredLazyParts,
+  restoredPartComponents,
+  type RestoredLazyPart,
+} from "./restored-lazy-parts";
+import { readStoredPanelTabs } from "./fixed-panel-tabs-state";
+import { preloadPluginSdkMembers } from "@/components/plugin/lazy-sdk-components";
+import { whenScreenPainted } from "./screen-paint";
+import {
+  pluginSdkAppImplementation,
+  retiredPluginSdkAppMembers,
+} from "./plugin-sdk-app-impl";
+import {
+  getPluginAppContext,
   beginPluginSlotBatch,
+  flushPluginSlotChanges,
   removePluginSlotRegistrations,
+  setBuiltinPluginIds,
+  setOfficialMarketplacePluginIds,
+  setLoadingPluginFrontends,
   setPluginSlotRegistrations,
+  settleLoadingPluginFrontend,
   type PluginRegistrationSet,
 } from "./plugin-slots";
 import {
@@ -63,37 +109,18 @@ import {
   setPluginThreadRowStatus,
 } from "./plugin-thread-row-status";
 
-/**
- * Plugin frontend bundle loading (plugin design §5.1). Once per page load,
- * after system config resolves: expose the shared
- * runtime on `globalThis.__bbPluginRuntime`, fetch the plugin inventory, and
- * for each running plugin with a compatible bundle link its CSS and
- * dynamic-import() its JS. Per-plugin containment: a bundle that fails to
- * import records status "failed" and never breaks the app or other plugins;
- * an SDK-major-mismatched bundle records "needs-update" and is skipped.
- *
- * The registry keeps each loaded module's namespace keyed by plugin id;
- * after loading, each module's default export (a `definePluginApp` product)
- * is interpreted into the slot store (plugin-app-definition.ts).
- *
- * Live reload (P3.4): the realtime `plugins-changed` broadcast schedules
- * {@link schedulePluginFrontendReconcile}, which re-fetches the inventory
- * and re-imports only plugins whose bundle hash changed (fresh-hash URL, so
- * the browser module cache never serves a stale bundle), replacing their
- * slot registrations wholesale. Old ESM module objects cannot be unloaded —
- * they just become unreferenced; that is the accepted design.
- */
-
-/** Mirror of the `app.bundle` slice of a GET /api/v1/plugins entry. */
 interface PluginFrontendBundle {
   jsUrl: string;
   cssUrl: string | null;
-  /** dist/app.js size; smaller bundles load first (see reconcile). */
   jsBytes: number;
   hash: string;
   sdkMajor: number;
   sdkVersion: string;
   compatible: boolean;
+  runtimeSlots: string[];
+  staticChunkUrls: string[];
+  lazyChunkUrls: string[];
+  lazyRuntimeSlots: string[];
 }
 
 export interface PluginFrontendCandidate {
@@ -101,11 +128,15 @@ export interface PluginFrontendCandidate {
   bundle: PluginFrontendBundle;
 }
 
+export interface PluginFrontendCandidates {
+  candidates: PluginFrontendCandidate[];
+  startingPluginIds: string[];
+}
+
 type PluginFrontendRecord =
   | {
       pluginId: string;
       status: "loaded";
-      /** The bundle's ESM namespace (default export = the plugin app). */
       module: Record<string, unknown>;
     }
   | { pluginId: string; status: "failed"; error: string }
@@ -128,7 +159,6 @@ interface PluginFrontendActiveGenerationDiagnostic {
   contentScriptIds: readonly string[];
 }
 
-/** Per-window frontend lifecycle state shown in plugin diagnostics. */
 export type PluginFrontendDiagnostic =
   | {
       pluginId: string;
@@ -153,28 +183,11 @@ export type PluginFrontendDiagnostic =
 
 interface PluginFrontendLoaderDeps {
   importModule: (url: string) => Promise<unknown>;
-  injectCss: (pluginId: string, url: string) => void;
+  prefetchModule: (url: string) => void;
   warn: (message: string) => void;
 }
 
-/**
- * Load every candidate bundle, one record per plugin. Never throws: each
- * plugin's import/evaluation failure is contained in its own record.
- */
-export async function loadPluginFrontends(
-  candidates: readonly PluginFrontendCandidate[],
-  deps: PluginFrontendLoaderDeps,
-): Promise<Map<string, PluginFrontendRecord>> {
-  const records = new Map<string, PluginFrontendRecord>();
-  await Promise.all(
-    candidates.map(async (candidate) => {
-      records.set(candidate.pluginId, await loadOneBundle(candidate, deps));
-    }),
-  );
-  return records;
-}
-
-async function loadOneBundle(
+export async function loadPluginFrontend(
   { pluginId, bundle }: PluginFrontendCandidate,
   deps: PluginFrontendLoaderDeps,
 ): Promise<PluginFrontendRecord> {
@@ -190,10 +203,27 @@ async function loadOneBundle(
     };
   }
   try {
-    if (bundle.cssUrl !== null) deps.injectCss(pluginId, bundle.cssUrl);
+    for (const url of bundle.staticChunkUrls) deps.prefetchModule(url);
+    const runtimeGroups = pluginRuntimeGroupsFor(bundle.runtimeSlots);
+    if (runtimeGroups.length > 0) {
+      const slotsProvided = Promise.all(
+        runtimeGroups.map(async (group) => {
+          const slots = await group.load();
+          Object.assign(installPluginRuntime(), slots);
+        }),
+      );
+      deps.prefetchModule(bundle.jsUrl);
+      await slotsProvided;
+    }
     const mod = await deps.importModule(bundle.jsUrl);
     if (typeof mod !== "object" || mod === null) {
       throw new Error("bundle did not evaluate to a module namespace");
+    }
+    if (bundle.lazyChunkUrls.length > 0 || bundle.lazyRuntimeSlots.length > 0) {
+      queueSplitPreload(async () => {
+        for (const url of bundle.lazyChunkUrls) deps.prefetchModule(url);
+        warmPluginRuntimeGroups(bundle.lazyRuntimeSlots);
+      });
     }
     return {
       pluginId,
@@ -209,17 +239,14 @@ async function loadOneBundle(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Shared runtime + boot wiring (real browser paths).
-// ---------------------------------------------------------------------------
-
-interface BbPluginRuntime {
+export interface BbPluginRuntime {
+  useAppContext(): object | undefined;
   react: unknown;
   reactDom: unknown;
   reactDomClient: unknown;
   jsxRuntime: unknown;
   jsxDevRuntime: unknown;
-  pluginSdkApp: PluginSdkApp;
+  pluginSdkApp: PluginSdkApp & typeof retiredPluginSdkAppMembers;
   radixAlertDialog: unknown;
   radixContextMenu: unknown;
   radixDialog: unknown;
@@ -232,35 +259,41 @@ interface BbPluginRuntime {
   radixTooltip: unknown;
   sonner: unknown;
   vaul: unknown;
-  pierreDiffs: unknown;
-  pierreDiffsReact: unknown;
+  pierreDiffs?: unknown;
+  pierreDiffsReact?: unknown;
+  zod?: unknown;
   clsx: unknown;
   tailwindMerge: unknown;
   classVarianceAuthority: unknown;
   sharedUiIcon: unknown;
+  voiceInputTextarea: typeof voiceInputTextarea;
+  loadRuntimeSlot: (slot: string) => Promise<void>;
 }
 
 type RuntimeHost = typeof globalThis & { __bbPluginRuntime?: BbPluginRuntime };
 
-/**
- * Expose the app's own React graph (plus the SDK slot) on
- * `globalThis.__bbPluginRuntime` — set exactly once, and always before any
- * bundle import()s (their shims read it at evaluation time). One React in
- * the page, ever; a second copy is the "Invalid hook call" factory.
- */
-export function installPluginRuntime(): void {
+export function installPluginRuntime(): BbPluginRuntime {
   const host = globalThis as RuntimeHost;
-  if (host.__bbPluginRuntime !== undefined) return;
-  host.__bbPluginRuntime = {
+  host.__bbPluginRuntime ??= {
     react,
     reactDom,
     reactDomClient,
     jsxRuntime,
     jsxDevRuntime,
-    // The real `@get-bb/plugin-sdk/app` surface: definePluginApp, the hooks, and
-    // the curated UI kit. Kept in type-sync with the facade package via
-    // `satisfies PluginSdkApp` in plugin-sdk-app-impl.
-    pluginSdkApp: pluginSdkAppImplementation,
+    useAppContext() {
+      const id = usePluginId();
+      const root = getPluginAppContext(id);
+      const bind = useBindPluginActionContext();
+      const host = useAppNavigationHost();
+      return react.useMemo(
+        () => scopeAppActions(root, () => bind(id, () => host)),
+        [root, id, bind, host],
+      );
+    },
+    pluginSdkApp: {
+      ...pluginSdkAppImplementation,
+      ...retiredPluginSdkAppMembers,
+    },
     radixAlertDialog,
     radixContextMenu,
     radixDialog,
@@ -271,118 +304,127 @@ export function installPluginRuntime(): void {
     radixPopover,
     radixSelect,
     radixTooltip,
-    sonner,
+    sonner: { ...sonner, toast: pluginToast },
     vaul,
-    pierreDiffs,
-    // Diff components wrapped in the host's worker-pool gate; see
-    // plugin-pierre-diffs-react.tsx.
-    pierreDiffsReact: createGatedPierreDiffsReact(),
     clsx,
     tailwindMerge,
     classVarianceAuthority,
     sharedUiIcon,
+    voiceInputTextarea,
+    loadRuntimeSlot: async (slot) => {
+      for (const group of pluginRuntimeGroupsFor([slot])) {
+        Object.assign(installPluginRuntime(), await group.load());
+      }
+    },
   };
+  return host.__bbPluginRuntime;
 }
 
-function isFrontendBundle(value: unknown): value is PluginFrontendBundle {
-  if (typeof value !== "object" || value === null) return false;
-  const bundle = value as Record<string, unknown>;
-  return (
-    typeof bundle.jsUrl === "string" &&
-    (bundle.cssUrl === null || typeof bundle.cssUrl === "string") &&
-    typeof bundle.jsBytes === "number" &&
-    typeof bundle.hash === "string" &&
-    typeof bundle.sdkMajor === "number" &&
-    typeof bundle.sdkVersion === "string" &&
-    typeof bundle.compatible === "boolean"
+type PluginListFreshness = "await-refresh" | "reuse-cached";
+
+async function fetchShellPluginSummary(
+  queryClient: QueryClient,
+  freshness: PluginListFreshness,
+) {
+  const options = pluginShellSummaryQueryOptions();
+  for (;;) {
+    try {
+      return freshness === "reuse-cached"
+        ? await queryClient.ensureQueryData(options)
+        : await queryClient.fetchQuery(options);
+    } catch (error) {
+      if (!isCancelledError(error)) throw error;
+    }
+  }
+}
+
+export async function fetchFrontendCandidates(
+  queryClient: QueryClient,
+  freshness: PluginListFreshness,
+): Promise<PluginFrontendCandidates> {
+  let plugins;
+  try {
+    plugins = await fetchShellPluginSummary(queryClient, freshness);
+  } catch (error) {
+    setServerPluginsStarting(false);
+    if (isPluginAccessDenied(error)) {
+      return { candidates: [], startingPluginIds: [] };
+    }
+    throw error;
+  }
+  const startingPluginIds = plugins.flatMap((plugin) =>
+    plugin.enabled && plugin.status === "starting" ? [plugin.id] : [],
   );
-}
-
-/** Running plugins with a servable bundle, from GET /api/v1/plugins. */
-async function fetchFrontendCandidates(): Promise<PluginFrontendCandidate[]> {
-  const response = await fetch("/api/v1/plugins");
-  // Nothing to load rather than an error: an older server or a disabled
-  // experiment both mean "no plugin frontends".
-  if (!response.ok) return [];
-  const body = (await response.json()) as { plugins?: unknown };
-  if (!Array.isArray(body.plugins)) return [];
+  setServerPluginsStarting(startingPluginIds.length > 0);
   const candidates: PluginFrontendCandidate[] = [];
-  // Same fetch feeds the logo store: every surface rendering a plugin
-  // contribution (sidebar, menus, thread actions) resolves logos from it.
   const logoUrls = new Map<string, PluginLogoUrls>();
-  for (const entry of body.plugins) {
-    const typed = entry as {
-      id?: unknown;
-      name?: unknown;
-      icon?: unknown;
-      status?: unknown;
-      logoUrl?: unknown;
-      logoDarkUrl?: unknown;
-      iconUrl?: unknown;
-      app?: { bundle?: unknown };
-    } | null;
-    if (typeof typed?.id !== "string") continue;
-    const logoUrl = typeof typed.logoUrl === "string" ? typed.logoUrl : null;
-    const logoDarkUrl =
-      typeof typed.logoDarkUrl === "string" ? typed.logoDarkUrl : null;
-    const compactIconUrl =
-      typeof typed.iconUrl === "string" ? typed.iconUrl : null;
-    const icon = typeof typed.icon === "string" ? typed.icon : null;
-    const displayName = typeof typed.name === "string" ? typed.name : null;
-    logoUrls.set(typed.id, {
-      displayName,
-      icon,
-      compactIconUrl,
-      logoUrl,
-      logoDarkUrl,
+  const assetIcons = new Map<string, string>();
+  for (const plugin of plugins) {
+    for (const [name, url] of Object.entries(plugin.icons)) {
+      assetIcons.set(`${plugin.id}/${name}`, url);
+    }
+    logoUrls.set(plugin.id, {
+      displayName: plugin.name,
+      icon: plugin.icon,
+      compactIconUrl: plugin.iconUrl,
+      logoUrl: plugin.logoUrl,
+      logoDarkUrl: plugin.logoDarkUrl,
+      icons: new Map(Object.entries(plugin.icons)),
     });
-    if (typed.status !== "running") {
+    if (
+      plugin.status !== "running" &&
+      plugin.status !== "needs-configuration" &&
+      plugin.status !== "degraded"
+    ) {
       continue;
     }
-    const bundle = typed.app?.bundle;
-    if (!isFrontendBundle(bundle)) continue;
-    candidates.push({ pluginId: typed.id, bundle });
+    const bundle = plugin.app.bundle;
+    if (bundle === null) continue;
+    candidates.push({ pluginId: plugin.id, bundle });
   }
   setPluginLogoUrls(logoUrls);
-  return candidates;
+  setPluginAssetIcons(assetIcons);
+  setBuiltinPluginIds(
+    plugins.flatMap((plugin) =>
+      plugin.provenance === "builtin" ? [plugin.id] : [],
+    ),
+  );
+  setOfficialMarketplacePluginIds(
+    plugins.flatMap((plugin) => (isOfficialPlugin(plugin) ? [plugin.id] : [])),
+  );
+  return { candidates, startingPluginIds };
 }
 
 export { applyPluginCss } from "./plugin-css";
 
-/** How many plugin bundles import at once during a reconcile pass. */
-export const PLUGIN_FRONTEND_LOAD_CONCURRENCY = 3;
+const PLUGIN_FRONTEND_LOAD_CONCURRENCY = 3;
+const PLUGIN_FRONTEND_DOWNLOAD_AHEAD = 3;
 
-/**
- * Load order for a reconcile pass: the plugin owning the current panel route
- * first (its UI is what the page shows), then ascending bundle size so many
- * light plugins register before one heavy one. Stable for equal sizes.
- */
 export function orderPluginFrontendCandidates(
   candidates: readonly PluginFrontendCandidate[],
-  routePluginId: string | null,
+  priorityPluginIds: readonly string[],
 ): PluginFrontendCandidate[] {
-  return [...candidates].sort((left, right) => {
-    if (left.pluginId === routePluginId) return -1;
-    if (right.pluginId === routePluginId) return 1;
-    return left.bundle.jsBytes - right.bundle.jsBytes;
-  });
+  const rank = (pluginId: string) => {
+    const index = priorityPluginIds.indexOf(pluginId);
+    return index === -1 ? priorityPluginIds.length : index;
+  };
+  return [...candidates].sort(
+    (left, right) =>
+      rank(left.pluginId) - rank(right.pluginId) ||
+      left.bundle.jsBytes - right.bundle.jsBytes,
+  );
 }
 
-/**
- * Run `worker` over `items` with at most `limit` in flight, preserving start
- * order. The reconcile worker contains per-plugin failures itself; an
- * unexpected throw rejects this promise like `Promise.all` did before.
- */
 async function runWithConcurrencyLimit<T>(
   items: readonly T[],
   limit: number,
-  worker: (item: T) => Promise<void>,
+  worker: (item: T, index: number) => Promise<void>,
 ): Promise<void> {
   let next = 0;
   const lane = async (): Promise<void> => {
     while (next < items.length) {
-      const item = items[next++]!;
-      await worker(item);
+      const index = next++;
+      await worker(items[index]!, index);
     }
   };
   const lanes = Array.from(
@@ -392,41 +434,45 @@ async function runWithConcurrencyLimit<T>(
   await Promise.all(lanes);
 }
 
-// ---------------------------------------------------------------------------
-// Reconcile: boot + live reload share one injectable state transition.
-// ---------------------------------------------------------------------------
+function appendPluginImportRetry(url: string, retryCount: number): string {
+  return `${url}${url.includes("?") ? "&" : "?"}bb_retry=${retryCount}`;
+}
 
 interface PluginFrontendReconcileState {
+  clients: ReturnType<typeof createClientRegistry>;
   records: Map<string, PluginFrontendRecord>;
-  /** Bundle hash last applied per plugin; an unchanged hash is a no-op. */
   appliedHashes: Map<string, string>;
+  failedImportAttempts: Map<string, { hash: string; count: number }>;
   activeGenerations: Map<string, ActivePluginFrontendGeneration>;
   generationByPluginId: Map<string, number>;
   pendingControllers: Map<string, AbortController>;
   pendingStatusOwners: Map<string, symbol>;
   diagnostics: Map<string, PluginFrontendDiagnostic>;
-  tornDown: boolean;
+  discarded: boolean;
 }
 
 export function createPluginFrontendReconcileState(): PluginFrontendReconcileState {
   return {
     records: new Map(),
     appliedHashes: new Map(),
+    failedImportAttempts: new Map(),
+    clients: createClientRegistry(),
     activeGenerations: new Map(),
     generationByPluginId: new Map(),
     pendingControllers: new Map(),
     pendingStatusOwners: new Map(),
     diagnostics: new Map(),
-    tornDown: false,
+    discarded: false,
   };
 }
 
 export interface PluginFrontendReconcileDeps {
-  fetchCandidates: () => Promise<PluginFrontendCandidate[]>;
+  fetchCandidates: () => Promise<PluginFrontendCandidates>;
   importModule: (url: string) => Promise<unknown>;
-  /** Synchronously publish (string) or remove (null) the generation's CSS URL. */
-  applyCss: (pluginId: string, url: string | null) => void;
-  /** Retain the published CSS through one non-React consumer's lifetime. */
+  importRetryDelaysMs: readonly number[];
+  applyCss: (pluginId: string, url: string | null) => void | Promise<void>;
+  prefetchCss: (url: string) => void;
+  prefetchModule: (url: string) => void;
   retainCss: (pluginId: string) => () => void;
   resetCrashedSlots: (pluginId: string) => void;
   setRegistrations: (
@@ -434,20 +480,16 @@ export interface PluginFrontendReconcileDeps {
     registrations: PluginRegistrationSet,
   ) => void;
   removeRegistrations: (pluginId: string) => void;
-  /**
-   * Hold slot-store notifications while a reconcile run activates several
-   * plugins; returns the closer. Production binds `beginPluginSlotBatch`.
-   */
+  setLoadingPlugins: (pluginIds: readonly string[]) => void;
+  settlePluginLoad: (pluginId: string) => void;
   beginSlotBatch: () => () => void;
+  flushSlotBatch: () => void;
   warn: (message: string) => void;
-  /**
-   * The plugin whose panel is the current route (`/plugins/:pluginId/...`),
-   * or null. Its bundle imports first so the page the user asked for is not
-   * queued behind unrelated plugins.
-   */
-  routePluginId: () => string | null;
-  /** Test override; production allows 10s for async mount setup. */
+  priorityPluginIds: () => readonly string[];
+  restoredLazyParts: () => readonly RestoredLazyPart[];
+  whenScreenPainted: () => Promise<void>;
   mountTimeoutMs?: number;
+  cssReadyTimeoutMs?: number;
   diagnosticsChanged?: () => void;
 }
 
@@ -467,6 +509,7 @@ interface ActivePluginFrontendGeneration {
 }
 
 const DEFAULT_CONTENT_SCRIPT_MOUNT_TIMEOUT_MS = 10_000;
+const DEFAULT_CSS_READY_TIMEOUT_MS = 15_000;
 
 class ContentScriptMountError extends Error {
   constructor(
@@ -509,12 +552,11 @@ async function callDisposer(
   }
 }
 
-async function disposeGeneration(
+async function runContentScriptDisposers(
   pluginId: string,
   activation: ActivePluginFrontendGeneration,
   deps: PluginFrontendReconcileDeps,
 ): Promise<PluginFrontendFailure[]> {
-  if (activation.disposed) return [];
   activation.disposed = true;
   activation.controller.abort();
   const failures: PluginFrontendFailure[] = [];
@@ -528,6 +570,16 @@ async function disposeGeneration(
     );
     if (failure !== null) failures.push(failure);
   }
+  return failures;
+}
+
+async function disposeGeneration(
+  pluginId: string,
+  activation: ActivePluginFrontendGeneration,
+  deps: PluginFrontendReconcileDeps,
+): Promise<PluginFrontendFailure[]> {
+  if (activation.disposed) return [];
+  const failures = await runContentScriptDisposers(pluginId, activation, deps);
   activation.cssRelease?.();
   activation.cssRelease = null;
   clearPluginThreadRowStatusesByOwner(activation.statusOwner);
@@ -551,7 +603,7 @@ async function deactivateCommittedGeneration(
   state.appliedHashes.delete(pluginId);
   if (removePublishedUi) {
     deps.removeRegistrations(pluginId);
-    deps.applyCss(pluginId, null);
+    void deps.applyCss(pluginId, null);
   }
   return failures;
 }
@@ -648,6 +700,33 @@ async function mountWithTimeout(
   }
 }
 
+async function applyCssBeforePublish(
+  pluginId: string,
+  url: string | null,
+  deps: PluginFrontendReconcileDeps,
+): Promise<void> {
+  const applied = Promise.resolve(deps.applyCss(pluginId, url));
+  if (url === null) {
+    await applied;
+    return;
+  }
+  const timeoutMs = deps.cssReadyTimeoutMs ?? DEFAULT_CSS_READY_TIMEOUT_MS;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<void>((resolve) => {
+    timeoutId = setTimeout(() => {
+      deps.warn(
+        `[plugin:${pluginId}] stylesheet ${url} did not load within ${timeoutMs}ms; publishing the frontend without it`,
+      );
+      resolve();
+    }, timeoutMs);
+  });
+  try {
+    await Promise.race([applied, timedOut]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
+}
+
 async function activateContentScripts(
   pluginId: string,
   hash: string,
@@ -699,30 +778,27 @@ async function activateContentScripts(
   }
 }
 
-/**
- * Bring the frontend plugin state in line with the server inventory:
- *
- * - plugin gone/disabled/stopped → drop its slot registrations + CSS link;
- * - bundle hash changed (or plugin newly present) → reset crashed-slot
- *   latches, re-import via the fresh-hash URL, replace the CSS link, and
- *   REPLACE its slot registrations wholesale (the generation bump remounts
- *   mounted slots) — never appended, so reloading twice still yields exactly
- *   one of each registration;
- * - unchanged hash → untouched (a backend-only reload never remounts UI).
- *
- * Replacement is transactional and never overlaps generations: bundle/setup
- * validation happens first, then the prior generation is aborted/disposed
- * before candidate scripts mount. A failed candidate is rolled back fully and
- * leaves no stale frontend bound to a replaced backend.
- */
 export async function reconcilePluginFrontends(
   state: PluginFrontendReconcileState,
   deps: PluginFrontendReconcileDeps,
+  onChanges?: () => void,
 ): Promise<void> {
-  if (state.tornDown) return;
-  const candidates = await deps.fetchCandidates();
-  if (state.tornDown) return;
+  if (state.discarded) return;
+  const { candidates, startingPluginIds } = await deps.fetchCandidates();
+  if (state.discarded) return;
   const candidateIds = new Set(candidates.map((c) => c.pluginId));
+  if (
+    [...state.records.keys()].some((pluginId) => !candidateIds.has(pluginId)) ||
+    candidates.some((candidate) => !isCandidateApplied(candidate, state))
+  ) {
+    onChanges?.();
+  }
+  deps.setLoadingPlugins([
+    ...startingPluginIds,
+    ...candidates
+      .filter((candidate) => !isCandidateApplied(candidate, state))
+      .map((candidate) => candidate.pluginId),
+  ]);
   for (const pluginId of [...state.records.keys()]) {
     if (candidateIds.has(pluginId)) continue;
     state.pendingControllers.get(pluginId)?.abort();
@@ -733,13 +809,12 @@ export async function reconcilePluginFrontends(
     state.diagnostics.delete(pluginId);
     deps.diagnosticsChanged?.();
   }
-  // One notification burst per run instead of one per plugin: every
-  // `usePluginSlots` reader (timeline static context, markdown directive
-  // registry, composer customizations, ...) would otherwise re-render once
-  // per bundle as they resolve.
-  const closeSlotBatch = deps.beginSlotBatch();
+  let closeSlotBatch = deps.beginSlotBatch();
   try {
-    await reconcileCandidates(candidates, state, deps);
+    await reconcileCandidates(candidates, state, deps, () => {
+      closeSlotBatch();
+      closeSlotBatch = deps.beginSlotBatch();
+    });
   } finally {
     closeSlotBatch();
   }
@@ -749,228 +824,351 @@ async function reconcileCandidates(
   candidates: readonly PluginFrontendCandidate[],
   state: PluginFrontendReconcileState,
   deps: PluginFrontendReconcileDeps,
+  priorityLoaded: () => void,
 ): Promise<void> {
-  // Bounded, ordered loading: every bundle is a separate parse/eval on the
-  // main thread and, on a phone, they used to all land during the window in
-  // which the route chunk itself was still arriving. Three at a time keeps
-  // the network busy without stacking a dozen evaluations, and the order
-  // (route-owning plugin, then smallest first) gets the most useful and the
-  // most plugins on screen earliest.
-  await runWithConcurrencyLimit(
-    orderPluginFrontendCandidates(candidates, deps.routePluginId()),
-    PLUGIN_FRONTEND_LOAD_CONCURRENCY,
-    async (candidate) => {
-      const pluginId = candidate.pluginId;
-      const previous = state.records.get(pluginId);
+  const priorityPluginIds = deps.priorityPluginIds();
+  const ordered = orderPluginFrontendCandidates(candidates, priorityPluginIds);
+  let pendingPriority = ordered.filter((candidate) =>
+    priorityPluginIds.includes(candidate.pluginId),
+  ).length;
+  let untaken = 0;
+  const prefetched = new Set<string>();
+  const prefetchAhead = () => {
+    if (pendingPriority > 0) return;
+    for (const candidate of ordered.slice(
+      untaken,
+      untaken + PLUGIN_FRONTEND_DOWNLOAD_AHEAD,
+    )) {
       if (
-        previous !== undefined &&
-        previous.status !== "failed" && // failed bundles retry (e.g. transient fetch error)
-        state.appliedHashes.get(pluginId) === candidate.bundle.hash
+        prefetched.has(candidate.pluginId) ||
+        !candidate.bundle.compatible ||
+        isCandidateApplied(candidate, state)
       ) {
-        return;
+        continue;
       }
-      // A fixed plugin gets a fresh chance: clear crashed-slot latches before
-      // the replaced registrations remount their boundaries.
-      deps.resetCrashedSlots(pluginId);
-      const loaded = await loadPluginFrontends([candidate], {
-        importModule: deps.importModule,
-        // CSS belongs to the committed generation. Import/setup validation does
-        // not inject candidate styles; activation publishes them on success.
-        injectCss: () => {},
-        warn: deps.warn,
-      });
-      const record = loaded.get(pluginId);
-      if (record === undefined) return;
-      if (record.status === "failed") {
-        await deactivateCommittedGeneration(pluginId, state, deps);
-        state.records.set(pluginId, record);
-        publishDiagnostic(state, deps, {
-          pluginId,
-          status: "failed",
-          active: null,
-          lastFailure: {
-            phase: "load",
-            message: record.error,
-            scriptId: null,
-          },
-        });
-        return;
+      prefetched.add(candidate.pluginId);
+      deps.prefetchModule(candidate.bundle.jsUrl);
+      for (const url of candidate.bundle.staticChunkUrls) {
+        deps.prefetchModule(url);
       }
-      if (record.status === "needs-update") {
-        await deactivateCommittedGeneration(pluginId, state, deps);
-        state.records.set(pluginId, record);
-        publishDiagnostic(state, deps, {
-          pluginId,
-          status: "needs-update",
-          active: null,
-          sdkMajor: record.sdkMajor,
-          sdkVersion: record.sdkVersion,
-          lastFailure: null,
-        });
-        return;
+    }
+  };
+  if (pendingPriority === 0) priorityLoaded();
+  await runWithConcurrencyLimit(
+    ordered,
+    PLUGIN_FRONTEND_LOAD_CONCURRENCY,
+    async (candidate, index) => {
+      if (!priorityPluginIds.includes(candidate.pluginId)) {
+        await deps.whenScreenPainted();
       }
-
-      let collected: ReturnType<typeof collectPluginAppRegistrations>;
+      untaken = index + 1;
+      prefetchAhead();
       try {
-        const definition = record.module.default;
-        if (!isPluginAppDefinition(definition)) {
-          throw new Error(
-            "the bundle's default export is not definePluginApp(...) from @get-bb/plugin-sdk/app",
-          );
+        await reconcileCandidate(candidate, state, deps);
+      } finally {
+        deps.settlePluginLoad(candidate.pluginId);
+        if (priorityPluginIds.includes(candidate.pluginId)) {
+          pendingPriority -= 1;
+          if (pendingPriority === 0) priorityLoaded();
         }
-        collected = collectPluginAppRegistrations(definition, (reason) => {
-          deps.warn(
-            `[plugin:${pluginId}] composer customization rejected: ${reason}`,
-          );
-        });
-      } catch (error) {
-        const message = errorMessage(error);
-        deps.warn(
-          `[plugin:${pluginId}] frontend registration failed: ${message}`,
-        );
-        await deactivateCommittedGeneration(pluginId, state, deps);
-        const failed: PluginFrontendRecord = {
-          pluginId,
-          status: "failed",
-          error: message,
-        };
-        state.records.set(pluginId, failed);
-        publishDiagnostic(state, deps, {
-          pluginId,
-          status: "failed",
-          active: null,
-          lastFailure: { phase: "setup", message, scriptId: null },
-        });
-        return;
       }
-
-      const generation = (state.generationByPluginId.get(pluginId) ?? 0) + 1;
-      state.generationByPluginId.set(pluginId, generation);
-      // Publish the URL before either non-React scripts mount or slot-store
-      // notifications can render plugin code. Inactive plugins only preload;
-      // an already-mounted generation starts a safe side-by-side replacement.
-      deps.applyCss(pluginId, candidate.bundle.cssUrl);
-      const cssRelease =
-        collected.contentScripts.length > 0 ? deps.retainCss(pluginId) : null;
-      const disposeFailures = await deactivateCommittedGeneration(
-        pluginId,
-        state,
-        deps,
-        // Keep the old registration mounted until candidate content scripts
-        // succeed. The final setRegistrations call replaces it atomically, so
-        // an old UI consumer holds the active sheet through the CSS handoff.
-        false,
-      );
-      const controller = new AbortController();
-      const statusOwner = Symbol(
-        `${pluginId}:content-script-generation:${generation}`,
-      );
-      state.pendingControllers.set(pluginId, controller);
-      state.pendingStatusOwners.set(pluginId, statusOwner);
-      const activationResult = await activateContentScripts(
-        pluginId,
-        candidate.bundle.hash,
-        generation,
-        collected.contentScripts,
-        controller,
-        statusOwner,
-        cssRelease,
-        deps,
-      );
-      state.pendingControllers.delete(pluginId);
-      state.pendingStatusOwners.delete(pluginId);
-      if (state.tornDown) {
-        if (activationResult.ok) {
-          await disposeGeneration(pluginId, activationResult.activation, deps);
-        }
-        deps.removeRegistrations(pluginId);
-        deps.applyCss(pluginId, null);
-        return;
-      }
-      if (!activationResult.ok) {
-        deps.removeRegistrations(pluginId);
-        deps.applyCss(pluginId, null);
-        const failed: PluginFrontendRecord = {
-          pluginId,
-          status: "failed",
-          error: activationResult.failure.message,
-        };
-        state.records.set(pluginId, failed);
-        publishDiagnostic(state, deps, {
-          pluginId,
-          status: "failed",
-          active: null,
-          lastFailure: activationResult.failure,
-        });
-        return;
-      }
-
-      state.activeGenerations.set(pluginId, activationResult.activation);
-      deps.setRegistrations(pluginId, collected);
-      state.records.set(pluginId, record);
-      state.appliedHashes.set(pluginId, candidate.bundle.hash);
-      publishDiagnostic(state, deps, {
-        pluginId,
-        status: "active",
-        active: {
-          generation: activationResult.activation.generation,
-          hash: activationResult.activation.hash,
-          contentScriptIds: activationResult.activation.scripts.map(
-            ({ id }) => id,
-          ),
-        },
-        lastFailure: disposeFailures[0] ?? null,
-      });
     },
   );
 }
 
-/**
- * Abort and dispose every active or activating generation in this app
- * window, then remove its slots and styles. Safe to call repeatedly.
- */
-export async function disposePluginFrontends(
+function isCandidateApplied(
+  candidate: PluginFrontendCandidate,
+  state: PluginFrontendReconcileState,
+): boolean {
+  const previous = state.records.get(candidate.pluginId);
+  return (
+    previous !== undefined &&
+    previous.status !== "failed" &&
+    state.appliedHashes.get(candidate.pluginId) === candidate.bundle.hash
+  );
+}
+
+function startRestoredLazyParts(
+  parts: readonly RestoredLazyPart[],
+  pluginId: string,
+  registrations: ReturnType<typeof collectPluginAppRegistrations>,
+): Promise<void> | null {
+  const pageComponents: unknown[] = [];
+  const shownComponents: unknown[] = [];
+  for (const part of parts) {
+    const components = restoredPartComponents(part, pluginId, registrations);
+    (holdsPage(part) ? pageComponents : shownComponents).push(...components);
+  }
+  void loadLazyComponents(shownComponents);
+  const loading = loadLazyComponents(pageComponents);
+  if (loading === null) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    loading,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ORDERED_REVEAL_BOUND_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function reconcileCandidate(
+  candidate: PluginFrontendCandidate,
   state: PluginFrontendReconcileState,
   deps: PluginFrontendReconcileDeps,
 ): Promise<void> {
-  state.tornDown = true;
-  const pendingPluginIds = [...state.pendingControllers.keys()];
-  for (const [pluginId, controller] of state.pendingControllers) {
+  const pluginId = candidate.pluginId;
+  if (isCandidateApplied(candidate, state)) return;
+  const previous = state.records.get(pluginId);
+  deps.resetCrashedSlots(pluginId);
+  const previousAttempt = state.failedImportAttempts.get(pluginId);
+  let retryCount =
+    previous?.status === "failed" &&
+    previousAttempt?.hash === candidate.bundle.hash
+      ? previousAttempt.count + 1
+      : 0;
+  const importAttempt = () =>
+    loadPluginFrontend(
+      {
+        ...candidate,
+        bundle: {
+          ...candidate.bundle,
+          jsUrl:
+            retryCount === 0
+              ? candidate.bundle.jsUrl
+              : appendPluginImportRetry(candidate.bundle.jsUrl, retryCount),
+        },
+      },
+      {
+        importModule: deps.importModule,
+        prefetchModule: deps.prefetchModule,
+        warn: deps.warn,
+      },
+    );
+  if (candidate.bundle.cssUrl !== null)
+    deps.prefetchCss(candidate.bundle.cssUrl);
+  const restoredParts = deps.restoredLazyParts();
+  if (restoredParts.some((part) => namesPlugin(part, pluginId))) {
+    for (const url of candidate.bundle.lazyChunkUrls) deps.prefetchModule(url);
+  }
+  let record = await importAttempt();
+  for (const delayMs of deps.importRetryDelaysMs) {
+    if (record.status !== "failed" || state.discarded) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    retryCount += 1;
+    record = await importAttempt();
+  }
+  if (record.status === "failed") {
+    state.failedImportAttempts.set(pluginId, {
+      hash: candidate.bundle.hash,
+      count: retryCount,
+    });
+    await deactivateCommittedGeneration(pluginId, state, deps);
+    state.records.set(pluginId, record);
+    publishDiagnostic(state, deps, {
+      pluginId,
+      status: "failed",
+      active: null,
+      lastFailure: {
+        phase: "load",
+        message: record.error,
+        scriptId: null,
+      },
+    });
+    return;
+  }
+  state.failedImportAttempts.delete(pluginId);
+  if (record.status === "needs-update") {
+    await deactivateCommittedGeneration(pluginId, state, deps);
+    state.records.set(pluginId, record);
+    publishDiagnostic(state, deps, {
+      pluginId,
+      status: "needs-update",
+      active: null,
+      sdkMajor: record.sdkMajor,
+      sdkVersion: record.sdkVersion,
+      lastFailure: null,
+    });
+    return;
+  }
+
+  const controller = new AbortController();
+  const clients = state.clients.stage(
+    pluginId,
+    controller.signal,
+    async (read, signal, publish) => {
+      const { watchRpcStream, rpcQueryHostFor } =
+        await import("./plugin-sdk-hooks");
+      if (signal.aborted) return;
+      await watchRpcStream(
+        rpcQueryHostFor(read.pluginId, appQueryClient),
+        read,
+        signal,
+        publish,
+      );
+    },
+    createAppThreads(appQueryClient, controller.signal),
+    {
+      ...createAppResources(appQueryClient, controller.signal),
+      "@bb/realtime": appRealtime(pluginId, controller.signal, (receive) =>
+        wsManager.onPluginSignal(receive),
+      ),
+      ...appActions(
+        controller.signal,
+        () => focusedPluginActions(pluginId),
+        createAppWorkspace(appQueryClient, controller.signal),
+      ),
+    },
+  );
+  let appContext: object | undefined;
+  let collected: ReturnType<typeof collectPluginAppRegistrations>;
+  try {
+    const definition = record.module.default;
+    if (!isPluginAppDefinition(definition)) {
+      throw new Error(
+        "the bundle's default export is not definePluginApp(...) from @get-bb/plugin-sdk/app",
+      );
+    }
+    collected = collectPluginAppRegistrations(
+      definition,
+      (message) => {
+        deps.warn(`[plugin:${pluginId}] ${message}`);
+      },
+      createAppOutlet,
+      {
+        signal: controller.signal,
+        async call(id, method, input, signal) {
+          const { callPluginRpc } = await import("./plugin-sdk-hooks");
+          signal.throwIfAborted();
+          return callPluginRpc(fetch, id, method, input, signal);
+        },
+      },
+      clients.binding,
+      {
+        pluginId,
+        capture(context) {
+          appContext = context;
+        },
+      },
+    );
+  } catch (error) {
     controller.abort();
-    const statusOwner = state.pendingStatusOwners.get(pluginId);
-    if (statusOwner !== undefined) {
-      clearPluginThreadRowStatusesByOwner(statusOwner);
-    }
+    const message = errorMessage(error);
+    deps.warn(`[plugin:${pluginId}] frontend registration failed: ${message}`);
+    await deactivateCommittedGeneration(pluginId, state, deps);
+    const failed: PluginFrontendRecord = {
+      pluginId,
+      status: "failed",
+      error: message,
+    };
+    state.records.set(pluginId, failed);
+    publishDiagnostic(state, deps, {
+      pluginId,
+      status: "failed",
+      active: null,
+      lastFailure: { phase: "setup", message, scriptId: null },
+    });
+    return;
   }
-  state.pendingControllers.clear();
-  state.pendingStatusOwners.clear();
-  const pluginIds = new Set([
-    ...pendingPluginIds,
-    ...state.records.keys(),
-    ...state.activeGenerations.keys(),
-  ]);
-  for (const pluginId of pluginIds) {
-    const active = state.activeGenerations.get(pluginId);
-    if (active !== undefined) {
-      await disposeGeneration(pluginId, active, deps);
+
+  const restoredPage = startRestoredLazyParts(
+    restoredParts,
+    pluginId,
+    collected,
+  );
+  const generation = (state.generationByPluginId.get(pluginId) ?? 0) + 1;
+  state.generationByPluginId.set(pluginId, generation);
+  await applyCssBeforePublish(pluginId, candidate.bundle.cssUrl, deps);
+  if (restoredPage !== null) await restoredPage;
+  const replacesActiveGeneration = state.activeGenerations.has(pluginId);
+  const cssRelease =
+    collected.contentScripts.length > 0 ? deps.retainCss(pluginId) : null;
+  const disposeFailures = await deactivateCommittedGeneration(
+    pluginId,
+    state,
+    deps,
+    false,
+  );
+  const statusOwner = Symbol(
+    `${pluginId}:content-script-generation:${generation}`,
+  );
+  state.pendingControllers.set(pluginId, controller);
+  state.pendingStatusOwners.set(pluginId, statusOwner);
+  const activationResult = await activateContentScripts(
+    pluginId,
+    candidate.bundle.hash,
+    generation,
+    collected.contentScripts,
+    controller,
+    statusOwner,
+    cssRelease,
+    deps,
+  );
+  state.pendingControllers.delete(pluginId);
+  state.pendingStatusOwners.delete(pluginId);
+  if (state.discarded) {
+    if (activationResult.ok) {
+      await runContentScriptDisposers(
+        pluginId,
+        activationResult.activation,
+        deps,
+      );
     }
-    clearPluginThreadRowStatuses(pluginId);
+    return;
+  }
+  if (!activationResult.ok) {
     deps.removeRegistrations(pluginId);
-    deps.applyCss(pluginId, null);
+    void deps.applyCss(pluginId, null);
+    const failed: PluginFrontendRecord = {
+      pluginId,
+      status: "failed",
+      error: activationResult.failure.message,
+    };
+    state.records.set(pluginId, failed);
+    publishDiagnostic(state, deps, {
+      pluginId,
+      status: "failed",
+      active: null,
+      lastFailure: activationResult.failure,
+    });
+    return;
   }
-  state.records.clear();
-  state.appliedHashes.clear();
-  state.activeGenerations.clear();
-  state.diagnostics.clear();
-  deps.diagnosticsChanged?.();
+
+  state.activeGenerations.set(pluginId, activationResult.activation);
+  clients.commit();
+  deps.setRegistrations(
+    pluginId,
+    appContext ? Object.assign(collected, { appContext }) : collected,
+  );
+  if (replacesActiveGeneration) deps.flushSlotBatch();
+  state.records.set(pluginId, record);
+  state.appliedHashes.set(pluginId, candidate.bundle.hash);
+  publishDiagnostic(state, deps, {
+    pluginId,
+    status: "active",
+    active: {
+      generation: activationResult.activation.generation,
+      hash: activationResult.activation.hash,
+      contentScriptIds: activationResult.activation.scripts.map(({ id }) => id),
+    },
+    lastFailure: disposeFailures[0] ?? null,
+  });
 }
 
-/**
- * Debounce + serialize reconcile runs: a burst of `plugins-changed`
- * broadcasts (e.g. `bb plugin reload` with several plugins) coalesces into
- * one run, and a broadcast landing mid-run queues exactly one follow-up
- * instead of overlapping it.
- */
+export function discardPluginFrontends(
+  state: PluginFrontendReconcileState,
+  deps: PluginFrontendReconcileDeps,
+): void {
+  if (state.discarded) return;
+  state.discarded = true;
+  for (const controller of state.pendingControllers.values()) {
+    controller.abort();
+  }
+  for (const [pluginId, activation] of state.activeGenerations) {
+    if (activation.disposed) continue;
+    void runContentScriptDisposers(pluginId, activation, deps);
+  }
+}
+
 export function createPluginFrontendReconcileScheduler(args: {
   run: () => Promise<void>;
   debounceMs?: number;
@@ -1008,34 +1206,47 @@ let browserDiagnosticsSnapshot: ReadonlyMap<string, PluginFrontendDiagnostic> =
   new Map();
 const browserDiagnosticsListeners = new Set<() => void>();
 
+function publishLoadFailed(): void {
+  setPluginFrontendLoadFailed(
+    [...state.records.values()].some((record) => record.status !== "loaded"),
+  );
+}
+
 function publishBrowserDiagnostics(): void {
   browserDiagnosticsSnapshot = new Map(state.diagnostics);
+  publishLoadFailed();
   for (const listener of browserDiagnosticsListeners) listener();
 }
 
-/**
- * Longest a reconcile run holds slot notifications: bundles that resolve
- * within this window flush together; a slow bundle cannot keep the others'
- * UI off screen past it.
- */
 const PLUGIN_SLOT_BATCH_MAX_HOLD_MS = 150;
 
+const PLUGIN_FRONTEND_IMPORT_RETRY_DELAYS_MS = [500, 2_000];
+
 const browserReconcileDeps: PluginFrontendReconcileDeps = {
-  fetchCandidates: fetchFrontendCandidates,
+  fetchCandidates: () =>
+    fetchFrontendCandidates(appQueryClient, "await-refresh"),
   importModule: (url) => import(/* @vite-ignore */ url),
+  importRetryDelaysMs: PLUGIN_FRONTEND_IMPORT_RETRY_DELAYS_MS,
   applyCss: applyPluginCss,
+  prefetchCss: prefetchPluginCss,
+  prefetchModule: prefetchPluginModule,
   retainCss: retainPluginCss,
-  routePluginId: () => getPluginPanelRoutePluginId(window.location.pathname),
+  priorityPluginIds: () => frontendPriorityPluginIds(window.location.pathname),
+  restoredLazyParts: () =>
+    restoredLazyParts(window.location.pathname, readStoredPanelTabs),
+  whenScreenPainted: whenScreenPainted,
   resetCrashedSlots: resetCrashedPluginSlots,
   setRegistrations: setPluginSlotRegistrations,
   removeRegistrations: removePluginSlotRegistrations,
+  setLoadingPlugins: setLoadingPluginFrontends,
+  settlePluginLoad: settleLoadingPluginFrontend,
   beginSlotBatch: () =>
     beginPluginSlotBatch({ maxHoldMs: PLUGIN_SLOT_BATCH_MAX_HOLD_MS }),
+  flushSlotBatch: flushPluginSlotChanges,
   warn: (message) => console.warn(message),
   diagnosticsChanged: publishBrowserDiagnostics,
 };
 
-/** Current per-window lifecycle diagnostics for plugin frontend generations. */
 export function getPluginFrontendDiagnostics(): ReadonlyMap<
   string,
   PluginFrontendDiagnostic
@@ -1043,7 +1254,6 @@ export function getPluginFrontendDiagnostics(): ReadonlyMap<
   return browserDiagnosticsSnapshot;
 }
 
-/** Subscribe to per-window frontend diagnostic changes. */
 export function subscribePluginFrontendDiagnostics(
   listener: () => void,
 ): () => void {
@@ -1053,28 +1263,11 @@ export function subscribePluginFrontendDiagnostics(
   };
 }
 
-/** App-window teardown path. */
-function teardownPluginFrontends(): Promise<void> {
-  return disposePluginFrontends(state, browserReconcileDeps);
-}
-
 interface PluginFrontendPageLifecycleDeps {
-  isTornDown: () => boolean;
-  /** Fresh boot after a teardown: resets boot state and reconciles. */
-  reboot: () => void;
-  /** Frontends survived the freeze; pick up plugin changes made meanwhile. */
-  reconcile: () => void;
-  teardown: () => void;
+  restore: () => void;
+  discard: () => void;
 }
 
-/**
- * Page lifecycle policy for plugin frontends. A `pagehide` with `persisted`
- * means the page is entering the back/forward cache: WebKit may restore it
- * without a reload, so the frontends stay mounted (tearing down would leave
- * a restored page with no plugin UI). Only a real unload tears down. On a
- * persisted `pageshow` the frontends either reconcile (still mounted) or,
- * if a teardown did happen, boot again.
- */
 export function createPluginFrontendPageLifecycle(
   deps: PluginFrontendPageLifecycleDeps,
 ): {
@@ -1084,15 +1277,11 @@ export function createPluginFrontendPageLifecycle(
   return {
     onPageHide(event) {
       if (event.persisted) return;
-      deps.teardown();
+      deps.discard();
     },
     onPageShow(event) {
       if (!event.persisted) return;
-      if (deps.isTornDown()) {
-        deps.reboot();
-        return;
-      }
-      deps.reconcile();
+      deps.restore();
     },
   };
 }
@@ -1103,32 +1292,28 @@ function installPluginFrontendPageLifecycle(): void {
   if (pageLifecycleListenersInstalled) return;
   pageLifecycleListenersInstalled = true;
   const lifecycle = createPluginFrontendPageLifecycle({
-    isTornDown: () => state.tornDown,
-    reboot: () => {
-      state.tornDown = false;
-      bootPromise = null;
-      void bootPluginFrontends();
-    },
-    reconcile: () => schedulePluginFrontendReconcile(),
-    teardown: () => {
-      void teardownPluginFrontends();
-    },
+    restore: () => schedulePluginFrontendReconcile(),
+    discard: () => discardPluginFrontends(state, browserReconcileDeps),
   });
   window.addEventListener("pagehide", (event) => lifecycle.onPageHide(event));
   window.addEventListener("pageshow", (event) => lifecycle.onPageShow(event));
 }
 
-/**
- * Idempotent per page load. Called after system config resolves; runs entirely
- * off the first-paint path.
- */
 export function bootPluginFrontends(): Promise<void> {
   bootPromise ??= (async () => {
     installPluginRuntime();
     installPluginFrontendPageLifecycle();
-    await reconcilePluginFrontends(state, browserReconcileDeps);
+    const restoredParts = browserReconcileDeps.restoredLazyParts();
+    if (restoredParts.some(holdsPage)) preloadPluginSdkMembers();
+    startRestoredCoreContributionParts(restoredParts);
+    await reconcilePluginFrontends(state, {
+      ...browserReconcileDeps,
+      fetchCandidates: () =>
+        fetchFrontendCandidates(appQueryClient, "reuse-cached"),
+    });
+    publishLoadFailed();
   })().catch((error: unknown) => {
-    // Inventory fetch/network failure — plugin UI is absent, app unharmed.
+    setPluginFrontendLoadFailed(true);
     console.warn(
       `plugin frontend boot failed: ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -1138,23 +1323,24 @@ export function bootPluginFrontends(): Promise<void> {
 
 async function runLiveReconcile(): Promise<void> {
   try {
-    // Boot's own reconcile settles first (bootPromise never rejects).
     await bootPromise;
-    await reconcilePluginFrontends(state, browserReconcileDeps);
+    if (state.discarded) return;
+    await markPluginShellSummaryStale({ queryClient: appQueryClient });
+    await reconcilePluginFrontends(state, browserReconcileDeps, () =>
+      setPluginFrontendReconcilePending(true),
+    );
+    publishLoadFailed();
   } catch (error) {
     console.warn(
       `plugin frontend reconcile failed: ${error instanceof Error ? error.message : String(error)}`,
     );
+  } finally {
+    setPluginFrontendReconcilePending(false);
   }
 }
 
 let liveScheduler: { schedule: () => void } | null = null;
 
-/**
- * Realtime `plugins-changed` hook (wired in realtime-cache-registry): live
- * frontend reload without a page refresh. A no-op until the frontends have
- * booted (experiment off / boot pending — boot loads current state anyway).
- */
 export function schedulePluginFrontendReconcile(): void {
   if (bootPromise === null) return;
   liveScheduler ??= createPluginFrontendReconcileScheduler({

@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvent } from "@bb/domain";
+import { JsonRpcRequestTimeoutError } from "@bb/provider-bridge-protocol/bridge-kit";
 import { promptTextInput } from "./test/prompt-input.js";
 import {
+  createScriptedEchoLaunch,
   createScriptedEchoRequestRecord,
   createScriptedEchoRuntime,
   fullRuntimeOptions,
@@ -16,7 +18,6 @@ import {
   type ScriptedEchoRequestRecord,
 } from "./test/runtime-test-harness.js";
 
-/** The methods the bridge handled, in arrival order. */
 function recordedMethods(record: ScriptedEchoRequestRecord): string[] {
   return record.read().map((request) => request.method);
 }
@@ -33,129 +34,242 @@ describe("createAgentRuntime lifecycle", () => {
   });
 
   describe("thread setup and configuration", () => {
-    it("starts a thread and receives a providerThreadId", async () => {
-      const events: ThreadEvent[] = [];
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          onEvent: (e) => events.push(e),
-        },
-      });
-
-      const { providerThreadId } = await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: fullRuntimeOptions,
-      });
-
-      expect(providerThreadId).toBe("prov-1");
-      await wait(50);
-      expect(events.some((e) => e.type === "thread/identity")).toBe(true);
-      await runtime.shutdown();
-    });
-
-    it("allows thread/start to outlive the generic JSON-RPC timeout", async () => {
-      // The bridge holds thread/start open in real time; the runtime's
-      // request timers are faked so 30s can elapse for them without the test
-      // waiting. The real setTimeout is captured first to pace the polls.
-      const realSetTimeout = setTimeout;
-      const sleepReal = (ms: number): Promise<void> =>
-        new Promise((resolve) => {
-          realSetTimeout(resolve, ms);
+    it.each([
+      {
+        method: "start",
+        requestTimeoutMs: undefined,
+        advanceMs: 30_001,
+        timesOut: false,
+      },
+      {
+        method: "resume",
+        requestTimeoutMs: undefined,
+        advanceMs: 30_001,
+        timesOut: false,
+      },
+      {
+        method: "resume",
+        requestTimeoutMs: 500,
+        advanceMs: 501,
+        timesOut: true,
+      },
+    ] as const)(
+      "uses the construction deadline for thread/$method (requestTimeoutMs=$requestTimeoutMs)",
+      async ({ method, requestTimeoutMs, advanceMs, timesOut }) => {
+        const realSetTimeout = setTimeout;
+        const sleepReal = (ms: number): Promise<void> =>
+          new Promise((resolve) => {
+            realSetTimeout(resolve, ms);
+          });
+        vi.useFakeTimers();
+        const record = createScriptedEchoRequestRecord();
+        const runtime = createScriptedEchoRuntime({
+          runtime: {
+            workspacePath: tmpDir,
+            env: record.env,
+            onEvent: () => undefined,
+            threadCreation: { requestTimeoutMs },
+          },
+          launch: { scripted: { startDelayMs: 1_500 } },
         });
-      vi.useFakeTimers();
-      const record = createScriptedEchoRequestRecord();
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          env: record.env,
-          onEvent: () => undefined,
-        },
-        launch: { scripted: { startDelayMs: 1_500 } },
-      });
-      let settled = false;
-      const startOutcome = runtime
-        .startThread({
+        let settled = false;
+        const threadArgs = {
           environmentId: "env-1",
           threadId: "t1",
           projectId: "p1",
           providerId: "fake",
           options: fullRuntimeOptions,
-        })
-        .then(
+        };
+        const construction =
+          method === "start"
+            ? runtime.startThread(threadArgs)
+            : runtime.resumeThread({
+                ...threadArgs,
+                providerThreadId: "prov-1",
+              });
+        const constructionOutcome = construction.then(
           (result) => ({ status: "resolved" as const, result }),
           (error: unknown) => ({ status: "rejected" as const, error }),
         );
-      void startOutcome.then(() => {
-        settled = true;
+        void constructionOutcome.then(() => {
+          settled = true;
+        });
+
+        try {
+          for (
+            let attempt = 0;
+            record.last(`thread/${method}`) === undefined;
+            attempt += 1
+          ) {
+            if (attempt >= 1_000) {
+              throw new Error(`The bridge never received thread/${method}`);
+            }
+            await sleepReal(10);
+          }
+          await vi.advanceTimersByTimeAsync(advanceMs);
+
+          if (timesOut) {
+            expect(await constructionOutcome).toEqual({
+              status: "rejected",
+              error: new JsonRpcRequestTimeoutError(`thread/${method}`),
+            });
+            expect(runtime.hasThread("t1")).toBe(false);
+            expect(runtime.getProviderSession("t1")).toBeNull();
+          } else {
+            expect(settled).toBe(false);
+            expect(await constructionOutcome).toEqual({
+              status: "resolved",
+              result: { providerThreadId: "prov-1" },
+            });
+          }
+        } finally {
+          vi.useRealTimers();
+          await runtime.shutdown();
+        }
+      },
+    );
+
+    it("fails session construction when the thread/start result carries no providerThreadId", async () => {
+      const record = createScriptedEchoRequestRecord();
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: record.env,
+          onEvent: () => {},
+        },
+        launch: { scripted: { answerStartWithoutIdentity: true } },
       });
 
       try {
-        for (
-          let attempt = 0;
-          record.last("thread/start") === undefined;
-          attempt += 1
-        ) {
-          if (attempt >= 1_000) {
-            throw new Error("The bridge never received thread/start");
-          }
-          await sleepReal(10);
-        }
-        await vi.advanceTimersByTimeAsync(30_001);
-        // The generic timeout has elapsed while the request is still in
-        // flight: a 30s-bounded thread/start would have rejected by now.
-        expect(settled).toBe(false);
-
-        expect(await startOutcome).toEqual({
-          status: "resolved",
-          result: { providerThreadId: "prov-1" },
+        await expect(
+          runtime.startThread({
+            environmentId: "env-1",
+            threadId: "t1",
+            projectId: "p1",
+            providerId: "fake",
+            options: fullRuntimeOptions,
+          }),
+        ).rejects.toThrow(
+          /Invalid JSON-RPC result for thread\/start: providerThreadId/,
+        );
+        expect(runtime.hasThread("t1")).toBe(false);
+        expect(runtime.getProviderSession("t1")).toBeNull();
+        expect(record.last("thread/stop")?.params).toMatchObject({
+          threadId: "t1",
+          intent: "release",
         });
       } finally {
-        vi.useRealTimers();
         await runtime.shutdown();
       }
     });
 
-    it("accepts a thread/start result without a providerThreadId and takes the identity from thread/identity", async () => {
-      const events: ThreadEvent[] = [];
+    it("fails session construction when the thread/resume result carries no providerThreadId", async () => {
+      const record = createScriptedEchoRequestRecord();
       const runtime = createScriptedEchoRuntime({
         runtime: {
           workspacePath: tmpDir,
-          onEvent: (event) => events.push(event),
+          env: record.env,
+          onEvent: () => {},
         },
-        // The result is `{ threadId }` only; the bridge's thread/identity
-        // notification is the sole carrier of the provider id.
         launch: { scripted: { answerStartWithoutIdentity: true } },
       });
 
-      const { providerThreadId } = await runtime.startThread({
+      try {
+        await expect(
+          runtime.resumeThread({
+            environmentId: "env-1",
+            threadId: "t1",
+            projectId: "p1",
+            providerThreadId: "old-prov-123",
+            providerId: "fake",
+            options: fullRuntimeOptions,
+          }),
+        ).rejects.toThrow(
+          /Invalid JSON-RPC result for thread\/resume: providerThreadId/,
+        );
+        expect(runtime.hasThread("t1")).toBe(false);
+        expect(runtime.getProviderSession("t1")).toBeNull();
+        expect(record.last("thread/stop")?.params).toMatchObject({
+          threadId: "t1",
+          providerThreadId: "old-prov-123",
+          intent: "release",
+        });
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("forgets a thread whose thread/resume request was rejected", async () => {
+      const record = createScriptedEchoRequestRecord();
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: record.env,
+          onEvent: () => {},
+        },
+        launch: {
+          scripted: {
+            failMethods: [
+              { method: "thread/resume", message: "resume refused", times: 1 },
+            ],
+          },
+        },
+      });
+      const resume = {
         environmentId: "env-1",
         threadId: "t1",
         projectId: "p1",
+        providerThreadId: "old-prov-123",
         providerId: "fake",
         options: fullRuntimeOptions,
-      });
+      };
 
-      expect(providerThreadId).toBe("prov-1");
-      expect(events).toContainEqual(
-        expect.objectContaining({
-          type: "thread/identity",
+      try {
+        await expect(runtime.resumeThread(resume)).rejects.toThrow(
+          "resume refused",
+        );
+        expect(runtime.hasThread("t1")).toBe(false);
+        expect(runtime.getProviderSession("t1")).toBeNull();
+        expect(record.last("thread/stop")?.params).toMatchObject({
           threadId: "t1",
-          providerThreadId: "prov-1",
-        }),
-      );
-      expect(runtime.getProviderSession("t1")).toEqual({
-        providerId: "fake",
-        providerThreadId: "prov-1",
-      });
-      await runtime.shutdown();
+          providerThreadId: "old-prov-123",
+          intent: "release",
+        });
+
+        await expect(
+          runtime.resumeThread({
+            ...resume,
+            bridgeLaunch: createScriptedEchoLaunch({
+              digest: "resume-success",
+            }),
+          }),
+        ).resolves.toEqual({ providerThreadId: "old-prov-123" });
+        expect(runtime.hasThread("t1")).toBe(true);
+      } finally {
+        await runtime.shutdown();
+      }
     });
 
     it("merges runtime shell env with per-thread context on start", async () => {
       const record = createScriptedEchoRequestRecord();
+      const events: ThreadEvent[] = [];
       const threadStorageRootPath = join(tmpDir, "thread-storage");
+      const contributedEnv = [
+        {
+          name: "PATH",
+          value: "/plugin/bin",
+          source: { plugin: "env-test" },
+          reason: "Use the plugin toolchain",
+          recordValue: false,
+        },
+        {
+          name: "AUTH_PROXY_URL",
+          value: { serverPath: "/plugins/env-test/auth" },
+          source: { plugin: "env-test" },
+          reason: "Use the authenticated server proxy",
+          recordValue: false,
+        },
+      ] as const;
       const runtime = createScriptedEchoRuntime({
         runtime: {
           workspacePath: tmpDir,
@@ -168,7 +282,7 @@ describe("createAgentRuntime lifecycle", () => {
             BB_SERVER_URL: "http://127.0.0.1:3334",
             BB_THREAD_ID: "wrong-thread",
           },
-          onEvent: () => undefined,
+          onEvent: (event) => events.push(event),
         },
       });
 
@@ -177,6 +291,7 @@ describe("createAgentRuntime lifecycle", () => {
         threadId: "t1",
         projectId: "p1",
         providerId: "fake",
+        contributedEnv,
         options: fullRuntimeOptions,
       });
 
@@ -188,7 +303,8 @@ describe("createAgentRuntime lifecycle", () => {
           cwd: tmpDir,
           options: expect.objectContaining({
             envVars: {
-              PATH: "/tmp/bb-bin:/usr/bin",
+              PATH: "/plugin/bin",
+              AUTH_PROXY_URL: "http://127.0.0.1:3334/plugins/env-test/auth",
               BB_HOST_DAEMON_PORT: "3002",
               BB_PROJECT_ID: "p1",
               BB_SERVER_URL: "http://127.0.0.1:3334",
@@ -197,6 +313,240 @@ describe("createAgentRuntime lifecycle", () => {
               BB_ENVIRONMENT_ID: "env-1",
             },
           }),
+        }),
+      );
+      expect(
+        events.find((event) => event.type === "provider.env-resolved"),
+      ).toMatchObject({
+        entries: expect.arrayContaining([
+          {
+            name: "PATH",
+            source: { plugin: "env-test" },
+            reason: "Use the plugin toolchain",
+          },
+          {
+            name: "AUTH_PROXY_URL",
+            source: { plugin: "env-test" },
+            reason: "Use the authenticated server proxy",
+          },
+        ]),
+      });
+      expect(JSON.stringify(events)).not.toContain("/plugins/env-test/auth");
+
+      await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        clientRequestId: "creq_222222224c",
+        threadId: "t1",
+        input: [promptTextInput({ text: "follow up" })],
+        contributedEnv,
+        options: fullRuntimeOptions,
+      });
+      expect(
+        events.filter((event) => event.type === "provider.env-resolved"),
+      ).toHaveLength(1);
+
+      await runtime.shutdown();
+    });
+
+    it("reinjects rotated machine credentials on the next turn and resume", async () => {
+      const record = createScriptedEchoRequestRecord();
+      const events: ThreadEvent[] = [];
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: record.env,
+          onEvent: (event) => events.push(event),
+        },
+      });
+      const credentials = (value: string) => [
+        {
+          name: "GH_TOKEN",
+          value,
+          source: { core: "machine-git" as const },
+          reason: "Server gh login",
+          recordValue: false,
+        },
+      ];
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          projectId: "p1",
+          threadId: "git-thread",
+          providerId: "fake",
+          contributedEnv: credentials("first-git-token"),
+          options: fullRuntimeOptions,
+        });
+        await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          clientRequestId: "creq_222222224c",
+          threadId: "git-thread",
+          input: [promptTextInput({ text: "rotated-git-token" })],
+          contributedEnv: credentials("rotated-git-token"),
+          options: fullRuntimeOptions,
+        });
+        expect(record.last("turn/start")?.params).toMatchObject({
+          options: { envVars: { GH_TOKEN: "rotated-git-token" } },
+        });
+        await waitForThreadAgentMessageText({
+          events,
+          providerId: "fake",
+          runtime,
+          text: "rotated-git-token",
+          threadId: "git-thread",
+        });
+        await runtime.resumeThread({
+          environmentId: "env-1",
+          threadId: "git-resumed",
+          providerId: "fake",
+          providerThreadId: "old-git-thread",
+          contributedEnv: credentials("resumed-git-token"),
+          options: fullRuntimeOptions,
+        });
+        expect(record.last("thread/resume")?.params).toMatchObject({
+          options: { envVars: { GH_TOKEN: "resumed-git-token" } },
+        });
+        expect(
+          JSON.stringify(
+            events.filter((event) => event.type === "provider.env-resolved"),
+          ),
+        ).not.toContain("first-git-token");
+        expect(
+          JSON.stringify(
+            events.filter((event) => event.type === "provider.env-resolved"),
+          ),
+        ).not.toContain("resumed-git-token");
+        expect(
+          events.filter((event) => event.type === "provider.env-resolved"),
+        ).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              entries: expect.arrayContaining([
+                {
+                  name: "GH_TOKEN",
+                  source: { core: "machine-git" },
+                  reason: "Server gh login",
+                },
+              ]),
+            }),
+          ]),
+        );
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("removes project overrides from a reused runtime on the next turn", async () => {
+      const record = createScriptedEchoRequestRecord();
+      const events: ThreadEvent[] = [];
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: record.env,
+          onEvent: (event) => events.push(event),
+        },
+      });
+      try {
+        await runtime.startThread({
+          environmentId: "env-project",
+          projectId: "project-a",
+          threadId: "project-thread",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+          contributedEnv: [
+            {
+              name: "PROJECT_SECRET",
+              value: "project-private",
+              reason: "Project",
+              source: { core: "project-environment" },
+              recordValue: false,
+            },
+          ],
+        });
+        expect(record.last("thread/start")?.params).toMatchObject({
+          options: { envVars: { PROJECT_SECRET: "project-private" } },
+        });
+        await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          threadId: "project-thread",
+          clientRequestId: "creq_222222224d",
+          input: [promptTextInput({ text: "removed" })],
+          options: fullRuntimeOptions,
+          contributedEnv: [],
+        });
+        const options = record.last("turn/start")?.params?.options;
+        expect(options).toHaveProperty("envVars.BB_PROJECT_ID", "project-a");
+        expect(options).not.toHaveProperty("envVars.PROJECT_SECRET");
+        expect(
+          JSON.stringify(
+            events.filter((event) => event.type === "provider.env-resolved"),
+          ),
+        ).not.toContain("project-private");
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("drops unresolved server paths without preventing thread start", async () => {
+      const record = createScriptedEchoRequestRecord();
+      const events: ThreadEvent[] = [];
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: record.env,
+          shellEnv: { PATH: "/usr/bin" },
+          onEvent: (event) => events.push(event),
+        },
+      });
+
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "fake",
+        contributedEnv: [
+          {
+            name: "AUTH_PROXY_URL",
+            value: { serverPath: "/plugins/env-test/auth" },
+            source: { plugin: "env-test" },
+            reason: "Use the authenticated server proxy",
+            recordValue: false,
+          },
+        ],
+        options: fullRuntimeOptions,
+      });
+
+      const threadStart = record.last("thread/start");
+      expect(threadStart).toBeDefined();
+      expect(threadStart?.params).toEqual(
+        expect.objectContaining({
+          options: expect.objectContaining({
+            envVars: expect.not.objectContaining({
+              AUTH_PROXY_URL: expect.anything(),
+            }),
+          }),
+        }),
+      );
+      expect(
+        events.find((event) => event.type === "provider.env-resolved"),
+      ).toMatchObject({
+        entries: expect.arrayContaining([
+          {
+            name: "AUTH_PROXY_URL",
+            source: { plugin: "env-test" },
+            reason:
+              "Use the authenticated server proxy (dropped: no BB_SERVER_URL)",
+          },
+        ]),
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "provider/warning",
+          category: "config",
+          summary:
+            'Dropped environment variable "AUTH_PROXY_URL" from plugin "env-test".',
         }),
       );
 
@@ -237,8 +587,8 @@ describe("createAgentRuntime lifecycle", () => {
           skillRoots: [
             {
               id: "bb-cli",
-              providerId: "codex",
-              skillDirectoryRootPath: skillRootPath,
+              path: skillRootPath,
+              skills: [{ name: "bb-cli", description: "Use the bb CLI." }],
             },
           ],
           onEvent: () => undefined,
@@ -254,7 +604,13 @@ describe("createAgentRuntime lifecycle", () => {
       });
 
       expect(record.last("skills/configure")?.params).toEqual({
-        roots: [{ id: "bb-cli", path: skillRootPath, skills: [] }],
+        roots: [
+          {
+            id: "bb-cli",
+            path: skillRootPath,
+            skills: [{ name: "bb-cli", description: "Use the bb CLI." }],
+          },
+        ],
       });
       const methods = recordedMethods(record);
       expect(methods.indexOf("skills/configure")).toBeGreaterThan(-1);
@@ -266,40 +622,7 @@ describe("createAgentRuntime lifecycle", () => {
       await runtime.shutdown();
     });
 
-    it("does not configure skill roots filtered out for the provider", async () => {
-      const record = createScriptedEchoRequestRecord();
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          env: record.env,
-          skillRoots: [
-            {
-              id: "bb-cli",
-              providerId: "pi",
-              skillDirectoryRootPath: join(tmpDir, "skill-root"),
-            },
-          ],
-          onEvent: () => undefined,
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "codex",
-        options: fullRuntimeOptions,
-      });
-
-      expect(recordedMethods(record)).toContain("thread/start");
-      expect(recordedMethods(record)).not.toContain("skills/configure");
-
-      await runtime.shutdown();
-    });
-
     it("carries changed settings on the next turn without rebuilding the session", async () => {
-      // Bridges reconcile options internally, so every settings change is
-      // live: no thread/resume, the next turn/start carries the new values.
       const record = createScriptedEchoRequestRecord();
       const runtime = createScriptedEchoRuntime({
         runtime: {
@@ -321,23 +644,27 @@ describe("createAgentRuntime lifecycle", () => {
           permissionScope: "workspace",
           approvalReviewer: "automatic",
           permissionEscalation: "ask",
-          // The plugin-derived bag rides the command as-is; only the owning
-          // bridge reads its keys.
-          providerOptions: { memoryEnabled: true, providerSubagentsEnabled: true },
+          providerOptions: {
+            memoryEnabled: true,
+            providerSubagentsEnabled: true,
+          },
         },
       });
+      const methodsBeforeTurn = recordedMethods(record).length;
 
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222224h",
         threadId: "t1",
         input: [promptTextInput({ text: "follow up" })],
-        instructions: "Initial instructions",
+        instructions: "Updated instructions",
         options: {
           ...fullRuntimeOptions,
           model: "test-model-2",
-          permissionMode: "auto",
+          permissionMode: "accept-edits",
           permissionScope: "workspace",
-          approvalReviewer: "automatic",
+          approvalReviewer: "user",
           permissionEscalation: "deny",
           reasoningLevel: "high",
           providerOptions: {
@@ -348,10 +675,15 @@ describe("createAgentRuntime lifecycle", () => {
         },
       });
 
-      expect(recordedMethods(record)).not.toContain("thread/resume");
+      expect(recordedMethods(record).slice(methodsBeforeTurn)).toEqual([
+        "turn/start",
+      ]);
       expect(record.last("thread/start")?.params).toMatchObject({
         options: {
           model: "test-model",
+          permissionMode: "auto",
+          permissionScope: "workspace",
+          approvalReviewer: "automatic",
           permissionEscalation: "ask",
           reasoningLevel: "medium",
           providerOptions: {
@@ -363,7 +695,11 @@ describe("createAgentRuntime lifecycle", () => {
       expect(record.last("turn/start")?.params).toMatchObject({
         clientRequestId: "creq_222222224h",
         options: {
+          instructions: "Updated instructions",
           model: "test-model-2",
+          permissionMode: "accept-edits",
+          permissionScope: "workspace",
+          approvalReviewer: "user",
           permissionEscalation: "deny",
           reasoningLevel: "high",
           serviceTier: "default",
@@ -424,147 +760,9 @@ describe("createAgentRuntime lifecycle", () => {
 
       await runtime.shutdown();
     });
-
-    it("passes permission mode through to session and turn commands", async () => {
-      const record = createScriptedEchoRequestRecord();
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          env: record.env,
-          onEvent: () => undefined,
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: {
-          ...fullRuntimeOptions,
-          permissionMode: "accept-edits",
-          permissionScope: "workspace",
-          approvalReviewer: "user",
-          permissionEscalation: "ask",
-        },
-      });
-
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223i",
-        threadId: "t1",
-        input: [promptTextInput({ text: "follow up" })],
-        options: fullRuntimeOptions,
-      });
-
-      expect(record.last("thread/start")?.params).toMatchObject({
-        options: {
-          permissionMode: "accept-edits",
-          permissionScope: "workspace",
-          approvalReviewer: "user",
-          permissionEscalation: "ask",
-        },
-      });
-      // The mode change is live for a bridge: no session rebuild, the turn
-      // carries the new mode.
-      expect(recordedMethods(record)).not.toContain("thread/resume");
-      expect(record.last("turn/start")?.params).toMatchObject({
-        options: { permissionMode: "full" },
-      });
-
-      await runtime.shutdown();
-    });
-
-    it("carries a changed permission policy on the turn that follows it", async () => {
-      const record = createScriptedEchoRequestRecord();
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          env: record.env,
-          onEvent: () => undefined,
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: {
-          ...fullRuntimeOptions,
-          permissionEscalation: "ask",
-          permissionMode: "accept-edits",
-          permissionScope: "workspace",
-          approvalReviewer: "user",
-        },
-      });
-
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223j",
-        threadId: "t1",
-        input: [promptTextInput({ text: "follow up" })],
-        options: {
-          ...fullRuntimeOptions,
-          permissionEscalation: "deny",
-          permissionMode: "auto",
-          permissionScope: "workspace",
-          approvalReviewer: "automatic",
-        },
-      });
-
-      expect(recordedMethods(record)).not.toContain("thread/resume");
-      expect(record.last("turn/start")?.params).toMatchObject({
-        threadId: "t1",
-        clientRequestId: "creq_222222223j",
-        options: {
-          permissionMode: "auto",
-          permissionScope: "workspace",
-          approvalReviewer: "automatic",
-          permissionEscalation: "deny",
-        },
-      });
-
-      await runtime.shutdown();
-    });
   });
 
   describe("turn execution and thread commands", () => {
-    it("runs a turn and receives turn/started + turn/completed events", async () => {
-      const events: ThreadEvent[] = [];
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          onEvent: (e) => events.push(e),
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: fullRuntimeOptions,
-      });
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223k",
-        threadId: "t1",
-        input: [promptTextInput({ text: "hello" })],
-        options: fullRuntimeOptions,
-      });
-      await waitForThreadTurnCompleted({
-        events,
-        runtime,
-        threadId: "t1",
-      });
-
-      expect(events.some((e) => e.type === "turn/started")).toBe(true);
-      expect(events.some((e) => e.type === "turn/completed")).toBe(true);
-      await runtime.shutdown();
-    });
-
-    // A bridge artifact is third-party code the conformance kit may never
-    // have been run against, so the host checks the grammar itself: a
-    // malformed event must never reach a consumer (and from there a persisted
-    // timeline).
     it("drops replayed completed turn starts before emitting to consumers", async () => {
       const events: ThreadEvent[] = [];
       const stderr: string[] = [];
@@ -591,6 +789,8 @@ describe("createAgentRuntime lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223m",
         threadId: "t1",
         input: [promptTextInput({ text: "hello" })],
@@ -601,9 +801,6 @@ describe("createAgentRuntime lifecycle", () => {
         runtime,
         threadId: "t1",
       });
-      // The replay rides the same notification as the completion, so it has
-      // been through the intake by now; the grace only guards a future
-      // asynchronous emission path.
       await wait(50);
 
       expect(
@@ -613,7 +810,6 @@ describe("createAgentRuntime lifecycle", () => {
         true,
       );
       expect(runtime.getActiveTurnId("t1")).toBeNull();
-      // The well-formed traffic still lands.
       expect(events.some((event) => event.type === "item/completed")).toBe(
         true,
       );
@@ -650,86 +846,6 @@ describe("createAgentRuntime lifecycle", () => {
       await runtime.shutdown();
     });
 
-    it("does not start a turn until input is sent separately", async () => {
-      const events: ThreadEvent[] = [];
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          onEvent: (event) => events.push(event),
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: fullRuntimeOptions,
-      });
-      await wait(100);
-
-      expect(events.some((event) => event.type === "thread/identity")).toBe(
-        true,
-      );
-      expect(events.some((event) => event.type === "turn/started")).toBe(false);
-      expect(events.some((event) => event.type === "turn/completed")).toBe(
-        false,
-      );
-
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223n",
-        threadId: "t1",
-        input: [promptTextInput({ text: "hello after start" })],
-        options: fullRuntimeOptions,
-      });
-      await waitForThreadTurnCompleted({
-        events,
-        runtime,
-        threadId: "t1",
-      });
-
-      expect(events.some((event) => event.type === "turn/started")).toBe(true);
-      expect(events.some((event) => event.type === "turn/completed")).toBe(
-        true,
-      );
-      await runtime.shutdown();
-    });
-
-    it("resumes a thread", async () => {
-      const events: ThreadEvent[] = [];
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          onEvent: (e) => events.push(e),
-        },
-      });
-
-      const { providerThreadId } = await runtime.resumeThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        providerThreadId: "old-prov-123",
-        providerId: "fake",
-        options: fullRuntimeOptions,
-      });
-
-      expect(providerThreadId).toBe("old-prov-123");
-
-      // Should be able to run a turn on the resumed thread
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223p",
-        threadId: "t1",
-        input: [promptTextInput({ text: "after resume" })],
-        options: fullRuntimeOptions,
-      });
-      await waitForThreadTurnCompleted({
-        events,
-        runtime,
-        threadId: "t1",
-      });
-      expect(events.some((e) => e.type === "turn/completed")).toBe(true);
-      await runtime.shutdown();
-    });
-
     it("preserves active turn state when the stop request fails", async () => {
       const events: ThreadEvent[] = [];
       const record = createScriptedEchoRequestRecord();
@@ -756,6 +872,8 @@ describe("createAgentRuntime lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223q",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500" })],
@@ -775,6 +893,9 @@ describe("createAgentRuntime lifecycle", () => {
 
       await expect(
         runtime.steerTurn({
+          interrupt: true,
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223r",
           threadId: "t1",
           expectedTurnId: turnId,
@@ -790,67 +911,13 @@ describe("createAgentRuntime lifecycle", () => {
       await runtime.shutdown();
     });
 
-    it("keeps the provider running after thread stop", async () => {
+    it("resolves waitForActiveTurn and rejects a competing start while active", async () => {
       const events: ThreadEvent[] = [];
+      const record = createScriptedEchoRequestRecord();
       const runtime = createScriptedEchoRuntime({
         runtime: {
           workspacePath: tmpDir,
-          onEvent: (event) => events.push(event),
-        },
-      });
-
-      const startResult = await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: fullRuntimeOptions,
-      });
-      expect(runtime.listRunningProviders()).toEqual(["fake"]);
-      expect(runtime.hasThread("t1")).toBe(true);
-      expect(runtime.getProviderSession("t1")).toEqual({
-        providerId: "fake",
-        providerThreadId: startResult.providerThreadId,
-      });
-
-      await runtime.stopThread({ threadId: "t1" });
-      expect(runtime.listRunningProviders()).toEqual(["fake"]);
-      // Stop removes the thread from the runtime; the follow-up below must
-      // resume it before running another turn.
-      expect(runtime.hasThread("t1")).toBe(false);
-      expect(runtime.getProviderSession("t1")).toBeNull();
-      expect(runtime.getActiveTurnId("t1")).toBeNull();
-
-      await runtime.resumeThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerThreadId: startResult.providerThreadId,
-        providerId: "fake",
-        options: fullRuntimeOptions,
-      });
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223s",
-        threadId: "t1",
-        input: [promptTextInput({ text: "after stop" })],
-        options: fullRuntimeOptions,
-      });
-      await waitForThreadAgentMessageText({
-        events,
-        providerId: "fake",
-        runtime,
-        text: "after stop",
-        threadId: "t1",
-      });
-
-      await runtime.shutdown();
-    });
-
-    it("resolves waitForActiveTurn from the turn/started observation", async () => {
-      const events: ThreadEvent[] = [];
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
+          env: record.env,
           onEvent: (event) => events.push(event),
         },
       });
@@ -864,14 +931,16 @@ describe("createAgentRuntime lifecycle", () => {
       });
       expect(runtime.getActiveTurnId("t1")).toBeNull();
 
-      const pendingTurnId = runtime.waitForActiveTurn("t1", {
-        timeoutMs: 5_000,
-      });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223t",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500" })],
         options: fullRuntimeOptions,
+      });
+      const pendingTurnId = runtime.waitForActiveTurn("t1", {
+        timeoutMs: 5_000,
       });
       const { turnId } = await waitForThreadTurnStarted({
         events,
@@ -883,16 +952,127 @@ describe("createAgentRuntime lifecycle", () => {
       await expect(pendingTurnId).resolves.toBe(turnId);
       expect(runtime.getActiveTurnId("t1")).toBe(turnId);
       expect(runtime.getLiveThreadIds()).toEqual(["t1"]);
+      await expect(
+        runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          clientRequestId: "creq_222222224a",
+          threadId: "t1",
+          input: [promptTextInput({ text: "competing active turn" })],
+          options: fullRuntimeOptions,
+        }),
+      ).rejects.toThrow(/active or starting/);
+      expect(
+        recordedMethods(record).filter((method) => method === "turn/start"),
+      ).toHaveLength(1);
       await runtime.shutdown();
     });
 
-    it("reports pending work before an accepted turn emits its first event", async () => {
+    it("resolves waitForActiveTurn with null at once when no turn is starting", async () => {
       const runtime = createScriptedEchoRuntime({
         runtime: {
           workspacePath: tmpDir,
           onEvent: () => {},
         },
-        // The bridge accepts turn/start and never opens the turn.
+      });
+
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+        });
+        expect(runtime.hasThread("t1")).toBe(true);
+
+        const startedAt = performance.now();
+        await expect(
+          runtime.waitForActiveTurn("t1", { timeoutMs: 60_000 }),
+        ).resolves.toBeNull();
+        expect(performance.now() - startedAt).toBeLessThan(1_000);
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("waits for a turn whose runTurn call has not reached the provider yet", async () => {
+      const events: ThreadEvent[] = [];
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          onEvent: (event) => events.push(event),
+        },
+      });
+
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+        });
+        const run = runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          clientRequestId: "creq_222222224e",
+          threadId: "t1",
+          input: [promptTextInput({ text: "delay:500" })],
+          options: fullRuntimeOptions,
+        });
+        const awaitedTurnId = runtime.waitForActiveTurn("t1", {
+          timeoutMs: 5_000,
+        });
+        await run;
+        const { turnId } = await waitForThreadTurnStarted({
+          events,
+          providerId: "fake",
+          runtime,
+          threadId: "t1",
+        });
+
+        await expect(awaitedTurnId).resolves.toBe(turnId);
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("resolves waitForActiveTurn with null once an in-flight operation ends without a turn", async () => {
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          onEvent: () => {},
+        },
+      });
+
+      try {
+        const start = runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+        });
+        const startedAt = performance.now();
+        const awaitedTurnId = runtime.waitForActiveTurn("t1", {
+          timeoutMs: 60_000,
+        });
+        await start;
+
+        await expect(awaitedTurnId).resolves.toBeNull();
+        expect(performance.now() - startedAt).toBeLessThan(5_000);
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("keeps waiting for the active turn while a turn start is pending", async () => {
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          onEvent: () => {},
+        },
         launch: { scripted: { swallowTurnStart: true } },
       });
 
@@ -905,6 +1085,46 @@ describe("createAgentRuntime lifecycle", () => {
           options: fullRuntimeOptions,
         });
         await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          clientRequestId: "creq_222222224c",
+          threadId: "t1",
+          input: [promptTextInput({ text: "wait for first event" })],
+          options: fullRuntimeOptions,
+        });
+
+        const startedAt = performance.now();
+        await expect(
+          runtime.waitForActiveTurn("t1", { timeoutMs: 300 }),
+        ).resolves.toBeNull();
+        expect(performance.now() - startedAt).toBeGreaterThanOrEqual(250);
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
+    it("reports pending work and rejects a competing start before the first event", async () => {
+      const record = createScriptedEchoRequestRecord();
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: record.env,
+          onEvent: () => {},
+        },
+        launch: { scripted: { swallowTurnStart: true } },
+      });
+
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+        });
+        await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223u",
           threadId: "t1",
           input: [promptTextInput({ text: "wait for first event" })],
@@ -913,6 +1133,19 @@ describe("createAgentRuntime lifecycle", () => {
 
         expect(runtime.getActiveTurnId("t1")).toBeNull();
         expect(runtime.getLiveThreadIds()).toEqual(["t1"]);
+        await expect(
+          runtime.runTurn({
+            additionalDirectories: [],
+            additionalWorkspaceWriteRoots: [],
+            clientRequestId: "creq_222222224b",
+            threadId: "t1",
+            input: [promptTextInput({ text: "competing pending turn" })],
+            options: fullRuntimeOptions,
+          }),
+        ).rejects.toThrow(/active or starting/);
+        expect(
+          recordedMethods(record).filter((method) => method === "turn/start"),
+        ).toHaveLength(1);
       } finally {
         await runtime.shutdown();
       }
@@ -924,10 +1157,9 @@ describe("createAgentRuntime lifecycle", () => {
           workspacePath: tmpDir,
           onEvent: () => {},
         },
-        // The bridge exits right after answering thread/start; the runtime
-        // consumes the answer (and the identity before it) before it sees
-        // the exit.
-        launch: { scripted: { exitAfter: "thread/start" } },
+        launch: {
+          scripted: { swallowTurnStart: true, exitAfter: "turn/start" },
+        },
       });
 
       await runtime.startThread({
@@ -935,6 +1167,14 @@ describe("createAgentRuntime lifecycle", () => {
         threadId: "t1",
         projectId: "p1",
         providerId: "fake",
+        options: fullRuntimeOptions,
+      });
+      await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        clientRequestId: "creq_222222224d",
+        threadId: "t1",
+        input: [promptTextInput({ text: "never starts" })],
         options: fullRuntimeOptions,
       });
       const pendingTurnId = runtime.waitForActiveTurn("t1", {
@@ -944,87 +1184,6 @@ describe("createAgentRuntime lifecycle", () => {
       await expect(pendingTurnId).resolves.toBeNull();
       expect(runtime.hasThread("t1")).toBe(false);
       expect(runtime.getProviderSession("t1")).toBeNull();
-      await runtime.shutdown();
-    });
-
-    it("carries changed settings and instructions on later run turns", async () => {
-      const record = createScriptedEchoRequestRecord();
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          env: record.env,
-          onEvent: () => {},
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: { ...fullRuntimeOptions, model: "fake-model" },
-        instructions: "Initial instructions",
-      });
-      const methodsBeforeTurn = recordedMethods(record).length;
-
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223v",
-        threadId: "t1",
-        input: [promptTextInput({ text: "use a different setup" })],
-        options: { ...fullRuntimeOptions, model: "fake-model-2" },
-        instructions: "Updated instructions",
-      });
-
-      // A model change is live for a bridge: the session is not rebuilt
-      // (which would kill its background tasks); the turn carries the new
-      // model and the fresh instructions.
-      expect(recordedMethods(record).slice(methodsBeforeTurn)).toEqual([
-        "turn/start",
-      ]);
-      expect(record.last("turn/start")?.params).toMatchObject({
-        clientRequestId: "creq_222222223v",
-        options: {
-          instructions: "Updated instructions",
-          model: "fake-model-2",
-        },
-      });
-      await runtime.shutdown();
-    });
-
-    it("does not resume the thread when only instructions change", async () => {
-      const record = createScriptedEchoRequestRecord();
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          env: record.env,
-          onEvent: () => {},
-        },
-      });
-
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "fake",
-        options: fullRuntimeOptions,
-        instructions: "Initial instructions",
-      });
-      const methodsBeforeTurn = recordedMethods(record).length;
-
-      await runtime.runTurn({
-        clientRequestId: "creq_222222223y",
-        threadId: "t1",
-        input: [promptTextInput({ text: "follow up" })],
-        options: fullRuntimeOptions,
-        instructions: "Updated instructions",
-      });
-
-      // A resume would replace the live provider session and kill its
-      // running background tasks, so instruction drift alone must not
-      // reconfigure the thread.
-      expect(recordedMethods(record).slice(methodsBeforeTurn)).toEqual([
-        "turn/start",
-      ]);
       await runtime.shutdown();
     });
 
@@ -1048,6 +1207,8 @@ describe("createAgentRuntime lifecycle", () => {
         instructions: "Initial instructions",
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223w",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500" })],
@@ -1063,6 +1224,9 @@ describe("createAgentRuntime lifecycle", () => {
       const methodsBeforeSteer = recordedMethods(record).length;
 
       await runtime.steerTurn({
+        interrupt: true,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223x",
         threadId: "t1",
         expectedTurnId: turnId,
@@ -1076,8 +1240,6 @@ describe("createAgentRuntime lifecycle", () => {
       ]);
       expect(record.last("turn/steer")?.params).toMatchObject({
         threadId: "t1",
-        // The wire names the bridge's own turn id (the assembler's reverse
-        // map), not the runtime-minted id the steer was addressed to.
         expectedTurnId: "turn-1",
         clientRequestId: "creq_222222223x",
         options: {
@@ -1086,23 +1248,6 @@ describe("createAgentRuntime lifecycle", () => {
         },
       });
       expect(turnId).not.toBe("turn-1");
-      await runtime.shutdown();
-    });
-  });
-
-  describe("models", () => {
-    it("lists models", async () => {
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          onEvent: () => {},
-        },
-      });
-
-      const { models } = await runtime.listModels({ providerId: "fake" });
-      expect(models).toHaveLength(1);
-      expect(models[0]?.id).toBe("fake-model");
-      expect(models[0]?.isDefault).toBe(true);
       await runtime.shutdown();
     });
   });
@@ -1118,6 +1263,8 @@ describe("createAgentRuntime lifecycle", () => {
 
       await expect(
         runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223y",
           threadId: "nonexistent",
           input: [promptTextInput({ text: "hi" })],

@@ -1,11 +1,3 @@
-/**
- * A4 — production-thread row snapshots.
- *
- * Projects every corpus thread through the timeline route path and compares
- * the rows with the snapshot written at the last accepted baseline. Runs only
- * when `BB_PROVIDER_CORPUS_DIR` points at the private corpus; see
- * docs/debugging-and-qa.md ("Provider corpus") for write and compare runs.
- */
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -29,11 +21,24 @@ import {
   normalizeJson,
   readAllowlist,
   resolveSnapshotMode,
+  resolveSnapshotRowsDir,
   unifiedJsonDiff,
   type JsonDiff,
   type JsonValue,
   type LoadedCorpusThread,
 } from "./corpus-harness.js";
+import {
+  classifyRowSnapshotDiff,
+  createRowDiffReport,
+  describeRowChange,
+  formatRowDiffReport,
+  idleRowDiffClasses,
+  mergeRowDiffReport,
+  readRowDiffClasses,
+  resolveRowDiffClassesPath,
+  type RowDiffClass,
+  type RowSnapshotVariants,
+} from "./row-diff-classes.js";
 
 const PER_THREAD_TIMEOUT_MS = 5 * 60_000;
 const PRINTED_DIFF_THREAD_LIMIT = 3;
@@ -45,10 +50,6 @@ interface RowSnapshot {
   variants: Record<string, { pages: unknown[] }>;
 }
 
-/**
- * Top-level rows plus the children a completed turn carries in the nested
- * variant (the default variant summarizes a turn and leaves `children` null).
- */
 function countTimelineRows(rows: readonly TimelineRow[]): number {
   let count = 0;
   for (const row of rows) {
@@ -88,16 +89,11 @@ function buildRowSnapshot(
   return { rows, snapshot: normalizeJson(snapshot) };
 }
 
-/**
- * The reader already restricts ids to one safe path segment; this keeps the
- * resolved file under the rows root even if that validation ever loosens.
- */
 function snapshotFilePath(
-  snapshotsDir: string,
+  rowsRoot: string,
   provider: string,
   threadId: string,
 ): string {
-  const rowsRoot = path.resolve(snapshotsDir, "rows");
   const filePath = path.resolve(rowsRoot, provider, `${threadId}.json`);
   if (!filePath.startsWith(`${rowsRoot}${path.sep}`)) {
     throw new Error(
@@ -120,14 +116,19 @@ function formatDiffs(diffs: readonly JsonDiff[], limit: number): string {
 const available = corpusAvailable();
 const mode = resolveSnapshotMode();
 const corpusThreads = available ? listCorpusThreads() : [];
+const rowClassesPath = resolveRowDiffClassesPath();
 
 describe.skipIf(!available)("provider corpus row snapshots", () => {
-  // The describe body still runs at collection time when the suite is skipped,
-  // so everything here must tolerate a missing corpus.
   const corpusDir = resolveProviderCorpusDir() ?? "";
   const snapshotsDir = path.join(corpusDir, "snapshots");
+  const rowsDir = resolveSnapshotRowsDir(snapshotsDir);
   const allowlist = available ? readAllowlist(snapshotsDir) : [];
   const usedAllowlistEntries = new Set<number>();
+  const rowClasses: RowDiffClass[] =
+    available && rowClassesPath !== null
+      ? readRowDiffClasses(rowClassesPath)
+      : [];
+  const rowClassReport = createRowDiffReport();
   let registry: ProviderRegistryService | null = null;
   const totals = {
     bytes: 0,
@@ -159,12 +160,9 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
         totals.threads += 1;
         totals.rows += built.rows;
         totals.bytes += Buffer.byteLength(serialized);
-        const filePath = snapshotFilePath(snapshotsDir, provider, threadId);
+        const filePath = snapshotFilePath(rowsDir, provider, threadId);
 
         if (mode === "write") {
-          // A baseline must not depend on the wall clock or on iteration
-          // order: a second projection of the same rows has to match
-          // byte-for-byte before it is worth writing down.
           const rebuilt = buildRowSnapshot(loaded, corpusThread, registry);
           expect(JSON.stringify(rebuilt.snapshot)).toBe(
             JSON.stringify(built.snapshot),
@@ -182,6 +180,40 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
         const expected = normalizeJson(
           JSON.parse(fs.readFileSync(filePath, "utf8")),
         );
+        if (rowClassesPath !== null) {
+          const report = createRowDiffReport();
+          const changes = classifyRowSnapshotDiff(
+            `${provider}/${threadId}`,
+            expected as RowSnapshotVariants,
+            built.snapshot as RowSnapshotVariants,
+            rowClasses,
+            report,
+          );
+          mergeRowDiffReport(rowClassReport, report);
+          totals.allowedDiffs += changes - report.unclassified.length;
+          if (report.unclassified.length > 0) {
+            totals.diffThreads.push(threadId);
+            if (totals.printedDiffThreads < PRINTED_DIFF_THREAD_LIMIT) {
+              totals.printedDiffThreads += 1;
+              console.log(
+                [
+                  `Row changes for ${threadId} (${provider}) outside every class in ${rowClassesPath}:`,
+                  ...report.unclassified
+                    .slice(0, 20)
+                    .map(
+                      (change) =>
+                        `  ${describeRowChange(change)} ${JSON.stringify(change).slice(0, 400)}`,
+                    ),
+                ].join("\n"),
+              );
+            }
+            const first = report.unclassified[0];
+            throw new Error(
+              `${threadId} (${provider}) has ${report.unclassified.length} row change(s) no class claims; first: ${first ? describeRowChange(first) : "?"}`,
+            );
+          }
+          return;
+        }
         const diffs = diffJson(expected, built.snapshot);
         const matched = applyAllowlist(
           allowlist,
@@ -209,7 +241,7 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
             );
           }
           throw new Error(
-            `${threadId} (${provider}) has ${matched.unallowed.length} row diff(s) not covered by snapshots/allowlist.json; first: ${matched.unallowed[0]?.pointer}`,
+            `${threadId} (${provider}) has ${matched.unallowed.length} row diff(s) not covered by the allowlist; first: ${matched.unallowed[0]?.pointer}`,
           );
         }
       } finally {
@@ -225,8 +257,6 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
     }
     const wallMs = Math.round(performance.now() - totals.startedAt);
     const megabytes = (totals.bytes / (1024 * 1024)).toFixed(1);
-    // The vitest config silences console output of passing tests; stdout
-    // still reaches the terminal, and the JSON file survives the run.
     process.stdout.write(
       `Row snapshots (${mode}): ${totals.threads} threads, ${totals.rows} rows, ${megabytes} MB, ${wallMs} ms\n`,
     );
@@ -242,6 +272,16 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
           wallMs,
           diffThreads: totals.diffThreads,
           allowedDiffs: totals.allowedDiffs,
+          ...(rowClassesPath === null
+            ? {}
+            : {
+                rowClassesFile: rowClassesPath,
+                rowClasses: Object.fromEntries(rowClassReport.claims),
+                containerBoundsBy: Object.fromEntries(
+                  rowClassReport.containerBoundsBy,
+                ),
+                unclassified: rowClassReport.unclassified.length,
+              }),
         },
         null,
         2,
@@ -254,6 +294,18 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
       console.log(
         `Row snapshot diffs in ${totals.diffThreads.length} thread(s): ${totals.diffThreads.join(", ")}`,
       );
+    }
+    if (rowClassesPath !== null) {
+      process.stdout.write(
+        `Row change classes (${rowClassesPath}):\n${formatRowDiffReport(rowClasses, rowClassReport)}\n`,
+      );
+      if (totals.threads === corpusThreads.length) {
+        expect(
+          idleRowDiffClasses(rowClasses, rowClassReport),
+          "every class in the row-classes file must claim at least one change",
+        ).toEqual([]);
+      }
+      return;
     }
     const usedEntries = allowlist.filter((_, index) =>
       usedAllowlistEntries.has(index),
@@ -275,7 +327,6 @@ describe.skipIf(!available)("provider corpus row snapshots", () => {
           .join("\n")}`,
       );
     }
-    // A filtered run (`-t thr_…`) leaves most entries legitimately unused.
     if (totals.threads === corpusThreads.length) {
       expect(
         unusedEntries.map((entry) => describeAllowlistEntry(entry)),

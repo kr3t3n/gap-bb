@@ -1,15 +1,13 @@
 import { getEnvironment, getThread } from "@bb/db";
-import {
-  PERSONAL_PROJECT_ID,
-  type Environment,
-  type PromptInput,
-  type Thread,
-} from "@bb/domain";
-import type { EnvironmentArgs, ForkThreadRequest } from "@bb/server-contract";
+import type { EnvironmentRow } from "@bb/db";
+import type { PromptInput, Thread } from "@bb/domain";
+import type { ForkThreadRequest } from "@bb/server-contract";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
-import { getLastExecutionOptions } from "./thread-events.js";
+import {
+  resolveExistingThreadPermissionMode,
+  tryResolveExistingThreadExecutionPlan,
+} from "./thread-execution-plan.js";
 import { createThreadFromRequest } from "./thread-create.js";
 
 type ThreadForkDeps = LoggedPendingInteractionWorkSessionDeps;
@@ -48,7 +46,7 @@ function requireForkCapableProvider(
 function requireSourceEnvironment(
   deps: Pick<ThreadForkDeps, "db">,
   sourceThread: Thread,
-): Environment {
+): EnvironmentRow {
   const environment =
     sourceThread.environmentId === null
       ? null
@@ -63,49 +61,22 @@ function requireSourceEnvironment(
   return environment;
 }
 
-function resolveForkEnvironment(
-  sourceEnvironment: Environment,
-  args: {
-    projectId: string;
-    workspace: ForkThreadRequest["workspace"];
-  },
-): EnvironmentArgs {
-  if (args.workspace === "reuse") {
-    return { type: "reuse", environmentId: sourceEnvironment.id };
-  }
-  if (
-    args.projectId === PERSONAL_PROJECT_ID ||
-    sourceEnvironment.workspaceProvisionType === "personal"
-  ) {
-    return {
-      type: "host",
-      hostId: sourceEnvironment.hostId,
-      workspace: { type: "personal" },
-    };
-  }
-  const sourceBranchName = sourceEnvironment.branchName?.trim();
-  return {
-    type: "host",
-    hostId: sourceEnvironment.hostId,
-    workspace: {
-      type: "managed-worktree",
-      baseBranch: sourceBranchName
-        ? { kind: "named", name: sourceBranchName }
-        : { kind: "default" },
-    },
-  };
-}
-
 export async function createThreadForkFromRequest(
   deps: ThreadForkDeps,
   request: ForkThreadRequest,
+  attribution: { createdByUserId: string },
 ) {
   const sourceThread = requireForkSourceThread(deps, request.sourceThreadId);
   requireForkCapableProvider(deps, sourceThread);
   const sourceEnvironment = requireSourceEnvironment(deps, sourceThread);
-  // A fork continues the source conversation, so it defaults to the source's
-  // recorded execution options rather than provider defaults.
-  const sourceExecution = getLastExecutionOptions(deps, sourceThread.id);
+  const sourceExecution =
+    (
+      await tryResolveExistingThreadExecutionPlan(deps, {
+        executionSource: "client/thread/start",
+        input: {},
+        threadId: sourceThread.id,
+      })
+    )?.resolvedExecution ?? null;
   const visibleInput = request.input ?? [];
   const agentContextSeed = request.agentContextSeed ?? [];
   const input: PromptInput[] = [...agentContextSeed, ...visibleInput];
@@ -115,18 +86,23 @@ export async function createThreadForkFromRequest(
   return createThreadFromRequest(
     deps,
     {
-      environment: resolveForkEnvironment(sourceEnvironment, {
-        projectId: sourceThread.projectId,
-        workspace: request.workspace,
-      }),
+      createdByUserId: attribution.createdByUserId,
+      environment: request.environment ?? {
+        type: "reuse",
+        environmentId: sourceEnvironment.id,
+      },
       input,
       origin: request.origin,
       ...(request.originPluginId === undefined
         ? {}
         : { originPluginId: request.originPluginId }),
+      ...(request.pluginMetadata === undefined
+        ? {}
+        : { pluginMetadata: request.pluginMetadata }),
       originKind: "fork",
       permissionMode:
         request.permissionMode ??
+        sourceExecution?.permissionMode ??
         resolveExistingThreadPermissionMode(deps, sourceThread.id),
       ...(sourceExecution?.model ? { model: sourceExecution.model } : {}),
       ...(sourceExecution?.reasoningLevel
@@ -137,9 +113,16 @@ export async function createThreadForkFromRequest(
         : {}),
       projectId: sourceThread.projectId,
       providerId: sourceThread.providerId,
+      ...(request.visibility === "visible"
+        ? {
+            sectionId: sourceThread.sectionId,
+            pinned: sourceThread.pinnedAt !== null,
+          }
+        : {}),
       ...(request.sourceSeqEnd === undefined
         ? {}
         : { sourceSeqEnd: request.sourceSeqEnd }),
+      lifecycleOwnerThreadId: request.lifecycleOwnerThreadId,
       sourceThreadId: sourceThread.id,
       startedOnBehalfOf: isSeedOnlyIdleFork
         ? { initiator: "agent", senderThreadId: sourceThread.id }

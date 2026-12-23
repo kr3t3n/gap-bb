@@ -1,4 +1,5 @@
 import { createContext, type ReactNode } from "react";
+import type { WorkspaceOpenTarget } from "@bb/host-daemon-contract";
 import type { MarkdownPreviewLinkHandler } from "./markdown-link.js";
 import type {
   MarkdownAbsoluteLocalFileLinkRouting,
@@ -7,7 +8,6 @@ import type {
   MarkdownRelativeLocalFileLinkRouting,
 } from "./markdown-local-file-link.js";
 
-/** One action in a local file link's right-click menu. */
 interface MarkdownLocalFileContextMenuAction {
   id: string;
   label: ReactNode;
@@ -35,35 +35,36 @@ export type MarkdownLocalFileContextMenuItem =
   | MarkdownLocalFileContextMenuLeafItem
   | MarkdownLocalFileContextMenuSubmenu;
 
-/**
- * Right-click menu items for local file links. Null/empty = no menu; left-click
- * behavior is unchanged either way.
- */
 type MarkdownLocalFileContextMenuItemsProvider = (
   link: MarkdownPreviewLocalFileLink,
 ) => MarkdownLocalFileContextMenuItem[] | null;
 
-/**
- * Context, not a routing field: local file links render across the thread
- * timeline and every file-preview surface, whose link routings are built in
- * many places — one provider at the view root covers them all uniformly.
- */
 export const MarkdownLocalFileContextMenuContext =
   createContext<MarkdownLocalFileContextMenuItemsProvider | null>(null);
 
+export const MarkdownLocalFileOpenTargetsContext = createContext<
+  readonly WorkspaceOpenTarget[]
+>([]);
+
 export interface MarkdownLocalFileLinkRouting {
   absoluteLinks: MarkdownAbsoluteLocalFileLinkRouting;
+  hostId: string | null;
   onOpenLink: MarkdownPreviewLocalFileLinkHandler;
   relativeLinks?: MarkdownRelativeLocalFileLinkRouting;
 }
 
 export interface MarkdownLocalImageRouting {
+  imagesOnly?: true;
   absolutePaths: MarkdownAbsoluteLocalFileLinkRouting;
   relativePaths?: MarkdownRelativeLocalFileLinkRouting;
-  resolveSrc: (image: MarkdownPreviewLocalFileLink) => string;
+  resolveSrc: (
+    image: MarkdownPreviewLocalFileLink,
+    sourceKind: "absolute" | "relative",
+  ) => string;
 }
 
 export interface MarkdownLinkRouting {
+  headingAnchors?: true;
   localFile?: MarkdownLocalFileLinkRouting;
   localImage?: MarkdownLocalImageRouting;
   onOpenLink?: MarkdownPreviewLinkHandler;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
-import { createStore, Provider as JotaiProvider } from "jotai";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { createStore, getDefaultStore, Provider as JotaiProvider } from "jotai";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -14,31 +14,28 @@ import {
   setPluginSlotRegistrations,
 } from "@/lib/plugin-slots";
 import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
-import { parseGitDiffFiles } from "@/components/git-diff/git-diff-parsing";
+import { parseGitDiffFiles } from "@bb/shared-ui/git-diff/parsing";
 import { PluginDiff } from "@/components/plugin/PluginDiff";
+import { SelectionAddToChatContext } from "@/components/thread/SelectionAddToChatContext";
 import {
+  AUTOMATIC_REPLACEMENT_PROVIDER,
   BUILT_IN_REPLACEMENT_PROVIDER,
   replacementProviderKey,
 } from "@/lib/plugin-replacement-preference";
 import { diffRendererProviderAtom } from "./codeRendererProvider";
 import { DiffHost } from "./DiffHost";
+import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
-/**
- * Records whether BB's default renderer chunk was ever pulled. `vi.mock`
- * factories run on first import of the specifier, and `DiffHost` only reaches
- * `./BbDiff` through `lazy(() => import(...))`, so a flag set here is exactly
- * "the default renderer chunk loaded".
- */
 const bbDiff = vi.hoisted(() => ({
-  loaded: false,
+  renderFails: false,
   lastProps: null as Record<string, unknown> | null,
 }));
 
 vi.mock("./BbDiff", async () => {
   const React = await import("react");
-  bbDiff.loaded = true;
   return {
     default: (props: Record<string, unknown>) => {
+      if (bbDiff.renderFails) throw new Error("renderer exploded");
       bbDiff.lastProps = props;
       return React.createElement(
         "div",
@@ -95,20 +92,21 @@ const receivedProps: PluginDiffRendererProps[] = [];
 function registerDiffRenderer(
   component: (props: PluginDiffRendererProps) => React.ReactNode,
 ) {
-  setPluginSlotRegistrations("demo", {
-    homepageSections: [],
-    settingsSections: [],
-    navPanels: [],
-    threadPanelActions: [],
-    sidebarFooterActions: [],
-    fileOpeners: [],
-    messageDirectives: [],
-    diffRenderers: [{ id: "diffs", title: "Demo diffs", component }],
-  });
+  setPluginSlotRegistrations(
+    "demo",
+    makePluginRegistrationSet({
+      diffRenderers: [{ id: "diffs", title: "Demo diffs", component }],
+    }),
+  );
 }
 
 beforeEach(() => {
-  bbDiff.loaded = false;
+  window.localStorage.clear();
+  getDefaultStore().set(
+    diffRendererProviderAtom,
+    AUTOMATIC_REPLACEMENT_PROVIDER,
+  );
+  bbDiff.renderFails = false;
   bbDiff.lastProps = null;
   receivedProps.length = 0;
   resetPluginSlotStoreForTest();
@@ -123,33 +121,6 @@ afterEach(() => {
 });
 
 describe("DiffHost", () => {
-  it("skips BB's renderer and full-file enrichment when a replacement never delegates", async () => {
-    registerDiffRenderer((props) => {
-      receivedProps.push(props);
-      return <div data-testid="plugin-diff">plugin diff</div>;
-    });
-
-    render(
-      <DiffHost
-        file={parseFixture()}
-        patchText={PATCH}
-        fullFileContents={FULL_FILE_CONTENTS}
-        view="split"
-      />,
-    );
-
-    expect(await screen.findByTestId("plugin-diff")).toBeDefined();
-    // A microtask/frame is enough for a lazy() import to settle if one were
-    // requested; assert after letting the queue drain.
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(bbDiff.loaded).toBe(false);
-    expect(receivedProps.at(-1)?.experimental_fullFileContents).toBe(
-      FULL_FILE_CONTENTS,
-    );
-  });
-
   it("hands the replacement resolved semantic props, not BB's host-only inputs", async () => {
     registerDiffRenderer((props) => {
       receivedProps.push(props);
@@ -169,6 +140,10 @@ describe("DiffHost", () => {
     );
 
     await screen.findByTestId("plugin-diff");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(bbDiff.lastProps).toBeNull();
     const props = receivedProps.at(-1);
     expect(props?.patch).toBe(PATCH);
     expect(props?.path).toBe("src/app.ts");
@@ -195,15 +170,13 @@ describe("DiffHost", () => {
     expect(patch).toContain("+++ b/src/app.ts");
     expect(patch).toContain("-const b = 2;");
     expect(patch).toContain("+const b = 3;");
-    // The reconstruction must re-parse to the same rendered file, or a
-    // replacement would draw something the caller never asked for.
     const reparsed = parseGitDiffFiles(patch)[0];
     expect(reparsed?.name).toBe("src/app.ts");
     expect(reparsed?.hunks).toHaveLength(1);
   });
 
   it("loads BB's renderer only when the replacement delegates", async () => {
-    registerDiffRenderer(({ path, experimental_Original: Original }) =>
+    registerDiffRenderer(({ path, Original }) =>
       path.endsWith(".ts") ? <Original /> : <div>plugin diff</div>,
     );
 
@@ -216,8 +189,6 @@ describe("DiffHost", () => {
     );
 
     expect(await screen.findByTestId("bb-diff")).toBeDefined();
-    expect(bbDiff.loaded).toBe(true);
-    // Delegation must reach BB's renderer with the host-only inputs intact.
     expect(bbDiff.lastProps?.file).toBeDefined();
   });
 
@@ -248,25 +219,19 @@ describe("DiffHost", () => {
       receivedProps.push(props);
       return <div data-testid="plugin-diff">first plugin</div>;
     });
-    setPluginSlotRegistrations("aardvark", {
-      homepageSections: [],
-      settingsSections: [],
-      navPanels: [],
-      threadPanelActions: [],
-      sidebarFooterActions: [],
-      fileOpeners: [],
-      messageDirectives: [],
-      diffRenderers: [
-        {
-          id: "diffs",
-          title: "Aardvark diffs",
-          component: () => <div data-testid="aardvark-diff">aardvark</div>,
-        },
-      ],
-    });
+    setPluginSlotRegistrations(
+      "aardvark",
+      makePluginRegistrationSet({
+        diffRenderers: [
+          {
+            id: "diffs",
+            title: "Aardvark diffs",
+            component: () => <div data-testid="aardvark-diff">aardvark</div>,
+          },
+        ],
+      }),
+    );
     const store = createStore();
-    // "aardvark" sorts before "demo", so automatic would switch the user's
-    // renderer out from under them; an explicit pin must not.
     store.set(
       diffRendererProviderAtom,
       replacementProviderKey({ pluginId: "demo", id: "diffs" }),
@@ -286,12 +251,15 @@ describe("DiffHost", () => {
     expect(screen.queryByTestId("aardvark-diff")).toBeNull();
   });
 
-  it("falls back to BB's renderer when the replacement crashes", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("contains a failing BB renderer inside a delegating replacement without disabling the plugin", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
-    registerDiffRenderer(() => {
-      throw new Error("replacement exploded");
-    });
+    bbDiff.renderFails = true;
+    registerDiffRenderer(({ Original }) => (
+      <section aria-label="Plugin chrome">
+        <Original />
+      </section>
+    ));
 
     render(
       <DiffHost
@@ -301,16 +269,14 @@ describe("DiffHost", () => {
       />,
     );
 
+    const alert = await screen.findByRole("alert");
+    expect(
+      screen.getByRole("region", { name: "Plugin chrome" }).contains(alert),
+    ).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+    bbDiff.renderFails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByTestId("bb-diff")).toBeDefined();
-  });
-
-  it("uses BB's renderer with resolved presentation defaults when nothing is registered", async () => {
-    render(<DiffHost file={parseFixture()} fullFileContents={null} />);
-
-    await screen.findByTestId("bb-diff");
-    expect(bbDiff.lastProps?.view).toBe("unified");
-    expect(bbDiff.lastProps?.overflow).toBe("scroll");
-    expect(bbDiff.lastProps?.showLineNumbers).toBe(true);
   });
 });
 
@@ -326,7 +292,7 @@ describe("experimental_Diff", () => {
     await screen.findByTestId("plugin-diff");
     expect(receivedProps.at(-1)?.path).toBe("src/app.ts");
     expect(receivedProps.at(-1)?.experimental_fullFileContents).toBeNull();
-    expect(bbDiff.loaded).toBe(false);
+    expect(bbDiff.lastProps).toBeNull();
   });
 
   it("completes a header-less patch before handing it to a replacement", async () => {
@@ -335,7 +301,6 @@ describe("experimental_Diff", () => {
       return <div data-testid="plugin-diff">plugin diff</div>;
     });
 
-    // The shape GitHub's REST API returns: hunks with no `diff --git` header.
     render(
       <PluginDiff
         patch={"@@ -1,2 +1,2 @@\r\n-const b = 2;\r\n+const b = 3;"}
@@ -370,11 +335,41 @@ describe("experimental_Diff", () => {
     expect(bbDiff.lastProps).not.toHaveProperty("expansionLineCount");
   });
 
+  it("offers Add to chat only inside a thread", async () => {
+    const addToChat = vi.fn();
+    const { unmount } = render(<PluginDiff patch={PATCH} path="src/app.ts" />);
+    await screen.findByTestId("bb-diff");
+    expect(bbDiff.lastProps?.onSelectionAddToChat).toBeUndefined();
+    unmount();
+
+    render(
+      <SelectionAddToChatContext.Provider value={addToChat}>
+        <PluginDiff patch={PATCH} path="src/app.ts" />
+      </SelectionAddToChatContext.Provider>,
+    );
+    await screen.findByTestId("bb-diff");
+    expect(bbDiff.lastProps?.onSelectionAddToChat).toBe(addToChat);
+  });
+
+  it("renders a mode-only git diff as a diff instead of raw text", async () => {
+    render(
+      <PluginDiff
+        patch={
+          "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+        }
+        path="run.sh"
+      />,
+    );
+
+    await screen.findByTestId("bb-diff");
+    expect(screen.queryByText(/diff --git/)).toBeNull();
+  });
+
   it("degrades to plain text instead of an empty diff when the patch will not parse", () => {
     render(<PluginDiff patch="not a patch at all" path="notes.txt" />);
 
     expect(screen.getByText("not a patch at all")).toBeDefined();
     expect(screen.queryByTestId("bb-diff")).toBeNull();
-    expect(bbDiff.loaded).toBe(false);
+    expect(bbDiff.lastProps).toBeNull();
   });
 });

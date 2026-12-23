@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
   BRIDGE_RECORDING_PROCESS_SCOPE,
   createBridgeRecorder,
@@ -10,34 +10,33 @@ import {
   type BridgeRecordingEntry,
 } from "./bridge-recorder.js";
 
-/**
- * The recorder's one non-trivial job is routing: a response carries only an
- * id, so it must land in the scope of the request it answers, on both the
- * runtime→bridge and bridge→runtime sides. Everything else here (append,
- * split, seq) is what the parity harness's merge-by-seq relies on.
- */
-
-let dir: string;
-
-afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
-});
-
-function readLane(scope: string, direction: string): BridgeRecordingEntry[] {
-  return readFileSync(join(dir, scope, `${direction}.ndjson`), "utf8")
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as BridgeRecordingEntry);
+function recordingFixture() {
+  const dir = mkdtempSync(join(tmpdir(), "bb-bridge-recorder-"));
+  const recorder = createBridgeRecorder({ dir });
+  onTestFinished(() => {
+    recorder.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const readLane = (scope: string, direction: string): BridgeRecordingEntry[] =>
+    readFileSync(join(dir, scope, `${direction}.ndjson`), "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as BridgeRecordingEntry);
+  return { dir, readLane, recorder };
 }
 
 describe("bridge recorder", () => {
   it("routes responses to the scope of the request they answer", () => {
-    dir = mkdtempSync(join(tmpdir(), "bb-bridge-recorder-"));
-    const recorder = createBridgeRecorder({ dir });
+    const { dir, readLane, recorder } = recordingFixture();
 
     recorder.recordRuntimeLine(
       "runtime→bridge",
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {},
+      }),
     );
     recorder.recordRuntimeLine(
       "bridge→runtime",
@@ -52,8 +51,6 @@ describe("bridge recorder", () => {
         params: { threadId: "thr_a" },
       }),
     );
-    // A bridge-originated request for thr_a; the runtime's answer carries the
-    // bridge's id only.
     recorder.recordRuntimeLine(
       "bridge→runtime",
       JSON.stringify({
@@ -65,11 +62,19 @@ describe("bridge recorder", () => {
     );
     recorder.recordRuntimeLine(
       "runtime→bridge",
-      JSON.stringify({ jsonrpc: "2.0", id: "br-7", result: { decision: "allow" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "br-7",
+        result: { decision: "allow" },
+      }),
     );
     recorder.recordRuntimeLine(
       "bridge→runtime",
-      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { providerThreadId: "p" } }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: { providerThreadId: "p" },
+      }),
     );
     recorder.recordRuntimeLine(
       "bridge→runtime",
@@ -96,7 +101,9 @@ describe("bridge recorder", () => {
       ),
     ).toEqual([1]);
     expect(
-      readLane("thr_a", "runtime→bridge").map((entry) => JSON.parse(entry.line).id),
+      readLane("thr_a", "runtime→bridge").map(
+        (entry) => JSON.parse(entry.line).id,
+      ),
     ).toEqual([2, "br-7"]);
     const outbound = readLane("thr_a", "bridge→runtime");
     expect(outbound.map((entry) => JSON.parse(entry.line).id)).toEqual([
@@ -104,7 +111,6 @@ describe("bridge recorder", () => {
       2,
       undefined,
     ]);
-    // One counter across every lane: merging by seq restores the wire order.
     const all = [
       ...readLane(BRIDGE_RECORDING_PROCESS_SCOPE, "runtime→bridge"),
       ...readLane(BRIDGE_RECORDING_PROCESS_SCOPE, "bridge→runtime"),
@@ -117,16 +123,16 @@ describe("bridge recorder", () => {
   });
 
   it("tees a child's stdout and stdin writes as provider lanes", () => {
-    dir = mkdtempSync(join(tmpdir(), "bb-bridge-recorder-"));
-    const recorder = createBridgeRecorder({ dir });
+    const { readLane, recorder } = recordingFixture();
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     recorder.recordChildIo({ stdin, stdout }, { threadId: "thr_b" });
 
     stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
-    // Partial chunks must reassemble into one recorded line.
     stdout.write('{"jsonrpc":"2.0",');
-    stdout.write('"id":1,"result":{}}\n{"jsonrpc":"2.0","method":"turn/started"}\n');
+    stdout.write(
+      '"id":1,"result":{}}\n{"jsonrpc":"2.0","method":"turn/started"}\n',
+    );
     recorder.close();
 
     expect(

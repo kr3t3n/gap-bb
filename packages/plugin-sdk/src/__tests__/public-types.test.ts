@@ -1,12 +1,25 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import type { BbPluginApi } from "../index.js";
+import type {
+  BbPluginApi,
+  PluginEnvironmentProviderDeclaration,
+  PluginEnvironments,
+} from "../index.js";
+import type { PluginProviderIconRegistration } from "../app-contract.js";
 
 type ExpectedBbPluginApiKey =
+  | "internal_DO_NOT_USE_recordPluginUse"
   | "agents"
   | "background"
   | "cli"
   | "events"
+  | "experimental_aiServices"
+  | "experimental_environments"
+  | "experimental_experiment"
+  | "experimental_hooks"
+  | "experimental_machines"
+  | "onInstall"
+  | "experimental_serverAccess"
   | "hosts"
   | "http"
   | "log"
@@ -24,17 +37,25 @@ type ExpectedBbPluginApiKey =
 
 const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "BbPluginApi",
+  "MessageDispatchHookContext",
+  "MessageDispatchHookDecision",
   "PluginAgents",
+  "PluginAiCompleteOptions",
+  "PluginAiServiceDeclaration",
+  "PluginAiServiceStatus",
+  "PluginAiServices",
+  "PluginAiTranscribeOptions",
   "PluginAgentConfiguration",
   "PluginAgentConfigurationContext",
   "PluginAgentToolContentPart",
   "PluginAgentToolContext",
-  "PluginAgentToolExperimentalStatusLabels",
-  "PluginAgentToolPresentation",
+  "PluginRowLabels",
+  "PluginRowPresentation",
   "PluginAgentToolRegistrationBase",
   "PluginAgentToolResult",
   "PluginAgentToolSelection",
   "PluginBackground",
+  "PluginBbSdk",
   "PluginCli",
   "PluginCliCommandInfo",
   "PluginCliContext",
@@ -42,25 +63,64 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginCliOutputLimitError",
   "PluginCliRegistration",
   "PluginCliResult",
+  "PluginDispatchAttemptKind",
+  "PluginEnvironmentValidateDecision",
+  "PluginEnvironmentProviderDeclaration",
+  "PluginEnvironmentProviderRequirements",
+  "PluginEnvironments",
+  "PluginDispatchEnvironmentIntent",
+  "PluginDispatchExecution",
+  "PluginDispatchExecutionSources",
+  "PluginDispatchInput",
   "PluginEvents",
+  "ExperimentalPluginWebSocket",
+  "ExperimentalPluginWebSocketContext",
+  "ExperimentalPluginWebSocketHandler",
+  "ExperimentalPluginWebSocketHandlers",
+  "PluginHookHandler",
+  "PluginHookName",
+  "PluginHookSignatures",
+  "PluginHooks",
   "PluginHosts",
   "PluginHttp",
   "PluginHttpAuthMode",
   "PluginHttpHandler",
+  "ExperimentalPluginHttpCaller",
+  "PluginHttpRouteOptions",
   "PluginInteractionCancelReason",
+  "PluginInteractionDescription",
   "PluginInteractionRequest",
   "PluginInteractionResult",
   "PluginKvStorage",
   "PluginLogger",
+  "PluginMachineProviderDeclaration",
+  "PluginMachineValidateDecision",
+  "PluginMachines",
   "PluginMentionItem",
   "PluginMentionProviderRegistration",
   "PluginMentionSearchContext",
   "PluginMentionTrigger",
+  "ExperimentalPluginMcpServer",
+  "ExperimentalPluginSourceTool",
+  "ExperimentalPluginSourceToolNamespace",
+  "ExperimentalPluginToolSource",
+  "ExperimentalPluginToolSourceListing",
+  "ExperimentalPluginMentionImage",
   "PluginProviderCapabilities",
   "PluginProviderComposerAction",
+  "PluginProviderActiveTurnDisplay",
+  "PluginProviderCompletedTurnDisplay",
   "PluginProviderDeclaration",
+  "ExperimentalPluginProviderEnvContext",
+  "ExperimentalPluginProviderEnvEntry",
+  "ExperimentalPluginProviderEnvHealth",
+  "ExperimentalPluginProviderEnvHealthContext",
   "PluginProviderExtensionKindDeclaration",
   "PluginProviderFallbackModel",
+  "PluginProviderMaintenance",
+  "PluginProviderModelCatalogScope",
+  "PluginProviderNativeRootEntry",
+  "PluginProviderNativeRoots",
   "PluginProviderOptionDescriptor",
   "PluginProviderOptionsContext",
   "PluginProviderPermissionMode",
@@ -82,7 +142,15 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginThreadEventHandler",
   "PluginThreadEventName",
   "PluginThreadEventPayloads",
+  "PluginThreadSettledEvent",
+  "PluginTurnFailedEvent",
   "PluginUi",
+  "PluginServerAccess",
+  "ServerAccessGrant",
+  "ServerAccessProviderDeclaration",
+  "ServerAccessRouteKind",
+  "ThreadDeleteFinalizeHookContext",
+  "ThreadDeleteFinalizeHookDecision",
 ] as const;
 
 const EXPECTED_BACKEND_ROOT_VALUE_EXPORTS = [
@@ -90,6 +158,12 @@ const EXPECTED_BACKEND_ROOT_VALUE_EXPORTS = [
 ] as const;
 
 const EXPECTED_RPC_ROOT_TYPE_EXPORTS = [
+  "ExperimentalPluginRpcCaller",
+  "ExperimentalPluginRpcHandlerContext",
+  "ExperimentalPluginRpcHandlersWithContext",
+  "ExperimentalPluginRpcUser",
+  "ExperimentalRpcKeyedMethod",
+  "ExperimentalRpcKeyedValue",
   "PluginRpcCallArgs",
   "PluginRpcContract",
   "PluginRpcError",
@@ -106,7 +180,11 @@ const EXPECTED_RPC_ROOT_TYPE_EXPORTS = [
   "StandardSchemaV1Result",
 ] as const;
 
-const EXPECTED_RPC_ROOT_VALUE_EXPORTS = ["defineRpcContract"] as const;
+const EXPECTED_RPC_ROOT_VALUE_EXPORTS = [
+  "defineRpcContract",
+  "experimental_PluginRpcCallError",
+  "experimental_PluginRpcRefusal",
+] as const;
 
 const EXPECTED_HOST_ROOT_TYPE_EXPORTS = [
   "ExperimentalHostCallOptions",
@@ -129,6 +207,30 @@ const EXPECTED_HOST_ROOT_TYPE_EXPORTS = [
 
 const EXPECTED_HOST_ROOT_VALUE_EXPORTS = [
   "experimental_defineHostEntry",
+] as const;
+
+const EXPECTED_CLI_SPEC_ROOT_TYPE_EXPORTS = [
+  "PluginCliBooleanOption",
+  "PluginCliCommand",
+  "PluginCliConstraint",
+  "PluginCliDurationOption",
+  "PluginCliDurationUnit",
+  "PluginCliEnumOption",
+  "PluginCliErrorCode",
+  "PluginCliIntegerOption",
+  "PluginCliOption",
+  "PluginCliOptionValues",
+  "PluginCliPositional",
+  "PluginCliPositionalValues",
+  "PluginCliRunInput",
+  "PluginCliSpec",
+  "PluginCliStringOption",
+] as const;
+
+const EXPECTED_CLI_SPEC_ROOT_VALUE_EXPORTS = [
+  "PluginCliError",
+  "cliCommand",
+  "defineCli",
 ] as const;
 
 function namesFromMatches(source: string, pattern: RegExp): string[] {
@@ -214,6 +316,39 @@ describe("backend plugin SDK public surface", () => {
     }
   });
 
+  it("keeps every declarative CLI export in the root declaration bundle", async () => {
+    const [cliSpec, declarations] = await Promise.all([
+      readFile(new URL("../cli-spec.ts", import.meta.url), "utf8"),
+      readFile(
+        new URL("../../bundled-types/bb-plugin-sdk.d.ts", import.meta.url),
+        "utf8",
+      ),
+    ]);
+    const declaredTypes = namesFromMatches(
+      cliSpec,
+      /^export (?:interface|type) ([A-Za-z0-9_]+)/gmu,
+    );
+    const declaredValues = namesFromMatches(
+      cliSpec,
+      /^export (?:class|const|function) ([A-Za-z0-9_]+)/gmu,
+    );
+    expect(declaredTypes).toEqual(
+      [...EXPECTED_CLI_SPEC_ROOT_TYPE_EXPORTS].sort(),
+    );
+    expect(declaredValues).toEqual(
+      [...EXPECTED_CLI_SPEC_ROOT_VALUE_EXPORTS].sort(),
+    );
+
+    const rootTypeExports = rootExportNames(declarations, "type");
+    const rootValueExports = rootExportNames(declarations, "value");
+    for (const exportName of EXPECTED_CLI_SPEC_ROOT_TYPE_EXPORTS) {
+      expect(rootTypeExports.has(exportName), exportName).toBe(true);
+    }
+    for (const exportName of EXPECTED_CLI_SPEC_ROOT_VALUE_EXPORTS) {
+      expect(rootValueExports.has(exportName), exportName).toBe(true);
+    }
+  });
+
   it("keeps every host contract export in the root declaration bundle", async () => {
     const [hostContract, declarations] = await Promise.all([
       readFile(new URL("../host-contract.ts", import.meta.url), "utf8"),
@@ -244,4 +379,24 @@ describe("backend plugin SDK public surface", () => {
       expect(rootValueExports.has(exportName), exportName).toBe(true);
     }
   });
+});
+
+it("requires provider presentation fields in author-facing declarations", () => {
+  expectTypeOf<
+    Pick<PluginProviderIconRegistration, "providerKind">
+  >().toEqualTypeOf<{
+    providerKind: "agent" | "machine" | "environment";
+  }>();
+  expectTypeOf<
+    Pick<PluginEnvironmentProviderDeclaration, "description" | "icon">
+  >().toEqualTypeOf<{
+    description: string;
+    icon: string;
+  }>();
+  expectTypeOf<
+    Pick<Parameters<PluginEnvironments["register"]>[0], "description" | "icon">
+  >().toEqualTypeOf<{
+    description: string;
+    icon: string;
+  }>();
 });

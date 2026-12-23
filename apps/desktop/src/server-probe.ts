@@ -8,8 +8,6 @@ const healthResponseSchema = z
 
 const systemConfigResponseSchema = z
   .object({
-    // Optional on purpose: the probed server can be an older bb that predates
-    // this field, and it is still compatible enough to attach to.
     dataDir: z.string().min(1).optional(),
     hostDaemonPort: z.number().int().min(1).max(65_535),
     voiceTranscriptionEnabled: z.boolean(),
@@ -27,7 +25,6 @@ export type ServerProbeFetch = (
 ) => Promise<Response>;
 
 export interface CompatibleServerProbeResult {
-  /** Data directory the probed server reports, or null on an older bb. */
   dataDir: string | null;
   kind: "compatible";
   serverUrl: string;
@@ -52,6 +49,7 @@ interface ProbeBbServerArgs {
 }
 
 interface WaitForCompatibleServerArgs {
+  fetchImpl?: ServerProbeFetch;
   intervalMs: number;
   serverUrl: string;
   timeoutMs: number;
@@ -106,7 +104,7 @@ async function sleep(args: SleepArgs): Promise<void> {
 }
 
 function endpointUrl(serverUrl: string, path: string): string {
-  return new URL(path, serverUrl).toString();
+  return `${serverUrl.replace(/\/+$/u, "")}${path}`;
 }
 
 async function fetchJson<TValue>(
@@ -200,6 +198,22 @@ export async function probeBbServer(
     url: endpointUrl(args.serverUrl, "/api/v1/system/config"),
   });
 
+  if (configResult.kind === "network-error") {
+    return {
+      kind: "unavailable",
+      reason: `/api/v1/system/config returned ${formatFetchFailure(configResult)}`,
+      serverUrl: args.serverUrl,
+    };
+  }
+
+  if (configResult.kind === "http-error" && configResult.status === 401) {
+    return {
+      dataDir: null,
+      kind: "compatible",
+      serverUrl: args.serverUrl,
+    };
+  }
+
   if (configResult.kind !== "success") {
     return {
       kind: "incompatible",
@@ -227,6 +241,7 @@ export async function waitForCompatibleServer(
 
   while (Date.now() <= deadline) {
     lastResult = await probeBbServer({
+      ...(args.fetchImpl === undefined ? {} : { fetchImpl: args.fetchImpl }),
       serverUrl: args.serverUrl,
       timeoutMs: Math.min(args.intervalMs, 1_000),
     });

@@ -1,14 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { Label } from "../../shared/contract.js";
-import { useProjects } from "../../shell/data.js";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import type { Label, Task } from "../../shared/contract.js";
+import { errorMessage } from "../../shared/errors.js";
+import { useProjects, useTasksRpc } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import { DetailToasts, useDetailToasts } from "../detail/toast.js";
-import { Button } from "@bb/shared-ui/button";
-import { DelayedLoading } from "@bb/shared-ui/delayed-loading";
-import { Icon } from "@bb/shared-ui/icon";
-import { Skeleton } from "@bb/shared-ui/skeleton";
-import { useLabels, useListTasks, useTaskListMeta } from "./data.js";
+import { EmptyState } from "../../components/empty-state.js";
+import { Button } from "@/components/ui/button";
+import { DelayedLoading } from "@/components/ui/delayed-loading";
+import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  useLabels,
+  useListTaskEdit,
+  useListTasks,
+  widestKeysByPrefix,
+  useTaskListMeta,
+  type TaskEdit,
+} from "./data.js";
 import {
   EMPTY_FILTERS,
   hasActiveFilters,
@@ -29,47 +45,26 @@ import {
   useListScrollRestoration,
 } from "./scroll-restoration.js";
 import {
+  childrenByParent,
+  childrenForList,
+  displayRows,
   groupTasksByStatus,
   labelFilterOptions,
+  parentIsOpen,
   selectedLabelIds,
   STATUS_LABELS,
+  taskMatches,
+  listTaskCount,
+  type TaskMatchCriteria,
 } from "./lib.js";
-import { editedTasks, matchesFilters } from "./optimistic.js";
-import { useListTaskEdits } from "./use-task-edits.js";
-import { TaskRow } from "./row.js";
+import { KeyColumnScope, TaskRow } from "./row.js";
+import { rowWindows, useRowWindowViewport } from "./row-window.js";
+
+const NO_LABELS: readonly Label[] = [];
 
 interface ListViewProps {
-  /** null renders the cross-project "All tasks" list. */
   projectId: string | null;
-  /** Only tasks with agents currently working (the Active route). */
   activeOnly?: boolean;
-}
-
-function EmptyState({
-  icon,
-  title,
-  description,
-  action,
-}: {
-  icon: Parameters<typeof Icon>[0]["name"];
-  title: string;
-  description?: string;
-  action?: React.ReactNode;
-}) {
-  return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-      <div className="flex size-10 items-center justify-center rounded-md bg-secondary text-muted-foreground">
-        <Icon name={icon} className="size-5" />
-      </div>
-      <div className="space-y-1">
-        <p className="text-sm font-medium">{title}</p>
-        {description ? (
-          <p className="text-sm text-muted-foreground">{description}</p>
-        ) : null}
-      </div>
-      {action}
-    </div>
-  );
 }
 
 function LoadingRows() {
@@ -95,34 +90,49 @@ function LoadingRows() {
 
 export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   const navigation = useTasksNavigation();
+  const rpc = useTasksRpc();
+  const openTask = useCallback(
+    (taskKey: string) => navigation.go({ kind: "task", taskKey }),
+    [navigation],
+  );
   const projects = useProjects();
   const { toasts, push, dismiss } = useDetailToasts();
   const preferenceScope = listPreferenceScope(projectId, activeOnly);
   const [preference, setPreference] = useState<ListPreference>(() =>
     loadListPreference(preferenceScope),
   );
-  // Remounts already re-read storage; this covers prop-scope changes if the
-  // same ListView instance is reused across routes.
   useEffect(() => {
     setPreference(loadListPreference(preferenceScope));
   }, [preferenceScope]);
   const filters = preference.filters;
   const sort = preference.sort;
-  const setFilters = (next: ListFilterState) => {
-    setPreference((current) => {
-      const updated: ListPreference = { filters: next, sort: current.sort };
-      storeListPreference(preferenceScope, updated);
-      return updated;
-    });
-  };
-  const setSort = (next: TaskSort) => {
-    setPreference((current) => {
-      const updated: ListPreference = { filters: current.filters, sort: next };
-      storeListPreference(preferenceScope, updated);
-      return updated;
-    });
-  };
+  const expanded = preference.expandedTaskIds;
+  const updatePreference = useCallback(
+    (update: (current: ListPreference) => ListPreference) => {
+      setPreference((current) => {
+        const updated = update(current);
+        storeListPreference(preferenceScope, updated);
+        return updated;
+      });
+    },
+    [preferenceScope],
+  );
+  const setFilters = (next: ListFilterState) =>
+    updatePreference((current) => ({ ...current, filters: next }));
+  const setSort = (next: TaskSort) =>
+    updatePreference((current) => ({ ...current, sort: next }));
+  const toggleSubTasks = useCallback(
+    (taskId: string) =>
+      updatePreference((current) => ({
+        ...current,
+        expandedTaskIds: current.expandedTaskIds.includes(taskId)
+          ? current.expandedTaskIds.filter((id) => id !== taskId)
+          : [...current.expandedTaskIds, taskId],
+      })),
+    [updatePreference],
+  );
   const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [search, setSearch] = useState("");
 
   const labelProjectIds = useMemo(
     () =>
@@ -136,23 +146,42 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     () => labelFilterOptions(labels.data ?? []),
     [labels.data],
   );
-  // null = no label filter. Once the catalog is loaded, unresolved selected
-  // names become an active empty id list so the query matches nothing (not
-  // every task). While labels are still loading, defer the filter to avoid a
-  // flash of empty results before options arrive.
   const labelIds = useMemo((): readonly string[] | null => {
     if (filters.labelNames.length === 0) return null;
     if (labels.data === undefined) return null;
     return selectedLabelIds(labelOptions, filters.labelNames);
   }, [filters.labelNames, labelOptions, labels.data]);
 
-  const tasksQuery = useListTasks(projectId, activeOnly, {
-    statuses: filters.statuses,
-    priorities: filters.priorities,
-    labelIds,
-  });
-  const meta = useTaskListMeta(tasksQuery.data);
-  const edits = useListTaskEdits(tasksQuery.data, (message) => push(message));
+  const tasksQuery = useListTasks(projectId, activeOnly);
+  const topLevelTasks = useMemo(
+    () => tasksQuery.data?.filter((task) => task.parentTaskId === null),
+    [tasksQuery.data],
+  );
+  const allChildrenByParent = useMemo(
+    () => childrenByParent(tasksQuery.data ?? []),
+    [tasksQuery.data],
+  );
+  const meta = useTaskListMeta(projectId);
+  const taskEdit = useListTaskEdit(tasksQuery.reads);
+  const { mutate: mutateTask } = taskEdit;
+  const refreshTasks = tasksQuery.refresh;
+  const editTask = useCallback(
+    (task: Task, patch: TaskEdit) => {
+      mutateTask({ taskId: task.id, ...patch }).then(
+        (result) => {
+          if (result.ok) return;
+          push(result.error.message);
+          refreshTasks();
+        },
+        (error: unknown) => push(errorMessage(error)),
+      );
+    },
+    [mutateTask, push, refreshTasks],
+  );
+  const pendingTaskIds = useMemo(
+    () => new Set(taskEdit.pendingInputs.map((input) => input.taskId)),
+    [taskEdit.pendingInputs],
+  );
 
   const labelsById = useMemo(
     () => new Map((labels.data ?? []).map((label) => [label.id, label])),
@@ -167,95 +196,110 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     }
     return map;
   }, [labels.data]);
+  const moveToProject = useCallback(
+    (task: Task, targetProjectId: string) => {
+      rpc
+        .call("moveTaskToProject", {
+          taskId: task.id,
+          projectId: targetProjectId,
+        })
+        .then(
+          (result) => {
+            if (!result.ok) push(result.error.message);
+          },
+          (error: unknown) => push(errorMessage(error)),
+        );
+    },
+    [rpc, push],
+  );
   const projectsById = useMemo(
     () =>
       new Map((projects.data ?? []).map((project) => [project.id, project])),
     [projects.data],
   );
 
-  // Optimistic edits are overlaid before sorting/grouping so an edited row jumps
-  // to its new status group immediately, and the active status/priority/label
-  // filters are re-applied so a row that no longer matches drops out at once
-  // instead of waiting for the server refetch.
-  const displayTasks = useMemo(() => {
-    if (tasksQuery.data === undefined) return undefined;
-    return editedTasks(tasksQuery.data, edits.entries).filter((task) =>
-      matchesFilters(
-        task,
-        filters.statuses,
-        filters.priorities,
-        labelIds ?? [],
-      ),
-    );
-  }, [
-    tasksQuery.data,
-    edits.entries,
-    filters.statuses,
-    filters.priorities,
-    labelIds,
-  ]);
+  const activeIds = tasksQuery.activeIds;
+  const matchCriteria = useMemo(
+    (): TaskMatchCriteria => ({
+      statuses: filters.statuses,
+      priorities: filters.priorities,
+      labelIds,
+      search,
+      activeIds,
+    }),
+    [filters.statuses, filters.priorities, labelIds, search, activeIds],
+  );
+  const { visible: visibleChildren, totals: childTotals } = useMemo(
+    () => childrenForList(allChildrenByParent, matchCriteria, sort),
+    [allChildrenByParent, matchCriteria, sort],
+  );
+  const displayTasks = useMemo(
+    () =>
+      topLevelTasks === undefined
+        ? undefined
+        : displayRows(topLevelTasks, matchCriteria, visibleChildren),
+    [topLevelTasks, matchCriteria, visibleChildren],
+  );
+  const taskCount = useMemo(
+    () =>
+      displayTasks === undefined
+        ? undefined
+        : listTaskCount(displayTasks, matchCriteria, visibleChildren),
+    [displayTasks, matchCriteria, visibleChildren],
+  );
+  const widestKeys = useMemo(
+    () => widestKeysByPrefix(tasksQuery.data ?? []),
+    [tasksQuery.data],
+  );
   const groups = useMemo(
-    () => groupTasksByStatus(sortTasks(displayTasks ?? [], sort)),
-    [displayTasks, sort],
+    () =>
+      groupTasksByStatus(sortTasks(displayTasks ?? [], sort)).map((group) => {
+        let windowCount = group.tasks.length;
+        for (const task of group.tasks) {
+          if (!parentIsOpen(task.id, expanded, matchCriteria, visibleChildren))
+            continue;
+          windowCount += visibleChildren.get(task.id)?.length ?? 0;
+        }
+        return { ...group, count: group.tasks.length, windowCount };
+      }),
+    [displayTasks, sort, expanded, matchCriteria, visibleChildren],
   );
 
   const showProject = projectId === null;
-  const filtered = hasActiveFilters(filters);
+  const filtered = hasActiveFilters(filters) || search.trim() !== "";
 
-  // Remember/restore the list's scroll offset per distinct list+filter+sort
-  // context, so opening a task and returning (or refreshing) lands where the
-  // user left off. Restore only once the real rows have loaded.
   const scrollRef = useRef<HTMLDivElement>(null);
-  const scopeKey = listScrollScopeKey({ projectId, activeOnly, filters, sort });
-  // `useListTasks` keeps the previous scope's rows on screen while it refetches
-  // and only flips `isLoading` in a later effect, so on the first render after a
-  // filter/sort change the rows are stale but `isLoading` is still false. Treat
-  // the scope as loading until fresh data for it has settled, giving scroll
-  // restoration a synchronously-correct signal that more rows are still coming.
+  const scopeKey = listScrollScopeKey({
+    projectId,
+    activeOnly,
+    filters,
+    search,
+    sort,
+  });
   const settledScope = useRef(scopeKey);
   const scopeChanged = settledScope.current !== scopeKey;
   useEffect(() => {
     if (!tasksQuery.isLoading) settledScope.current = scopeKey;
   }, [scopeKey, tasksQuery.isLoading, tasksQuery.data]);
-  // The route scope is the fetch identity across views: All, Active, or one
-  // project. Switching it reuses this ListView instance, whose query still
-  // holds the previous route's result, so the body below must read as loading
-  // until this route's own fetch settles: returning from an empty Active to
-  // All must not present Active's emptiness as "No tasks yet". Narrower than
-  // `scopeKey` on purpose, so filter and sort changes keep painting the rows
-  // they already have. State, not a ref: settling has to rerender the body.
-  const routeScope = `${projectId ?? "-"}/${activeOnly}`;
-  const [settledRouteScope, setSettledRouteScope] = useState(routeScope);
-  const routeScopeChanged = settledRouteScope !== routeScope;
-  const previousRouteScope = useRef(routeScope);
-  useEffect(() => {
-    // The query's own effect flips `isLoading` in this same commit, but this
-    // effect still reads the previous render's value, so the commit that
-    // changes the route scope must never settle it; a later resolved commit
-    // does.
-    const routeScopeJustChanged = previousRouteScope.current !== routeScope;
-    previousRouteScope.current = routeScope;
-    if (!routeScopeJustChanged && !tasksQuery.isLoading) {
-      setSettledRouteScope(routeScope);
-    }
-  }, [routeScope, tasksQuery.isLoading, tasksQuery.data]);
   useListScrollRestoration(scrollRef, scopeKey, {
     contentReady: tasksQuery.data !== undefined && tasksQuery.data.length > 0,
     loading: tasksQuery.isLoading || scopeChanged,
     revision: tasksQuery.data?.length ?? 0,
   });
 
-  let body: React.ReactNode;
-  if (
-    routeScopeChanged ||
-    tasksQuery.data === undefined ||
-    displayTasks === undefined
-  ) {
-    // While a changed route scope is in flight, any held data or error is the
-    // previous route's; only a settled result may claim this scope is empty
-    // or broken.
+  const viewport = useRowWindowViewport(scrollRef, groups);
+  const ranges = rowWindows({
+    counts: groups.map((group) => group.windowCount),
+    headerHeight: viewport.headerHeight,
+    rowHeight: viewport.rowHeight,
+    scrollTop: viewport.scrollTop,
+    viewportHeight: viewport.height,
+  });
+
+  let body: ReactNode;
+  if (displayTasks === undefined) {
     body =
-      !routeScopeChanged && tasksQuery.error !== null ? (
+      tasksQuery.error !== null ? (
         <EmptyState
           icon="AlertCircle"
           title="Couldn't load tasks"
@@ -274,7 +318,10 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setFilters(EMPTY_FILTERS)}
+              onClick={() => {
+                setFilters(EMPTY_FILTERS);
+                setSearch("");
+              }}
             >
               Clear filters
             </Button>
@@ -305,45 +352,76 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       );
     }
   } else {
-    body = groups.map((group) => (
-      <section key={group.status}>
-        {/*
-          Opaque canvas fill + stacking above row chrome: task rows keep
-          relative z-10 property editors so they stay clickable above the
-          stretched open overlay. The stuck status header must sit higher
-          (z-20) with an opaque theme canvas token or those controls and
-          titles paint on top while scrolling and read as a transparent bar.
-          bg-background maps to --canvas via the host theme (same family as
-          card); do not use surface-scrim or hardcoded colors here.
-          Hairline bottom border separates the pin band from scrolling rows
-          (same token family as the filter bar and row dividers).
-        */}
-        <div
-          data-status-group-header={group.status}
-          className="sticky top-0 z-20 isolate flex items-center gap-2 border-b border-border-hairline bg-background px-3.5 pb-1.5 pt-2.5 text-sm font-semibold"
-        >
-          <StatusIcon status={group.status} />
-          {STATUS_LABELS[group.status]}
-          <span className="text-xs font-normal tabular-nums text-subtle-foreground">
-            {group.tasks.length}
-          </span>
-        </div>
-        {group.tasks.map((task) => (
-          <TaskRow
-            key={task.id}
-            task={task}
-            meta={meta.data?.get(task.id)}
-            project={projectsById.get(task.projectId)}
-            showProject={showProject}
-            labelsById={labelsById}
-            projectLabels={labelsByProject.get(task.projectId) ?? []}
-            onEdit={edits.edit}
-            onOpen={() => navigation.go({ kind: "task", taskKey: task.key })}
-            pending={edits.pending.has(task.id)}
-          />
-        ))}
-      </section>
-    ));
+    const rowProps = (task: Task) => ({
+      task,
+      meta: meta.data?.get(task.id),
+      project: projectsById.get(task.projectId),
+      showProject,
+      labelsById,
+      projectLabels: labelsByProject.get(task.projectId) ?? NO_LABELS,
+      projects: projects.data ?? [],
+      onMoveToProject: moveToProject,
+      onEdit: editTask,
+      onOpen: openTask,
+      pending: pendingTaskIds.has(task.id),
+      muted: !taskMatches(task, matchCriteria),
+    });
+    body = groups.map((group, groupIndex) => {
+      const [start, end] = ranges[groupIndex] ?? [0, group.windowCount];
+      const hiddenAbove = start * viewport.rowHeight;
+      const hiddenBelow = (group.windowCount - end) * viewport.rowHeight;
+      const rows: ReactNode[] = [];
+      let index = 0;
+      for (const task of group.tasks) {
+        const open = parentIsOpen(
+          task.id,
+          expanded,
+          matchCriteria,
+          visibleChildren,
+        );
+        if (index >= start && index < end) {
+          rows.push(
+            <TaskRow
+              key={task.id}
+              {...rowProps(task)}
+              subTasks={childTotals.get(task.id)}
+              subTasksOpen={open}
+              subTasksLocked={open && !expanded.includes(task.id)}
+              onToggleSubTasks={toggleSubTasks}
+            />,
+          );
+        }
+        index += 1;
+        if (!open) continue;
+        for (const child of visibleChildren.get(task.id) ?? []) {
+          if (index >= start && index < end) {
+            rows.push(<TaskRow key={child.id} {...rowProps(child)} child />);
+          }
+          index += 1;
+        }
+      }
+      return (
+        <section key={group.status}>
+          <div
+            data-status-group-header={group.status}
+            className="sticky top-0 z-20 isolate flex items-center gap-2 border-b border-border-hairline bg-background px-3.5 pb-1.5 pt-2.5 text-sm font-semibold"
+          >
+            <StatusIcon status={group.status} />
+            {STATUS_LABELS[group.status]}
+            <span className="text-xs font-normal tabular-nums text-subtle-foreground">
+              {group.count}
+            </span>
+          </div>
+          {hiddenAbove > 0 ? (
+            <div aria-hidden style={{ height: hiddenAbove }} />
+          ) : null}
+          {rows}
+          {hiddenBelow > 0 ? (
+            <div aria-hidden style={{ height: hiddenBelow }} />
+          ) : null}
+        </section>
+      );
+    });
   }
 
   return (
@@ -351,16 +429,20 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       <ListFilterBar
         filters={filters}
         onChange={setFilters}
+        search={search}
+        onSearchChange={setSearch}
         sort={sort}
         onSortChange={setSort}
         labelOptions={labelOptions}
-        taskCount={displayTasks?.length}
+        taskCount={taskCount}
       />
-      <div
-        ref={scrollRef}
-        className="min-h-0 flex-1 overflow-y-auto @container"
-      >
-        {body}
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+        <KeyColumnScope
+          keys={widestKeys}
+          className="@container flex min-h-full flex-col"
+        >
+          {body}
+        </KeyColumnScope>
       </div>
       <NewTaskDialog
         open={newTaskOpen}

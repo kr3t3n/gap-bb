@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { z } from "zod";
 import {
   ConnectMachineRedeemError,
@@ -21,9 +22,6 @@ const machineCodeRpcSchema = z
   })
   .strict();
 
-// The plugin route wraps a throwing handler as
-// `{ ok: false, error: { code: "handler_error", message: <thrown message> } }`,
-// and the connect plugin throws its stable code as that message.
 const rpcFailureSchema = z.object({
   ok: z.literal(false),
   error: z.object({ code: z.string(), message: z.string() }),
@@ -41,7 +39,6 @@ type EnrollDesktopMachineResult =
 
 interface EnrollDesktopMachineArgs {
   fetchImpl?: typeof fetch;
-  /** Local builtin server origin, e.g. `http://127.0.0.1:38886`. */
   localServerUrl: string;
 }
 
@@ -60,15 +57,14 @@ function redeemFailureCode(
   return "invalid_response";
 }
 
-/**
- * Give the desktop app its own connect machine credential.
- *
- * The local bb server mints a one-time machine code with its pairing secret,
- * and the app redeems that code at the connect apex for a credential of its
- * own. The app therefore never holds a copy of the server's pairing secret,
- * and the account owner can revoke the desktop app on its own from the connect
- * dashboard.
- */
+function desktopDeviceName(): string | undefined {
+  const name = hostname()
+    .replace(/\.local$/u, "")
+    .trim()
+    .slice(0, 128);
+  return name.length > 0 ? name : undefined;
+}
+
 export async function enrollDesktopMachine(
   args: EnrollDesktopMachineArgs,
 ): Promise<EnrollDesktopMachineResult> {
@@ -120,6 +116,8 @@ export async function enrollDesktopMachine(
       {
         apexUrl: deriveConnectBaseUrl(minted.data.result.serverUrl),
         code: minted.data.result.code,
+        deviceName: desktopDeviceName(),
+        kind: "desktop",
       },
       fetchImpl,
     );

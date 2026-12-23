@@ -1,10 +1,3 @@
-/**
- * The fake providers run the scripted echo bridge
- * (`tests/scripted-echo-provider`). This is the test-side view of what
- * reached it: with `SCRIPTED_ECHO_RECORD_PATH` set, the bridge appends every
- * request it handles to a JSONL file, and a test reads that back instead of
- * intercepting adapter commands in-process — the provider process is real.
- */
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -19,17 +12,10 @@ const recordedRequestSchema = z.object({
 export type ScriptedEchoRecordedRequest = z.infer<typeof recordedRequestSchema>;
 
 export interface ScriptedEchoRecord {
-  /** Every request the bridge processes handled so far, in arrival order. */
   read(): Promise<ScriptedEchoRecordedRequest[]>;
-  /** Stop recording and remove the file. */
   dispose(): Promise<void>;
 }
 
-/**
- * Start recording bridge requests for harnesses created until `dispose()`.
- * The daemon runs in this process, so the env var reaches every bridge it
- * spawns; the integration suites run one harness at a time.
- */
 export async function recordScriptedEchoRequests(): Promise<ScriptedEchoRecord> {
   const dir = await mkdtemp(path.join(tmpdir(), "bb-scripted-echo-record-"));
   const recordPath = path.join(dir, "requests.jsonl");
@@ -72,7 +58,6 @@ const sessionConstructionParamsSchema = z
   })
   .passthrough();
 
-/** The `thread/start`/`thread/resume` request the bridge received for a thread. */
 export function findSessionConstruction(
   requests: readonly ScriptedEchoRecordedRequest[],
   threadId: string,
@@ -103,4 +88,41 @@ export function findSessionConstruction(
     };
   }
   return undefined;
+}
+
+const SCRIPTED_ECHO_PROCESS_LOG_PATH_ENV = "SCRIPTED_ECHO_PROCESS_LOG_PATH";
+
+export interface ScriptedEchoProcessLog {
+  backgroundTaskOwnerPid(threadId: string): Promise<number | null>;
+  dispose(): Promise<void>;
+}
+
+export async function recordScriptedEchoProcesses(): Promise<ScriptedEchoProcessLog> {
+  const dir = await mkdtemp(path.join(tmpdir(), "bb-scripted-echo-process-"));
+  const logPath = path.join(dir, "process.log");
+  const previous = process.env[SCRIPTED_ECHO_PROCESS_LOG_PATH_ENV];
+  process.env[SCRIPTED_ECHO_PROCESS_LOG_PATH_ENV] = logPath;
+  return {
+    async backgroundTaskOwnerPid(threadId) {
+      let raw: string;
+      try {
+        raw = await readFile(logPath, "utf8");
+      } catch {
+        return null;
+      }
+      const owner = raw
+        .split("\n")
+        .map((line) => /^bg_task\/open:(\d+):(.+)$/u.exec(line))
+        .find((match) => match?.[2] === threadId);
+      return owner?.[1] === undefined ? null : Number(owner[1]);
+    },
+    async dispose() {
+      if (previous === undefined) {
+        delete process.env[SCRIPTED_ECHO_PROCESS_LOG_PATH_ENV];
+      } else {
+        process.env[SCRIPTED_ECHO_PROCESS_LOG_PATH_ENV] = previous;
+      }
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
 }

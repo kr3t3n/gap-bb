@@ -1,9 +1,10 @@
 {
   "extends": ["@bb/tsconfig/base.json"],
   "compilerOptions": {
-    "rootDir": ".",
+    "rootDir": "../..",
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
     "jsx": "react-jsx",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["@cloudflare/workers-types", "vite/client"],
@@ -13,5 +14,5 @@
     "noUnusedLocals": false,
     "paths": { "@/*": ["./src/*"] }
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["src", "test", "vite.config.ts"]
 }

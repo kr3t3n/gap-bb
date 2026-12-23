@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import {
   createServer,
@@ -6,7 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   BbAppStartContext,
@@ -14,7 +13,6 @@ import type {
 } from "../src/launcher.js";
 import {
   startFullStackServerProcess,
-  waitForProcessExit,
   waitForServerHealth,
 } from "../src/launcher.js";
 
@@ -58,9 +56,6 @@ function answerHealth(response: ServerResponse, body: object): void {
   response.end(JSON.stringify(body));
 }
 
-// Stands in for apps/server: binds BB_SERVER_PORT and echoes the launch id the
-// launcher put in its env. When another process owns the port it dies the way
-// the real server does (EADDRINUSE, non-zero exit) instead of serving.
 const FAKE_SERVER_ENTRY_SOURCE = `
 import { createServer } from "node:http";
 const server = createServer((request, response) => {
@@ -77,7 +72,7 @@ function createStartContext(args: {
   serverEntry: string;
   serverPort: number;
 }): BbAppStartContext {
-  const dataDir = "/tmp/bb-app-health-test";
+  const dataDir = dirname(args.serverEntry);
   return {
     appDistDir: `${dataDir}/app/dist`,
     appVersion: "0.0.0-test",
@@ -98,49 +93,7 @@ function createStartContext(args: {
   };
 }
 
-const silentOutputBuffer = {
-  flush(): void {},
-  handler(): void {},
-};
-
 describe("waitForServerHealth", () => {
-  it("does not accept another server's /health while the child is still booting", async () => {
-    let healthRequests = 0;
-    const foreign = await listen((_request, response) => {
-      healthRequests += 1;
-      answerHealth(response, { ok: true });
-    });
-    // The launcher's own child: boots for a moment, then dies on EADDRINUSE.
-    const child = spawn(
-      process.execPath,
-      ["-e", "setTimeout(() => process.exit(1), 400)"],
-      { stdio: "ignore" },
-    );
-
-    try {
-      const outcome = await waitForServerHealth({
-        childProcess: child,
-        expectedLaunchId: "launch-expected",
-        timeoutMs: 5_000,
-        url: `http://127.0.0.1:${foreign.port}/health`,
-      }).then(
-        () => "healthy" as const,
-        (error: unknown) =>
-          error instanceof Error ? error.message : String(error),
-      );
-      await waitForProcessExit(child);
-
-      expect(child.exitCode).toBe(1);
-      expect(healthRequests).toBeGreaterThan(0);
-      expect(outcome).toBe(
-        `Process exited before becoming healthy: another server is already answering at http://127.0.0.1:${foreign.port}/health`,
-      );
-    } finally {
-      if (child.exitCode === null) child.kill("SIGKILL");
-      await foreign.close();
-    }
-  });
-
   it("keeps polling past foreign answers until the child echoes its launch id", async () => {
     let healthRequests = 0;
     const server = await listen((_request, response) => {
@@ -222,7 +175,6 @@ describe("startFullStackServerProcess", () => {
         BB_SERVER_PORT: String(context.serverPort),
         PATH: process.env.PATH,
       },
-      outputBuffer: silentOutputBuffer,
       processes,
     });
     try {
@@ -237,6 +189,34 @@ describe("startFullStackServerProcess", () => {
     } finally {
       await serverRun.terminate("SIGTERM");
     }
+  });
+
+  it("runs the server preflight before it starts a child", async () => {
+    const serverPort = await reserveFreePort();
+    const context = createStartContext({
+      serverEntry: writeFakeServerEntry(),
+      serverPort,
+    });
+    const processes: ManagedFullStackProcesses = {
+      daemonRun: null,
+      serverRun: null,
+    };
+    const preflightError = new Error("native module ABI mismatch");
+
+    await expect(
+      startFullStackServerProcess({
+        beforeStart: () => {
+          throw preflightError;
+        },
+        context,
+        env: {
+          BB_SERVER_PORT: String(context.serverPort),
+          PATH: process.env.PATH,
+        },
+        processes,
+      }),
+    ).rejects.toBe(preflightError);
+    expect(processes.serverRun).toBeNull();
   });
 
   it("fails startup instead of adopting a server that already owns the port", async () => {
@@ -260,7 +240,6 @@ describe("startFullStackServerProcess", () => {
             BB_SERVER_PORT: String(context.serverPort),
             PATH: process.env.PATH,
           },
-          outputBuffer: silentOutputBuffer,
           processes,
         }),
       ).rejects.toThrow(

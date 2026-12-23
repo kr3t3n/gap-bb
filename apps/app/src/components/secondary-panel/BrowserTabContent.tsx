@@ -5,13 +5,18 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
+  type KeyboardEvent,
   type RefObject,
+  type ReactNode,
 } from "react";
 import type {
   BbDesktopBrowserApi,
+  BbDesktopBrowserControl,
   BbDesktopBrowserFindInPageRequest,
   BbDesktopBrowserState,
+  BbDesktopBrowserTarget,
   BbDesktopBrowserViewportBounds,
   BbDesktopBrowserViewBounds,
 } from "@bb/desktop-contract";
@@ -21,11 +26,12 @@ import {
 } from "@bb/desktop-contract";
 import {
   COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
-  COARSE_POINTER_HEADER_ICON_BUTTON_CLASS,
   COARSE_POINTER_TEXT_SM_CLASS,
 } from "@bb/shared-ui/coarse-pointer-sizing";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { getBbDesktopInfo, getDesktopBrowserApi } from "@/lib/bb-desktop";
+import { observeSharedResize } from "@bb/shared-ui/lib/shared-resize-observer";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   getBrowserUrlSecurity,
@@ -36,10 +42,17 @@ import { useBrowserHistory } from "@/lib/browser-history";
 import { BROWSER_VIEW_BOUNDS_SYNC_EVENT } from "@/lib/browser-view-bounds-sync";
 import { useIsBrowserDimmingModalOpen } from "@/hooks/useBrowserDimmingModal";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
-import { BrowserFindBar, type BrowserFindMatches } from "./BrowserFindBar";
+import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
+import {
+  BrowserChromeIconButton,
+  BrowserFindBar,
+  type BrowserFindMatches,
+} from "./BrowserFindBar";
+import { BrowserAddressInput } from "./BrowserAddressInput";
 import { BrowserNewTabScreen } from "./BrowserNewTabScreen";
 import {
   registerBrowserView,
+  takeBrowserViewRecreation,
   type BrowserViewVisibilityCoordinator,
 } from "./browserViewVisibilityCoordinator";
 import { SECONDARY_PANEL_TOP_CHROME_BACKGROUND_CLASS } from "./panelChromeClasses";
@@ -48,39 +61,31 @@ import {
   useAppCommandHandler,
   useAppCommandShortcut,
 } from "@/components/commands/AppCommandProvider";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
-import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@bb/shared-ui/chrome-style-tokens";
+import { isMacKeyboardPlatform } from "@bb/domain";
+import {
+  browserPlatform,
+  type AppShortcutPresentation,
+} from "@/lib/app-keybindings";
 import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
+import { PluginBrowserToolbarActions } from "@/components/plugin/PluginBrowserToolbarActions";
+import { isImeComposing, isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 interface BrowserTabContentProps {
   tabId: string;
+  desktopTarget?: BbDesktopBrowserTarget;
+  existingOnly?: true;
   initialUrl: string;
   addressFocusRequest: BrowserAddressFocusRequest | null;
   onAddressFocusRequestConsumed?: (request: BrowserAddressFocusRequest) => void;
-  /**
-   * Whether this browser tab's native view may be visible. The native view
-   * stays attached (and its page intact) across deactivation; only its
-   * visibility follows this readiness-gated flag, so switching tabs never
-   * destroys/reloads it.
-   */
   canShowNativeBrowserView: boolean;
-  /**
-   * Whether browser commands target this tab. This is separate from native-view
-   * visibility because multiple split panes may remain visible while only the
-   * focused pane owns keyboard commands.
-   */
   canHandleBrowserCommands?: boolean;
-  /** Called when focus enters this tab's native page surface. */
   onNativeFocus?: () => void;
-  /**
-   * Deck-owned coordinator that serializes view visibility so the previously
-   * shown view is always hidden before this one is shown (no two native overlays
-   * visible at once). Null on the web build, where there is no native view.
-   */
   visibilityCoordinator: BrowserViewVisibilityCoordinator | null;
   environmentId: string | null;
   threadId: string;
   onUpdate: (args: UpdateBrowserTabArgs) => void;
+  onOpenInNewTab: ((url: string) => void) | null;
 }
 
 export interface BrowserAddressFocusRequest {
@@ -97,6 +102,7 @@ interface BrowserChromeProps {
   onAddressChange: (value: string) => void;
   onAddressFocus: () => void;
   onAddressBlur: () => void;
+  onAddressKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onBack: () => void;
   onForward: () => void;
@@ -104,14 +110,7 @@ interface BrowserChromeProps {
   onOpenExternal: () => void;
   locationShortcut: AppShortcutPresentation | null;
   reloadShortcut: AppShortcutPresentation | null;
-}
-
-interface NavButtonProps {
-  icon: "ChevronLeft" | "ChevronRight" | "RotateCcw" | "X" | "ExternalLink";
-  label: string;
-  disabled?: boolean;
-  onClick: () => void;
-  shortcut?: AppShortcutPresentation | null;
+  pluginActions: ReactNode;
 }
 
 interface BrowserViewBoundsFromElementArgs {
@@ -131,6 +130,51 @@ interface BrowserViewAttachIdentity {
   environmentId: string | null;
   tabId: string;
   threadId: string;
+}
+
+interface BrowserViewAttachStore {
+  subscribe: (listener: () => void) => () => void;
+  get: () => BrowserViewAttachIdentity | null;
+  set: (identity: BrowserViewAttachIdentity) => void;
+}
+
+interface BrowserControlState {
+  tabId: string;
+  threadId: string;
+  control: BbDesktopBrowserControl | null;
+}
+
+interface AddressFocusApplication {
+  request: BrowserAddressFocusRequest;
+  currentUrl: string;
+  tabId: string;
+  isPointerCoarse: boolean;
+}
+
+interface SeenBrowserState {
+  state: BbDesktopBrowserState | null;
+}
+
+function createBrowserViewAttachStore(): BrowserViewAttachStore {
+  let identity: BrowserViewAttachIdentity | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    get() {
+      return identity;
+    },
+    set(next) {
+      identity = next;
+      for (const listener of listeners) {
+        listener();
+      }
+    },
+  };
 }
 
 interface BrowserPageLoadErrorProps {
@@ -163,18 +207,6 @@ function browserViewportBounds(): BbDesktopBrowserViewportBounds {
   };
 }
 
-/**
- * Measure the panel rect the native view must overlay, in the renderer's
- * layout coordinate space. This rect is the single placement authority: it is
- * pushed over IPC whenever it changes, at the renderer's own layout cadence
- * (ResizeObserver ticks, window resizes, explicit layout-sync events), so the
- * native overlay always lands where the chrome around it is painted. The
- * desktop main process never extrapolates placement on its own: during native
- * window resize bursts — where no bounds protocol can keep the independently
- * composited overlay glued to the lagging chrome — it hides the view outright
- * and reveals it at the latest pushed rect (clamped to the live window) once
- * the resize settles.
- */
 function browserViewBoundsFromElement(
   args: BrowserViewBoundsFromElementArgs,
 ): BbDesktopBrowserViewBounds {
@@ -182,6 +214,10 @@ function browserViewBoundsFromElement(
     bounds: roundedBoundsFromRect(args.element.getBoundingClientRect()),
     viewport: browserViewportBounds(),
   });
+}
+
+function isPanelLayoutTransition(propertyName: string): boolean {
+  return propertyName === "flex-grow" || propertyName === "flex-basis";
 }
 
 function browserViewBoundsEqual(args: BrowserViewBoundsEqualArgs): boolean {
@@ -206,32 +242,6 @@ function browserPageLoadErrorTitle(args: {
   return "Page unavailable";
 }
 
-function NavButton({
-  icon,
-  label,
-  disabled,
-  onClick,
-  shortcut,
-}: NavButtonProps) {
-  const accessibleLabel = shortcut ? `${label} (${shortcut.label})` : label;
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      aria-label={accessibleLabel}
-      aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
-      className={cn(
-        "flex shrink-0 items-center justify-center transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40",
-        COARSE_POINTER_HEADER_ICON_BUTTON_CLASS,
-        CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS,
-      )}
-    >
-      <Icon name={icon} aria-hidden />
-    </button>
-  );
-}
-
 function BrowserChrome({
   addressDraft,
   isEditing,
@@ -241,6 +251,7 @@ function BrowserChrome({
   onAddressChange,
   onAddressFocus,
   onAddressBlur,
+  onAddressKeyDown,
   onSubmit,
   onBack,
   onForward,
@@ -248,14 +259,13 @@ function BrowserChrome({
   onOpenExternal,
   locationShortcut,
   reloadShortcut,
+  pluginActions,
 }: BrowserChromeProps) {
   const isLoading = state?.isLoading ?? false;
   const security = getBrowserUrlSecurity(currentUrl);
   const addressValue = isEditing ? addressDraft : currentUrl;
   return (
     <div
-      data-testid="browser-tab-nav-bar"
-      data-state="expanded"
       role="region"
       aria-label="Browser navigation"
       tabIndex={-1}
@@ -265,24 +275,23 @@ function BrowserChrome({
       )}
     >
       <div
-        data-testid="browser-tab-nav-controls"
         className={cn(
           "absolute inset-x-0 top-0 flex h-11 translate-y-0 items-center gap-1 py-1.5 pl-2 pr-4 opacity-100 max-md:pointer-coarse:h-[52px]",
         )}
       >
-        <NavButton
+        <BrowserChromeIconButton
           icon="ChevronLeft"
           label="Go back"
           disabled={!(state?.canGoBack ?? false)}
           onClick={onBack}
         />
-        <NavButton
+        <BrowserChromeIconButton
           icon="ChevronRight"
           label="Go forward"
           disabled={!(state?.canGoForward ?? false)}
           onClick={onForward}
         />
-        <NavButton
+        <BrowserChromeIconButton
           icon={isLoading ? "X" : "RotateCcw"}
           label={isLoading ? "Stop loading" : "Reload"}
           shortcut={isLoading ? null : reloadShortcut}
@@ -318,22 +327,19 @@ function BrowserChrome({
                 aria-hidden
               />
             )}
-            <input
+            <BrowserAddressInput
               ref={addressInputRef}
-              type="text"
               value={addressValue}
               onChange={(event) => onAddressChange(event.target.value)}
               onFocus={onAddressFocus}
               onBlur={onAddressBlur}
-              placeholder="Enter a URL"
+              onKeyDown={onAddressKeyDown}
               aria-label={
                 locationShortcut
                   ? `Address and search bar (${locationShortcut.label})`
                   : "Address and search bar"
               }
               aria-keyshortcuts={locationShortcut?.ariaKeyshortcuts}
-              autoComplete="off"
-              spellCheck={false}
               className={cn(
                 "min-w-0 flex-1 bg-transparent font-mono text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground",
                 COARSE_POINTER_TEXT_SM_CLASS,
@@ -341,7 +347,8 @@ function BrowserChrome({
             />
           </div>
         </form>
-        <NavButton
+        {pluginActions}
+        <BrowserChromeIconButton
           icon="ExternalLink"
           label="Open in external browser"
           disabled={currentUrl.length === 0}
@@ -349,7 +356,10 @@ function BrowserChrome({
         />
         {isLoading ? (
           <span className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden">
-            <span className="block h-full w-1/3 animate-pulse bg-ring/70 motion-reduce:animate-none" />
+            <ActivityMotion
+              motion="pulse"
+              className="block h-full w-1/3 bg-ring/70"
+            />
           </span>
         ) : null}
       </div>
@@ -436,6 +446,8 @@ function BrowserPageLoadError({
 
 export function BrowserTabContent({
   tabId,
+  desktopTarget,
+  existingOnly,
   initialUrl,
   addressFocusRequest,
   onAddressFocusRequestConsumed,
@@ -446,6 +458,7 @@ export function BrowserTabContent({
   environmentId,
   threadId,
   onUpdate,
+  onOpenInNewTab,
 }: BrowserTabContentProps) {
   const locationShortcut = useAppCommandShortcut("browser.focusLocation");
   const reloadShortcut = useAppCommandShortcut("browser.reload");
@@ -458,6 +471,7 @@ export function BrowserTabContent({
   const addressInputRef = useRef<HTMLInputElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const isPointerCoarse = usePointerCoarse();
+  const isCompactViewport = useIsCompactViewport();
   const {
     entries: recent,
     recordVisit,
@@ -465,35 +479,75 @@ export function BrowserTabContent({
   } = useBrowserHistory(threadId);
 
   const [state, setState] = useState<BbDesktopBrowserState | null>(null);
+  const [controlState, setControlState] = useState<BrowserControlState>({
+    tabId,
+    threadId,
+    control: null,
+  });
+  let control = controlState.control;
+  if (controlState.tabId !== tabId || controlState.threadId !== threadId) {
+    control = null;
+    setControlState({ tabId, threadId, control: null });
+  }
+  useEffect(() => {
+    let current = true;
+    let receivedEvent = false;
+    const accept = (next: BrowserControlState) => {
+      if (current && next.tabId === tabId && next.threadId === threadId)
+        setControlState({
+          tabId: next.tabId,
+          threadId: next.threadId,
+          control: next.control,
+        });
+    };
+    const unsubscribe = desktopBrowser?.onControl?.((next) => {
+      if (next.tabId !== tabId || next.threadId !== threadId) return;
+      receivedEvent = true;
+      accept(next);
+    });
+    void desktopBrowser
+      ?.getControl?.(tabId)
+      .then((next) => {
+        if (next !== null && !receivedEvent) accept(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      current = false;
+      unsubscribe?.();
+    };
+  }, [desktopBrowser, tabId, threadId]);
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressDraft, setAddressDraft] = useState(initialUrl);
   const [isEditing, setIsEditing] = useState(false);
+  const [pageFocusRequest, setPageFocusRequest] = useState(0);
+  const handledPageFocusRequestRef = useRef(0);
   const [isFindOpen, setIsFindOpen] = useState(false);
-  // Mirror for effect cleanups that must not re-run on every open/close.
   const isFindOpenRef = useRef(false);
-  isFindOpenRef.current = isFindOpen;
+  useLayoutEffect(() => {
+    isFindOpenRef.current = isFindOpen;
+  });
   const [findQuery, setFindQuery] = useState("");
   const [findMatches, setFindMatches] = useState<BrowserFindMatches | null>(
     null,
   );
-  // Bitmap stand-in pushed by the desktop main process while the native view
-  // is hidden during a native window resize; null outside resize bursts.
   const [resizeSnapshotUrl, setResizeSnapshotUrl] = useState<string | null>(
     null,
   );
 
-  // Keep the latest persistence/visit callbacks in refs so the attach effect can
-  // run once per tab without re-subscribing when these identities change.
   const onUpdateRef = useRef(onUpdate);
   const recordVisitRef = useRef(recordVisit);
-  onUpdateRef.current = onUpdate;
-  recordVisitRef.current = recordVisit;
-  // The URL to load when the view is first created. Captured once so navigation
-  // (which updates the persisted `initialUrl` prop) never re-runs the attach
-  // effect — and the live view keeps its page across tab switches.
+  useLayoutEffect(() => {
+    onUpdateRef.current = onUpdate;
+    recordVisitRef.current = recordVisit;
+  });
   const initialUrlRef = useRef(initialUrl);
-  const [attachedBrowserViewIdentity, setAttachedBrowserViewIdentity] =
-    useState<BrowserViewAttachIdentity | null>(null);
+  const existingOnlyRef = useRef(existingOnly);
+  const desktopTargetRef = useRef(desktopTarget);
+  const [browserViewAttachStore] = useState(createBrowserViewAttachStore);
+  const attachedBrowserViewIdentity = useSyncExternalStore(
+    browserViewAttachStore.subscribe,
+    browserViewAttachStore.get,
+  );
   const isBrowserViewAttached =
     attachedBrowserViewIdentity !== null &&
     attachedBrowserViewIdentity.environmentId === environmentId &&
@@ -507,10 +561,6 @@ export function BrowserTabContent({
     desktopBrowser.setVisibleWithoutFocus !== undefined;
   const pageLoadErrorText = state?.errorText ?? null;
   const hasPageLoadError = pageLoadErrorText !== null && hasPage;
-  // A blocking modal (e.g. the git-action dialog) dims the panel with a DOM
-  // backdrop the native browser overlay cannot sit behind. While one is open,
-  // hide the view and fall back to the DOM new-tab screen so the backdrop dims
-  // the whole panel.
   const isBrowserDimmingModalOpen = useIsBrowserDimmingModalOpen();
   const lastSentBoundsRef = useRef<BbDesktopBrowserViewBounds | null>(null);
 
@@ -533,9 +583,6 @@ export function BrowserTabContent({
     [desktopBrowser, tabId],
   );
 
-  // Measure and push the current placement synchronously — measurements happen
-  // inside ResizeObserver callbacks (post-layout) or force layout themselves,
-  // so the rect is always fresh for the frame about to paint.
   const syncPlacement = useCallback(
     ({ force }: SyncBrowserViewPlacementArgs) => {
       const bounds = readBounds();
@@ -555,9 +602,6 @@ export function BrowserTabContent({
     [readBounds, sendBounds],
   );
 
-  // Unconditional push for the coordinator's show() path, so bounds always
-  // land before the view is made visible (never a stale/zero-bounds flash on
-  // activation).
   const syncBounds = useCallback(() => {
     syncPlacement({ force: true });
   }, [syncPlacement]);
@@ -566,19 +610,12 @@ export function BrowserTabContent({
     syncPlacement({ force: false });
   }, [syncPlacement]);
 
-  // Initial bounds for attach. When the content element is not measurable yet
-  // the dedupe key stays null, so the first layout observation always sends a
-  // real placement.
   const syncInitialBounds = useCallback(() => {
     const bounds = readBounds();
     lastSentBoundsRef.current = bounds;
     return bounds ?? EMPTY_BROWSER_VIEW_BOUNDS;
   }, [readBounds]);
 
-  // Create (or re-attach to) the native view on mount and stream navigation
-  // state back. Unmount is not ownership teardown: switching threads unmounts
-  // the deck, but the native view is intentionally retained so returning to the
-  // thread can show the existing page without recreating/reloading it.
   useEffect(() => {
     if (desktopBrowser === null) {
       return;
@@ -586,24 +623,26 @@ export function BrowserTabContent({
     const initialBounds = syncInitialBounds();
     const mountUrl = initialUrlRef.current;
     registerBrowserView({ environmentId, tabId, threadId });
+    const target = desktopTargetRef.current;
+    const attachExistingOnly =
+      existingOnlyRef.current === true &&
+      (target === undefined || !takeBrowserViewRecreation(tabId, target));
     desktopBrowser.attach({
       tabId,
+      threadId,
+      ...(attachExistingOnly ? { existingOnly: true } : {}),
       url: mountUrl,
       bounds: initialBounds,
-      // First show is coordinator-owned so it can sync bounds immediately
-      // before making the native overlay visible.
       visible: false,
     });
-    setAttachedBrowserViewIdentity({ environmentId, tabId, threadId });
+    browserViewAttachStore.set({ environmentId, tabId, threadId });
 
-    let lastSeenState: BbDesktopBrowserState | null = null;
+    const seen: SeenBrowserState = { state: null };
     const unsubscribe = desktopBrowser.onState((nextState) => {
       if (nextState.tabId !== tabId) {
         return;
       }
-      // A navigation or a reload replaces the document and drops Chromium's
-      // find session with it, so the last match count no longer describes
-      // the page on screen. A same-URL reload only shows as a load start.
+      const lastSeenState = seen.state;
       if (
         lastSeenState !== null &&
         (lastSeenState.url !== nextState.url ||
@@ -611,7 +650,7 @@ export function BrowserTabContent({
       ) {
         setFindMatches(null);
       }
-      lastSeenState = nextState;
+      seen.state = nextState;
       setState(nextState);
       setCurrentUrl(nextState.url);
       onUpdateRef.current({
@@ -627,8 +666,6 @@ export function BrowserTabContent({
       }
     });
 
-    // Optional for version skew: an older shell's preload has no snapshot
-    // channel, and the panel falls back to its bare background during resizes.
     const unsubscribeSnapshot = desktopBrowser.onSnapshot?.((snapshot) => {
       if (snapshot.tabId !== tabId) {
         return;
@@ -636,8 +673,6 @@ export function BrowserTabContent({
       setResizeSnapshotUrl(snapshot.dataUrl);
     });
 
-    // Optional for version skew: an older shell's preload has no find-in-page
-    // channel, and the find command stays unhandled.
     const unsubscribeFindResult = desktopBrowser.onFindResult?.((result) => {
       if (result.tabId !== tabId) {
         return;
@@ -652,18 +687,13 @@ export function BrowserTabContent({
       unsubscribe();
       unsubscribeSnapshot?.();
       unsubscribeFindResult?.();
-      // The native view outlives this component (tab/thread switch), but its
-      // find bar does not: end the native session so highlights never linger
-      // in a view whose controls are gone.
       if (isFindOpenRef.current) {
         desktopBrowser.stopFindInPage?.({ tabId, action: "clearSelection" });
       }
-      // The native view survives this unmount. Only explicit tab close/thread
-      // deletion owns detach; unmount just disconnects this component's state
-      // listener and forgets any stale visibility ownership.
       visibilityCoordinator?.release(tabId);
     };
   }, [
+    browserViewAttachStore,
     desktopBrowser,
     environmentId,
     syncInitialBounds,
@@ -672,41 +702,43 @@ export function BrowserTabContent({
     threadId,
   ]);
 
-  // Track panel-shape changes. The callback runs post-layout in the frame that
-  // will paint the new shape, so measuring and pushing here keeps the native
-  // view in lockstep with the chrome as it is actually painted — including
-  // during native window drags, where the renderer's relayout (not the OS
-  // window size) is what the surrounding chrome reflects.
   useEffect(() => {
     const element = contentRef.current;
     if (element === null || desktopBrowser === null) {
       return;
     }
-    const observer = new ResizeObserver(() => {
-      syncBoundsIfChanged();
+    return observeSharedResize(element, {
+      read: () => undefined,
+      write: syncBoundsIfChanged,
     });
-    observer.observe(element);
-    return () => {
-      observer.disconnect();
-    };
   }, [desktopBrowser, syncBoundsIfChanged]);
 
-  // ResizeObserver only reports size changes, but the content rect can move
-  // without resizing: dragging the left sidebar shifts it (AppLayout emits the
-  // sync event from the same rAF that applies the live sidebar width), and a
-  // native window resize can translate a fixed-size panel. The window resize
-  // listener re-measures on the renderer's own layout cadence; the bounds
-  // dedupe in syncPlacement drops the no-op ticks.
   useEffect(() => {
     if (desktopBrowser === null) {
       return;
     }
+
+    const syncAfterPanelLayoutTransition = (event: TransitionEvent) => {
+      if (isPanelLayoutTransition(event.propertyName)) {
+        syncBoundsIfChanged();
+      }
+    };
 
     window.addEventListener(
       BROWSER_VIEW_BOUNDS_SYNC_EVENT,
       syncBoundsIfChanged,
     );
     window.addEventListener("resize", syncBoundsIfChanged);
+    document.addEventListener(
+      "transitionend",
+      syncAfterPanelLayoutTransition,
+      true,
+    );
+    document.addEventListener(
+      "transitioncancel",
+      syncAfterPanelLayoutTransition,
+      true,
+    );
 
     return () => {
       window.removeEventListener(
@@ -714,15 +746,19 @@ export function BrowserTabContent({
         syncBoundsIfChanged,
       );
       window.removeEventListener("resize", syncBoundsIfChanged);
+      document.removeEventListener(
+        "transitionend",
+        syncAfterPanelLayoutTransition,
+        true,
+      );
+      document.removeEventListener(
+        "transitioncancel",
+        syncAfterPanelLayoutTransition,
+        true,
+      );
     };
   }, [desktopBrowser, syncBoundsIfChanged]);
 
-  // The native view is shown whenever this tab has a page, has attached hidden,
-  // and the surrounding panel/drawer is ready for the native overlay. It is NOT
-  // hidden during a drag-resize — the overlay tracks the live bounds (see the
-  // ResizeObserver and layout-sync effects) so it follows the panel smoothly
-  // instead of blanking and flashing. It stays attached when hidden, so
-  // deactivation never reloads it.
   const isViewVisible =
     canShowNativeBrowserView &&
     (canHandleBrowserCommands || supportsNativePaneFocus) &&
@@ -730,30 +766,44 @@ export function BrowserTabContent({
     !hasPageLoadError &&
     isBrowserViewAttached &&
     !isBrowserDimmingModalOpen;
-  // A layout effect (pre-paint) declares visibility so showing/hiding lands in
-  // the same frame as the DOM tab swap — no flash. Ordering across tabs (hide
-  // the previously-visible view BEFORE showing this one) and bounds-before-show
-  // are owned by the deck's coordinator, so two native overlays never overlap
-  // regardless of the order children's effects run in.
   useLayoutEffect(() => {
     if (visibilityCoordinator === null) {
       return;
     }
     if (isViewVisible) {
       visibilityCoordinator.show(tabId, syncBounds, {
-        focus: canHandleBrowserCommands,
+        focus: false,
       });
       return () => {
         visibilityCoordinator.hide(tabId);
       };
     }
     visibilityCoordinator.hide(tabId);
+  }, [visibilityCoordinator, tabId, isViewVisible, syncBounds]);
+
+  useLayoutEffect(() => {
+    if (pageFocusRequest === handledPageFocusRequestRef.current) return;
+    if (
+      !canShowNativeBrowserView ||
+      !canHandleBrowserCommands ||
+      hasPageLoadError ||
+      isBrowserDimmingModalOpen
+    ) {
+      handledPageFocusRequestRef.current = pageFocusRequest;
+      return;
+    }
+    if (!isViewVisible) return;
+    handledPageFocusRequestRef.current = pageFocusRequest;
+    desktopBrowser?.focus?.(tabId);
   }, [
+    pageFocusRequest,
+    canShowNativeBrowserView,
     canHandleBrowserCommands,
-    visibilityCoordinator,
-    tabId,
+    hasPageLoadError,
+    isBrowserDimmingModalOpen,
     isViewVisible,
-    syncBounds,
+    desktopBrowser,
+    tabId,
   ]);
 
   useEffect(() => {
@@ -765,10 +815,27 @@ export function BrowserTabContent({
     });
   }, [desktopBrowser, onNativeFocus, tabId]);
 
-  useEffect(() => {
-    if (!isViewVisible || !canHandleBrowserCommands) return;
-    desktopBrowser?.focus?.(tabId);
-  }, [canHandleBrowserCommands, desktopBrowser, isViewVisible, tabId]);
+  const [appliedAddressFocus, setAppliedAddressFocus] =
+    useState<AddressFocusApplication | null>(null);
+  if (
+    addressFocusRequest !== null &&
+    addressFocusRequest.tabId === tabId &&
+    !isPointerCoarse &&
+    (appliedAddressFocus === null ||
+      appliedAddressFocus.request !== addressFocusRequest ||
+      appliedAddressFocus.currentUrl !== currentUrl ||
+      appliedAddressFocus.tabId !== tabId ||
+      appliedAddressFocus.isPointerCoarse !== isPointerCoarse)
+  ) {
+    setAppliedAddressFocus({
+      request: addressFocusRequest,
+      currentUrl,
+      tabId,
+      isPointerCoarse,
+    });
+    setAddressDraft(currentUrl);
+    setIsEditing(true);
+  }
 
   useEffect(() => {
     if (addressFocusRequest === null) {
@@ -782,8 +849,6 @@ export function BrowserTabContent({
       return;
     }
 
-    setAddressDraft(currentUrl);
-    setIsEditing(true);
     addressInputRef.current?.focus({ preventScroll: true });
     const frame = requestAnimationFrame(() => {
       addressInputRef.current?.focus({ preventScroll: true });
@@ -806,7 +871,9 @@ export function BrowserTabContent({
       }
       setCurrentUrl(url);
       setIsEditing(false);
+      addressInputRef.current?.blur();
       desktopBrowser?.navigate({ tabId, url });
+      setPageFocusRequest((request) => request + 1);
     },
     [desktopBrowser, tabId],
   );
@@ -817,6 +884,43 @@ export function BrowserTabContent({
       navigateToInput(addressDraft);
     },
     [addressDraft, navigateToInput],
+  );
+
+  const handleAddressKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLInputElement>) => {
+      if (isImeComposing(event)) return;
+      if (isNonImeKey(event, "Escape")) {
+        event.preventDefault();
+        event.stopPropagation();
+        setAddressDraft(currentUrl);
+        const input = event.currentTarget;
+        window.requestAnimationFrame(() => {
+          if (document.activeElement === input) input.select();
+        });
+        return;
+      }
+      if (
+        onOpenInNewTab === null ||
+        !isNonImeKey(event, "Enter") ||
+        event.shiftKey ||
+        event.ctrlKey
+      ) {
+        return;
+      }
+      const isMac = isMacKeyboardPlatform(browserPlatform());
+      const opensNewTab = isMac
+        ? event.metaKey && !event.altKey
+        : event.altKey && !event.metaKey;
+      if (!opensNewTab) return;
+      event.preventDefault();
+      const url = resolveBrowserAddressInput(addressDraft);
+      if (url === null) return;
+      setAddressDraft(currentUrl);
+      setIsEditing(false);
+      addressInputRef.current?.blur();
+      onOpenInNewTab(url);
+    },
+    [addressDraft, currentUrl, onOpenInNewTab],
   );
 
   const handleAddressFocus = useCallback(() => {
@@ -874,9 +978,10 @@ export function BrowserTabContent({
 
   const handleFindQueryChange = useCallback(
     (rawQuery: string) => {
-      // The input enforces the same cap; truncate as well so a programmatic
-      // value can never exceed the contract and get rejected silently.
-      const query = rawQuery.slice(0, BB_DESKTOP_BROWSER_MAX_FIND_TEXT_LENGTH);
+      const query = sliceUtf16Head(
+        rawQuery,
+        BB_DESKTOP_BROWSER_MAX_FIND_TEXT_LENGTH,
+      );
       setFindQuery(query);
       if (query.length === 0) {
         clearFind();
@@ -905,7 +1010,6 @@ export function BrowserTabContent({
   const handleOpenFind = useCallback((): boolean => {
     if (!canFindInPage) return false;
     setIsFindOpen(true);
-    // Re-opening with the previous query highlights it again, like Chrome.
     if (findQuery.length > 0) {
       runFind({ text: findQuery, forward: true, newSession: true });
     }
@@ -915,14 +1019,18 @@ export function BrowserTabContent({
 
   useAppCommandHandler("browser.find", handleOpenFind, 100);
 
-  // Close the bar when the page goes away (tab cleared, load error) so it
-  // never sits above a new-tab screen with nothing to search.
+  const [forcedFindCloseCount, setForcedFindCloseCount] = useState(0);
+  const handledForcedFindCloseCountRef = useRef(0);
+  if (isFindOpen && !canFindInPage) {
+    setIsFindOpen(false);
+    setFindMatches(null);
+    setForcedFindCloseCount((count) => count + 1);
+  }
   useEffect(() => {
-    if (isFindOpen && !canFindInPage) {
-      setIsFindOpen(false);
-      clearFind();
-    }
-  }, [canFindInPage, clearFind, isFindOpen]);
+    if (forcedFindCloseCount === handledForcedFindCloseCountRef.current) return;
+    handledForcedFindCloseCountRef.current = forcedFindCloseCount;
+    desktopBrowser?.stopFindInPage?.({ tabId, action: "clearSelection" });
+  }, [desktopBrowser, forcedFindCloseCount, tabId]);
   useAppCommandHandler(
     "browser.reload",
     () => {
@@ -954,6 +1062,7 @@ export function BrowserTabContent({
         onAddressChange={setAddressDraft}
         onAddressFocus={handleAddressFocus}
         onAddressBlur={() => setIsEditing(false)}
+        onAddressKeyDown={handleAddressKeyDown}
         onSubmit={handleAddressSubmit}
         onBack={() => {
           desktopBrowser.goBack(tabId);
@@ -965,7 +1074,42 @@ export function BrowserTabContent({
         onOpenExternal={handleOpenExternal}
         locationShortcut={locationShortcut}
         reloadShortcut={reloadShortcut}
+        pluginActions={
+          <PluginBrowserToolbarActions
+            threadId={threadId}
+            tabId={tabId}
+            url={currentUrl}
+            isCompactViewport={isCompactViewport}
+          />
+        }
       />
+      {control !== null ? (
+        <div
+          role="status"
+          className="flex shrink-0 items-center gap-3 border-b border-border bg-surface-recessed px-3 py-2 text-xs"
+        >
+          <span className="min-w-0 flex-1 truncate">
+            {control.controllerLabel} is controlling this tab
+          </span>
+          <button
+            type="button"
+            className="rounded px-2 py-1 hover:bg-state-hover"
+            onClick={() => desktopBrowser.releaseControl?.(tabId)}
+          >
+            Stop
+          </button>
+          <button
+            type="button"
+            className="rounded px-2 py-1 hover:bg-state-hover"
+            onClick={() => {
+              desktopBrowser.releaseControl?.(tabId);
+              desktopBrowser.focus?.(tabId);
+            }}
+          >
+            Take over
+          </button>
+        </div>
+      ) : null}
       {isFindOpen ? (
         <BrowserFindBar
           inputRef={findInputRef}
@@ -994,10 +1138,6 @@ export function BrowserTabContent({
           />
         )}
         {hasPage && resizeSnapshotUrl !== null ? (
-          // Stand-in for the hidden native view during a window resize. It
-          // stretches with the panel — part of the chrome's surface, so it
-          // stays glued to the panel however far the chrome paint lags the
-          // drag. The live view overlays it again before it is cleared.
           <img
             src={resizeSnapshotUrl}
             alt=""

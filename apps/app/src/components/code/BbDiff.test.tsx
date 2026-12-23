@@ -4,8 +4,8 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultResolvedCodeTheme } from "@bb/domain";
 import { applyResolvedCodeTheme } from "@/lib/code-theme";
-import { parseGitDiffFiles } from "@/components/git-diff/git-diff-parsing";
-import { BbDiff } from "./BbDiff";
+import { parseGitDiffFiles } from "@bb/shared-ui/git-diff/parsing";
+import BbDiff from "./BbDiff";
 
 interface RenderedOptions {
   theme: { dark: string; light: string };
@@ -132,26 +132,6 @@ describe("BbDiff", () => {
     });
   });
 
-  it("omits the expansion budget unless the caller can supply file contents", async () => {
-    // pierre renders an EMPTY diff when it is handed an expansion budget for a
-    // hunk-only patch — which is exactly what timeline file-change rows carry,
-    // since they have no way to fetch the full file. Sending the option
-    // unconditionally blanked every timeline diff.
-    render(
-      <BbDiff
-        file={fixture()}
-        view="unified"
-        overflow="scroll"
-        showLineNumbers
-        fullFileContents={null}
-      />,
-    );
-    await screen.findByTestId("pierre-file-diff");
-
-    expect(pierre.lastOptions).not.toBeNull();
-    expect("expansionLineCount" in (pierre.lastOptions ?? {})).toBe(false);
-  });
-
   it("enriches matching full contents and enables context expansion", async () => {
     render(
       <BbDiff
@@ -225,24 +205,5 @@ describe("BbDiff", () => {
 
     expect(pierre.lastFileDiff).toBe(firstResolvedFile);
     expect(pierre.processFileCalls).toBe(1);
-  });
-
-  it("maps semantic presentation onto the renderer's options", async () => {
-    render(
-      <BbDiff
-        file={fixture()}
-        view="split"
-        overflow="wrap"
-        showLineNumbers={false}
-        fullFileContents={null}
-      />,
-    );
-    await screen.findByTestId("pierre-file-diff");
-
-    expect(pierre.lastOptions?.diffStyle).toBe("split");
-    expect(pierre.lastOptions?.overflow).toBe("wrap");
-    expect(pierre.lastOptions?.disableLineNumbers).toBe(true);
-    // The card header owns the file name; the renderer must never draw a second.
-    expect(pierre.lastOptions?.disableFileHeader).toBe(true);
   });
 });

@@ -1,9 +1,12 @@
 import {
+  bridgeMcpServerSchema,
   dynamicToolSchema,
+  initializeParamsSchema,
   instructionModeValues,
   permissionEscalationValues,
   reasoningLevelSchema,
   runtimePermissionScopeValues,
+  threadBackgroundTaskStopParamsSchema as canonicalThreadBackgroundTaskStopParamsSchema,
   threadDiscardParamsSchema as canonicalThreadDiscardParamsSchema,
   threadForkParamsSchema as canonicalThreadForkParamsSchema,
   threadResumeParamsSchema as canonicalThreadResumeParamsSchema,
@@ -12,9 +15,12 @@ import {
   turnStartParamsSchema as canonicalTurnStartParamsSchema,
   turnSteerParamsSchema as canonicalTurnSteerParamsSchema,
   skillsConfigureParamsSchema,
+  commandListParamsSchema,
+  modelListParamsSchema,
   bridgeRequestEnvelopeSchema,
-  experimental_providerMaintenanceParamsSchema,
-  experimental_providerInstallationRunParamsSchema,
+  providerMaintenanceParamsSchema,
+  providerInstallationRunParamsSchema,
+  providerInstallationStatusParamsSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import { claudePermissionModeSchema } from "../interactive-contract.js";
@@ -24,8 +30,6 @@ const bridgePermissionEscalationSchema = z
   .enum(permissionEscalationValues)
   .nullable();
 const bridgePermissionScopeSchema = z.enum(runtimePermissionScopeValues);
-// Omission means the session has no extra writable roots; this keeps older
-// bridge messages compatible and avoids sending an empty protocol field.
 const bridgeAdditionalWorkspaceWriteRootsSchema = z
   .array(z.string())
   .optional();
@@ -45,23 +49,25 @@ export const claudeThreadStartParamsSchema = z.object({
   additionalWorkspaceWriteRoots: bridgeAdditionalWorkspaceWriteRootsSchema,
   plugins: bridgeClaudePluginsSchema,
   permissionMode: claudePermissionModeSchema,
-  // The mode the session returns to once the user approves a plan. `/plan`
-  // overrides `permissionMode` for the whole session, so without this the
-  // thread would keep Plan mode's gating after the plan is approved and
-  // prompt for edits the user's preset already allows. Equal to
-  // `permissionMode` whenever the session does not start in Plan mode.
   approvedPlanPermissionMode: claudePermissionModeSchema,
   permissionScope: bridgePermissionScopeSchema,
   permissionEscalation: bridgePermissionEscalationSchema,
   config: z.record(z.string(), z.unknown()).optional(),
   model: z.string().optional(),
   reasoningLevel: reasoningLevelSchema.optional(),
+  serviceTier: z.enum(["default", "fast"]),
   workflowsEnabled: z.boolean(),
+  chromeEnabled: z.boolean(),
+  disable1MContext: z.boolean(),
+  artifactsEnabled: z.boolean(),
+  sandboxEnabled: z.boolean(),
+  fullAccessApprovalsEnabled: z.boolean(),
+  commandDescriptionsEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   providerSubagentsEnabled: z.boolean().optional(),
   instructionMode: bridgeInstructionModeSchema,
   dynamicTools: z.array(dynamicToolSchema).optional(),
-  disallowedTools: z.array(z.string()).optional(),
+  mcpServers: z.array(bridgeMcpServerSchema).optional(),
 });
 
 export const claudeThreadResumeParamsSchema =
@@ -83,60 +89,56 @@ export const claudeTurnStartParamsSchema = z.object({
   input: z.array(z.unknown()),
   model: z.string().optional(),
   reasoningLevel: reasoningLevelSchema.optional(),
+  serviceTier: z.enum(["default", "fast"]).optional(),
   workflowsEnabled: z.boolean().optional(),
+  chromeEnabled: z.boolean().optional(),
+  disable1MContext: z.boolean().optional(),
+  artifactsEnabled: z.boolean().optional(),
+  sandboxEnabled: z.boolean().optional(),
+  fullAccessApprovalsEnabled: z.boolean().optional(),
+  commandDescriptionsEnabled: z.boolean().optional(),
   memoryEnabled: z.boolean().optional(),
   providerSubagentsEnabled: z.boolean().optional(),
   config: z.record(z.string(), z.unknown()).optional(),
-  permissionEscalation: bridgePermissionEscalationSchema,
-  // `/plan` on a later turn: the live session switches into Plan mode before
-  // the prompt is pushed. Undefined keeps the session's current mode.
-  claudeCodePermissionMode: z.literal("plan").optional(),
-});
-
-export const claudeTurnSteerParamsSchema = z.object({
-  threadId: z.string(),
-  providerThreadId: z.string().nullable(),
-  expectedTurnId: z.string(),
-  input: z.array(z.unknown()),
-  model: z.string().optional(),
-  reasoningLevel: reasoningLevelSchema.optional(),
-  workflowsEnabled: z.boolean().optional(),
-  memoryEnabled: z.boolean().optional(),
-  providerSubagentsEnabled: z.boolean().optional(),
+  permissionMode: claudePermissionModeSchema,
+  permissionScope: bridgePermissionScopeSchema,
+  additionalWorkspaceWriteRoots: z.array(z.string()),
   permissionEscalation: bridgePermissionEscalationSchema,
   claudeCodePermissionMode: z.literal("plan").optional(),
 });
 
-/** The canonical Provider Bridge Protocol params, per method. */
+export const claudeTurnSteerParamsSchema = claudeTurnStartParamsSchema
+  .omit({ config: true })
+  .extend({ expectedTurnId: z.string() });
+
 const claudeCodeCommandSchema = z.discriminatedUnion("method", [
   z.object({
     method: z.literal("initialize"),
-    params: z
-      .object({
-        protocolVersion: z.number().int().positive(),
-        client: z.object({ name: z.string(), version: z.string() }),
-      })
-      .passthrough(),
+    params: initializeParamsSchema,
   }),
   z.object({
     method: z.literal("model/list"),
-    params: z.object({}),
+    params: modelListParamsSchema,
+  }),
+  z.object({
+    method: z.literal("commands/list"),
+    params: commandListParamsSchema,
   }),
   z.object({
     method: z.literal("provider/health"),
-    params: experimental_providerMaintenanceParamsSchema,
+    params: providerMaintenanceParamsSchema,
   }),
   z.object({
     method: z.literal("provider/usage"),
-    params: experimental_providerMaintenanceParamsSchema,
+    params: providerMaintenanceParamsSchema,
   }),
   z.object({
     method: z.literal("provider/installation/status"),
-    params: experimental_providerMaintenanceParamsSchema,
+    params: providerInstallationStatusParamsSchema,
   }),
   z.object({
     method: z.literal("provider/installation/run"),
-    params: experimental_providerInstallationRunParamsSchema,
+    params: providerInstallationRunParamsSchema,
   }),
   z.object({
     method: z.literal("thread/start"),
@@ -167,6 +169,10 @@ const claudeCodeCommandSchema = z.discriminatedUnion("method", [
     params: canonicalThreadDiscardParamsSchema,
   }),
   z.object({
+    method: z.literal("thread/backgroundTask/stop"),
+    params: canonicalThreadBackgroundTaskStopParamsSchema,
+  }),
+  z.object({
     method: z.literal("skills/configure"),
     params: skillsConfigureParamsSchema,
   }),
@@ -191,15 +197,14 @@ export type TurnSteerParams = z.infer<typeof claudeTurnSteerParamsSchema>;
 
 export type ThreadStopParams = z.infer<typeof canonicalThreadStopParamsSchema>;
 
+export type ThreadBackgroundTaskStopParams = z.infer<
+  typeof canonicalThreadBackgroundTaskStopParamsSchema
+>;
+
 const claudeCodeCommandMethods = new Set<string>(
   claudeCodeCommandSchema.options.map((option) => option.shape.method.value),
 );
 
-/**
- * A decode failure on a well-formed envelope is a caller-visible error, not
- * something to drop: the caller is waiting on `id` and would otherwise learn
- * nothing until its request timed out.
- */
 type ClaudeCodeJsonRpcRequestDecodeResult =
   | { kind: "request"; request: ClaudeCodeJsonRpcRequest }
   | { kind: "not_a_request" }

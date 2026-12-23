@@ -1,6 +1,16 @@
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createKeepAwakeHostEntry } from "./host.js";
+import { definePlugin } from "@get-bb/plugin-sdk/next";
+import { keepAwakeHostContract } from "./contract.js";
+import { keepAwakeHost } from "./host.js";
+
+function createKeepAwakeHostEntry(deps: Parameters<typeof keepAwakeHost>[1]) {
+  return definePlugin({
+    runtime: "host",
+    contract: keepAwakeHostContract,
+    apply: (ctx) => keepAwakeHost(ctx, deps),
+  });
+}
 
 function createChild() {
   const listeners = new Map<"error" | "exit", () => void>();
@@ -78,6 +88,80 @@ describe("builtin Keep Awake host entry", () => {
     ).resolves.toEqual({ enabled: true, supported: true });
 
     await harness.experimental_dispose();
+  });
+
+  it("holds a Windows execution state for the worker's lifetime", async () => {
+    const spawn = vi.fn(() => createChild());
+    const harness = experimental_createHostEntryHarness(
+      createKeepAwakeHostEntry({ platform: "win32", pid: 4321, spawn }),
+    );
+
+    await expect(
+      harness.experimental_call("setEnabled", { enabled: true }),
+    ).resolves.toEqual({ enabled: true, supported: true });
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        expect.stringMatching(
+          /SetThreadExecutionState\(2147483649\).*Wait-Process -Id 4321$/u,
+        ),
+      ],
+      { stdio: "ignore" },
+    );
+    await harness.experimental_dispose();
+  });
+
+  it("waits longer between restarts while the child keeps exiting at once", async () => {
+    vi.useFakeTimers();
+    const children = [createChild(), createChild(), createChild()];
+    const spawn = vi
+      .fn()
+      .mockReturnValueOnce(children[0])
+      .mockReturnValueOnce(children[1])
+      .mockReturnValueOnce(children[2]);
+    const harness = experimental_createHostEntryHarness(
+      createKeepAwakeHostEntry({ platform: "win32", pid: 4321, spawn }),
+    );
+
+    await harness.experimental_call("setEnabled", { enabled: true });
+    children[0]?.emit("exit");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    children[1]?.emit("exit");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(spawn).toHaveBeenCalledTimes(3);
+    await harness.experimental_dispose();
+  });
+
+  it("does not restart a retired generation or let a stale exit stop its replacement", async () => {
+    vi.useFakeTimers();
+    const children = [createChild(), createChild()];
+    const spawn = vi
+      .fn()
+      .mockReturnValueOnce(children[0])
+      .mockReturnValueOnce(children[1]);
+    const create = () =>
+      experimental_createHostEntryHarness(
+        createKeepAwakeHostEntry({ platform: "darwin", pid: 1234, spawn }),
+      );
+    const first = create();
+    await first.experimental_call("setEnabled", { enabled: true });
+    children[0].emit("error");
+    await first.experimental_dispose();
+    const next = create();
+    await next.experimental_call("setEnabled", { enabled: true });
+    children[0].emit("exit");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(children[1].kill).not.toHaveBeenCalled();
+    expect(next.experimental_getRetainedWorkerLeaseCount()).toBe(1);
+    await next.experimental_dispose();
+    expect(children[1].kill).toHaveBeenCalledOnce();
   });
 
   it("never spawns on unsupported hosts", async () => {

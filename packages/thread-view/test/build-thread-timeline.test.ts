@@ -14,6 +14,7 @@ import type {
   TimelineApprovalWorkRow,
   ThreadContextWindowUsage,
   TimelineFileChangeWorkRow,
+  TimelineImageGenerationWorkRow,
   TimelineImageViewWorkRow,
   TimelineParentChange,
   TimelineQuestionWorkRow,
@@ -29,10 +30,14 @@ import {
   type ThreadEventWithMeta,
 } from "../src/index.js";
 import { EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT } from "../src/accepted-client-request-context.js";
+import type { AcceptedClientRequestContext } from "../src/accepted-client-request-context.js";
 import { parseOperationMessage } from "../src/parse-operation-message.js";
 import {
   createTimelineEventFactory,
   fromRows,
+  renderTimelineFixture,
+  rowsOfKind,
+  workRowsOfKind,
 } from "./timeline-test-harness.js";
 
 interface ContextWindowUsageEventArgs {
@@ -44,6 +49,7 @@ interface ContextWindowUsageEventArgs {
 
 interface FileChangeItemEventArgs {
   changes: ThreadEventFileChange[];
+  error?: string;
   itemId?: string;
   seq: number;
   status?: ThreadEventItemStatus;
@@ -62,17 +68,17 @@ interface ToolCallItemEventArgs {
   type: "item/completed" | "item/started";
 }
 
-interface LowercaseStructuredToolCase {
-  expectedIntent: JsonObject;
-  expectedTitle: string;
-  tool: string;
-  toolArgs: JsonObject;
-}
-
 interface ImageViewItemEventArgs {
   itemId?: string;
   path?: string;
   seq: number;
+  type: "item/completed" | "item/started";
+}
+
+interface ImageGenerationItemEventArgs {
+  itemId?: string;
+  seq: number;
+  status?: ThreadEventItemStatus;
   type: "item/completed" | "item/started";
 }
 
@@ -209,7 +215,6 @@ const ownershipOperationCases: OwnershipOperationCase[] = [
   {
     action: "assign",
     parentChangeAction: "assign",
-    // Unnamed thread (no threadName option) → bare capitalized verb + parent name.
     message: "Assigned to Parent",
     nextParentThreadId: "thr-parent",
     nextParentThreadTitle: "Parent",
@@ -264,6 +269,7 @@ function contextWindowUsageEvent({
 
 function fileChangeItemEvent({
   changes,
+  error,
   itemId = "file-edit-1",
   seq,
   status,
@@ -281,6 +287,7 @@ function fileChangeItemEvent({
         changes,
         status: status ?? (type === "item/completed" ? "completed" : "pending"),
         approvalStatus: null,
+        ...(error === undefined ? {} : { error }),
       },
     },
     meta: {
@@ -343,6 +350,45 @@ function imageViewItemEvent({
         type: "imageView",
         id: itemId,
         path,
+      },
+    },
+    meta: {
+      id: `event-${seq}`,
+      seq,
+      createdAt: seq,
+    },
+  };
+}
+
+function imageGenerationItemEvent({
+  itemId = "image-generation-1",
+  seq,
+  status,
+  type,
+}: ImageGenerationItemEventArgs): ThreadEventWithMeta {
+  return {
+    event: {
+      type,
+      threadId: "thread-1",
+      providerThreadId: "provider-thread-1",
+      scope: turnScope("turn-1"),
+      item: {
+        type: "imageGeneration",
+        id: itemId,
+        status: status ?? (type === "item/completed" ? "completed" : "pending"),
+        prompt: "Draw a blue circle",
+        path: "/tmp/generated.png",
+        result: "encoded-image-result",
+        error: null,
+        transparentBackground: false,
+        presentation: {
+          label: {
+            pending: "Generating image",
+            completed: "Generated image",
+          },
+          icon: { glyph: "Palette" },
+          title: "generated.png",
+        },
       },
     },
     meta: {
@@ -453,6 +499,7 @@ function backgroundTaskStartedEvent({
     status: "pending",
     taskStatus: "running",
     skipTranscript: false,
+    foreground: false,
     parentToolCallId,
   };
   return {
@@ -595,23 +642,32 @@ function permissionGrantLifecycleEvent({
 }: PermissionGrantLifecycleEventArgs): ThreadEventWithMeta {
   return {
     event: {
-      type: "system/permissionGrant/lifecycle",
+      type: "system/interaction/lifecycle",
       threadId: "thread-1",
       scope: turnScope("turn-1"),
-      interactionId,
-      providerId: "codex",
-      providerRequestId: "request-permission-grant",
-      status,
-      resolution,
-      statusReason,
-      subject: {
-        kind: "permission_grant",
-        itemId: "item-permission-grant",
-        toolName,
-        permissions: {
-          network: { enabled: true },
-          fileSystem: null,
+      interaction: {
+        id: interactionId,
+        status,
+        statusReason,
+        origin: {
+          kind: "provider",
+          providerId: "codex",
+          providerRequestId: "request-permission-grant",
         },
+        payload: {
+          kind: "approval",
+          reason: null,
+          subject: {
+            kind: "permission_grant",
+            itemId: "item-permission-grant",
+            toolName,
+            permissions: {
+              network: { enabled: true },
+              fileSystem: null,
+            },
+          },
+        },
+        resolution,
       },
     },
     meta: {
@@ -632,30 +688,36 @@ function userQuestionLifecycleEvent({
 }: UserQuestionLifecycleEventArgs): ThreadEventWithMeta {
   return {
     event: {
-      type: "system/userQuestion/lifecycle",
+      type: "system/interaction/lifecycle",
       threadId: "thread-1",
       scope: turnScope("turn-1"),
-      interactionId,
-      providerId: "claude-code",
-      providerRequestId: "request-user-question",
-      status,
-      resolution,
-      statusReason,
-      payload: {
-        kind: "user_question",
-        questions: [
-          {
-            id: "question-1",
-            prompt: questionPrompt ?? "Which deployment target should I use?",
-            shortLabel: "Target",
-            multiSelect: false,
-            options: [
-              { value: "staging", label: "Staging" },
-              { value: "production", label: "Production" },
-            ],
-            allowFreeText: true,
-          },
-        ],
+      interaction: {
+        id: interactionId,
+        status,
+        statusReason,
+        origin: {
+          kind: "provider",
+          providerId: "claude-code",
+          providerRequestId: "request-user-question",
+        },
+        payload: {
+          kind: "user_question",
+          questions: [
+            {
+              id: "question-1",
+              prompt: questionPrompt ?? "Which deployment target should I use?",
+              shortLabel: "Target",
+              multiSelect: false,
+              options: [
+                { value: "staging", label: "Staging" },
+                { value: "production", label: "Production" },
+              ],
+              allowFreeText: true,
+              required: true,
+            },
+          ],
+        },
+        resolution,
       },
     },
     meta: {
@@ -674,12 +736,14 @@ function buildContextWindowUsage(
     contextWindowEvents,
     events: [],
     options: {
+      completedTurnDisplay: "collapse",
       includeNestedRows: false,
-      includeProviderUnhandledOperations: false,
+      omitSettledDelegationChildRows: false,
+      includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       isLatestPage: true,
       threadStatus: "idle",
       threadName: "",
-      turnMessageDetail: "summary",
       workspaceRoot: null,
     },
   }).contextWindowUsage;
@@ -689,248 +753,80 @@ function buildTimelineRows(
   events: ThreadEventWithMeta[],
   threadStatus: BuildTimelineRowsThreadStatus = "idle",
   workspaceRoot: string | null = null,
+  acceptedClientRequestContext: AcceptedClientRequestContext = EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
 ): TimelineRow[] {
   return buildThreadTimelineFromEvents({
-    acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+    acceptedClientRequestContext,
     contextWindowEvents: [],
     events,
     options: {
+      completedTurnDisplay: "collapse",
       includeNestedRows: true,
-      includeProviderUnhandledOperations: false,
+      omitSettledDelegationChildRows: false,
+      includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       isLatestPage: true,
       threadStatus,
       threadName: "",
-      turnMessageDetail: "full",
       workspaceRoot,
     },
   }).rows;
 }
 
-function buildTimelineRowsWithAcceptedContext(
-  events: ThreadEventWithMeta[],
-  acceptedClientRequestEvents: ThreadEventWithMeta[],
-): TimelineRow[] {
-  return buildThreadTimelineFromEvents({
-    acceptedClientRequestContext: {
-      acceptedClientRequestEvents,
-      rejectedClientRequestEvents: [],
-    },
-    contextWindowEvents: [],
-    events,
-    options: {
-      includeNestedRows: true,
-      includeProviderUnhandledOperations: false,
-      isLatestPage: true,
-      threadStatus: "idle",
-      threadName: "",
-      turnMessageDetail: "full",
-      workspaceRoot: null,
-    },
-  }).rows;
-}
-
-function buildTimelineRowsWithRejectedContext(
-  events: ThreadEventWithMeta[],
-  rejectedClientRequestEvents: ThreadEventWithMeta[],
-): TimelineRow[] {
-  return buildThreadTimelineFromEvents({
-    acceptedClientRequestContext: {
-      acceptedClientRequestEvents: [],
-      rejectedClientRequestEvents,
-    },
-    contextWindowEvents: [],
-    events,
-    options: {
-      includeNestedRows: true,
-      includeProviderUnhandledOperations: false,
-      isLatestPage: true,
-      threadStatus: "idle",
-      threadName: "",
-      turnMessageDetail: "full",
-      workspaceRoot: null,
-    },
-  }).rows;
-}
-
-function isFileChangeRow(row: TimelineRow): row is TimelineFileChangeWorkRow {
-  return row.kind === "work" && row.workKind === "file-change";
-}
-
-function isToolRow(row: TimelineRow): row is TimelineToolWorkRow {
-  return row.kind === "work" && row.workKind === "tool";
-}
-
 function collectFileChangeRows(
   rows: readonly TimelineRow[],
 ): TimelineFileChangeWorkRow[] {
-  const fileChangeRows: TimelineFileChangeWorkRow[] = [];
-  for (const row of rows) {
-    if (isFileChangeRow(row)) {
-      fileChangeRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      fileChangeRows.push(...collectFileChangeRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      fileChangeRows.push(...collectFileChangeRows(row.childRows));
-    }
-  }
-  return fileChangeRows;
+  return workRowsOfKind(rows, "file-change");
 }
 
 function collectToolRows(rows: readonly TimelineRow[]): TimelineToolWorkRow[] {
-  const toolRows: TimelineToolWorkRow[] = [];
-  for (const row of rows) {
-    if (isToolRow(row)) {
-      toolRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      toolRows.push(...collectToolRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      toolRows.push(...collectToolRows(row.childRows));
-    }
-  }
-  return toolRows;
+  return workRowsOfKind(rows, "tool");
 }
 
 function collectDelegationRows(
   rows: readonly TimelineRow[],
 ): TimelineDelegationWorkRow[] {
-  const delegationRows: TimelineDelegationWorkRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "work" && row.workKind === "delegation") {
-      delegationRows.push(row);
-      delegationRows.push(...collectDelegationRows(row.childRows));
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      delegationRows.push(...collectDelegationRows(row.children));
-    }
-  }
-  return delegationRows;
+  return workRowsOfKind(rows, "delegation");
 }
 
 function collectWorkflowRows(
   rows: readonly TimelineRow[],
 ): TimelineWorkflowRow[] {
-  const workflowRows: TimelineWorkflowRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "work" && row.workKind === "workflow") {
-      workflowRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      workflowRows.push(...collectWorkflowRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      workflowRows.push(...collectWorkflowRows(row.childRows));
-    }
-  }
-  return workflowRows;
+  return workRowsOfKind(rows, "workflow");
 }
 
 function collectApprovalRows(
   rows: readonly TimelineRow[],
 ): TimelineApprovalWorkRow[] {
-  const approvalRows: TimelineApprovalWorkRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "work" && row.workKind === "approval") {
-      approvalRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      approvalRows.push(...collectApprovalRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      approvalRows.push(...collectApprovalRows(row.childRows));
-    }
-  }
-  return approvalRows;
+  return workRowsOfKind(rows, "approval");
 }
 
 function collectQuestionRows(
   rows: readonly TimelineRow[],
 ): TimelineQuestionWorkRow[] {
-  const questionRows: TimelineQuestionWorkRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "work" && row.workKind === "question") {
-      questionRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      questionRows.push(...collectQuestionRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      questionRows.push(...collectQuestionRows(row.childRows));
-    }
-  }
-  return questionRows;
+  return workRowsOfKind(rows, "question");
 }
 
 function collectImageViewRows(
   rows: readonly TimelineRow[],
 ): TimelineImageViewWorkRow[] {
-  const imageViewRows: TimelineImageViewWorkRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "work" && row.workKind === "image-view") {
-      imageViewRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      imageViewRows.push(...collectImageViewRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      imageViewRows.push(...collectImageViewRows(row.childRows));
-    }
-  }
-  return imageViewRows;
+  return workRowsOfKind(rows, "image-view");
+}
+
+function collectImageGenerationRows(
+  rows: readonly TimelineRow[],
+): TimelineImageGenerationWorkRow[] {
+  return workRowsOfKind(rows, "image-generation");
 }
 
 function collectConversationRows(
   rows: readonly TimelineRow[],
 ): TimelineConversationRow[] {
-  const conversationRows: TimelineConversationRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "conversation") {
-      conversationRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      conversationRows.push(...collectConversationRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      conversationRows.push(...collectConversationRows(row.childRows));
-    }
-  }
-  return conversationRows;
+  return rowsOfKind(rows, "conversation");
 }
 
 function collectSystemRows(rows: readonly TimelineRow[]): TimelineSystemRow[] {
-  const systemRows: TimelineSystemRow[] = [];
-  for (const row of rows) {
-    if (row.kind === "system") {
-      systemRows.push(row);
-      continue;
-    }
-    if (row.kind === "turn" && row.children) {
-      systemRows.push(...collectSystemRows(row.children));
-      continue;
-    }
-    if (row.kind === "work" && row.workKind === "delegation") {
-      systemRows.push(...collectSystemRows(row.childRows));
-    }
-  }
-  return systemRows;
+  return rowsOfKind(rows, "system");
 }
 
 function fileChangeRowIdByPath(
@@ -966,103 +862,183 @@ describe("buildThreadTimelineFromEvents", () => {
     expect(collectToolRows(rows)).toHaveLength(1);
   });
 
-  const lowercaseStructuredToolCases: LowercaseStructuredToolCase[] = [
-    {
-      expectedIntent: {
-        type: "read",
-        name: "read",
-        path: "src/app.ts",
-      },
-      expectedTitle: "Read src/app.ts",
-      tool: "read",
-      toolArgs: { path: "src/app.ts", offset: 1, limit: 20 },
-    },
-    {
-      expectedIntent: {
-        type: "search",
-        query: "TODO",
-        path: "src",
-      },
-      expectedTitle: "Searched for TODO in src",
-      tool: "grep",
-      toolArgs: { pattern: "TODO", path: "src" },
-    },
-    {
-      expectedIntent: {
-        type: "list_files",
-        path: "src/**/*.ts",
-      },
-      expectedTitle: "Listed files in src/**/*.ts",
-      tool: "glob",
-      toolArgs: { pattern: "src/**/*.ts" },
-    },
-  ];
+  it("drops a statusLabels key a row persisted before the field was deleted", () => {
+    const rows = buildTimelineRows([
+      turnStartedEvent({ seq: 1 }),
+      toolCallItemEvent({
+        statusLabels: { pending: "Reading", completed: "Read" },
+        seq: 2,
+        tool: "repository_context",
+        type: "item/completed",
+      }),
+    ]);
+    const [row] = collectToolRows(rows);
+    expect(row).toEqual(
+      expect.objectContaining({
+        status: "completed",
+        toolName: "repository_context",
+      }),
+    );
+    expect(row).not.toHaveProperty("statusLabels");
+  });
 
-  it.each(lowercaseStructuredToolCases)(
-    "humanizes Pi's lowercase $tool tool calls",
-    ({ expectedIntent, expectedTitle, tool, toolArgs }) => {
-      const rows = buildTimelineRows([
-        turnStartedEvent({ seq: 1 }),
-        toolCallItemEvent({
-          seq: 2,
-          tool,
-          toolArgs,
-          type: "item/started",
-        }),
-        toolCallItemEvent({
-          result: "ok",
-          seq: 3,
-          tool,
-          toolArgs,
-          type: "item/completed",
-        }),
-      ]);
-      const [row] = collectToolRows(rows);
-
-      expect(row).toBeDefined();
-      if (!row) {
-        throw new Error(`Expected a projected ${tool} tool row`);
-      }
-      expect(row.activityIntents).toEqual([
-        expect.objectContaining(expectedIntent),
-      ]);
+  it.each([2048, 2049])(
+    "preserves the full %i-character command while bounding inferred summaries",
+    (length) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const prefix = "rg needle src; printf '%s' '";
+      const command = `${prefix}${"x".repeat(length - prefix.length - 1)}'`;
+      const [row] = workRowsOfKind(
+        buildTimelineRows(
+          fromRows([
+            event.turnStarted({ turnId: "turn-1" }),
+            event.commandStarted({ itemId: "bounded", command }),
+            event.commandCompleted({ itemId: "bounded", command, exitCode: 0 }),
+            event.turnCompleted({ turnId: "turn-1" }),
+          ]),
+        ),
+        "command",
+      );
+      if (row === undefined) throw new Error("Missing command row");
+      expect(row.command).toBe(command);
+      expect(row.activityIntents).toEqual(
+        length <= 2048
+          ? [{ type: "search", command, query: "needle", path: "src" }]
+          : [],
+      );
       expect(
         buildTimelineRowTitle(row, {
           summaryStyle: "bundle",
           workStyle: "default",
         }).plain,
-      ).toBe(expectedTitle);
+      ).toMatch(length <= 2048 ? /^Searched for needle/ : /^Ran rg needle src/);
     },
   );
 
-  it("preserves server-enriched plugin status labels on a tool row", () => {
-    const statusLabels = {
-      pending: "Reading project overview",
-      completed: "Read project overview",
+  it("builds the same timeline with or without held-turn main-run updates", () => {
+    const build = (withMainRun: boolean) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const rows = [
+        event.turnStarted({ turnId: "turn-1" }),
+        event.assistantCompleted({ itemId: "msg-1", text: "Waiting." }),
+        ...(withMainRun
+          ? [
+              event.turnMainRunUpdated({ state: "idle" }),
+              event.turnMainRunUpdated({ state: "running" }),
+            ]
+          : []),
+        event.assistantCompleted({ itemId: "msg-2", seq: 5, text: "Done." }),
+      ];
+      return buildThreadTimelineFromEvents({
+        acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+        contextWindowEvents: [],
+        events: fromRows(rows),
+        options: {
+          completedTurnDisplay: "collapse",
+          includeDiagnosticOperations: true,
+          includeNestedRows: true,
+          omitSettledDelegationChildRows: false,
+          isLatestPage: true,
+          summarizeShellCommands: true,
+          threadName: "",
+          threadStatus: "active",
+          workspaceRoot: null,
+        },
+      });
     };
-    const rows = buildTimelineRows([
-      turnStartedEvent({ seq: 1 }),
-      toolCallItemEvent({
-        statusLabels,
-        seq: 2,
-        tool: "repository_context",
-        type: "item/started",
-      }),
-      toolCallItemEvent({
-        statusLabels,
-        seq: 3,
-        tool: "repository_context",
-        type: "item/completed",
-      }),
-    ]);
 
-    expect(collectToolRows(rows)).toEqual([
-      expect.objectContaining({
-        statusLabels,
-        status: "completed",
-        toolName: "repository_context",
-      }),
+    const withMainRun = build(true);
+    expect(JSON.stringify(withMainRun.rows)).not.toContain("mainRun");
+    expect(withMainRun.rows).toEqual(build(false).rows);
+  });
+
+  it("shows a shell command as run when shell command summaries are off", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const command = "grep -qv pending";
+    const events = fromRows([
+      event.turnStarted({ turnId: "turn-1" }),
+      event.commandStarted({ itemId: "poll", command }),
+      event.commandCompleted({ itemId: "poll", command, exitCode: 0 }),
+      event.turnCompleted({ turnId: "turn-1" }),
     ]);
+    const commandRow = (summarizeShellCommands: boolean) => {
+      const [row] = workRowsOfKind(
+        buildThreadTimelineFromEvents({
+          acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+          contextWindowEvents: [],
+          events,
+          options: {
+            completedTurnDisplay: "collapse",
+            includeDiagnosticOperations: false,
+            includeNestedRows: true,
+            omitSettledDelegationChildRows: false,
+            isLatestPage: true,
+            summarizeShellCommands,
+            threadName: "",
+            threadStatus: "idle",
+            workspaceRoot: null,
+          },
+        }).rows,
+        "command",
+      );
+      if (row === undefined) throw new Error("Missing command row");
+      return {
+        activityIntents: row.activityIntents,
+        title: buildTimelineRowTitle(row, {
+          summaryStyle: "bundle",
+          workStyle: "default",
+        }).plain,
+      };
+    };
+
+    const summarized = commandRow(true);
+    expect(summarized.activityIntents).toEqual([
+      { type: "search", command, query: "pending", path: null },
+    ]);
+    expect(summarized.title).toMatch(/^Searched for pending/);
+
+    const unsummarized = commandRow(false);
+    expect(unsummarized.activityIntents).toEqual([]);
+    expect(unsummarized.title).toBe(`Ran ${command}`);
+  });
+
+  it("hides a delivered tool result whose tool row is suppressed and shows one whose tool row is not", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const subject = (toolName: string, suppress: boolean) => ({
+      kind: "tool-call" as const,
+      toolName,
+      suppress,
+    });
+    const fixture = renderTimelineFixture({
+      events: [
+        event.clientTurnRequested({ text: "start" }),
+        event.turnStarted({ turnId: "turn-1" }),
+        event.turnCompleted({ turnId: "turn-1" }),
+        event.clientTurnRequested({
+          initiator: "system",
+          systemMessageKind: "tool-result-delivered",
+          systemMessageSubject: subject("AskUserQuestion", true),
+          text: "Your earlier AskUserQuestion tool call has finished.",
+        }),
+        event.clientTurnRequested({
+          initiator: "system",
+          systemMessageKind: "tool-result-delivered",
+          systemMessageSubject: subject("grill_round", false),
+          text: "Your earlier grill_round tool call has finished.",
+        }),
+      ],
+      projectionOptions: {
+        threadStatus: "idle",
+        turnMessageDetail: "full",
+      },
+    });
+
+    const userRows = fixture.rows.filter(
+      (row) => row.kind === "conversation" && row.role === "user",
+    );
+    expect(
+      userRows.map((row) => row.kind === "conversation" && row.text),
+    ).toEqual(["start", "Your earlier grill_round tool call has finished."]);
   });
 
   it("extracts the exact active Plan turn id from the accepted input scope", () => {
@@ -1098,9 +1074,6 @@ describe("buildThreadTimelineFromEvents", () => {
     });
   });
 
-  // Eligibility comes from the provider's declared plan composer action, not
-  // from an id list, so a plugin provider gets plan mode and a provider that
-  // declares no plan command gets none even with a matching pill.
   it("gates plan mode on the declared plan command, not the provider id", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const requestId = "creq_3456789abc";
@@ -1135,77 +1108,46 @@ describe("buildThreadTimelineFromEvents", () => {
     ).toBeNull();
   });
 
-  it("projects active Claude plan mode from an accepted plan command pill", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const requestId = "creq_23456789ab";
+  it.each(["claude-code", "codex"])(
+    "projects active %s plan mode from an accepted plan command pill",
+    (providerId) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const requestId = "creq_23456789ab";
 
-    const timeline = buildThreadTimelineFromEvents({
-      acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
-      contextWindowEvents: [],
-      events: fromRows([
-        event.clientTurnRequested({
-          requestId,
-          text: "/plan inspect the failing command",
-          input: planPromptInput,
-        }),
-        event.turnStarted(),
-        event.inputAccepted({ clientRequestId: requestId }),
-      ]),
-      options: {
-        includeNestedRows: true,
-        includeProviderUnhandledOperations: false,
-        isLatestPage: true,
-        planCommand: { trigger: "/", name: "plan" },
-        providerId: "claude-code",
-        threadStatus: "active",
-        threadName: "",
-        turnMessageDetail: "full",
-        workspaceRoot: null,
-      },
-    });
+      const timeline = buildThreadTimelineFromEvents({
+        acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+        contextWindowEvents: [],
+        events: fromRows([
+          event.clientTurnRequested({
+            requestId,
+            text: "/plan inspect the failing command",
+            input: planPromptInput,
+          }),
+          event.turnStarted(),
+          event.inputAccepted({ clientRequestId: requestId }),
+        ]),
+        options: {
+          completedTurnDisplay: "collapse",
+          includeNestedRows: true,
+          omitSettledDelegationChildRows: false,
+          includeDiagnosticOperations: false,
+          summarizeShellCommands: true,
+          isLatestPage: true,
+          planCommand: { trigger: "/", name: "plan" },
+          providerId,
+          threadStatus: "active",
+          threadName: "",
+          workspaceRoot: null,
+        },
+      });
 
-    expect(timeline.activePromptMode).toEqual({
-      mode: "plan",
-      providerId: "claude-code",
-      prompt: "inspect the failing command",
-    });
-  });
-
-  it("projects active Codex plan mode from an accepted plan command pill", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const requestId = "creq_23456789ab";
-
-    const timeline = buildThreadTimelineFromEvents({
-      acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
-      contextWindowEvents: [],
-      events: fromRows([
-        event.clientTurnRequested({
-          requestId,
-          text: "/plan inspect the failing command",
-          input: planPromptInput,
-        }),
-        event.turnStarted(),
-        event.inputAccepted({ clientRequestId: requestId }),
-      ]),
-      options: {
-        includeNestedRows: true,
-        includeProviderUnhandledOperations: false,
-        isLatestPage: true,
-        planCommand: { trigger: "/", name: "plan" },
-        providerId: "codex",
-        threadStatus: "active",
-        threadName: "",
-        turnMessageDetail: "full",
-        workspaceRoot: null,
-      },
-    });
-
-    expect(timeline.activePromptMode).toEqual({
-      mode: "plan",
-      providerId: "codex",
-      prompt: "inspect the failing command",
-    });
-  });
+      expect(timeline.activePromptMode).toEqual({
+        mode: "plan",
+        providerId,
+        prompt: "inspect the failing command",
+      });
+    },
+  );
 
   it("does not project active plan mode from plain text", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
@@ -1223,14 +1165,16 @@ describe("buildThreadTimelineFromEvents", () => {
         event.inputAccepted({ clientRequestId: requestId }),
       ]),
       options: {
+        completedTurnDisplay: "collapse",
         includeNestedRows: true,
-        includeProviderUnhandledOperations: false,
+        omitSettledDelegationChildRows: false,
+        includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         isLatestPage: true,
         planCommand: { trigger: "/", name: "plan" },
         providerId: "claude-code",
         threadStatus: "active",
         threadName: "",
-        turnMessageDetail: "full",
         workspaceRoot: null,
       },
     });
@@ -1256,19 +1200,225 @@ describe("buildThreadTimelineFromEvents", () => {
         event.turnCompleted(),
       ]),
       options: {
+        completedTurnDisplay: "collapse",
         includeNestedRows: true,
-        includeProviderUnhandledOperations: false,
+        omitSettledDelegationChildRows: false,
+        includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         isLatestPage: true,
         planCommand: { trigger: "/", name: "plan" },
         providerId: "claude-code",
         threadStatus: "idle",
         threadName: "",
-        turnMessageDetail: "full",
         workspaceRoot: null,
       },
     });
 
     expect(timeline.activePromptMode).toBeNull();
+  });
+
+  it("makes a persisted call a delegation when rows name it as their parent, whatever its tool name", () => {
+    const event = createTimelineEventFactory({
+      threadId: "thread-1",
+      turnId: "turn-1",
+    });
+    const parentToolCallId = "call-helper-1";
+    const rows = buildTimelineRows(
+      fromRows([
+        event.turnStarted({ seq: 1 }),
+        event.toolCallStarted({
+          seq: 2,
+          itemId: parentToolCallId,
+          tool: "spawn_helper",
+          arguments: {
+            description: "Audit the docs",
+            subagent_type: "reviewer",
+            model: "fast",
+          },
+        }),
+        event.assistantCompleted({
+          seq: 3,
+          itemId: "helper-progress",
+          parentToolCallId,
+          text: "Read 3 files",
+        }),
+        event.toolCallCompleted({
+          seq: 4,
+          itemId: parentToolCallId,
+          tool: "spawn_helper",
+          result: "done",
+        }),
+      ]),
+    );
+
+    const [delegation] = collectDelegationRows(rows);
+    expect(delegation).toMatchObject({
+      id: "thread-1:delegation:call-helper-1",
+      toolName: "spawn_helper",
+      description: "Audit the docs",
+      subagentType: "reviewer",
+      childRef: null,
+      background: false,
+      status: "completed",
+    });
+    expect(delegation?.childRows).toEqual([
+      expect.objectContaining({
+        kind: "conversation",
+        role: "assistant",
+        text: "Read 3 files",
+      }),
+    ]);
+    expect(
+      buildTimelineRows(
+        fromRows([
+          event.turnStarted({ seq: 1 }),
+          event.toolCallCompleted({
+            seq: 2,
+            itemId: "lonely",
+            tool: "spawn_helper",
+          }),
+        ]),
+      ).some((row) => row.kind === "work" && row.workKind === "delegation"),
+    ).toBe(false);
+  });
+
+  it("keeps a persisted, presentation-less Agent call a delegation when no row names it as parent", () => {
+    const event = createTimelineEventFactory({
+      threadId: "thread-1",
+      turnId: "turn-1",
+    });
+    const childless: ReadonlyArray<{
+      status: "failed" | "completed";
+      result: string;
+      verb: string;
+    }> = [
+      {
+        status: "failed",
+        result:
+          "InputValidationError: Agent failed due to the following issue:\nThe required parameter `prompt` is missing",
+        verb: "Failed subagent:",
+      },
+      {
+        status: "completed",
+        result: "agentId: a1\nDone.",
+        verb: "Ran subagent:",
+      },
+    ];
+    for (const { status, result, verb } of childless) {
+      const rows = buildTimelineRows(
+        fromRows([
+          event.turnStarted({ seq: 1 }),
+          event.toolCallStarted({
+            seq: 2,
+            itemId: "toolu_agent_1",
+            tool: "Agent",
+            arguments: {
+              description: "Review the diff",
+              subagent_type: "reviewer",
+              model: "fast",
+            },
+          }),
+          event.toolCallCompleted({
+            seq: 3,
+            itemId: "toolu_agent_1",
+            tool: "Agent",
+            arguments: {
+              description: "Review the diff",
+              subagent_type: "reviewer",
+              model: "fast",
+            },
+            status,
+            result,
+          }),
+        ]),
+      );
+      const [delegation] = collectDelegationRows(rows);
+      expect(delegation, status).toMatchObject({
+        id: "thread-1:delegation:toolu_agent_1",
+        toolName: "Agent",
+        description: "Review the diff",
+        subagentType: "reviewer",
+        childRef: null,
+        background: false,
+        status: status === "failed" ? "error" : "completed",
+        childRows: [],
+      });
+      expect(
+        buildTimelineRowTitle(delegation!, {
+          summaryStyle: "bundle",
+          workStyle: "default",
+        }).segments.map((segment) => segment.text),
+      ).toEqual([verb, "Review the diff", "(reviewer)"]);
+      expect(collectToolRows(rows)).toEqual([]);
+    }
+
+    const childful = collectDelegationRows(
+      buildTimelineRows(
+        fromRows([
+          event.turnStarted({ seq: 1 }),
+          event.toolCallStarted({
+            seq: 2,
+            itemId: "toolu_agent_2",
+            tool: "Agent",
+            arguments: {
+              description: "Audit the docs",
+              subagent_type: "reviewer",
+            },
+          }),
+          event.assistantCompleted({
+            seq: 3,
+            itemId: "child-text",
+            parentToolCallId: "toolu_agent_2",
+            text: "Read 3 files",
+          }),
+          event.toolCallCompleted({
+            seq: 4,
+            itemId: "toolu_agent_2",
+            tool: "Agent",
+            result: "done",
+          }),
+        ]),
+      ),
+    );
+    expect(childful).toHaveLength(1);
+    expect(childful[0]).toMatchObject({
+      id: "thread-1:delegation:toolu_agent_2",
+      toolName: "Agent",
+      description: "Audit the docs",
+      subagentType: "reviewer",
+      childRef: null,
+      status: "completed",
+    });
+    expect(childful[0]?.childRows).toEqual([
+      expect.objectContaining({ kind: "conversation", text: "Read 3 files" }),
+    ]);
+
+    const presented = buildTimelineRows(
+      fromRows([
+        event.turnStarted({ seq: 1 }),
+        event.toolCallCompleted({
+          seq: 2,
+          itemId: "presented-agent",
+          tool: "Agent",
+          arguments: { description: "Not a delegation" },
+          presentation: {
+            label: { pending: "Running Agent", completed: "Ran Agent" },
+            icon: { glyph: "Toolbox" },
+          },
+        }),
+        event.toolCallCompleted({
+          seq: 3,
+          itemId: "plain-bash",
+          tool: "Bash",
+          arguments: { command: "ls" },
+        }),
+      ]),
+    );
+    expect(collectDelegationRows(presented)).toEqual([]);
+    expect(collectToolRows(presented).map((row) => row.id)).toEqual([
+      "thread-1:tool:presented-agent",
+      "thread-1:tool:plain-bash",
+    ]);
   });
 
   it("omits duplicated background-agent lifecycle rows from delegation children", () => {
@@ -1322,7 +1472,9 @@ describe("buildThreadTimelineFromEvents", () => {
       throw new Error("Expected a delegation row");
     }
     expect(
-      collectWorkflowRows(delegation.childRows).map((row) => row.taskType),
+      collectWorkflowRows(delegation.childRows ?? []).map(
+        (row) => row.taskType,
+      ),
     ).toEqual(["local_workflow"]);
     expect(delegation.childRows).toEqual(
       expect.arrayContaining([
@@ -1366,14 +1518,16 @@ describe("buildThreadTimelineFromEvents", () => {
       contextWindowEvents: [],
       events,
       options: {
+        completedTurnDisplay: "collapse",
         includeNestedRows: true,
-        includeProviderUnhandledOperations: false,
+        omitSettledDelegationChildRows: false,
+        includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         isLatestPage: true,
         planCommand: { trigger: "/", name: "plan" },
         providerId: "claude-code",
         threadStatus: "idle",
         threadName: "",
-        turnMessageDetail: "full",
         workspaceRoot: null,
       },
     });
@@ -1492,6 +1646,87 @@ describe("buildThreadTimelineFromEvents", () => {
     });
   });
 
+  it("projects image generation without exposing its encoded result", () => {
+    const rows = buildTimelineRows([
+      turnStartedEvent({ seq: 1 }),
+      imageGenerationItemEvent({ seq: 2, type: "item/started" }),
+      imageGenerationItemEvent({ seq: 3, type: "item/completed" }),
+    ]);
+    const [row] = collectImageGenerationRows(rows);
+    if (!row) {
+      throw new Error("Expected an image generation row");
+    }
+
+    expect(row).toMatchObject({
+      workKind: "image-generation",
+      callId: "image-generation-1",
+      prompt: "Draw a blue circle",
+      path: "/tmp/generated.png",
+      status: "completed",
+      completedAt: 3,
+    });
+    expect(JSON.stringify(row)).not.toContain("encoded-image-result");
+    expect(
+      buildTimelineRowTitle(row, {
+        summaryStyle: "bundle",
+        workStyle: "default",
+      }).plain,
+    ).toContain("Generated image");
+  });
+
+  it("projects a legacy Codex image generation envelope as the same compact row", () => {
+    const rows = buildTimelineRows([
+      turnStartedEvent({ seq: 1 }),
+      {
+        event: {
+          type: "provider/unhandled",
+          threadId: "thread-1",
+          providerThreadId: "provider-thread-1",
+          providerId: "codex",
+          rawType: "item/completed",
+          rawEvent: {
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              threadId: "provider-thread-1",
+              turnId: "turn-1",
+              item: {
+                type: "imageGeneration",
+                id: "legacy-image-generation-1",
+                status: "completed",
+                revisedPrompt: "Draw an old image",
+                savedPath: "/tmp/legacy-generated.png",
+                result: "bounded-preview",
+                failure: null,
+              },
+            },
+          },
+          scope: turnScope("turn-1"),
+        },
+        meta: { id: "event-2", seq: 2, createdAt: 2 },
+      },
+    ]);
+    const [row] = collectImageGenerationRows(rows);
+    if (!row) {
+      throw new Error("Expected a legacy image generation row");
+    }
+
+    expect(row).toMatchObject({
+      workKind: "image-generation",
+      callId: "legacy-image-generation-1",
+      prompt: "Draw an old image",
+      path: "/tmp/legacy-generated.png",
+      status: "completed",
+    });
+    expect(JSON.stringify(row)).not.toContain("bounded-preview");
+    expect(
+      buildTimelineRowTitle(row, {
+        summaryStyle: "bundle",
+        workStyle: "default",
+      }).plain,
+    ).toBe("Generated image");
+  });
+
   it("interrupts a pending image view row when its turn is interrupted", () => {
     const rows = buildTimelineRows([
       turnStartedEvent({ seq: 1 }),
@@ -1606,6 +1841,40 @@ describe("buildThreadTimelineFromEvents", () => {
     ]);
   });
 
+  it("keeps an accepted steer's request seq as its message seq", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const steerRequest = event.clientTurnRequested({
+      target: { kind: "steer", expectedTurnId: "turn-1" },
+      text: "Also check the tests",
+    });
+    const events = fromRows([
+      event.turnStarted({ turnId: "turn-1" }),
+      steerRequest,
+      event.inputAccepted({
+        clientRequestId: steerRequest.data.requestId,
+        turnId: "turn-1",
+      }),
+    ]);
+    const [, requestEvent, acceptedEvent] = events;
+
+    const userRows = rowsOfKind(
+      buildTimelineRows(events, "active"),
+      "conversation",
+    ).filter((row) => row.role === "user");
+
+    expect(userRows).toEqual([
+      expect.objectContaining({
+        text: "Also check the tests",
+        messageSeq: requestEvent?.meta.seq,
+        sourceSeqStart: acceptedEvent?.meta.seq,
+        sourceSeqEnd: acceptedEvent?.meta.seq,
+      }),
+    ]);
+    expect(acceptedEvent?.meta.seq).toBeGreaterThan(
+      requestEvent?.meta.seq ?? 0,
+    );
+  });
+
   it("uses accepted context to suppress pending steers without rendering future accepted rows", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const turnStarted = event.turnStarted({ turnId: "turn-1" });
@@ -1620,14 +1889,56 @@ describe("buildThreadTimelineFromEvents", () => {
       }),
     ]);
 
-    const rows = buildTimelineRowsWithAcceptedContext(
+    const rows = buildTimelineRows(
       fromRows([turnStarted, steerRequest]),
-      acceptedContext,
+      "idle",
+      null,
+      {
+        acceptedClientRequestEvents: acceptedContext,
+        rejectedClientRequestEvents: [],
+      },
     );
 
     expect(
       rows.filter((row) => row.kind === "conversation" && row.role === "user"),
     ).toHaveLength(0);
+  });
+
+  it("renders a steer the provider accepted after bb marked it unconfirmed as accepted only", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const steerRequest = event.clientTurnRequested({
+      target: { kind: "steer", expectedTurnId: "turn-1" },
+      text: "Late confirmed steer",
+    });
+
+    const rows = buildTimelineRows(
+      fromRows([
+        event.turnStarted({ turnId: "turn-1" }),
+        steerRequest,
+        event.turnCompleted({ turnId: "turn-1" }),
+        event.clientTurnRejected({
+          requestId: steerRequest.data.requestId,
+          reason: "steer_unconfirmed",
+          message: "The turn ended before the agent confirmed this steer",
+        }),
+        event.turnStarted({ turnId: "turn-2" }),
+        event.inputAccepted({
+          clientRequestId: steerRequest.data.requestId,
+          turnId: "turn-2",
+        }),
+        event.turnCompleted({ turnId: "turn-2" }),
+      ]),
+      "idle",
+    );
+
+    const userRows = rows.filter(
+      (row) => row.kind === "conversation" && row.role === "user",
+    );
+    expect(userRows).toHaveLength(1);
+    expect(userRows[0]).toMatchObject({ text: "Late confirmed steer" });
+    expect(userRows[0]).not.toMatchObject({
+      turnRequest: { status: "rejected" },
+    });
   });
 
   it("uses rejected context to render a failed steer across a page boundary", () => {
@@ -1640,9 +1951,14 @@ describe("buildThreadTimelineFromEvents", () => {
       event.clientTurnRejected({ requestId: steerRequest.data.requestId }),
     ]);
 
-    const rows = buildTimelineRowsWithRejectedContext(
+    const rows = buildTimelineRows(
       fromRows([event.turnStarted({ turnId: "turn-1" }), steerRequest]),
-      rejectedContext,
+      "idle",
+      null,
+      {
+        acceptedClientRequestEvents: [],
+        rejectedClientRequestEvents: rejectedContext,
+      },
     );
 
     expect(
@@ -1668,9 +1984,14 @@ describe("buildThreadTimelineFromEvents", () => {
       }),
     ]);
 
-    const rows = buildTimelineRowsWithAcceptedContext(
+    const rows = buildTimelineRows(
       fromRows([turnStarted, steerRequest, fallbackTurnStarted]),
-      acceptedContext,
+      "idle",
+      null,
+      {
+        acceptedClientRequestEvents: acceptedContext,
+        rejectedClientRequestEvents: [],
+      },
     );
     const userRows = rows.filter(
       (row) => row.kind === "conversation" && row.role === "user",
@@ -1738,25 +2059,6 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
-  it("uses a neutral completed ownership title for legacy metadata", () => {
-    const event = systemOperationEvent({
-      message: "Ownership operation completed",
-      metadata: {
-        action: "unknown-action",
-        nextParentThreadId: null,
-        nextParentThreadTitle: null,
-        previousParentThreadId: null,
-        previousParentThreadTitle: null,
-      },
-      seq: 1,
-    });
-
-    expect(parseOperationMessage(event.event, event.meta)).toMatchObject({
-      kind: "operation",
-      title: "Ownership change completed",
-    });
-  });
-
   it.each(ownershipOperationCases)(
     "does not duplicate $action ownership operation titles as row detail",
     ({
@@ -1800,46 +2102,6 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
-  it("keeps system error message and detail as separate row fields", () => {
-    const rows = buildTimelineRows([
-      systemErrorEvent({
-        code: "thread_command_failed",
-        message: "Command thread/start failed",
-        detail:
-          "Error: Cannot find claude code binary\n  at resolveBinary (sdk.js:42)\n  at start (sdk.js:88)",
-        seq: 1,
-      }),
-    ]);
-
-    expect(collectSystemRows(rows)).toEqual([
-      expect.objectContaining({
-        systemKind: "error",
-        status: "error",
-        title: "Command thread/start failed",
-        detail:
-          "Error: Cannot find claude code binary\n  at resolveBinary (sdk.js:42)\n  at start (sdk.js:88)",
-      }),
-    ]);
-  });
-
-  it("leaves system error detail null when only message is provided", () => {
-    const rows = buildTimelineRows([
-      systemErrorEvent({
-        code: "provider_runtime_error",
-        message: "Provider runtime is unavailable",
-        seq: 1,
-      }),
-    ]);
-
-    expect(collectSystemRows(rows)).toEqual([
-      expect.objectContaining({
-        systemKind: "error",
-        title: "Provider runtime is unavailable",
-        detail: null,
-      }),
-    ]);
-  });
-
   it("uses structured provider error info for provider error titles", () => {
     const rows = buildTimelineRows([
       turnStartedEvent({ seq: 1 }),
@@ -1874,7 +2136,8 @@ describe("buildThreadTimelineFromEvents", () => {
       systemErrorEvent({
         code: "thread_command_failed",
         message: "Command turn.submit failed",
-        detail: "Payload exceeded provider limit",
+        detail:
+          "Error: Cannot find claude code binary\n  at resolveBinary (sdk.js:42)\n  at start (sdk.js:88)",
         seq: 3,
       }),
     ]);
@@ -1884,33 +2147,14 @@ describe("buildThreadTimelineFromEvents", () => {
         systemKind: "error",
         status: "error",
         title: "The provider stream closed unexpectedly",
+        detail: null,
       }),
       expect.objectContaining({
         systemKind: "error",
         status: "error",
         title: "Command turn.submit failed",
-        detail: "Payload exceeded provider limit",
-      }),
-    ]);
-  });
-
-  it("uses legacy provider error detail as the title for generic provider errors", () => {
-    const rows = buildTimelineRows([
-      turnStartedEvent({ seq: 1 }),
-      providerErrorEvent({
-        detail: "API Error: Overloaded",
-        seq: 2,
-      }),
-    ]);
-
-    // No category to summarize, so the message becomes the title and the
-    // duplicate detail is dropped — the row renders as a single line.
-    expect(collectSystemRows(rows)).toEqual([
-      expect.objectContaining({
-        systemKind: "error",
-        status: "error",
-        title: "API Error: Overloaded",
-        detail: null,
+        detail:
+          "Error: Cannot find claude code binary\n  at resolveBinary (sdk.js:42)\n  at start (sdk.js:88)",
       }),
     ]);
   });
@@ -1926,8 +2170,6 @@ describe("buildThreadTimelineFromEvents", () => {
       }),
     ]);
 
-    // Reconnect rows are informational markers, not in-progress work, so they
-    // carry no lifecycle status.
     expect(collectSystemRows(rows)).toEqual([
       expect.objectContaining({
         systemKind: "reconnect",
@@ -1999,40 +2241,208 @@ describe("buildThreadTimelineFromEvents", () => {
     expect(collectSystemRows(rows)[0]).not.toHaveProperty("parentChange");
   });
 
-  it("suppresses internal plugin interaction lifecycle operations", () => {
+  it("contributes no row for a command approval, which shows on its item, and a title-only row for a plugin request", () => {
     const rows = buildTimelineRows([
-      systemOperationEvent({
-        message: "Plugin interaction lifecycle changed",
-        operation: "plugin_interaction",
-        operationId: "pint-test",
-        seq: 1,
-        status: "pending",
-      }),
-      systemOperationEvent({
-        message: "Plugin interaction lifecycle changed",
-        operation: "plugin_interaction",
-        operationId: "pint-test",
-        seq: 2,
-        status: "resolved",
+      {
+        event: {
+          type: "system/interaction/lifecycle",
+          threadId: "thread-1",
+          scope: turnScope("turn-1"),
+          interaction: {
+            id: "pi-command",
+            status: "pending",
+            statusReason: null,
+            origin: {
+              kind: "provider",
+              providerId: "codex",
+              providerRequestId: "request-command",
+            },
+            payload: {
+              kind: "approval",
+              reason: null,
+              subject: {
+                kind: "command",
+                itemId: "item-command",
+                command: "git push",
+                cwd: null,
+                actions: [],
+                sessionGrant: null,
+              },
+            },
+            resolution: null,
+          },
+        },
+        meta: { id: "event-1", seq: 1, createdAt: 1 },
+      },
+      {
+        event: {
+          type: "system/interaction/lifecycle",
+          threadId: "thread-1",
+          scope: threadScope(),
+          interaction: {
+            id: "pint-plugin",
+            status: "resolved",
+            statusReason: null,
+            origin: {
+              kind: "plugin",
+              pluginId: "secrets",
+              rendererId: "secret-request",
+            },
+            payload: { kind: "plugin", title: "Add secrets" },
+            resolution: { kind: "plugin_submitted" },
+          },
+        },
+        meta: { id: "event-2", seq: 2, createdAt: 2 },
+      },
+    ]);
+    expect(rows.filter((row) => row.kind === "work")).toEqual([
+      expect.objectContaining({
+        workKind: "form",
+        interactionId: "pint-plugin",
+        pluginId: "secrets",
+        title: "Add secrets",
+        lifecycle: "submitted",
       }),
     ]);
-
     expect(collectSystemRows(rows)).toEqual([]);
   });
 
-  it("suppresses the internal message-edit commit marker", () => {
-    const rows = buildTimelineRows([
-      systemOperationEvent({
-        message: "Message edited",
-        operation: "edit_message",
-        operationId: "edit-op-test",
-        seq: 1,
-        status: "completed",
+  it("places a plugin request made during a running turn at its point in that turn", () => {
+    const pluginRequest = (
+      seq: number,
+      status: "pending" | "resolved",
+    ): ThreadEventWithMeta => ({
+      event: {
+        type: "system/interaction/lifecycle",
+        threadId: "thread-1",
+        scope: threadScope(),
+        interaction: {
+          id: "pint-plugin",
+          status,
+          statusReason: null,
+          origin: {
+            kind: "plugin",
+            pluginId: "secrets",
+            rendererId: "secret-request",
+          },
+          payload: { kind: "plugin", title: "Add secrets" },
+          resolution:
+            status === "resolved" ? { kind: "plugin_submitted" } : null,
+        },
+      },
+      meta: { id: `event-${seq}`, seq, createdAt: seq },
+    });
+    const rows = buildTimelineRows(
+      [
+        turnStartedEvent({ seq: 1 }),
+        toolCallItemEvent({
+          itemId: "before",
+          seq: 2,
+          tool: "before_request",
+          type: "item/completed",
+        }),
+        pluginRequest(3, "pending"),
+        toolCallItemEvent({
+          itemId: "after",
+          seq: 4,
+          tool: "after_request",
+          type: "item/completed",
+        }),
+        pluginRequest(5, "resolved"),
+        toolCallItemEvent({
+          itemId: "latest",
+          seq: 6,
+          tool: "latest",
+          type: "item/started",
+        }),
+      ],
+      "active",
+    );
+
+    const flattened = rows.flatMap((row) =>
+      row.kind === "turn" ? (row.children ?? []) : [row],
+    );
+    expect(
+      flattened.flatMap((row) => {
+        if (row.kind !== "work") return [];
+        if (row.workKind === "form") return [row.interactionId];
+        if (row.workKind === "tool") return [row.toolName];
+        return [];
       }),
+    ).toEqual(["before_request", "pint-plugin", "after_request", "latest"]);
+    expect(flattened.at(-1)).toEqual(
+      expect.objectContaining({ workKind: "tool", toolName: "latest" }),
+    );
+  });
+
+  it("keeps a plugin request made between turns as its own entry", () => {
+    const rows = buildTimelineRows([
+      turnStartedEvent({ seq: 1 }),
+      turnCompletedEvent({ seq: 2 }),
+      {
+        event: {
+          type: "system/interaction/lifecycle",
+          threadId: "thread-1",
+          scope: threadScope(),
+          interaction: {
+            id: "pint-plugin",
+            status: "pending",
+            statusReason: null,
+            origin: {
+              kind: "plugin",
+              pluginId: "secrets",
+              rendererId: "secret-request",
+            },
+            payload: { kind: "plugin", title: "Add secrets" },
+            resolution: null,
+          },
+        },
+        meta: { id: "event-3", seq: 3, createdAt: 3 },
+      },
     ]);
 
-    expect(collectSystemRows(rows)).toEqual([]);
+    expect(rows.at(-1)).toEqual(
+      expect.objectContaining({
+        kind: "work",
+        workKind: "form",
+        interactionId: "pint-plugin",
+      }),
+    );
   });
+
+  it.each([
+    {
+      operation: "plugin_interaction",
+      message: "Plugin interaction lifecycle changed",
+      statuses: ["pending", "resolved"],
+    },
+    {
+      operation: "edit_message",
+      message: "Message edited",
+      statuses: ["completed"],
+    },
+  ] satisfies Array<{
+    operation: string;
+    message: string;
+    statuses: Array<NonNullable<SystemOperationEventArgs["status"]>>;
+  }>)(
+    "suppresses internal $operation operations",
+    ({ operation, message, statuses }) => {
+      const rows = buildTimelineRows(
+        statuses.map((status, index) =>
+          systemOperationEvent({
+            message,
+            operation,
+            operationId: "internal-op-test",
+            seq: index + 1,
+            status,
+          }),
+        ),
+      );
+
+      expect(collectSystemRows(rows)).toEqual([]);
+    },
+  );
 
   it.each([
     {
@@ -2139,41 +2549,27 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
-  it.each([
-    {
-      expectedLifecycle: "interrupted",
-      expectedStatus: "interrupted",
-      status: "interrupted",
-      statusReason: "Thread stopped by user request",
-    },
-  ] satisfies Array<{
-    expectedLifecycle: "interrupted";
-    expectedStatus: "interrupted";
-    status: "interrupted";
-    statusReason: string;
-  }>)(
-    "preserves permission grant $status status reason on timeline rows",
-    ({ expectedLifecycle, expectedStatus, status, statusReason }) => {
-      const rows = buildTimelineRows([
-        turnStartedEvent({ seq: 0 }),
-        permissionGrantLifecycleEvent({
-          seq: 1,
-          status,
-          statusReason,
-        }),
-      ]);
+  it("preserves permission grant interrupted status reason on timeline rows", () => {
+    const statusReason = "Thread stopped by user request";
+    const rows = buildTimelineRows([
+      turnStartedEvent({ seq: 0 }),
+      permissionGrantLifecycleEvent({
+        seq: 1,
+        status: "interrupted",
+        statusReason,
+      }),
+    ]);
 
-      expect(collectApprovalRows(rows)).toEqual([
-        expect.objectContaining({
-          approvalKind: "permission-grant",
-          grantScope: null,
-          lifecycle: expectedLifecycle,
-          status: expectedStatus,
-          statusReason,
-        }),
-      ]);
-    },
-  );
+    expect(collectApprovalRows(rows)).toEqual([
+      expect.objectContaining({
+        approvalKind: "permission-grant",
+        grantScope: null,
+        lifecycle: "interrupted",
+        status: "interrupted",
+        statusReason,
+      }),
+    ]);
+  });
 
   it.each([
     {
@@ -2280,6 +2676,90 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
+  it("projects a plugin form to a title-and-outcome row without its data", () => {
+    const formEvent = (
+      seq: number,
+      status: "pending" | "resolved" | "interrupted",
+      statusReason: string | null = null,
+    ): ThreadEventWithMeta => ({
+      event: {
+        type: "system/interaction/lifecycle",
+        threadId: "thread-1",
+        scope: threadScope(),
+        interaction: {
+          id: "pi-form",
+          status,
+          statusReason,
+          origin: {
+            kind: "plugin",
+            pluginId: "secrets",
+            rendererId: "secret-request",
+          },
+          payload: {
+            kind: "plugin",
+            title: "Add secrets to .env",
+            presentation: {
+              label: { pending: "Adding secrets", completed: "Added secrets" },
+              icon: { glyph: "Lock" },
+            },
+          },
+          resolution:
+            status === "resolved"
+              ? {
+                  kind: "plugin_submitted",
+                  description: {
+                    title: "Added API_KEY to .env",
+                    detail: "- API_KEY",
+                    payload: { names: ["API_KEY"] },
+                  },
+                }
+              : null,
+        },
+      },
+      meta: { id: `event-${seq}`, seq, createdAt: seq },
+    });
+    const collectFormRows = (rows: readonly TimelineRow[]) =>
+      rows.filter((row) => row.kind === "work" && row.workKind === "form");
+
+    expect(
+      collectFormRows(
+        buildTimelineRows([formEvent(1, "pending"), formEvent(2, "resolved")]),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        workKind: "form",
+        interactionId: "pi-form",
+        pluginId: "secrets",
+        rendererId: "secret-request",
+        title: "Add secrets to .env",
+        lifecycle: "submitted",
+        status: "completed",
+        presentation: {
+          label: { pending: "Adding secrets", completed: "Added secrets" },
+          icon: { glyph: "Lock" },
+          title: "Added API_KEY to .env",
+          detail: "- API_KEY",
+        },
+        payload: { names: ["API_KEY"] },
+      }),
+    ]);
+    expect(
+      collectFormRows(
+        buildTimelineRows([
+          formEvent(1, "pending"),
+          formEvent(2, "interrupted", "user"),
+        ]),
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        lifecycle: "cancelled",
+        status: "interrupted",
+        statusReason: "user",
+        payload: null,
+      }),
+    ]);
+  });
+
   it.each([
     { lateStatus: "pending" },
     { lateStatus: "resolving" },
@@ -2327,144 +2807,64 @@ describe("buildThreadTimelineFromEvents", () => {
     },
   );
 
-  it.each([
-    {
-      expectedLifecycle: "interrupted",
-      expectedStatus: "interrupted",
-      status: "interrupted",
-      statusReason: "Thread stopped by user request",
-    },
-  ] satisfies Array<{
-    expectedLifecycle: "interrupted";
-    expectedStatus: "interrupted";
-    status: "interrupted";
-    statusReason: string;
-  }>)(
-    "preserves terminal user-question $status rows after late resolving events",
-    ({ expectedLifecycle, expectedStatus, status, statusReason }) => {
-      const rows = buildTimelineRows([
-        turnStartedEvent({ seq: 0 }),
-        userQuestionLifecycleEvent({
-          seq: 1,
-          status,
-          statusReason,
-        }),
-        userQuestionLifecycleEvent({
-          resolution: {
-            kind: "user_answer",
-            answers: {
-              "question-1": {
-                selected: ["production"],
-              },
-            },
-          },
-          seq: 2,
-          status: "resolving",
-        }),
-      ]);
-
-      expect(collectQuestionRows(rows)).toEqual([
-        expect.objectContaining({
-          answers: null,
-          lifecycle: expectedLifecycle,
-          sourceSeqEnd: 2,
-          status: expectedStatus,
-          statusReason,
-        }),
-      ]);
-    },
-  );
-
-  it("suppresses low-value ToolSearch rows", () => {
+  it("preserves terminal user-question interrupted rows after late resolving events", () => {
+    const statusReason = "Thread stopped by user request";
     const rows = buildTimelineRows([
       turnStartedEvent({ seq: 0 }),
-      toolCallItemEvent({
+      userQuestionLifecycleEvent({
         seq: 1,
-        tool: "ToolSearch",
-        toolArgs: { query: "select:TodoWrite", max_results: 1 },
-        type: "item/started",
+        status: "interrupted",
+        statusReason,
       }),
-      toolCallItemEvent({
-        result: "Matched tools: TodoWrite",
+      userQuestionLifecycleEvent({
+        resolution: {
+          kind: "user_answer",
+          answers: {
+            "question-1": {
+              selected: ["production"],
+            },
+          },
+        },
         seq: 2,
-        tool: "ToolSearch",
-        toolArgs: { query: "select:TodoWrite", max_results: 1 },
-        type: "item/completed",
+        status: "resolving",
       }),
     ]);
 
-    expect(collectToolRows(rows)).toEqual([]);
+    expect(collectQuestionRows(rows)).toEqual([
+      expect.objectContaining({
+        answers: null,
+        lifecycle: "interrupted",
+        sourceSeqEnd: 2,
+        status: "interrupted",
+        statusReason,
+      }),
+    ]);
   });
 
-  it.each(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])(
-    "suppresses pending and completed %s rows",
+  it.each(["ToolSearch", "TaskCreate", "TaskUpdate", "AskUserQuestion"])(
+    "keeps a bare %s tool row: suppression comes from the bridge's presentation, not a name table",
     (tool) => {
       const rows = buildTimelineRows([
         turnStartedEvent({ seq: 0 }),
         toolCallItemEvent({
           seq: 1,
           tool,
-          toolArgs: { subject: "Hidden task tool" },
+          toolArgs: { subject: "Visible without presentation" },
           type: "item/started",
         }),
         toolCallItemEvent({
           result: "ok",
           seq: 2,
           tool,
-          toolArgs: { subject: "Hidden task tool" },
+          toolArgs: { subject: "Visible without presentation" },
           type: "item/completed",
         }),
       ]);
-
-      expect(collectToolRows(rows)).toEqual([]);
-    },
-  );
-
-  it.each(["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"])(
-    "keeps failed %s rows visible",
-    (tool) => {
-      const rows = buildTimelineRows([
-        turnStartedEvent({ seq: 0 }),
-        toolCallItemEvent({
-          result: "Task tool failed",
-          seq: 1,
-          status: "failed",
-          tool,
-          toolArgs: { subject: "Failed task tool" },
-          type: "item/completed",
-        }),
-      ]);
-
       expect(collectToolRows(rows)).toEqual([
-        expect.objectContaining({
-          output: "Task tool failed",
-          status: "error",
-          toolName: tool,
-        }),
+        expect.objectContaining({ status: "completed", toolName: tool }),
       ]);
     },
   );
-
-  it("suppresses the generic AskUserQuestion tool row in favor of the question row", () => {
-    const rows = buildTimelineRows([
-      turnStartedEvent({ seq: 0 }),
-      toolCallItemEvent({
-        seq: 1,
-        tool: "AskUserQuestion",
-        toolArgs: { questions: [{ question: "Which path?" }] },
-        type: "item/started",
-      }),
-      toolCallItemEvent({
-        result: "ok",
-        seq: 2,
-        tool: "AskUserQuestion",
-        toolArgs: { questions: [{ question: "Which path?" }] },
-        type: "item/completed",
-      }),
-    ]);
-
-    expect(collectToolRows(rows)).toEqual([]);
-  });
 
   it("extracts context-window usage from ordered events", () => {
     expect(
@@ -2480,29 +2880,6 @@ describe("buildThreadTimelineFromEvents", () => {
           modelContextWindow: null,
           seq: 2,
           usedTokens: 60,
-        }),
-      ]),
-    ).toEqual({
-      estimated: true,
-      modelContextWindow: 200_000,
-      usedTokens: 60,
-    });
-  });
-
-  it("extracts context-window usage from unordered events", () => {
-    expect(
-      buildContextWindowUsage([
-        contextWindowUsageEvent({
-          estimated: true,
-          modelContextWindow: null,
-          seq: 2,
-          usedTokens: 60,
-        }),
-        contextWindowUsageEvent({
-          estimated: false,
-          modelContextWindow: 200_000,
-          seq: 1,
-          usedTokens: 120,
         }),
       ]),
     ).toEqual({
@@ -2555,6 +2932,100 @@ describe("buildThreadTimelineFromEvents", () => {
     );
   });
 
+  it("claims the earliest file row across current and historical rename paths", () => {
+    const turnStarted = turnStartedEvent({ seq: 0 });
+    const started = fileChangeItemEvent({
+      seq: 1,
+      type: "item/started",
+      changes: [
+        "origin.ts",
+        "second.ts",
+        "duplicate.ts",
+        "duplicate.ts",
+        "stale.ts",
+      ].map((path) => ({ path, kind: "update" })),
+    });
+    const initial = collectFileChangeRows(
+      buildTimelineRows([turnStarted, started]),
+    );
+    const renamed = fileChangeItemEvent({
+      seq: 2,
+      type: "item/completed",
+      changes: [
+        { path: "renamed.ts", movePath: "origin.ts", kind: "update" },
+        { path: "second.ts", kind: "update" },
+        { path: "duplicate.ts", kind: "update" },
+        { path: "duplicate.ts", kind: "update" },
+      ],
+    });
+    const final = collectFileChangeRows(
+      buildTimelineRows([
+        turnStarted,
+        started,
+        renamed,
+        fileChangeItemEvent({
+          seq: 3,
+          type: "item/completed",
+          changes: [
+            { path: "second.ts", movePath: "renamed.ts", kind: "update" },
+            { path: "origin.ts", movePath: "new-origin.ts", kind: "update" },
+            { path: "duplicate.ts", kind: "update" },
+            { path: "duplicate.ts", kind: "update" },
+            { path: "stale.ts", kind: "update" },
+            { path: "second.ts", kind: "update" },
+            { path: "newer.ts", movePath: "new-origin.ts", kind: "update" },
+          ],
+        }),
+      ]),
+    );
+    expect(final).toHaveLength(7);
+    expect(final.find((row) => row.change.movePath === "renamed.ts")?.id).toBe(
+      initial[0]?.id,
+    );
+    expect(
+      final
+        .filter((row) => row.change.path === "duplicate.ts")
+        .map((row) => row.id),
+    ).toEqual([initial[2]?.id, initial[3]?.id]);
+    expect(final.find((row) => row.change.path === "stale.ts")?.id).toBe(
+      initial[4]?.id,
+    );
+    expect(
+      final.find(
+        (row) => row.change.path === "second.ts" && !row.change.movePath,
+      )?.id,
+    ).toBe(initial[1]?.id);
+    expect(initial.map((row) => row.id)).not.toContain(
+      final.find((row) => row.change.path === "origin.ts")?.id,
+    );
+    expect(new Set(final.map((row) => row.id)).size).toBe(7);
+  });
+
+  it("projects a failed file change's error onto each of its rows", () => {
+    const changes: ThreadEventFileChange[] = [
+      { path: "src/a.ts", kind: "update" },
+      { path: "src/b.ts", kind: "update", diff: "@@ -1 +1 @@\n-old\n+new" },
+    ];
+    const rows = collectFileChangeRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 0 }),
+        fileChangeItemEvent({ changes, seq: 1, type: "item/started" }),
+        fileChangeItemEvent({
+          changes,
+          error: "Could not find the exact text in src/a.ts.",
+          seq: 2,
+          status: "failed",
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(rows.map((row) => [row.status, row.stderr])).toEqual([
+      ["error", "Could not find the exact text in src/a.ts."],
+      ["error", "Could not find the exact text in src/a.ts."],
+    ]);
+  });
+
   it("drops stale file-change rows that are missing from later provider changes", () => {
     const startedEvent = fileChangeItemEvent({
       changes: [
@@ -2592,6 +3063,36 @@ describe("buildThreadTimelineFromEvents", () => {
     );
 
     expect(finalRows.map((row) => row.change.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("counts a stored-cut diff by the line counts recorded for the full diff", () => {
+    const rows = collectFileChangeRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 0 }),
+        fileChangeItemEvent({
+          changes: [
+            {
+              path: "generated.json",
+              kind: "add",
+              diff: "line\nline\n…[1,000,000 more characters truncated]",
+              truncation: {
+                originalLength: 1_000_010,
+                diffStats: { added: 200_002, removed: 0 },
+              },
+            },
+            { path: "small.ts", kind: "add", diff: "a\nb\n" },
+          ],
+          itemId: "file-edit-1",
+          seq: 1,
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(rows.map((row) => row.change.diffStats)).toEqual([
+      { added: 200_002, removed: 0 },
+      { added: 2, removed: 0 },
+    ]);
   });
 
   it("keeps file changes from different turns that reuse the same item id", () => {
@@ -2846,4 +3347,67 @@ describe("buildThreadTimelineFromEvents", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.change.path).toBe("/etc/hosts");
   });
+});
+
+it("keeps a canonical disclosure ID when completed reasoning gains a delegation prefix", () => {
+  const event = createTimelineEventFactory({
+    threadId: "thread-1",
+    turnId: "turn-1",
+  });
+  const parentToolCallId = "helper";
+  const events = [
+    event.turnStarted({ seq: 1 }),
+    event.toolCallStarted({
+      seq: 2,
+      itemId: parentToolCallId,
+      tool: "spawn_helper",
+    }),
+    event.reasoningStarted({ seq: 3, itemId: "reasoning", parentToolCallId }),
+    event.reasoningDelta({
+      seq: 4,
+      itemId: "reasoning",
+      parentToolCallId,
+      delta: "Inspect the helper.",
+    }),
+  ];
+  const live = buildThreadTimelineFromEvents({
+    acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+    contextWindowEvents: [],
+    events: fromRows(events),
+    options: {
+      completedTurnDisplay: "collapse",
+      includeNestedRows: true,
+      omitSettledDelegationChildRows: false,
+      includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
+      isLatestPage: true,
+      threadStatus: "active",
+      threadName: "",
+      workspaceRoot: null,
+    },
+  });
+  const rows = buildTimelineRows(
+    fromRows([
+      ...events,
+      event.reasoningCompleted({
+        seq: 5,
+        itemId: "reasoning",
+        parentToolCallId,
+        text: "Inspect the helper.",
+      }),
+      event.toolCallCompleted({
+        seq: 6,
+        itemId: parentToolCallId,
+        tool: "spawn_helper",
+      }),
+    ]),
+  );
+  const [delegation] = collectDelegationRows(rows);
+  const completed = delegation?.childRows?.find((row) => row.kind === "system");
+  expect(live.activeThinking?.id).toBeTruthy();
+  expect(completed).toMatchObject({
+    reasoningId: live.activeThinking?.id,
+    operationKind: "reasoning",
+  });
+  expect(completed?.id).not.toBe(live.activeThinking?.id);
 });

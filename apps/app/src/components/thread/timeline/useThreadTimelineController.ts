@@ -1,17 +1,43 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useQueryClient,
+  type QueryClient,
+  type QueryObserverResult,
+} from "@tanstack/react-query";
 import type { ThreadTimelineResponse, TimelineRow } from "@bb/server-contract";
 import {
+  appendPendingSteerRows,
   areTimelinePaginationCursorsEqual,
   buildLoadedTimelineState,
   mergeLoadedTimelineWithLatest,
-  prependOlderTimelineRows,
+  prependLoadedTimelinePage,
   recoverLoadedTimelineAfterStaleCursor,
+  releaseLoadedRowsAboveLatestWindow,
+  resolveLoadedTimelineSurfaceKey,
   type LoadedTimelineState,
 } from "@bb/client-core";
+import {
+  hasThreadTimelineUnseenEvents,
+  subscribeThreadTimelineUnseenEvents,
+} from "@/hooks/cache-owners/thread-timeline-unseen-events";
 import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-query-state";
+import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { isTransientReadError } from "@/hooks/queries/query-helpers";
-import { useThreadTimeline } from "@/hooks/queries/thread-queries";
+import { useThreadTimeline } from "@/hooks/queries/thread-detail-queries";
 import { BbHttpError, sdk } from "@/lib/sdk";
+
+type TimelineQueryResultProp =
+  keyof QueryObserverResult<ThreadTimelineResponse>;
+
+const TIMELINE_CONTROLLER_PROPS_WITH_ROWS: TimelineQueryResultProp[] = [
+  "data",
+  "error",
+  "isLoading",
+  "isLoadingError",
+];
+
+export const TIMELINE_CONTROLLER_PROPS_WITHOUT_ROWS: TimelineQueryResultProp[] =
+  [...TIMELINE_CONTROLLER_PROPS_WITH_ROWS, "isFetching"];
 
 interface UseThreadTimelineControllerArgs {
   enabled?: boolean;
@@ -24,16 +50,62 @@ export interface UseThreadTimelineControllerResult {
   activeThinking: ThreadTimelineResponse["activeThinking"];
   activeWorkflows: ThreadTimelineResponse["activeWorkflows"];
   activeBackgroundCommands: ThreadTimelineResponse["activeBackgroundCommands"];
+  contextBoundarySeq: ThreadTimelineResponse["contextBoundarySeq"];
   contextWindowUsage: ThreadTimelineResponse["contextWindowUsage"];
-  goal: ThreadTimelineResponse["goal"];
+  providerCommands: ThreadTimelineResponse["providerCommands"];
+  sessionOptions: ThreadTimelineResponse["sessionOptions"];
   modelFallback: ThreadTimelineResponse["modelFallback"];
   hasOlderTimelineRows: boolean;
+  isCatchingUpTimeline: boolean;
   isLoadingOlderTimelineRows: boolean;
   loadOlderTimelineRows: () => Promise<void>;
+  releaseRowsAboveLatestWindow: () => void;
   pendingTodos: ThreadTimelineResponse["pendingTodos"];
   timelineError: Error | null;
   timelineLoading: boolean;
   timelineRows: TimelineRow[];
+}
+
+interface LoadedTimelineTracker {
+  latestTimeline: ThreadTimelineResponse | undefined;
+  loaded: LoadedTimelineState;
+}
+
+interface ReconcileLoadedTimelineArgs {
+  current: LoadedTimelineState;
+  latestTimeline: ThreadTimelineResponse | undefined;
+  surfaceKey: string;
+}
+
+const MAX_RETAINED_LOADED_TIMELINES = 8;
+const retainedLoadedTimelines = new WeakMap<
+  QueryClient,
+  Map<string, LoadedTimelineState>
+>();
+
+function retainedLoadedTimeline(
+  queryClient: QueryClient,
+  surfaceKey: string,
+): LoadedTimelineState | undefined {
+  return retainedLoadedTimelines.get(queryClient)?.get(surfaceKey);
+}
+
+function retainLoadedTimeline(
+  queryClient: QueryClient,
+  loaded: LoadedTimelineState,
+): void {
+  let retained = retainedLoadedTimelines.get(queryClient);
+  if (retained === undefined) {
+    retained = new Map();
+    retainedLoadedTimelines.set(queryClient, retained);
+  }
+  retained.delete(loaded.surfaceKey);
+  retained.set(loaded.surfaceKey, loaded);
+  while (retained.size > MAX_RETAINED_LOADED_TIMELINES) {
+    const oldest = retained.keys().next().value;
+    if (oldest === undefined) break;
+    retained.delete(oldest);
+  }
 }
 
 function isStaleTimelinePaginationCursorError(error: Error): boolean {
@@ -44,54 +116,179 @@ function isStaleTimelinePaginationCursorError(error: Error): boolean {
   );
 }
 
+function buildEmptyLoadedTimelineState(
+  surfaceKey: string,
+): LoadedTimelineState {
+  return buildLoadedTimelineState({
+    historySnapshot: null,
+    latestWindowEndSequence: null,
+    latestRows: [],
+    olderCursor: null,
+    surfaceKey,
+  });
+}
+
+function reconcileLoadedTimeline({
+  current,
+  latestTimeline,
+  surfaceKey,
+}: ReconcileLoadedTimelineArgs): LoadedTimelineState {
+  if (!latestTimeline) {
+    return current.surfaceKey === surfaceKey
+      ? current
+      : buildEmptyLoadedTimelineState(surfaceKey);
+  }
+
+  return mergeLoadedTimelineWithLatest({
+    current,
+    latestTimeline,
+    surfaceKey,
+  });
+}
+
+async function loadOlderTimelinePage({
+  latestTimeline,
+  nextOlderCursor,
+  refetchLatestTimeline,
+  setIsLoadingOlderTimelineRows,
+  surfaceKey,
+  threadId,
+  updateLoadedTimeline,
+}: {
+  latestTimeline: ThreadTimelineResponse | undefined;
+  nextOlderCursor: NonNullable<LoadedTimelineState["olderCursor"]>;
+  refetchLatestTimeline: () => Promise<{
+    data: ThreadTimelineResponse | undefined;
+  }>;
+  setIsLoadingOlderTimelineRows: (isLoading: boolean) => void;
+  surfaceKey: string;
+  threadId: string;
+  updateLoadedTimeline: (
+    update: (current: LoadedTimelineState) => LoadedTimelineState,
+  ) => void;
+}): Promise<void> {
+  setIsLoadingOlderTimelineRows(true);
+  try {
+    const response = await sdk.threads.timeline({
+      beforeAnchorId: nextOlderCursor.anchorId,
+      beforeAnchorSeq: String(nextOlderCursor.anchorSeq),
+      deferContent: "true",
+      threadId,
+    });
+    updateLoadedTimeline((current) => {
+      if (
+        current.surfaceKey !== surfaceKey ||
+        !areTimelinePaginationCursorsEqual({
+          left: current.olderCursor,
+          right: nextOlderCursor,
+        })
+      ) {
+        return current;
+      }
+      return prependLoadedTimelinePage({
+        current,
+        olderCursor: response.timelinePage.olderCursor,
+        olderRows: response.rows,
+      });
+    });
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !isStaleTimelinePaginationCursorError(error)
+    ) {
+      throw error;
+    }
+
+    const latestTimelineResult = await refetchLatestTimeline();
+    const recoveredLatestTimeline = latestTimelineResult.data ?? latestTimeline;
+    updateLoadedTimeline((current) => {
+      if (current.surfaceKey !== surfaceKey) {
+        return current;
+      }
+      if (!recoveredLatestTimeline) {
+        return {
+          ...current,
+          olderCursor: null,
+        };
+      }
+      return recoverLoadedTimelineAfterStaleCursor({
+        current,
+        latestTimeline: recoveredLatestTimeline,
+        surfaceKey,
+      });
+    });
+  } finally {
+    setIsLoadingOlderTimelineRows(false);
+  }
+}
+
 export function useThreadTimelineController({
   enabled = true,
   surfaceKey: explicitSurfaceKey,
   threadId,
 }: UseThreadTimelineControllerArgs): UseThreadTimelineControllerResult {
-  // Inherit the query's normal staleTime so remount/refocus can refresh a
-  // timeline that changed while this surface was unmounted.
+  const queryClient = useQueryClient();
+  const notifyOnChangeProps = useCallback((): TimelineQueryResultProp[] => {
+    if (hasThreadTimelineUnseenEvents(queryClient, threadId)) {
+      return TIMELINE_CONTROLLER_PROPS_WITHOUT_ROWS;
+    }
+    const cachedTimeline = queryClient.getQueryData<ThreadTimelineResponse>(
+      threadTimelineQueryKey(threadId),
+    );
+    return cachedTimeline !== undefined && cachedTimeline.rows.length > 0
+      ? TIMELINE_CONTROLLER_PROPS_WITH_ROWS
+      : TIMELINE_CONTROLLER_PROPS_WITHOUT_ROWS;
+  }, [queryClient, threadId]);
   const latestTimelineQuery = useThreadTimeline(threadId, {
     enabled,
+    notifyOnChangeProps,
     refetchOnMount: true,
   });
-  const surfaceKey = explicitSurfaceKey ?? threadId;
-  const [loadedTimeline, setLoadedTimeline] = useState<LoadedTimelineState>(
-    () =>
-      buildLoadedTimelineState({
-        latestWindowEndSequence: null,
-        latestRows: [],
-        olderCursor: null,
-        surfaceKey,
-      }),
-  );
-  const [isLoadingOlderTimelineRows, setIsLoadingOlderTimelineRows] =
-    useState(false);
   const latestTimeline = latestTimelineQuery.data;
-
-  useEffect(() => {
-    if (!latestTimeline) {
-      setLoadedTimeline((current) =>
-        current.surfaceKey === surfaceKey
-          ? current
-          : buildLoadedTimelineState({
-              latestWindowEndSequence: null,
-              latestRows: [],
-              olderCursor: null,
-              surfaceKey,
-            }),
-      );
-      return;
-    }
-
-    setLoadedTimeline((current) =>
-      mergeLoadedTimelineWithLatest({
-        current,
+  const surfaceKey = resolveLoadedTimelineSurfaceKey(
+    explicitSurfaceKey ?? threadId,
+    latestTimeline,
+  );
+  const [loadedTimelineTracker, setLoadedTimelineTracker] =
+    useState<LoadedTimelineTracker>(() => ({
+      latestTimeline,
+      loaded: reconcileLoadedTimeline({
+        current:
+          retainedLoadedTimeline(queryClient, surfaceKey) ??
+          buildEmptyLoadedTimelineState(surfaceKey),
         latestTimeline,
         surfaceKey,
       }),
-    );
-  }, [latestTimeline, surfaceKey]);
+    }));
+  let loadedTimeline = loadedTimelineTracker.loaded;
+  if (
+    loadedTimelineTracker.latestTimeline !== latestTimeline ||
+    loadedTimeline.surfaceKey !== surfaceKey
+  ) {
+    loadedTimeline = reconcileLoadedTimeline({
+      current:
+        loadedTimeline.surfaceKey === surfaceKey
+          ? loadedTimeline
+          : (retainedLoadedTimeline(queryClient, surfaceKey) ?? loadedTimeline),
+      latestTimeline,
+      surfaceKey,
+    });
+    setLoadedTimelineTracker({ latestTimeline, loaded: loadedTimeline });
+  }
+  useEffect(() => {
+    retainLoadedTimeline(queryClient, loadedTimeline);
+  }, [loadedTimeline, queryClient]);
+  const updateLoadedTimeline = useCallback(
+    (update: (current: LoadedTimelineState) => LoadedTimelineState) => {
+      setLoadedTimelineTracker((current) => {
+        const loaded = update(current.loaded);
+        return loaded === current.loaded ? current : { ...current, loaded };
+      });
+    },
+    [],
+  );
+  const [isLoadingOlderTimelineRows, setIsLoadingOlderTimelineRows] =
+    useState(false);
   const refetchLatestTimeline = latestTimelineQuery.refetch;
 
   const nextOlderCursor =
@@ -99,72 +296,25 @@ export function useThreadTimelineController({
       ? loadedTimeline.olderCursor
       : null;
   const hasOlderTimelineRows = nextOlderCursor !== null;
-  const loadOlderTimelineRows = useCallback(async (): Promise<void> => {
+  const loadOlderTimelineRows = useCallback((): Promise<void> => {
     if (
       !enabled ||
       !nextOlderCursor ||
       !threadId ||
       isLoadingOlderTimelineRows
     ) {
-      return;
+      return Promise.resolve();
     }
 
-    setIsLoadingOlderTimelineRows(true);
-    try {
-      const response = await sdk.threads.timeline({
-        beforeAnchorId: nextOlderCursor.anchorId,
-        beforeAnchorSeq: String(nextOlderCursor.anchorSeq),
-        threadId,
-      });
-      const olderRows = [...response.rows];
-      setLoadedTimeline((current) => {
-        if (current.surfaceKey !== surfaceKey) {
-          return current;
-        }
-        return {
-          ...current,
-          olderCursor: areTimelinePaginationCursorsEqual({
-            left: current.olderCursor,
-            right: nextOlderCursor,
-          })
-            ? response.timelinePage.olderCursor
-            : current.olderCursor,
-          rows: prependOlderTimelineRows({
-            loadedRows: current.rows,
-            olderRows,
-          }),
-        };
-      });
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !isStaleTimelinePaginationCursorError(error)
-      ) {
-        throw error;
-      }
-
-      const latestTimelineResult = await refetchLatestTimeline();
-      const recoveredLatestTimeline =
-        latestTimelineResult.data ?? latestTimeline;
-      setLoadedTimeline((current) => {
-        if (current.surfaceKey !== surfaceKey) {
-          return current;
-        }
-        if (!recoveredLatestTimeline) {
-          return {
-            ...current,
-            olderCursor: null,
-          };
-        }
-        return recoverLoadedTimelineAfterStaleCursor({
-          current,
-          latestTimeline: recoveredLatestTimeline,
-          surfaceKey,
-        });
-      });
-    } finally {
-      setIsLoadingOlderTimelineRows(false);
-    }
+    return loadOlderTimelinePage({
+      latestTimeline,
+      nextOlderCursor,
+      refetchLatestTimeline,
+      setIsLoadingOlderTimelineRows,
+      surfaceKey,
+      threadId,
+      updateLoadedTimeline,
+    });
   }, [
     enabled,
     isLoadingOlderTimelineRows,
@@ -173,22 +323,49 @@ export function useThreadTimelineController({
     refetchLatestTimeline,
     surfaceKey,
     threadId,
+    updateLoadedTimeline,
   ]);
-  const timelineRows =
+  const releaseRowsAboveLatestWindow = useCallback(() => {
+    if (latestTimeline === undefined) return;
+    updateLoadedTimeline((current) =>
+      releaseLoadedRowsAboveLatestWindow({
+        current,
+        latestTimeline,
+        surfaceKey,
+      }),
+    );
+  }, [latestTimeline, surfaceKey, updateLoadedTimeline]);
+  const loadedRows =
     loadedTimeline.surfaceKey === surfaceKey && loadedTimeline.rows.length > 0
       ? loadedTimeline.rows
       : (latestTimeline?.rows ?? []);
+  const timelineRows = appendPendingSteerRows(
+    loadedRows,
+    latestTimeline?.pendingSteers ?? [],
+  );
+  const hasResolvedTimeline =
+    latestTimelineQuery.data !== undefined || timelineRows.length > 0;
   const timelineQueryState = useConnectionAwareQueryState({
-    hasResolvedData:
-      latestTimelineQuery.data !== undefined || timelineRows.length > 0,
+    hasResolvedData: hasResolvedTimeline,
     isFetching: latestTimelineQuery.isFetching,
     isLoadingError: latestTimelineQuery.isLoadingError,
     isRecoverableLoadingError: isTransientReadError(latestTimelineQuery.error),
   });
   const timelineLoading =
     latestTimelineQuery.isLoading ||
-    (timelineQueryState.status === "loading" && timelineRows.length === 0) ||
-    (latestTimelineQuery.isFetching && timelineRows.length === 0);
+    (!hasResolvedTimeline &&
+      (timelineQueryState.status === "loading" ||
+        latestTimelineQuery.isFetching));
+  const hasUnseenTimelineEvents = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) =>
+        subscribeThreadTimelineUnseenEvents(queryClient, threadId, listener),
+      [queryClient, threadId],
+    ),
+    () => hasThreadTimelineUnseenEvents(queryClient, threadId),
+  );
+  const isCatchingUpTimeline =
+    enabled && hasUnseenTimelineEvents && timelineRows.length > 0;
   const timelineError =
     timelineLoading || timelineQueryState.status !== "unavailable"
       ? null
@@ -199,12 +376,16 @@ export function useThreadTimelineController({
     activeThinking: latestTimeline?.activeThinking ?? null,
     activeWorkflows: latestTimeline?.activeWorkflows ?? [],
     activeBackgroundCommands: latestTimeline?.activeBackgroundCommands ?? [],
+    contextBoundarySeq: latestTimeline?.contextBoundarySeq ?? null,
     contextWindowUsage: latestTimeline?.contextWindowUsage,
-    goal: latestTimeline?.goal ?? null,
+    providerCommands: latestTimeline?.providerCommands ?? null,
+    sessionOptions: latestTimeline?.sessionOptions ?? null,
     modelFallback: latestTimeline?.modelFallback ?? null,
     hasOlderTimelineRows,
+    isCatchingUpTimeline,
     isLoadingOlderTimelineRows,
     loadOlderTimelineRows,
+    releaseRowsAboveLatestWindow,
     pendingTodos: latestTimeline?.pendingTodos ?? null,
     timelineError,
     timelineLoading,

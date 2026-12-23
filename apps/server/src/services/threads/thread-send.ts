@@ -1,17 +1,18 @@
-import {
-  getEnvironment,
-  getThread,
-  requireThreadLifecycleEventApplied,
-} from "@bb/db";
-import type { DbConnection, DbTransaction } from "@bb/db";
+import { getEnvironment, getThread } from "@bb/db";
+import type { DbConnection, DbTransaction, EnvironmentRow } from "@bb/db";
 import type {
   ClientTurnRequestId,
-  Environment,
+  ThreadTurnRequestKind,
   PromptInput,
+  QueuedMessageSystemNotice,
   ResolvedThreadExecutionOptions,
   Thread,
   ThreadTurnInitiator,
   TurnRequestTarget,
+} from "@bb/domain";
+import {
+  flattenPromptInputGroups,
+  isStandaloneBuiltinClearCommand,
 } from "@bb/domain";
 import type { SendMessageRequest } from "@bb/server-contract";
 import { renderTemplate } from "@bb/templates";
@@ -20,6 +21,7 @@ import type {
   LoggedPendingInteractionWorkSessionDeps,
 } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import type { HostDaemonCommandForType } from "../../internal/command-result-side-effects.js";
 import {
   addRequestIdToTurnSubmitCommandPayload,
   buildExecutionOptions,
@@ -31,22 +33,20 @@ import {
   type AppendedClientTurnRequestWithNotification,
   createClientTurnRequestId,
   getActiveTurnId,
+  type TurnRequestRetryMarker,
 } from "./thread-events.js";
 import { recoverThreadModelOverride } from "./thread-execution-override.js";
 import {
   ensureThreadCanStartRequest,
   prepareReadyThreadTurnCommand,
 } from "./thread-lifecycle.js";
-import { applyLoggedThreadLifecycleEventInTransaction } from "./lifecycle-outcome.js";
 import {
   dispatchTurnDuringReprovision,
   requireReadyThreadEnvironment,
 } from "./thread-turn-dispatch.js";
+import { resolveDispatchAuthor } from "./dispatch-author.js";
 import { resolvePermissionEscalation } from "./thread-runtime-config.js";
-import {
-  buildThreadStatusChangeMetadata,
-  resolveThreadRuntimeState,
-} from "./thread-runtime-display.js";
+import { resolveThreadRuntimeState } from "./thread-runtime-display.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
 import {
@@ -54,14 +54,39 @@ import {
   startLiveHostCommand,
 } from "../hosts/live-command.js";
 import {
-  disconnectedHostUnavailableDetails,
+  inactiveHostUnavailableDetails,
   threadNotWritableReasonForStatus,
   throwHostUnavailable,
   throwSenderThreadInvalid,
   throwThreadNotWritable,
 } from "../lib/lifecycle-api-errors.js";
-import { validatePromptAttachmentReferences } from "../projects/attachments.js";
+import { resolvePromptAttachmentReferences } from "../projects/attachments.js";
+import { threadTargetHostId } from "./dispatch-attempt.js";
 import { resolvePluginMentionContextInputs } from "../plugins/plugin-mentions.js";
+import { clearThreadContext } from "./thread-context-clear.js";
+import { withThreadSendGuard } from "./thread-context-mutation-guard.js";
+import {
+  runThreadLifecycleInTransaction,
+  type ThreadLifecycleOutcome,
+  type ThreadLifecycleTransactionDeps,
+} from "./lifecycle/run.js";
+import { finishThreadLifecycleInBackground } from "./lifecycle/finish.js";
+import {
+  prependDeferredFirstTurnContext,
+  requireDeferredFirstTurnContextCurrent,
+  resolveDeferredFirstTurnContext,
+  type GroupedPrompt,
+  type PromptWithGroups,
+} from "./deferred-first-turn-context.js";
+import type {
+  TelemetryInitiator,
+  TelemetryMessageSource,
+} from "../system/telemetry.js";
+import {
+  initiatorTelemetryProperty,
+  resolveTelemetryInitiator,
+} from "./telemetry-initiator.js";
+import { assertThreadHostAcceptsWork } from "./thread-host-admission.js";
 
 type SendThreadMessageMode = SendMessageRequest["mode"];
 type TextPromptInput = Extract<PromptInput, { type: "text" }>;
@@ -73,17 +98,16 @@ type SendThreadMessagePayload = SendMessageRequest & {
 
 interface SendThreadMessageArgs {
   beforeAppendInTransaction?: SendThreadMessageTransactionPreflight;
-  environment: Environment;
-  /**
-   * Internal edit-message path. Presence forces a new provider session;
-   * a string forks from a staged provider session and null starts fresh
-   * (which also makes the request a thread-start rather than a new turn).
-   */
+  retryOf?: TurnRequestRetryMarker;
+  environment: EnvironmentRow;
   historyReplacement?: {
     forkSourceProviderThreadId: string | null;
     onCommandSettled?: () => void | Promise<void>;
   };
+  originPluginId: string | null;
   payload: SendThreadMessagePayload;
+  senderUserId: string | null;
+  systemNotice?: QueuedMessageSystemNotice;
   thread: Thread;
   trigger: SendThreadMessageTrigger;
 }
@@ -113,11 +137,10 @@ interface SendThreadMessageQueueRequestArgs {
 }
 
 interface SendThreadMessageQueueRequestResult {
-  /** The post-transition row when queueing the request activated the thread. */
-  activeThread: Thread | null;
+  lifecycle: ThreadLifecycleOutcome;
 }
 
-interface SendThreadMessageTransactionPreflight {
+export interface SendThreadMessageTransactionPreflight {
   (args: SendThreadMessageTransactionPreflightArgs): void;
 }
 
@@ -128,6 +151,7 @@ interface SendThreadMessageQueueRequest {
 }
 
 interface AppendAndQueueSendThreadMessageArgs {
+  retryOf?: TurnRequestRetryMarker;
   beforeAppendInTransaction?: SendThreadMessageTransactionPreflight;
   db: DbConnection;
   environmentId: string | null;
@@ -135,15 +159,18 @@ interface AppendAndQueueSendThreadMessageArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  originPluginId: string | null;
   queueInTransaction: SendThreadMessageQueueRequest;
   requestId: ClientTurnRequestId;
   senderThreadId: string | null;
+  senderUserId: string | null;
+  systemNotice: QueuedMessageSystemNotice | undefined;
   target: TurnRequestTarget;
   thread: Thread;
 }
 
 interface AppendAndQueueSendThreadMessageResult {
-  activeThread: Thread | null;
+  lifecycle: ThreadLifecycleOutcome;
   request: AppendedClientTurnRequestWithNotification;
 }
 
@@ -151,7 +178,9 @@ export function ensureThreadIsNotAwaitingUserInteraction(
   deps: Pick<AppDeps, "pendingInteractions">,
   threadId: string,
 ): void {
-  if (!deps.pendingInteractions.hasPendingThreadInteraction(threadId)) {
+  if (
+    !deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(threadId)
+  ) {
     return;
   }
 
@@ -162,16 +191,31 @@ export function ensureThreadIsNotAwaitingUserInteraction(
   );
 }
 
-export function ensureThreadIsWritable(thread: Thread): void {
+export function ensureThreadIsWritable(
+  thread: Thread,
+  allowStopping = false,
+): void {
   if (thread.archivedAt) {
     throwThreadNotWritable(thread, "archived", "Thread is archived");
   }
-  if (thread.status === "stopping") {
+  if (thread.status === "stopping" && !allowStopping) {
     throwThreadNotWritable(thread, "stopping", "Thread is stopping");
   }
   if (thread.deletedAt !== null) {
     throwThreadNotWritable(thread, "deleted", "Thread is deleted");
   }
+}
+
+export function ensureThreadQueueIsWritable(thread: Thread): void {
+  ensureThreadIsWritable(thread, true);
+}
+
+function hasCommandMention(input: readonly PromptInput[]): boolean {
+  return input.some(
+    (item) =>
+      item.type === "text" &&
+      item.mentions.some((mention) => mention.resource.kind === "command"),
+  );
 }
 
 function resolveSendMode(
@@ -192,7 +236,10 @@ function resolveSendMode(
     if (thread.status === "active") {
       return "steer";
     }
-    if (thread.status === "idle") {
+    if (
+      thread.status === "idle" ||
+      (requestedMode === "steer-if-active" && thread.status === "error")
+    ) {
       return "start";
     }
     throwThreadNotWritable(
@@ -227,6 +274,7 @@ function ensureRuntimeCanAcceptActiveSend(
 
   const runtime = resolveThreadRuntimeState(deps, {
     environmentHostId: args.environment.hostId,
+    failure: null,
     status: args.thread.status,
   });
   if (runtime.displayStatus === "active") {
@@ -236,7 +284,7 @@ function ensureRuntimeCanAcceptActiveSend(
   throwHostUnavailable(
     502,
     "Host daemon is not connected",
-    disconnectedHostUnavailableDetails(),
+    inactiveHostUnavailableDetails(),
   );
 }
 
@@ -255,11 +303,6 @@ export function resolveMessageSenderThreadId(
   if (senderThread.deletedAt !== null) {
     throwSenderThreadInvalid("deleted");
   }
-  // Sender attribution is allowed across projects: the cross-thread message
-  // template tells the receiving agent to reply via
-  // `bb thread tell {{senderThreadId}}`, which is how coordinator/worker
-  // threads in different projects message each other. Existence and not-deleted
-  // are still required so the reply target is a live thread.
 
   return senderThread.id;
 }
@@ -303,31 +346,61 @@ export function formatAgentThreadInput(
   });
 }
 
-export function groupedInputForRuntime(
-  inputGroups: readonly PromptInput[][],
-): PromptInput[] {
-  return inputGroups.flatMap((input, index) =>
-    index === 0
-      ? input
-      : [{ type: "text" as const, text: "\n\n", mentions: [] }, ...input],
+export function appendPluginMentionContext(
+  prompt: GroupedPrompt,
+): Promise<GroupedPrompt>;
+export function appendPluginMentionContext(
+  prompt: PromptWithGroups,
+): Promise<PromptWithGroups>;
+export async function appendPluginMentionContext(
+  prompt: PromptWithGroups,
+): Promise<PromptWithGroups> {
+  const pluginMentionContext = await resolvePluginMentionContextInputs(
+    prompt.input,
   );
+  if (pluginMentionContext.length === 0) {
+    return prompt;
+  }
+  const inputGroups = prompt.inputGroups;
+  return {
+    input: [...prompt.input, ...pluginMentionContext],
+    ...(inputGroups !== undefined
+      ? {
+          inputGroups:
+            inputGroups.length > 0
+              ? [
+                  ...inputGroups.slice(0, -1),
+                  [
+                    ...inputGroups[inputGroups.length - 1]!,
+                    ...pluginMentionContext,
+                  ],
+                ]
+              : inputGroups,
+        }
+      : {}),
+  };
 }
 
-function captureUserMessageSentTelemetry(
-  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "telemetry">,
-  thread: Thread,
+export function countMessageSent(
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "config" | "telemetry">,
+  args: {
+    isChildThread: boolean;
+    messageSource: TelemetryMessageSource;
+    providerId: string;
+    initiator: TelemetryInitiator;
+  },
 ): void {
-  deps.telemetry.capture({
-    name: "user_message_sent",
-    properties: {
-      is_child_thread: thread.parentThreadId !== null,
-      message_source: "thread_send",
-      provider: thread.providerId,
-    },
+  deps.telemetry.count({
+    name: "message_sent",
+    provider: args.providerId,
+    ...initiatorTelemetryProperty(deps.config.featureFlags, args.initiator),
+    isChildThread: args.isChildThread,
+    messageSource: args.messageSource,
   });
 }
 
-function appendAndQueueSendThreadMessageInTransaction({
+export function appendAndQueueSendThreadMessageInTransaction({
+  retryOf,
   beforeAppendInTransaction,
   db,
   environmentId,
@@ -335,15 +408,19 @@ function appendAndQueueSendThreadMessageInTransaction({
   initiator,
   input,
   inputGroups,
+  originPluginId,
   queueInTransaction,
   requestId,
   senderThreadId,
+  senderUserId,
+  systemNotice,
   target,
   thread,
 }: AppendAndQueueSendThreadMessageArgs): AppendAndQueueSendThreadMessageResult {
-  let activeThread: Thread | null = null;
+  let lifecycle: ThreadLifecycleOutcome | null = null;
   const request = db.transaction(
     (tx) => {
+      assertThreadHostAcceptsWork(tx, thread);
       beforeAppendInTransaction?.({ tx });
       const appended =
         appendPreparedClientTurnRequestedEventWithNotificationInTransaction(
@@ -352,11 +429,20 @@ function appendAndQueueSendThreadMessageInTransaction({
             threadId: thread.id,
             environmentId,
             type: "client/turn/requested",
+            ...(retryOf !== undefined ? { retryOf } : {}),
             input,
             ...(inputGroups !== undefined ? { inputGroups } : {}),
             execution,
             initiator,
+            originPluginId,
             senderThreadId,
+            senderUserId,
+            ...(systemNotice !== undefined
+              ? {
+                  systemMessageKind: systemNotice.kind,
+                  systemMessageSubject: systemNotice.subject,
+                }
+              : {}),
             requestMethod: "turn/start",
             source: "tell",
             target,
@@ -377,27 +463,76 @@ function appendAndQueueSendThreadMessageInTransaction({
         requestEventSequence: appended.sequence,
         tx,
       });
-      activeThread = queueResult.activeThread;
+      lifecycle = queueResult.lifecycle;
       return appended;
     },
     { behavior: "immediate" },
   );
-  return {
-    activeThread,
-    request,
-  };
+  if (lifecycle === null) {
+    throw new Error(`Thread ${thread.id} send recorded no lifecycle outcome`);
+  }
+  return { lifecycle, request };
+}
+
+export function recordSentTurnRequestInTransaction(
+  deps: ThreadLifecycleTransactionDeps,
+  args: {
+    hostId: string;
+    kind: ThreadTurnRequestKind;
+    requestId: ClientTurnRequestId;
+    threadId: string;
+  },
+): ThreadLifecycleOutcome {
+  const outcome = runThreadLifecycleInTransaction(deps, args.threadId, {
+    type: "request.sent",
+    request: {
+      hostId: args.hostId,
+      kind: args.kind,
+      requestId: args.requestId,
+      syncTitle: false,
+    },
+    now: Date.now(),
+  });
+  if (outcome.refusal !== null) {
+    throw new ApiError(
+      409,
+      "invalid_request",
+      `Thread ${args.threadId} cannot take a ${args.kind} request (${outcome.refusal})`,
+    );
+  }
+  return outcome;
 }
 
 export async function sendThreadMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: SendThreadMessageArgs,
-): Promise<void> {
+): Promise<number | null> {
+  if (isStandaloneBuiltinClearCommand(args.payload.input)) {
+    await clearThreadContext(deps, {
+      ...(args.beforeAppendInTransaction !== undefined
+        ? { beforeCommitInTransaction: args.beforeAppendInTransaction }
+        : {}),
+      environment: args.environment,
+      thread: args.thread,
+    });
+    return null;
+  }
+  return withThreadSendGuard(args.thread.id, () =>
+    sendThreadMessageWithoutContextClear(deps, args),
+  );
+}
+
+async function sendThreadMessageWithoutContextClear(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  args: SendThreadMessageArgs,
+): Promise<number> {
   const { environment, payload, thread } = args;
   ensureThreadIsWritable(thread);
   if (args.trigger === "user") {
     ensureThreadIsNotAwaitingUserInteraction(deps, thread.id);
   }
   const mode = resolveSendMode(thread, payload.mode);
+  const interrupt = payload.mode !== "steer-if-supported";
   ensureRuntimeCanAcceptActiveSend(deps, args);
   if (mode === "start") {
     ensureThreadCanStartRequest(thread);
@@ -418,83 +553,147 @@ export async function sendThreadMessage(
     : undefined;
   let input =
     inputGroups !== undefined
-      ? groupedInputForRuntime(inputGroups)
+      ? flattenPromptInputGroups(inputGroups)
       : senderThreadId
         ? formatAgentThreadInput({
             input: payload.input,
             senderThreadId,
           })
         : payload.input;
-  // Plugin mentions resolve once at send time (plugin design §4.9): each
-  // unique mention becomes an agent-only context input appended after the
-  // user's message; a resolve failure throws a 422 before anything is
-  // persisted or dispatched.
-  const pluginMentionContext = await resolvePluginMentionContextInputs(input);
-  if (pluginMentionContext.length > 0) {
-    input = [...input, ...pluginMentionContext];
-    if (inputGroups !== undefined && inputGroups.length > 0) {
-      // Keep the grouped view aligned with the flat runtime input: the
-      // context rides the final group so a grouped send carries it too.
-      const lastGroup = inputGroups[inputGroups.length - 1]!;
-      inputGroups = [
-        ...inputGroups.slice(0, -1),
-        [...lastGroup, ...pluginMentionContext],
-      ];
+  ({ input, inputGroups } = await appendPluginMentionContext({
+    input,
+    ...(inputGroups !== undefined ? { inputGroups } : {}),
+  }));
+  const deferredFirstTurnContext =
+    args.retryOf === undefined
+      ? resolveDeferredFirstTurnContext(deps.db, thread.id)
+      : null;
+  ({ input, inputGroups } = prependDeferredFirstTurnContext(
+    { input, ...(inputGroups !== undefined ? { inputGroups } : {}) },
+    deferredFirstTurnContext,
+  ));
+  const beforeAppendInTransaction: SendThreadMessageTransactionPreflight = ({
+    tx,
+  }) => {
+    args.beforeAppendInTransaction?.({ tx });
+    if (deferredFirstTurnContext) {
+      requireDeferredFirstTurnContextCurrent(tx, {
+        requestSequence: deferredFirstTurnContext.requestSequence,
+        threadId: thread.id,
+      });
     }
-  }
-  await validatePromptAttachmentReferences({
+  };
+  const resolvedInput = await resolvePromptAttachmentReferences({
+    db: deps.db,
     dataDir: deps.config.dataDir,
     input,
     projectId: thread.projectId,
+    hostId: threadTargetHostId(deps, thread),
   });
-  // Agent-originated CLI sends still appear as normal turn requests in the
-  // timeline, while initiator lets policy distinguish the source.
-  const initiator: ThreadTurnInitiator = senderThreadId ? "agent" : "user";
+  const resolvedByInput = new Map(
+    input.map((item, index) => [item, resolvedInput[index]!]),
+  );
+  input = resolvedInput;
+  inputGroups = inputGroups?.map((group) =>
+    group.map((item) => resolvedByInput.get(item) ?? item),
+  );
+
+  const { initiator } = resolveDispatchAuthor({
+    retrying: args.retryOf !== undefined,
+    systemNotice: args.systemNotice !== undefined,
+    senderThreadId,
+    startedOnBehalfOf: null,
+  });
   const shouldCaptureUserMessageSent =
     args.trigger === "user" && initiator === "user" && input.length > 0;
+  const telemetryInitiator = resolveTelemetryInitiator({
+    origin: args.payload.originPluginId === undefined ? null : "plugin",
+    originPluginId: args.payload.originPluginId ?? null,
+    initiator,
+  });
   const expectedSteerTurnId =
     mode === "auto" || mode === "steer"
       ? getActiveTurnId(deps, thread.id)
       : null;
-  if (senderThreadId === null) {
+
+  if (initiator === "user") {
     await recoverThreadModelOverride(deps, {
       model: payload.model,
       modelSource:
         payload.executionInputSources === undefined
           ? "explicit"
           : payload.executionInputSources.model,
+      reasoningLevel: payload.reasoningLevel,
+      reasoningLevelSource:
+        payload.executionInputSources === undefined
+          ? "explicit"
+          : payload.executionInputSources.reasoningLevel,
       thread,
     });
   }
   const execution = await buildExecutionOptions(deps, payload, {
     threadId: thread.id,
   });
+
   const permissionEscalation = resolvePermissionEscalation({
     initiator,
   });
 
-  if (
-    await dispatchTurnDuringReprovision({
-      beforeRequestAppendInTransaction: args.beforeAppendInTransaction,
-      deps,
-      environment,
-      execution,
-      initiator,
-      input,
-      inputGroups,
-      senderThreadId,
-      thread,
-    })
-  ) {
+  const countUserMessageSent = () => {
     if (shouldCaptureUserMessageSent) {
-      captureUserMessageSentTelemetry(deps, thread);
+      countMessageSent(deps, {
+        isChildThread: thread.parentThreadId !== null,
+        messageSource: "thread_send",
+        providerId: thread.providerId,
+        initiator: telemetryInitiator,
+      });
     }
-    return;
+  };
+
+  const reprovisionDispatch = await dispatchTurnDuringReprovision({
+    beforeRequestAppendInTransaction: beforeAppendInTransaction,
+    deps,
+    environment,
+    execution,
+    initiator,
+    input,
+    inputGroups,
+    originPluginId: args.originPluginId,
+    ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
+    senderThreadId,
+    senderUserId: args.senderUserId,
+    ...(args.systemNotice !== undefined
+      ? {
+          systemMessageKind: args.systemNotice.kind,
+          systemMessageSubject: args.systemNotice.subject,
+        }
+      : {}),
+    thread,
+  });
+  if (reprovisionDispatch !== null) {
+    countUserMessageSent();
+    return reprovisionDispatch.messageSequence;
   }
   const readyEnvironment = requireReadyThreadEnvironment(
     getEnvironment(deps.db, environment.id) ?? environment,
   );
+  const requestId = createClientTurnRequestId();
+  const commandArgs = {
+    thread,
+    input,
+    ...(inputGroups !== undefined ? { inputGroups } : {}),
+    execution,
+    permissionEscalation,
+    environment: {
+      id: readyEnvironment.id,
+      hostId: readyEnvironment.hostId,
+      path: readyEnvironment.path,
+      status: readyEnvironment.status,
+    },
+  };
   let target: TurnRequestTarget;
+  let command: HostDaemonCommandForType<"thread.start" | "turn.submit">;
+  let kind: ThreadTurnRequestKind;
   if (mode === "start") {
     target = {
       kind:
@@ -503,41 +702,17 @@ export async function sendThreadMessage(
           ? "thread-start"
           : "new-turn",
     };
-  } else {
-    target = {
-      kind: mode,
-      expectedTurnId: expectedSteerTurnId,
-    };
-  }
-
-  const requestId = createClientTurnRequestId();
-
-  if (mode === "start") {
-    const commandArgs = {
-      thread,
-      // Normal sends target the existing provider session. A history
-      // replacement deliberately starts from a staged provider fork instead.
-      fork: null,
-      input,
-      ...(inputGroups !== undefined ? { inputGroups } : {}),
+    const startArgs = {
+      ...commandArgs,
       requestId,
-      execution,
-      permissionEscalation,
-      environment: {
-        id: readyEnvironment.id,
-        hostId: readyEnvironment.hostId,
-        path: readyEnvironment.path,
-        status: readyEnvironment.status,
-        workspaceProvisionType: readyEnvironment.workspaceProvisionType,
-      },
       projectId: thread.projectId,
       providerId: thread.providerId,
       syncGeneratedTitle: false,
     };
-    const command = args.historyReplacement
+    const prepared = args.historyReplacement
       ? {
           command: await buildThreadStartCommand(deps, {
-            ...commandArgs,
+            ...startArgs,
             fork:
               args.historyReplacement.forkSourceProviderThreadId === null
                 ? null
@@ -548,119 +723,67 @@ export async function sendThreadMessage(
           }),
           mode: "thread.start" as const,
         }
-      : await prepareReadyThreadTurnCommand(deps, commandArgs);
-    const queuedRequest = appendAndQueueSendThreadMessageInTransaction({
-      beforeAppendInTransaction: ({ tx }) => {
-        args.beforeAppendInTransaction?.({ tx });
-        ensureThreadCanStartRequest(thread);
-      },
-      db: deps.db,
-      environmentId: thread.environmentId,
-      execution,
-      initiator,
-      input,
-      inputGroups,
-      queueInTransaction: ({ tx }) => {
-        const dispatchKind = command.mode;
-        const currentThread = getThread(tx, thread.id);
-        // Dispatching a turn IS the thread becoming active. A warm
-        // `turn.submit` and a cold `thread.start` are the same event from the
-        // thread's view, so an `idle` cold-start activates exactly like an
-        // `error` cold-start — a failed start walks either back through
-        // `run.failed`. (Other statuses fall through unchanged: pre-start
-        // threads are already rejected by `ensureThreadCanStartRequest`, and a
-        // `stopping`/superseded thread must not be reactivated here.)
-        if (
-          dispatchKind === "turn.submit" ||
-          currentThread?.status === "error" ||
-          currentThread?.status === "idle"
-        ) {
-          return {
-            activeThread: requireThreadLifecycleEventApplied(
-              applyLoggedThreadLifecycleEventInTransaction(
-                { db: tx, logger: deps.logger },
-                { event: { type: "run.started" }, threadId: thread.id },
-              ),
-            ),
-          };
-        }
-        return { activeThread: null };
-      },
-      requestId,
-      senderThreadId,
-      target,
-      thread,
-    });
-    deps.hub.notifyThread(
-      thread.id,
-      queuedRequest.request.notificationChanges,
-      queuedRequest.request.notificationMetadata,
-    );
-    startLiveHostCommand(deps, {
-      command: command.command,
+      : await prepareReadyThreadTurnCommand(deps, {
+          ...startArgs,
+          joinRunningTurn:
+            payload.mode !== "start" &&
+            args.retryOf === undefined &&
+            !hasCommandMention(input)
+              ? { interrupt }
+              : null,
+        });
+    command = prepared.command;
+    kind = prepared.mode === "turn.submit" ? "new-turn" : "thread-start";
+  } else {
+    target = { kind: mode, expectedTurnId: expectedSteerTurnId };
+    await ensureHostSessionReadyForWork(deps, {
       hostId: readyEnvironment.hostId,
-      timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
-      ...(args.historyReplacement?.onCommandSettled !== undefined
-        ? { onSettled: args.historyReplacement.onCommandSettled }
-        : {}),
-      onError: ({ error }) => {
-        deps.logger.warn(
-          { err: error, threadId: thread.id },
-          "Live ready turn command failed",
-        );
+    });
+    const preparedCommand = await prepareTurnSubmitCommandPayload(deps, {
+      ...commandArgs,
+      target: {
+        mode,
+        expectedTurnId: expectedSteerTurnId,
+        interrupt,
       },
     });
-    if (queuedRequest.activeThread) {
-      deps.hub.notifyThread(
-        thread.id,
-        ["status-changed"],
-        buildThreadStatusChangeMetadata(deps, queuedRequest.activeThread),
-      );
-    }
-    if (shouldCaptureUserMessageSent) {
-      captureUserMessageSentTelemetry(deps, thread);
-    }
-    return;
+    command = addRequestIdToTurnSubmitCommandPayload({
+      preparedCommand,
+      requestId,
+    });
+    kind = "steer";
   }
 
-  await ensureHostSessionReadyForWork(deps, {
-    hostId: readyEnvironment.hostId,
-  });
-  const preparedCommand = await prepareTurnSubmitCommandPayload(deps, {
-    thread,
-    input,
-    ...(inputGroups !== undefined ? { inputGroups } : {}),
-    execution,
-    permissionEscalation,
-    target: {
-      mode,
-      expectedTurnId: expectedSteerTurnId,
-    },
-    environment: {
-      id: readyEnvironment.id,
-      hostId: readyEnvironment.hostId,
-      path: readyEnvironment.path,
-      status: readyEnvironment.status,
-      workspaceProvisionType: readyEnvironment.workspaceProvisionType,
-    },
-  });
-  const command = addRequestIdToTurnSubmitCommandPayload({
-    preparedCommand,
-    requestId,
-  });
   const queuedRequest = appendAndQueueSendThreadMessageInTransaction({
-    beforeAppendInTransaction: args.beforeAppendInTransaction,
+    ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
+    beforeAppendInTransaction: ({ tx }) => {
+      beforeAppendInTransaction({ tx });
+      if (mode === "start") {
+        ensureThreadCanStartRequest(thread);
+      }
+    },
     db: deps.db,
     environmentId: thread.environmentId,
     execution,
     initiator,
     input,
     inputGroups,
-    queueInTransaction: () => {
-      return { activeThread: null };
-    },
+    originPluginId: args.originPluginId,
+    queueInTransaction: ({ tx }) => ({
+      lifecycle: recordSentTurnRequestInTransaction(
+        { db: tx, hub: deps.hub, logger: deps.logger },
+        {
+          hostId: readyEnvironment.hostId,
+          kind,
+          requestId,
+          threadId: thread.id,
+        },
+      ),
+    }),
     requestId,
     senderThreadId,
+    senderUserId: args.senderUserId,
+    systemNotice: args.systemNotice,
     target,
     thread,
   });
@@ -669,18 +792,23 @@ export async function sendThreadMessage(
     queuedRequest.request.notificationChanges,
     queuedRequest.request.notificationMetadata,
   );
+  finishThreadLifecycleInBackground(deps, queuedRequest.lifecycle);
+  const onSettled =
+    mode === "start" ? args.historyReplacement?.onCommandSettled : undefined;
   startLiveHostCommand(deps, {
     command,
     hostId: readyEnvironment.hostId,
     timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
+    ...(onSettled !== undefined ? { onSettled } : {}),
     onError: ({ error }) => {
       deps.logger.warn(
         { err: error, threadId: thread.id },
-        "Live turn submit command failed",
+        mode === "start"
+          ? "Live ready turn command failed"
+          : "Live turn submit command failed",
       );
     },
   });
-  if (shouldCaptureUserMessageSent) {
-    captureUserMessageSentTelemetry(deps, thread);
-  }
+  countUserMessageSent();
+  return queuedRequest.request.sequence;
 }

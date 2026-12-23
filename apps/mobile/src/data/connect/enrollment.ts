@@ -8,10 +8,10 @@ import {
   PROFILE_LABEL_MAX_LENGTH,
   type NewServerProfile,
 } from "@/lib/profiles";
+import { describeError } from "@/lib/describe-error";
 import { mapAuthError } from "@/lib/session";
 
 export interface EnrollmentFailure {
-  /** Stable code for tests/analytics; the message is what the user reads. */
   code:
     | "invalid_code"
     | "expired"
@@ -25,11 +25,6 @@ export interface EnrollmentFailure {
   message: string;
 }
 
-/**
- * Copy for a failed machine-code redeem. The apex answers with a wire error
- * the client maps to a code; `machine_limit` is the 409 for the 20-machine
- * account cap and needs a clear way out (revoke an old device).
- */
 export function describeEnrollmentError(error: unknown): EnrollmentFailure {
   if (error instanceof ConnectMachineRedeemError) {
     switch (error.code) {
@@ -38,7 +33,7 @@ export function describeEnrollmentError(error: unknown): EnrollmentFailure {
           code: "invalid_code",
           title: "Code not recognized",
           message:
-            "Check the pairing code and the bb connect address. Codes come from bb Settings → Remote access or `bb connect machine-code`.",
+            "Check the pairing code and the bb connect address. Codes come from bb Settings → Mobile or `bb connect machine-code`.",
         };
       case "expired":
         return {
@@ -59,7 +54,7 @@ export function describeEnrollmentError(error: unknown): EnrollmentFailure {
           code: "machine_limit",
           title: "Device limit reached",
           message:
-            "This account already has the maximum number of paired devices (20). Revoke one you no longer use in the getbb.app dashboard under Machines, then pair again.",
+            "This account already has the maximum number of paired devices. Revoke one you no longer use in the getbb.app dashboard, then pair again.",
         };
       case "network":
         return {
@@ -91,7 +86,7 @@ export function describeEnrollmentError(error: unknown): EnrollmentFailure {
     };
   }
   const kind = mapAuthError(error);
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail = describeError(error);
   if (kind === "network") {
     return {
       code: "network",
@@ -107,17 +102,17 @@ export interface RedeemedEnrollment {
   profile: Extract<NewServerProfile, { mode: "connect" }>;
 }
 
-/**
- * Redeem a one-time machine code at the apex for this phone's own durable
- * machine credential and shape it into a connect profile. The label defaults
- * to the handle the apex reports (the user can rename later).
- */
 export async function redeemEnrollment(
-  args: { apexUrl: string; code: string; label?: string },
+  args: { apexUrl: string; code: string; deviceName: string; label?: string },
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<RedeemedEnrollment> {
   const credential = await redeemMachineCredential(
-    { apexUrl: args.apexUrl, code: args.code },
+    {
+      apexUrl: args.apexUrl,
+      code: args.code,
+      deviceName: args.deviceName,
+      kind: "mobile",
+    },
     fetchImpl,
   );
   const label = (args.label?.trim() || credential.handle).slice(
@@ -136,13 +131,6 @@ export async function redeemEnrollment(
   };
 }
 
-/**
- * A profile for another server on the same account. The machine credential
- * is account-scoped (the gate checks it against the label's owner, and the
- * desktop-session cookie it mints is a `.getbb.app` cookie carrying only the
- * user id), so one enrollment serves every server the account owns — the
- * same thing the desktop app's Server menu does. No second code is needed.
- */
 export function accountServerProfile(
   credential: ConnectCredential,
   server: { handle: string; name: string; url: string },

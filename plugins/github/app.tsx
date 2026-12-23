@@ -1,31 +1,15 @@
-// bb-plugin-github — the frontend bundle.
-//
-// A GitHub panel: Issues / Pull Requests as a filterable table (state chips,
-// "Assigned to me", text search), inline status + assignee editing, issue and
-// pull-request detail views with a metadata sidebar (the PR view covers
-// checks, reviews, inline review threads, and per-file diffs — VS Code's
-// GitHub integration, shrunk to a panel). "Send agent" buttons everywhere an
-// issue or PR shows up. Deep links use the URL hash
-// (#/issues/<owner>/<repo>/<n>, #/pulls/<owner>/<repo>/<n>) since navPanel
-// owns /plugins/github/github/* via subPath routing. A threadPanelAction opens the same PR view in a
-// thread's right panel, auto-resolved to that thread's PR.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import {
-  definePluginApp,
+  Markdown,
   experimental_Diff as Diff,
   experimental_FileLink as FileLink,
-  experimental_UrlLink as UrlLink,
-  useBbNavigate,
+  experimental_copyToClipboard,
+  UrlLink,
   useRealtime,
   useRpc,
   type PluginNavPanelProps,
-  type PluginThreadPanelProps,
+  type PluginRpcResult,
+  type ExperimentalThreadActionTabProps,
 } from "@get-bb/plugin-sdk/app";
 import {
   buildSuggestions,
@@ -40,9 +24,10 @@ import {
 } from "./app-logic.js";
 import type { githubRpcContract } from "./server.js";
 import { toast } from "sonner";
-import { Badge } from "@bb/shared-ui/badge";
-import { Button } from "@bb/shared-ui/button";
-import { DelayedLoading } from "@bb/shared-ui/delayed-loading";
+import { ActivityMotion } from "@/components/ui/activity-motion";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { DelayedLoading } from "@/components/ui/delayed-loading";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -51,105 +36,36 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-} from "@bb/shared-ui/dropdown-menu";
-import { Input } from "@bb/shared-ui/input";
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-} from "@bb/shared-ui/select";
-import { Skeleton } from "@bb/shared-ui/skeleton";
-import { Tabs, TabsList, TabsTrigger } from "@bb/shared-ui/tabs";
-import { Textarea } from "@bb/shared-ui/textarea";
-import { EmptyState } from "@/components/empty-state";
-import { Markdown } from "@/components/markdown-lite";
+} from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { EmptyState } from "./components/empty-state.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
-interface IssueComment {
-  author: string;
-  body: string;
-  createdAt: string;
-}
-
-interface IssueDetail extends Omit<Item, "kind"> {
-  comments: IssueComment[];
-}
-
-interface PullCheck {
-  name: string;
-  status: "success" | "failure" | "pending" | "neutral";
-  url: string;
-}
-
-interface PullReview {
-  author: string;
-  state: string;
-  body: string;
-  createdAt: string;
-}
-
-interface ReviewThread {
-  path: string;
-  line: number | null;
-  diffHunk: string;
-  comments: IssueComment[];
-}
-
-interface PullFile {
-  path: string;
-  status: string;
-  additions: number;
-  deletions: number;
-  patch: string | null;
-}
-
-interface PullDetail {
-  repo: string;
-  number: number;
-  title: string;
-  state: string; // OPEN | DRAFT | MERGED | CLOSED
-  author: string;
-  body: string;
-  url: string;
-  createdAt: string;
-  updatedAt: string;
-  baseRefName: string;
-  headRefName: string;
-  additions: number;
-  deletions: number;
-  changedFiles: number;
-  labels: string[];
-  assignees: string[];
-  reviewDecision: string;
-  mergeStateStatus: string;
-  reviewRequests: string[];
-  checks: PullCheck[];
-  comments: IssueComment[];
-  reviews: PullReview[];
-  reviewThreads: ReviewThread[];
-  files: PullFile[];
-}
-
-interface RepoInfo {
-  repo: string;
-  projectId: string | null;
-}
-
-interface ThreadLink {
-  kind: "issue" | "pr";
-  repo: string;
-  number: number;
-  threadId: string;
-  createdAt: string;
-}
-
-type LinksMap = Record<string, ThreadLink[]>;
-
-function asItems(result: unknown): Item[] {
-  const items = (result as { items?: unknown })?.items;
-  return Array.isArray(items) ? (items as Item[]) : [];
-}
+type IssueDetail = PluginRpcResult<
+  (typeof githubRpcContract)["getIssue"]
+>["issue"];
+type PullDetail = PluginRpcResult<
+  (typeof githubRpcContract)["getPull"]
+>["pull"];
+type PullCheck = PullDetail["checks"][number];
+type ReviewThread = PullDetail["reviewThreads"][number];
+type PullFile = PullDetail["files"][number];
+type Status = PluginRpcResult<(typeof githubRpcContract)["status"]>;
+type RepoInfo = Status["repos"][number];
+type LinksMap = PluginRpcResult<
+  (typeof githubRpcContract)["listLinks"]
+>["links"];
+type ThreadLink = LinksMap[string][number];
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -164,17 +80,10 @@ function relativeTime(iso: string): string {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-// ---------------------------------------------------------------------------
-// Sub-routing — the navPanel owns /plugins/github/github/*, so sub-navigation
-// lives in the route's subPath: "issues", "pulls", "new",
-// "issues/<owner>/<repo>/<number>". Deep-linkable, and browser back/forward
-// walks panel history.
-// ---------------------------------------------------------------------------
-
 const PANEL_PATH = "github";
 
 function useSubPathRoute(subPath: string): [Route, (route: Route) => void] {
-  const bbNavigate = useBbNavigate();
+  const bbNavigate = useGitHubContext().navigate;
   const route = useMemo(() => parseSubPath(subPath), [subPath]);
   const navigate = useCallback(
     (next: Route) => {
@@ -185,24 +94,21 @@ function useSubPathRoute(subPath: string): [Route, (route: Route) => void] {
   return [route, navigate];
 }
 
-// ---------------------------------------------------------------------------
-// Data hooks.
-// ---------------------------------------------------------------------------
-
-// All cached items of a kind — filtering happens client-side in the filter
-// bar's query engine, so keystrokes never round-trip to the server.
 function useItems(kind: "issue" | "pr"): {
   items: Item[] | null;
   error: string | null;
 } {
   const rpc = useRpc<typeof githubRpcContract>();
-  const [state, setState] = useState<{ items: Item[] | null; error: string | null }>({
+  const [state, setState] = useState<{
+    items: Item[] | null;
+    error: string | null;
+  }>({
     items: null,
     error: null,
   });
   const refetch = useCallback(() => {
     rpc.call("listItems", { kind }).then(
-      (result) => setState({ items: asItems(result), error: null }),
+      (result) => setState({ items: result.items, error: null }),
       (error: unknown) => setState({ items: null, error: errorText(error) }),
     );
   }, [rpc, kind]);
@@ -218,10 +124,7 @@ function useLinks(): LinksMap {
   const [links, setLinks] = useState<LinksMap>({});
   const refetch = useCallback(() => {
     rpc.call("listLinks").then(
-      (result) => {
-        const map = (result as { links?: unknown })?.links;
-        if (map !== null && typeof map === "object") setLinks(map as LinksMap);
-      },
+      (result) => setLinks(result.links),
       () => {},
     );
   }, [rpc]);
@@ -233,11 +136,15 @@ function useLinks(): LinksMap {
 }
 
 function useSpawn(): {
-  spawn: (method: "startWork" | "startReview", repo: string, number: number) => void;
+  spawn: (
+    method: "startWork" | "startReview",
+    repo: string,
+    number: number,
+  ) => void;
   spawningKey: string | null;
 } {
   const rpc = useRpc<typeof githubRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useGitHubContext().navigate;
   const [spawningKey, setSpawningKey] = useState<string | null>(null);
   const spawn = useCallback(
     (method: "startWork" | "startReview", repo: string, number: number) => {
@@ -245,9 +152,7 @@ function useSpawn(): {
       rpc
         .call(method, { repo, number })
         .then((result) => {
-          const threadId = (result as { threadId?: unknown })?.threadId;
-          if (typeof threadId !== "string") throw new Error("malformed spawn result");
-          navigate.toThread(threadId);
+          navigate.toThread(result.threadId);
         })
         .catch((error: unknown) => toast.error(errorText(error)))
         .finally(() => setSpawningKey(null));
@@ -257,7 +162,6 @@ function useSpawn(): {
   return { spawn, spawningKey };
 }
 
-// The gh viewer login, cached at module level — one fetch per page load.
 let viewerLogin: string | null = null;
 
 function useViewer(): string | null {
@@ -267,11 +171,8 @@ function useViewer(): string | null {
     if (viewerLogin !== null) return;
     rpc.call("viewer").then(
       (result) => {
-        const value = (result as { login?: unknown })?.login;
-        if (typeof value === "string" && value.length > 0) {
-          viewerLogin = value;
-          setLogin(value);
-        }
+        viewerLogin = result.login;
+        setLogin(result.login);
       },
       () => {},
     );
@@ -279,11 +180,6 @@ function useViewer(): string | null {
   return login;
 }
 
-// ---------------------------------------------------------------------------
-// Shared bits.
-// ---------------------------------------------------------------------------
-
-/** GitHub avatar by login — github.com serves these without auth. */
 function Avatar({
   login,
   size = "size-5",
@@ -352,7 +248,11 @@ function stateDotClass(kind: "issue" | "pr", state: string): string {
 }
 
 function StateDot({ kind, state }: { kind: "issue" | "pr"; state: string }) {
-  return <span className={`size-2 shrink-0 rounded-full ${stateDotClass(kind, state)}`} />;
+  return (
+    <span
+      className={`size-2 shrink-0 rounded-full ${stateDotClass(kind, state)}`}
+    />
+  );
 }
 
 function StateBadge({ kind, state }: { kind: "issue" | "pr"; state: string }) {
@@ -365,7 +265,7 @@ function StateBadge({ kind, state }: { kind: "issue" | "pr"; state: string }) {
 }
 
 function ThreadPills({ links }: { links: ThreadLink[] | undefined }) {
-  const navigate = useBbNavigate();
+  const workspace = useGitHubContext().workspace;
   if (links === undefined || links.length === 0) return null;
   return (
     <span className="flex shrink-0 items-center gap-1">
@@ -375,7 +275,7 @@ function ThreadPills({ links }: { links: ThreadLink[] | undefined }) {
           title={`Open BB thread ${link.threadId}`}
           onClick={(event) => {
             event.stopPropagation();
-            navigate.toThread(link.threadId);
+            workspace.thread(link.threadId).open();
           }}
           variant="secondary"
           className="cursor-pointer whitespace-nowrap hover:bg-accent"
@@ -387,12 +287,22 @@ function ThreadPills({ links }: { links: ThreadLink[] | undefined }) {
   );
 }
 
-function LabelChips({ labels, className }: { labels: string[]; className?: string }) {
+function LabelChips({
+  labels,
+  className,
+}: {
+  labels: string[];
+  className?: string;
+}) {
   if (labels.length === 0) return null;
   return (
     <span className={`items-center gap-1 ${className ?? "flex shrink-0"}`}>
       {labels.slice(0, 3).map((label) => (
-        <Badge key={label} variant="secondary" className="font-normal text-muted-foreground">
+        <Badge
+          key={label}
+          variant="secondary"
+          className="font-normal text-muted-foreground"
+        >
           {label}
         </Badge>
       ))}
@@ -400,17 +310,17 @@ function LabelChips({ labels, className }: { labels: string[]; className?: strin
   );
 }
 
-// ---------------------------------------------------------------------------
-// Mutations (status, assignees, labels) with optimistic-friendly callbacks.
-// ---------------------------------------------------------------------------
-
 function useIssueMutations() {
   const rpc = useRpc<typeof githubRpcContract>();
   const setIssueState = useCallback(
     (repo: string, number: number, state: "open" | "closed") =>
       rpc
         .call("setIssueState", { repo, number, state })
-        .then(() => toast.success(state === "closed" ? `#${number} closed` : `#${number} reopened`)),
+        .then(() =>
+          toast.success(
+            state === "closed" ? `#${number} closed` : `#${number} reopened`,
+          ),
+        ),
     [rpc],
   );
   const setAssignees = useCallback(
@@ -425,10 +335,6 @@ function useIssueMutations() {
   );
   return { setIssueState, setAssignees, setLabels };
 }
-
-// ---------------------------------------------------------------------------
-// The filter bar: one input, GitHub-style typeahead over keys and values.
-// ---------------------------------------------------------------------------
 
 function FilterSuggestionIcon({ icon }: { icon: SuggestionIcon }) {
   if (icon.kind === "state") {
@@ -471,7 +377,6 @@ function FilterBar({
     };
   }, [items, repos]);
 
-  // The token under the caret is what suggestions complete.
   const upToCaret = value.slice(0, caret);
   const tokenStart = upToCaret.lastIndexOf(" ") + 1;
   const token = upToCaret.slice(tokenStart);
@@ -481,10 +386,12 @@ function FilterBar({
   );
   const active = Math.min(highlight, Math.max(0, suggestions.length - 1));
 
-  const syncCaret = () => setCaret(inputRef.current?.selectionStart ?? value.length);
+  const syncCaret = () =>
+    setCaret(inputRef.current?.selectionStart ?? value.length);
 
   const accept = (suggestion: Suggestion) => {
-    const next = value.slice(0, tokenStart) + suggestion.insert + value.slice(caret);
+    const next =
+      value.slice(0, tokenStart) + suggestion.insert + value.slice(caret);
     onChange(next);
     const position = tokenStart + suggestion.insert.length;
     setCaret(position);
@@ -496,7 +403,7 @@ function FilterBar({
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Escape") {
+    if (isNonImeKey(event, "Escape")) {
       setOpen(false);
       return;
     }
@@ -510,7 +417,7 @@ function FilterBar({
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       setHighlight((active - 1 + suggestions.length) % suggestions.length);
-    } else if (event.key === "Enter" || event.key === "Tab") {
+    } else if (isNonImeKey(event, "Enter") || event.key === "Tab") {
       event.preventDefault();
       accept(suggestions[active]);
     }
@@ -518,8 +425,6 @@ function FilterBar({
 
   return (
     <div className="relative">
-      {/* Plain <input> (not the SDK Input): the typeahead needs a ref for
-          caret positioning, which the SDK component doesn't forward. */}
       <input
         ref={inputRef}
         value={value}
@@ -571,7 +476,9 @@ function FilterBar({
               {suggestion.icon !== undefined ? (
                 <FilterSuggestionIcon icon={suggestion.icon} />
               ) : null}
-              <span className="min-w-0 truncate font-medium">{suggestion.label}</span>
+              <span className="min-w-0 truncate font-medium">
+                {suggestion.label}
+              </span>
               {suggestion.hint !== undefined ? (
                 <span className="ml-auto shrink-0 pl-4 text-xs text-muted-foreground">
                   {suggestion.hint}
@@ -585,18 +492,13 @@ function FilterBar({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The list: a column-headed table.
-// ---------------------------------------------------------------------------
-
-// Shared column widths so the header row lines up with item rows. The table
-// switches modes against its own width, not the browser viewport.
 const COL = {
   id: "shrink-0 @[48rem]:w-12",
   assignee: "shrink-0 @[48rem]:w-20",
   status: "shrink-0 @[48rem]:w-24",
   updated: "hidden w-14 shrink-0 text-right @[48rem]:block",
-  actions: "ml-auto flex shrink-0 items-center justify-end gap-1 @[48rem]:ml-0 @[48rem]:w-24",
+  actions:
+    "ml-auto flex shrink-0 items-center justify-end gap-1 @[48rem]:ml-0 @[48rem]:w-24",
 } as const;
 
 function AssigneeCell({ assignees }: { assignees: string[] }) {
@@ -604,18 +506,22 @@ function AssigneeCell({ assignees }: { assignees: string[] }) {
     return <span className="text-muted-foreground/50">—</span>;
   }
   return (
-    <span className="flex items-center -space-x-1.5" title={assignees.join(", ")}>
+    <span
+      className="flex items-center -space-x-1.5"
+      title={assignees.join(", ")}
+    >
       {assignees.slice(0, 3).map((login) => (
         <Avatar key={login} login={login} className="ring-1 ring-card" />
       ))}
       {assignees.length > 3 ? (
-        <span className="pl-2.5 text-xs text-muted-foreground">+{assignees.length - 3}</span>
+        <span className="pl-2.5 text-xs text-muted-foreground">
+          +{assignees.length - 3}
+        </span>
       ) : null}
     </span>
   );
 }
 
-/** Inline status control: a dropdown for issues, a static badge for PRs. */
 function StatusCell({ item }: { item: Item }) {
   const { setIssueState } = useIssueMutations();
   const [pending, setPending] = useState(false);
@@ -660,7 +566,7 @@ function StatusCell({ item }: { item: Item }) {
 }
 
 function RowMenu({ item }: { item: Item }) {
-  const navigate = useBbNavigate();
+  const navigate = useGitHubContext().navigate;
   const viewer = useViewer();
   const { setIssueState, setAssignees } = useIssueMutations();
   const assignedToMe = viewer !== null && item.assignees.includes(viewer);
@@ -671,7 +577,13 @@ function RowMenu({ item }: { item: Item }) {
       ? item.assignees.filter((login) => login !== viewer)
       : [...item.assignees, viewer];
     setAssignees(item.repo, item.number, next)
-      .then(() => toast.success(assignedToMe ? `Unassigned from #${item.number}` : `Assigned to #${item.number}`))
+      .then(() =>
+        toast.success(
+          assignedToMe
+            ? `Unassigned from #${item.number}`
+            : `Assigned to #${item.number}`,
+        ),
+      )
       .catch((error: unknown) => toast.error(errorText(error)));
   };
 
@@ -695,11 +607,13 @@ function RowMenu({ item }: { item: Item }) {
         ) : null}
         {item.kind === "issue" ? (
           <DropdownMenuItem
-            onSelect={() =>
-              setIssueState(item.repo, item.number, item.state === "OPEN" ? "closed" : "open").catch(
-                (error: unknown) => toast.error(errorText(error)),
-              )
-            }
+            onSelect={() => {
+              void setIssueState(
+                item.repo,
+                item.number,
+                item.state === "OPEN" ? "closed" : "open",
+              ).catch((error: unknown) => toast.error(errorText(error)));
+            }}
           >
             {item.state === "OPEN" ? "Close issue" : "Reopen issue"}
           </DropdownMenuItem>
@@ -707,16 +621,18 @@ function RowMenu({ item }: { item: Item }) {
         {item.kind === "issue" ? <DropdownMenuSeparator /> : null}
         <DropdownMenuItem
           onSelect={() => {
-            navigate.experimental_openUrl(item.url);
+            navigate.openUrl(item.url);
           }}
         >
           Open on GitHub ↗
         </DropdownMenuItem>
         <DropdownMenuItem
           onSelect={() => {
-            navigator.clipboard.writeText(item.url).then(
-              () => toast.success("Link copied"),
-              () => toast.error("Could not copy the link"),
+            void experimental_copyToClipboard({ text: item.url }).then(
+              (copied) => {
+                if (copied) toast.success("Link copied");
+                else toast.error("Could not copy the link");
+              },
             );
           }}
         >
@@ -747,11 +663,16 @@ function ItemRow({
         <span className="min-w-0 flex-1 line-clamp-3 text-sm font-medium leading-snug text-foreground @[48rem]:line-clamp-1 @[48rem]:leading-normal">
           {item.title}
         </span>
-        <LabelChips labels={item.labels} className="hidden shrink-0 @[60rem]:flex" />
+        <LabelChips
+          labels={item.labels}
+          className="hidden shrink-0 @[60rem]:flex"
+        />
         <ThreadPills links={links} />
       </span>
       <span className="flex min-w-0 items-center gap-2 @[48rem]:contents">
-        <span className={`${COL.id} font-mono text-xs text-muted-foreground @[48rem]:order-1`}>
+        <span
+          className={`${COL.id} font-mono text-xs text-muted-foreground @[48rem]:order-1`}
+        >
           #{item.number}
         </span>
         <span
@@ -762,7 +683,9 @@ function ItemRow({
         <span className={`${COL.status} @[48rem]:order-4`}>
           <StatusCell item={item} />
         </span>
-        <span className={`${COL.updated} text-xs text-muted-foreground @[48rem]:order-5`}>
+        <span
+          className={`${COL.updated} text-xs text-muted-foreground @[48rem]:order-5`}
+        >
           {relativeTime(item.updatedAt)}
         </span>
         <span className={`${COL.actions} @[48rem]:order-6`}>
@@ -773,7 +696,11 @@ function ItemRow({
             disabled={spawningKey !== null}
             onClick={(event) => {
               event.stopPropagation();
-              spawn(item.kind === "issue" ? "startWork" : "startReview", item.repo, item.number);
+              spawn(
+                item.kind === "issue" ? "startWork" : "startReview",
+                item.repo,
+                item.number,
+              );
             }}
           >
             {busy ? "…" : item.kind === "issue" ? "Start" : "Review"}
@@ -891,10 +818,6 @@ function ItemsTable({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Issue detail: body + comments on the left, metadata sidebar on the right.
-// ---------------------------------------------------------------------------
-
 function SidebarHeading({ children }: { children: React.ReactNode }) {
   return (
     <h3 className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -920,15 +843,11 @@ function AssigneePicker({
   const load = useCallback(() => {
     if (users !== null) return;
     rpc.call("assignableUsers", { repo }).then(
-      (result) => {
-        const list = (result as { users?: unknown })?.users;
-        setUsers(Array.isArray(list) ? list.map(String) : []);
-      },
+      (result) => setUsers(result.users),
       (error: unknown) => setLoadError(errorText(error)),
     );
   }, [rpc, repo, users]);
 
-  // The viewer floats to the top of the picker.
   const ordered =
     users === null
       ? null
@@ -937,11 +856,18 @@ function AssigneePicker({
   return (
     <DropdownMenu onOpenChange={(open) => open && load()}>
       <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground">
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-6 px-2 text-xs text-muted-foreground"
+        >
           Edit
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-h-72 w-56 overflow-y-auto">
+      <DropdownMenuContent
+        align="end"
+        className="max-h-72 w-56 overflow-y-auto"
+      >
         <DropdownMenuLabel>Assignees</DropdownMenuLabel>
         {loadError !== null ? (
           <DropdownMenuItem disabled>{loadError}</DropdownMenuItem>
@@ -988,10 +914,7 @@ function LabelPicker({
   const load = useCallback(() => {
     if (available !== null) return;
     rpc.call("repositoryLabels", { repo }).then(
-      (result) => {
-        const list = (result as { labels?: unknown })?.labels;
-        setAvailable(Array.isArray(list) ? list.map(String) : []);
-      },
+      (result) => setAvailable(result.labels),
       (error: unknown) => setLoadError(errorText(error)),
     );
   }, [rpc, repo, available]);
@@ -999,16 +922,25 @@ function LabelPicker({
   const ordered =
     available === null
       ? null
-      : [...new Set([...labels, ...available])].sort((a, b) => a.localeCompare(b));
+      : [...new Set([...labels, ...available])].sort((a, b) =>
+          a.localeCompare(b),
+        );
 
   return (
     <DropdownMenu onOpenChange={(open) => open && load()}>
       <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="ghost" className="h-6 px-2 text-xs text-muted-foreground">
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-6 px-2 text-xs text-muted-foreground"
+        >
           Edit
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="max-h-72 w-56 overflow-y-auto">
+      <DropdownMenuContent
+        align="end"
+        className="max-h-72 w-56 overflow-y-auto"
+      >
         <DropdownMenuLabel>Labels</DropdownMenuLabel>
         {loadError !== null ? (
           <DropdownMenuItem disabled>{loadError}</DropdownMenuItem>
@@ -1054,9 +986,7 @@ function IssueDetailView({
   const load = useCallback(() => {
     rpc.call("getIssue", { repo, number }).then(
       (result) => {
-        const issue = (result as { issue?: IssueDetail })?.issue;
-        if (issue === undefined) throw new Error("malformed getIssue result");
-        setDetail(issue);
+        setDetail(result.issue);
         setError(null);
       },
       (err: unknown) => setError(errorText(err)),
@@ -1070,7 +1000,9 @@ function IssueDetailView({
   const changeState = useCallback(
     (next: "open" | "closed") => {
       setDetail((prev) =>
-        prev === null ? prev : { ...prev, state: next === "closed" ? "CLOSED" : "OPEN" },
+        prev === null
+          ? prev
+          : { ...prev, state: next === "closed" ? "CLOSED" : "OPEN" },
       );
       setIssueState(repo, number, next).catch((err: unknown) => {
         toast.error(errorText(err));
@@ -1136,7 +1068,7 @@ function IssueDetailView({
 
   const issueLinks = links[`issue:${repo}#${number}`];
   return (
-    <div className="flex flex-col gap-4">
+    <div className="@container/github-detail flex flex-col gap-4">
       <div className="flex items-center gap-1 text-xs text-muted-foreground">
         <Button size="sm" variant="ghost" className="h-7 px-2" onClick={onBack}>
           ← Issues
@@ -1153,7 +1085,9 @@ function IssueDetailView({
       <div className="flex items-start gap-3">
         <h2 className="min-w-0 flex-1 text-xl font-semibold text-foreground">
           {detail.title}{" "}
-          <span className="font-normal text-muted-foreground">#{detail.number}</span>
+          <span className="font-normal text-muted-foreground">
+            #{detail.number}
+          </span>
         </h2>
         <Button
           size="sm"
@@ -1164,19 +1098,23 @@ function IssueDetailView({
         </Button>
       </div>
 
-      <div className="flex flex-col gap-6 lg:flex-row">
+      <div className="flex flex-col gap-6 @min-[56rem]/github-detail:flex-row">
         <div className="flex min-w-0 flex-1 flex-col gap-4">
           <div className="overflow-hidden rounded-lg border border-border bg-card">
             <div className="flex items-center gap-2 border-b border-border bg-muted/50 px-4 py-2 text-xs text-muted-foreground">
               <Avatar login={detail.author} />
-              <span className="font-medium text-foreground">{detail.author}</span>
+              <span className="font-medium text-foreground">
+                {detail.author}
+              </span>
               opened this issue · updated {relativeTime(detail.updatedAt)}
             </div>
             <div className="p-4">
               {detail.body.length > 0 ? (
                 <Markdown content={detail.body} className="text-sm" />
               ) : (
-                <p className="text-sm text-muted-foreground">(no description)</p>
+                <p className="text-sm text-muted-foreground">
+                  (no description)
+                </p>
               )}
             </div>
           </div>
@@ -1187,11 +1125,16 @@ function IssueDetailView({
                 Activity · {detail.comments.length}
               </h3>
               {detail.comments.map((entry, index) => (
-                <div key={index} className="rounded-lg border border-border bg-card p-3">
+                <div
+                  key={index}
+                  className="rounded-lg border border-border bg-card p-3"
+                >
                   <p className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
                     <Avatar login={entry.author} />
-                    <span className="font-medium text-foreground">{entry.author}</span> ·{" "}
-                    {relativeTime(entry.createdAt)}
+                    <span className="font-medium text-foreground">
+                      {entry.author}
+                    </span>{" "}
+                    · {relativeTime(entry.createdAt)}
                   </p>
                   <Markdown content={entry.body} className="text-sm" />
                 </div>
@@ -1218,12 +1161,14 @@ function IssueDetailView({
           </div>
         </div>
 
-        <aside className="flex w-full shrink-0 flex-col gap-5 lg:w-56">
+        <aside className="flex w-full shrink-0 flex-col gap-5 @min-[56rem]/github-detail:w-56">
           <div className="flex flex-col gap-2">
             <SidebarHeading>Status</SidebarHeading>
             <Select
               value={detail.state === "OPEN" ? "open" : "closed"}
-              onValueChange={(value) => changeState(value === "closed" ? "closed" : "open")}
+              onValueChange={(value) =>
+                changeState(value === "closed" ? "closed" : "open")
+              }
             >
               <SelectTrigger className="h-8 w-full text-sm">
                 <SelectValue />
@@ -1246,13 +1191,20 @@ function IssueDetailView({
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between">
               <SidebarHeading>Assignees</SidebarHeading>
-              <AssigneePicker repo={repo} assignees={detail.assignees} onToggle={toggleAssignee} />
+              <AssigneePicker
+                repo={repo}
+                assignees={detail.assignees}
+                onToggle={toggleAssignee}
+              />
             </div>
             {detail.assignees.length === 0 ? (
               <p className="text-sm text-muted-foreground">No one assigned</p>
             ) : (
               detail.assignees.map((login) => (
-                <p key={login} className="flex items-center gap-2 text-sm text-foreground">
+                <p
+                  key={login}
+                  className="flex items-center gap-2 text-sm text-foreground"
+                >
                   <Avatar login={login} />
                   <span className="truncate">{login}</span>
                 </p>
@@ -1263,7 +1215,11 @@ function IssueDetailView({
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between">
               <SidebarHeading>Labels</SidebarHeading>
-              <LabelPicker repo={repo} labels={detail.labels} onToggle={toggleLabel} />
+              <LabelPicker
+                repo={repo}
+                labels={detail.labels}
+                onToggle={toggleLabel}
+              />
             </div>
             {detail.labels.length === 0 ? (
               <p className="text-sm text-muted-foreground">None yet</p>
@@ -1284,14 +1240,9 @@ function IssueDetailView({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Pull request detail — the VS Code-style PR view. One component serves both
-// the nav panel (two-column with a metadata sidebar) and the thread side
-// panel (compact single column via `compact`).
-// ---------------------------------------------------------------------------
-
 function pullStateBadgeParts(state: string): { dot: string; label: string } {
-  if (state === "DRAFT") return { dot: "bg-muted-foreground/60", label: "draft" };
+  if (state === "DRAFT")
+    return { dot: "bg-muted-foreground/60", label: "draft" };
   if (state === "OPEN") return { dot: "bg-green-500", label: "open" };
   if (state === "MERGED") return { dot: "bg-purple-500", label: "merged" };
   return { dot: "bg-red-500", label: "closed" };
@@ -1323,7 +1274,11 @@ function reviewStateClass(state: string): string {
 
 function ReviewDecisionBadge({ decision }: { decision: string }) {
   if (decision === "APPROVED") {
-    return <Badge className="bg-green-600 text-white hover:bg-green-600">approved</Badge>;
+    return (
+      <Badge className="bg-green-600 text-white hover:bg-green-600">
+        approved
+      </Badge>
+    );
   }
   if (decision === "CHANGES_REQUESTED") {
     return <Badge variant="destructive">changes requested</Badge>;
@@ -1337,12 +1292,14 @@ function ReviewDecisionBadge({ decision }: { decision: string }) {
 function checkDotClass(status: PullCheck["status"]): string {
   if (status === "success") return "bg-green-500";
   if (status === "failure") return "bg-red-500";
-  if (status === "pending") return "animate-pulse bg-yellow-500";
+  if (status === "pending") return "bg-yellow-500";
   return "bg-muted-foreground/50";
 }
 
 function ChecksSection({ checks }: { checks: PullCheck[] }) {
-  const [open, setOpen] = useState(() => checks.some((check) => check.status === "failure"));
+  const [open, setOpen] = useState(() =>
+    checks.some((check) => check.status === "failure"),
+  );
   if (checks.length === 0) return null;
   const passing = checks.filter((check) => check.status === "success").length;
   const failing = checks.filter((check) => check.status === "failure").length;
@@ -1352,23 +1309,41 @@ function ChecksSection({ checks }: { checks: PullCheck[] }) {
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent/50"
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span
+        <ActivityMotion
+          motion="pulse"
+          active={failing === 0 && passing !== checks.length}
           className={`size-2 shrink-0 rounded-full ${
-            failing > 0 ? "bg-red-500" : passing === checks.length ? "bg-green-500" : "animate-pulse bg-yellow-500"
+            failing > 0
+              ? "bg-red-500"
+              : passing === checks.length
+                ? "bg-green-500"
+                : "bg-yellow-500"
           }`}
         />
         <span className="font-medium text-foreground">Checks</span>
         <span className="text-xs text-muted-foreground">
-          {passing}/{checks.length} passing{failing > 0 ? ` · ${failing} failing` : ""}
+          {passing}/{checks.length} passing
+          {failing > 0 ? ` · ${failing} failing` : ""}
         </span>
-        <span className="ml-auto text-xs text-muted-foreground">{open ? "▾" : "▸"}</span>
+        <span className="ml-auto text-xs text-muted-foreground">
+          {open ? "▾" : "▸"}
+        </span>
       </button>
       {open ? (
         <div className="divide-y divide-border border-t border-border">
           {checks.map((check, index) => (
-            <div key={`${check.name}-${index}`} className="flex items-center gap-2 px-3 py-1.5 text-xs">
-              <span className={`size-2 shrink-0 rounded-full ${checkDotClass(check.status)}`} />
-              <span className="min-w-0 flex-1 truncate text-foreground">{check.name}</span>
+            <div
+              key={`${check.name}-${index}`}
+              className="flex items-center gap-2 px-3 py-1.5 text-xs"
+            >
+              <ActivityMotion
+                motion="pulse"
+                active={check.status === "pending"}
+                className={`size-2 shrink-0 rounded-full ${checkDotClass(check.status)}`}
+              />
+              <span className="min-w-0 flex-1 truncate text-foreground">
+                {check.name}
+              </span>
               {check.url.length > 0 ? (
                 <UrlLink
                   href={check.url}
@@ -1397,11 +1372,12 @@ function FileDiffCard({
   const [open, setOpen] = useState(false);
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card">
-      <div className="flex w-full items-center gap-2 px-3 py-2 hover:bg-accent/50">
+      <div className="relative flex w-full select-none items-center gap-2 px-3 py-2 hover:bg-accent/50">
         <button
           type="button"
-          className="shrink-0 text-xs text-muted-foreground"
+          className="shrink-0 text-xs text-muted-foreground after:absolute after:inset-0 after:content-['']"
           aria-label={`${open ? "Collapse" : "Expand"} ${file.path} diff`}
+          aria-expanded={open}
           onClick={() => setOpen((prev) => !prev)}
         >
           {open ? "▾" : "▸"}
@@ -1412,7 +1388,7 @@ function FileDiffCard({
           </span>
         ) : (
           <FileLink
-            className="min-w-0 flex-1 truncate font-mono text-xs text-foreground hover:underline"
+            className="relative min-w-0 flex-1 truncate font-mono text-xs text-foreground hover:underline"
             target={{
               kind: "workspace",
               environmentId,
@@ -1423,7 +1399,10 @@ function FileDiffCard({
           </FileLink>
         )}
         {file.status !== "modified" ? (
-          <Badge variant="secondary" className="shrink-0 font-normal text-muted-foreground">
+          <Badge
+            variant="secondary"
+            className="shrink-0 font-normal text-muted-foreground"
+          >
             {file.status}
           </Badge>
         ) : null}
@@ -1452,14 +1431,14 @@ function FileDiffCard({
   );
 }
 
-/** An inline review thread: file/line header, the tail of its diff hunk for
-    context, then the comment chain. */
 function ReviewThreadCard({ thread }: { thread: ReviewThread }) {
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card">
       <p className="flex items-center gap-2 border-b border-border bg-muted/50 px-3 py-1.5 font-mono text-xs text-muted-foreground">
         <span className="min-w-0 truncate">{thread.path}</span>
-        {thread.line !== null ? <span className="shrink-0">:{thread.line}</span> : null}
+        {thread.line !== null ? (
+          <span className="shrink-0">:{thread.line}</span>
+        ) : null}
       </p>
       {thread.diffHunk.length > 0 ? (
         <div className="border-b border-border">
@@ -1471,8 +1450,10 @@ function ReviewThreadCard({ thread }: { thread: ReviewThread }) {
           <div key={index}>
             <p className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
               <Avatar login={entry.author} size="size-4" />
-              <span className="font-medium text-foreground">{entry.author}</span> ·{" "}
-              {relativeTime(entry.createdAt)}
+              <span className="font-medium text-foreground">
+                {entry.author}
+              </span>{" "}
+              · {relativeTime(entry.createdAt)}
             </p>
             <Markdown content={entry.body} className="text-sm" />
           </div>
@@ -1484,16 +1465,25 @@ function ReviewThreadCard({ thread }: { thread: ReviewThread }) {
 
 type PullTimelineEntry =
   | { type: "comment"; author: string; body: string; createdAt: string }
-  | { type: "review"; author: string; state: string; body: string; createdAt: string };
+  | {
+      type: "review";
+      author: string;
+      state: string;
+      body: string;
+      createdAt: string;
+    };
 
 function PullTimeline({ pull }: { pull: PullDetail }) {
   const entries = useMemo<PullTimelineEntry[]>(() => {
     const merged: PullTimelineEntry[] = [
-      ...pull.comments.map((comment) => ({ type: "comment" as const, ...comment })),
-      // Body-less COMMENTED reviews are the containers of inline threads
-      // (rendered separately below); showing them here would be noise.
+      ...pull.comments.map((comment) => ({
+        type: "comment" as const,
+        ...comment,
+      })),
       ...pull.reviews
-        .filter((review) => review.body.length > 0 || review.state !== "COMMENTED")
+        .filter(
+          (review) => review.body.length > 0 || review.state !== "COMMENTED",
+        )
         .map((review) => ({ type: "review" as const, ...review })),
     ];
     return merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -1505,7 +1495,10 @@ function PullTimeline({ pull }: { pull: PullDetail }) {
         Activity · {entries.length + pull.reviewThreads.length}
       </h3>
       {entries.map((entry, index) => (
-        <div key={index} className="rounded-lg border border-border bg-card p-3">
+        <div
+          key={index}
+          className="rounded-lg border border-border bg-card p-3"
+        >
           <p className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
             <Avatar login={entry.author} />
             <span className="font-medium text-foreground">{entry.author}</span>
@@ -1516,7 +1509,9 @@ function PullTimeline({ pull }: { pull: PullDetail }) {
             ) : null}
             · {relativeTime(entry.createdAt)}
           </p>
-          {entry.body.length > 0 ? <Markdown content={entry.body} className="text-sm" /> : null}
+          {entry.body.length > 0 ? (
+            <Markdown content={entry.body} className="text-sm" />
+          ) : null}
         </div>
       ))}
       {pull.reviewThreads.map((thread, index) => (
@@ -1531,7 +1526,10 @@ function PullReviewersList({ pull }: { pull: PullDetail }) {
     const latest = new Map<string, { login: string; state: string }>();
     for (const review of pull.reviews) {
       if (review.author.length > 0) {
-        latest.set(review.author, { login: review.author, state: review.state });
+        latest.set(review.author, {
+          login: review.author,
+          state: review.state,
+        });
       }
     }
     for (const login of pull.reviewRequests) {
@@ -1539,14 +1537,20 @@ function PullReviewersList({ pull }: { pull: PullDetail }) {
     }
     return [...latest.values()];
   }, [pull]);
-  if (rows.length === 0) return <p className="text-sm text-muted-foreground">No reviewers</p>;
+  if (rows.length === 0)
+    return <p className="text-sm text-muted-foreground">No reviewers</p>;
   return (
     <>
       {rows.map((row) => (
-        <p key={row.login} className="flex items-center gap-2 text-sm text-foreground">
+        <p
+          key={row.login}
+          className="flex items-center gap-2 text-sm text-foreground"
+        >
           <Avatar login={row.login} />
           <span className="min-w-0 truncate">{row.login}</span>
-          <span className={`ml-auto shrink-0 text-xs ${reviewStateClass(row.state)}`}>
+          <span
+            className={`ml-auto shrink-0 text-xs ${reviewStateClass(row.state)}`}
+          >
             {REVIEW_STATE_LABELS[row.state] ?? row.state.toLowerCase()}
           </span>
         </p>
@@ -1588,7 +1592,11 @@ function PullCommentBox({
         rows={3}
       />
       <div className="flex justify-end">
-        <Button size="sm" disabled={posting || comment.trim().length === 0} onClick={post}>
+        <Button
+          size="sm"
+          disabled={posting || comment.trim().length === 0}
+          onClick={post}
+        >
           {posting ? "Posting…" : "Comment"}
         </Button>
       </div>
@@ -1620,9 +1628,7 @@ function PullDetailView({
   const load = useCallback(() => {
     rpc.call("getPull", { repo, number }).then(
       (result) => {
-        const detail = (result as { pull?: PullDetail })?.pull;
-        if (detail === undefined) throw new Error("malformed getPull result");
-        setPull(detail);
+        setPull(result.pull);
         setError(null);
       },
       (err: unknown) => setError(errorText(err)),
@@ -1665,8 +1671,12 @@ function PullDetailView({
           <h3 className="text-xs font-semibold text-muted-foreground">
             Files changed · {pull.files.length}
             <span className="ml-2 font-normal">
-              <span className="text-green-600 dark:text-green-400">+{pull.additions}</span>{" "}
-              <span className="text-red-600 dark:text-red-400">−{pull.deletions}</span>
+              <span className="text-green-600 dark:text-green-400">
+                +{pull.additions}
+              </span>{" "}
+              <span className="text-red-600 dark:text-red-400">
+                −{pull.deletions}
+              </span>
             </span>
           </h3>
           {pull.files.map((file) => (
@@ -1685,10 +1695,15 @@ function PullDetailView({
   );
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="@container/github-detail flex flex-col gap-4">
       <div className="flex items-center gap-1 text-xs text-muted-foreground">
         {onBack !== undefined ? (
-          <Button size="sm" variant="ghost" className="h-7 px-2" onClick={onBack}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2"
+            onClick={onBack}
+          >
             ← {backLabel}
           </Button>
         ) : null}
@@ -1708,7 +1723,10 @@ function PullDetailView({
         <h2
           className={`min-w-0 flex-1 font-semibold text-foreground ${compact ? "text-base" : "text-xl"}`}
         >
-          {pull.title} <span className="font-normal text-muted-foreground">#{pull.number}</span>
+          {pull.title}{" "}
+          <span className="font-normal text-muted-foreground">
+            #{pull.number}
+          </span>
         </h2>
         <Button
           size="sm"
@@ -1726,9 +1744,13 @@ function PullDetailView({
           {pull.baseRefName} ← {pull.headRefName}
         </span>
         <span>
-          <span className="text-green-600 dark:text-green-400">+{pull.additions}</span>{" "}
-          <span className="text-red-600 dark:text-red-400">−{pull.deletions}</span> ·{" "}
-          {pull.changedFiles} file{pull.changedFiles === 1 ? "" : "s"}
+          <span className="text-green-600 dark:text-green-400">
+            +{pull.additions}
+          </span>{" "}
+          <span className="text-red-600 dark:text-red-400">
+            −{pull.deletions}
+          </span>{" "}
+          · {pull.changedFiles} file{pull.changedFiles === 1 ? "" : "s"}
         </span>
         <LabelChips labels={pull.labels} className="flex flex-wrap" />
         <ThreadPills links={pullLinks} />
@@ -1737,9 +1759,9 @@ function PullDetailView({
       {compact ? (
         mainColumn
       ) : (
-        <div className="flex flex-col gap-6 lg:flex-row">
+        <div className="flex flex-col gap-6 @min-[56rem]/github-detail:flex-row">
           {mainColumn}
-          <aside className="flex w-full shrink-0 flex-col gap-5 lg:w-56">
+          <aside className="flex w-full shrink-0 flex-col gap-5 @min-[56rem]/github-detail:w-56">
             <div className="flex flex-col gap-1">
               <SidebarHeading>Reviewers</SidebarHeading>
               <PullReviewersList pull={pull} />
@@ -1750,7 +1772,10 @@ function PullDetailView({
                 <p className="text-sm text-muted-foreground">No one assigned</p>
               ) : (
                 pull.assignees.map((login) => (
-                  <p key={login} className="flex items-center gap-2 text-sm text-foreground">
+                  <p
+                    key={login}
+                    className="flex items-center gap-2 text-sm text-foreground"
+                  >
                     <Avatar login={login} />
                     <span className="truncate">{login}</span>
                   </p>
@@ -1778,32 +1803,135 @@ function PullDetailView({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The thread side panel (threadPanelAction): auto-resolve the thread's own PR
-// (its environment branch's PR, else the PR it was spawned to review) and
-// show the compact PR view; fall back to a picker over cached open PRs.
-// ---------------------------------------------------------------------------
+const ALL_REPOS = "all";
+const PROJECT_REPOS = "project";
 
-function PullPickerList({ onPick }: { onPick: (repo: string, number: number) => void }) {
+function defaultPullScope(projectRepos: string[]): string {
+  if (projectRepos.length === 0) return ALL_REPOS;
+  if (projectRepos.length === 1) return projectRepos[0]!;
+  return PROJECT_REPOS;
+}
+
+function scopeIncludes(
+  scope: string,
+  projectRepos: string[],
+  repo: string,
+): boolean {
+  if (scope === ALL_REPOS) return true;
+  if (scope === PROJECT_REPOS) return projectRepos.includes(repo);
+  return scope === repo;
+}
+
+function scopeLabel(scope: string): string {
+  if (scope === ALL_REPOS) return "the tracked repos";
+  if (scope === PROJECT_REPOS) return "this project's repos";
+  return scope;
+}
+
+function PullScopeSelect({
+  status,
+  scope,
+  projectRepos,
+  onScopeChange,
+}: {
+  status: Status | null;
+  scope: string;
+  projectRepos: string[];
+  onScopeChange: (scope: string) => void;
+}) {
+  const repos = useMemo(() => {
+    const tracked = status?.repos.map((entry) => entry.repo) ?? [];
+    return [
+      ...projectRepos,
+      ...tracked.filter((repo) => !projectRepos.includes(repo)),
+    ];
+  }, [status, projectRepos]);
+  if (repos.length <= 1) return null;
+  return (
+    <Select value={scope} onValueChange={onScopeChange}>
+      <SelectTrigger aria-label="Repository" className="h-8 w-full text-sm">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {projectRepos.length > 1 ? (
+          <SelectItem value={PROJECT_REPOS}>
+            This project ({projectRepos.length} repos)
+          </SelectItem>
+        ) : null}
+        {repos.map((repo) => (
+          <SelectItem key={repo} value={repo}>
+            {repo}
+          </SelectItem>
+        ))}
+        <SelectItem value={ALL_REPOS}>All repositories</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+}
+
+function PullPicker({
+  scope,
+  projectRepos,
+  onScopeChange,
+  onPick,
+}: {
+  scope: string;
+  projectRepos: string[];
+  onScopeChange: (scope: string) => void;
+  onPick: (repo: string, number: number) => void;
+}) {
   const { items, error } = useItems("pr");
-  if (error !== null) return <EmptyState message={error} />;
-  if (items === null) {
+  const { status } = useStatus();
+  if (items === null && error === null) return <DetailSkeleton />;
+  return (
+    <div className="flex flex-col">
+      <div className="sticky -top-4 z-10 -mt-4 flex flex-col gap-3 bg-sidebar pt-4 pb-3">
+        <p className="text-xs text-muted-foreground">
+          No pull request is linked to this thread yet — pick one:
+        </p>
+        <PullScopeSelect
+          status={status}
+          scope={scope}
+          projectRepos={projectRepos}
+          onScopeChange={onScopeChange}
+        />
+      </div>
+      {error !== null ? (
+        <EmptyState message={error} />
+      ) : items !== null ? (
+        <PullPickerList
+          items={items}
+          scope={scope}
+          projectRepos={projectRepos}
+          onPick={onPick}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function PullPickerList({
+  items,
+  scope,
+  projectRepos,
+  onPick,
+}: {
+  items: Item[];
+  scope: string;
+  projectRepos: string[];
+  onPick: (repo: string, number: number) => void;
+}) {
+  const open = items.filter(
+    (item) =>
+      item.state === "OPEN" && scopeIncludes(scope, projectRepos, item.repo),
+  );
+  if (open.length === 0) {
     return (
-      <DelayedLoading>
-        <div className="flex flex-col gap-2">
-          <Skeleton className="h-5 w-full" />
-          <Skeleton className="h-5 w-5/6" />
-          <Skeleton className="h-5 w-2/3" />
-        </div>
-      </DelayedLoading>
+      <EmptyState message={`No open pull requests in ${scopeLabel(scope)}.`} />
     );
   }
-  const open = items.filter((item) => item.state === "OPEN");
-  if (open.length === 0) {
-    return <EmptyState message="No open pull requests in the tracked repos." />;
-  }
   return (
-    <div className="overflow-hidden rounded-lg border border-border bg-card">
+    <div className="@container/github-picker overflow-hidden rounded-lg border border-border bg-card">
       <div className="divide-y divide-border">
         {open.map((item) => (
           <button
@@ -1815,8 +1943,10 @@ function PullPickerList({ onPick }: { onPick: (repo: string, number: number) => 
             <span className="shrink-0 font-mono text-xs text-muted-foreground">
               #{item.number}
             </span>
-            <span className="min-w-0 flex-1 truncate text-sm text-foreground">{item.title}</span>
-            <span className="hidden shrink-0 text-xs text-muted-foreground sm:block">
+            <span className="min-w-0 flex-1 truncate text-sm text-foreground">
+              {item.title}
+            </span>
+            <span className="hidden shrink-0 text-xs text-muted-foreground @min-[32rem]/github-picker:block">
               {item.repo}
             </span>
           </button>
@@ -1826,9 +1956,11 @@ function PullPickerList({ onPick }: { onPick: (repo: string, number: number) => 
   );
 }
 
-function PullPanelTab({ threadId }: PluginThreadPanelProps) {
+function PullPanelTab({ threadId }: ExperimentalThreadActionTabProps) {
   const rpc = useRpc<typeof githubRpcContract>();
   const [resolved, setResolved] = useState(false);
+  const [projectRepos, setProjectRepos] = useState<string[] | null>(null);
+  const [chosenScope, setChosenScope] = useState<string | null>(null);
   const [selected, setSelected] = useState<{
     repo: string;
     number: number;
@@ -1840,29 +1972,19 @@ function PullPanelTab({ threadId }: PluginThreadPanelProps) {
     rpc.call("pullForThread", { threadId }).then(
       (result) => {
         if (cancelled) return;
-        const pull = (
-          result as {
-            pull?: {
-              repo?: unknown;
-              number?: unknown;
-              environmentId?: unknown;
-            } | null;
-          }
-        )?.pull;
-        if (pull && typeof pull.repo === "string" && typeof pull.number === "number") {
-          setSelected({
-            repo: pull.repo,
-            number: pull.number,
-            environmentId:
-              typeof pull.environmentId === "string"
-                ? pull.environmentId
-                : null,
-          });
-        }
+        if (result.pull !== null) setSelected(result.pull);
         setResolved(true);
       },
       () => {
         if (!cancelled) setResolved(true);
+      },
+    );
+    rpc.call("threadRepos", { threadId }).then(
+      (result) => {
+        if (!cancelled) setProjectRepos(result.repos);
+      },
+      () => {
+        if (!cancelled) setProjectRepos([]);
       },
     );
     return () => {
@@ -1870,21 +1992,21 @@ function PullPanelTab({ threadId }: PluginThreadPanelProps) {
     };
   }, [rpc, threadId]);
 
-  if (!resolved) {
+  if (!resolved || (selected === null && projectRepos === null)) {
     return <DetailSkeleton />;
   }
   if (selected === null) {
+    const repos = projectRepos ?? [];
+    const scope = chosenScope ?? defaultPullScope(repos);
     return (
-      <div className="flex flex-col gap-3">
-        <p className="text-xs text-muted-foreground">
-          No pull request is linked to this thread yet — pick one:
-        </p>
-        <PullPickerList
-          onPick={(repo, number) =>
-            setSelected({ repo, number, environmentId: null })
-          }
-        />
-      </div>
+      <PullPicker
+        scope={scope}
+        projectRepos={repos}
+        onScopeChange={setChosenScope}
+        onPick={(repo, number) =>
+          setSelected({ repo, number, environmentId: null })
+        }
+      />
     );
   }
   return (
@@ -1898,10 +2020,6 @@ function PullPanelTab({ threadId }: PluginThreadPanelProps) {
     />
   );
 }
-
-// ---------------------------------------------------------------------------
-// New issue form.
-// ---------------------------------------------------------------------------
 
 function NewIssueForm({
   repos,
@@ -1923,9 +2041,8 @@ function NewIssueForm({
     rpc
       .call("createIssue", { repo, title, body })
       .then((result) => {
-        const number = (result as { number?: unknown })?.number;
         toast.success("Issue created");
-        onCreated(repo, typeof number === "number" ? number : null);
+        onCreated(repo, result.number);
       })
       .catch((err: unknown) => toast.error(errorText(err)))
       .finally(() => setCreating(false));
@@ -1973,24 +2090,12 @@ function NewIssueForm({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The panel: tab bar + filters + routed body.
-// ---------------------------------------------------------------------------
-
-interface Status {
-  ghOk: boolean;
-  ghState: "ready" | "needs_configuration" | "unavailable";
-  ghError: string | null;
-  repos: RepoInfo[];
-  lastSyncedAt: string | null;
-}
-
 function useStatus(): { status: Status | null; refetch: () => void } {
   const rpc = useRpc<typeof githubRpcContract>();
   const [status, setStatus] = useState<Status | null>(null);
   const refetch = useCallback(() => {
     rpc.call("status").then(
-      (result) => setStatus(result as Status),
+      (result) => setStatus(result),
       () => {},
     );
   }, [rpc]);
@@ -2016,29 +2121,37 @@ function PanelHeader() {
   }, [rpc]);
   return (
     <>
-      <span className="hidden text-xs text-muted-foreground sm:inline">
-        {failed
-          ? "Sync failed — check `gh auth status`"
-          : status === null
-            ? <DelayedLoading>Loading…</DelayedLoading>
-            : status.ghOk
-              ? `${status.repos.length} repo${status.repos.length === 1 ? "" : "s"} · synced ${
-                  status.lastSyncedAt !== null ? relativeTime(status.lastSyncedAt) : "never"
-                }`
-              : status.ghState === "unavailable"
-                ? "GitHub CLI unavailable — retrying"
-                : "GitHub CLI not authenticated"}
+      <span className="hidden text-xs text-muted-foreground @min-[40rem]/page-header:inline">
+        {failed ? (
+          "Sync failed — check `gh auth status`"
+        ) : status === null ? (
+          <DelayedLoading>Loading…</DelayedLoading>
+        ) : status.ghOk ? (
+          `${status.repos.length} repo${status.repos.length === 1 ? "" : "s"} · synced ${
+            status.lastSyncedAt !== null
+              ? relativeTime(status.lastSyncedAt)
+              : "never"
+          }`
+        ) : status.ghState === "unavailable" ? (
+          "GitHub CLI unavailable — retrying"
+        ) : (
+          "GitHub CLI not authenticated"
+        )}
       </span>
       <Button
         size="sm"
         variant="outline"
-        className="size-8 gap-1.5 px-0 sm:h-8 sm:w-auto sm:px-3"
+        className="size-8 gap-1.5 px-0 @min-[32rem]/page-header:h-8 @min-[32rem]/page-header:w-auto @min-[32rem]/page-header:px-3"
         disabled={syncing}
         onClick={refresh}
         aria-label={syncing ? "Syncing GitHub data" : "Refresh GitHub data"}
       >
-        <RefreshIcon className={syncing ? "animate-spin" : undefined} />
-        <span className="hidden sm:inline">{syncing ? "Syncing…" : "Refresh"}</span>
+        <ActivityMotion motion="spin" active={syncing} className="inline-flex">
+          <RefreshIcon />
+        </ActivityMotion>
+        <span className="hidden @min-[32rem]/page-header:inline">
+          {syncing ? "Syncing…" : "Refresh"}
+        </span>
       </Button>
     </>
   );
@@ -2061,9 +2174,7 @@ function GithubPanel({ subPath }: PluginNavPanelProps) {
     setQueryState(next);
     try {
       window.localStorage.setItem(QUERY_KEY, next);
-    } catch {
-      // private mode / storage disabled — the filter just won't persist
-    }
+    } catch {}
   }, []);
 
   return (
@@ -2098,12 +2209,21 @@ function ListView({
   const viewer = useViewer();
   const parsed = useMemo(() => parseQuery(query), [query]);
   const filtered = useMemo(
-    () => (items === null ? null : items.filter((item) => matchesQuery(item, parsed, viewer))),
+    () =>
+      items === null
+        ? null
+        : items.filter((item) => matchesQuery(item, parsed, viewer)),
     [items, parsed, viewer],
   );
   return (
     <>
-      <FilterBar value={query} onChange={setQuery} items={items} repos={repos} kind={kind} />
+      <FilterBar
+        value={query}
+        onChange={setQuery}
+        items={items}
+        repos={repos}
+        kind={kind}
+      />
       <ItemsTable
         kind={kind}
         items={filtered}
@@ -2181,7 +2301,11 @@ function GithubPanelBody({
       <NewIssueForm
         repos={status?.repos ?? []}
         onCreated={(repo, number) =>
-          navigate(number !== null ? { view: "issue", repo, number } : { view: "issues" })
+          navigate(
+            number !== null
+              ? { view: "issue", repo, number }
+              : { view: "issues" },
+          )
         }
         onCancel={() => navigate({ view: "issues" })}
       />
@@ -2195,7 +2319,9 @@ function GithubPanelBody({
         <Tabs
           value={route.view}
           onValueChange={(value) => {
-            navigate(value === "pulls" ? { view: "pulls" } : { view: "issues" });
+            navigate(
+              value === "pulls" ? { view: "pulls" } : { view: "issues" },
+            );
           }}
         >
           <TabsList>
@@ -2216,27 +2342,36 @@ function GithubPanelBody({
         query={query}
         setQuery={setQuery}
         repos={status?.repos ?? []}
-        onOpenItem={(repo, number) =>
-          openItem(kind === "pr" ? "pr" : "issue", repo, number)
-        }
+        onOpenItem={(repo, number) => openItem(kind, repo, number)}
       />
     </div>
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.navPanel({
-    id: "github",
-    title: "GitHub",
-    icon: "Github",
-    path: "github",
-    component: GithubPanel,
-    headerContent: PanelHeader,
-  });
-  app.slots.threadPanelAction({
-    id: "pull",
-    title: "GitHub PR",
-    icon: "Github",
-    component: PullPanelTab,
-  });
+import { definePlugin } from "@get-bb/plugin-sdk/next";
+import { navigation, tab } from "@get-bb/plugin-sdk/next/app";
+import { createContextHook } from "@get-bb/plugin-sdk/next/react";
+const entry = definePlugin({
+  runtime: "app",
+  inject: ["workspace", "slots", "navigate"],
+  apply(ctx) {
+    ctx.slots.register(navigation, {
+      id: "github",
+      title: "GitHub",
+      icon: "Github",
+      path: "github",
+      component: GithubPanel,
+      headerContent: PanelHeader,
+    });
+    ctx.slots.register(tab, {
+      context: { kind: "thread" },
+      availability: "action",
+      id: "pull",
+      title: "GitHub PR",
+      icon: "Github",
+      component: PullPanelTab,
+    });
+  },
 });
+const useGitHubContext = createContextHook<typeof entry>();
+export default entry;

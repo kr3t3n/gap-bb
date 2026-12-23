@@ -5,50 +5,105 @@ import {
   scheduleDeferredPluginFrontendBoot,
 } from "../lib/plugin-frontend-boot-schedule";
 import { markPluginFrontendSettleFloorReached } from "../lib/plugin-frontend-boot-state";
-import { bootPluginFrontends } from "../lib/plugin-frontend-lazy";
-import { whenRouteContentPainted } from "../lib/route-content-paint";
+import {
+  bootPluginFrontends,
+  preloadPluginFrontend,
+} from "../lib/plugin-frontend-lazy";
+import { frontendPriorityPluginIds } from "../lib/plugin-surface-providers";
+import { holdSplitPreloads } from "../lib/split-prefetch";
+import { whenScreenPainted } from "../lib/screen-paint";
 import { getPluginPanelRoutePluginId } from "../lib/route-paths";
+import { namesPlugin, restoredPageLazyParts } from "../lib/restored-lazy-parts";
 import { useSystemConfig } from "./queries/system-queries";
+import { pluginShellSummaryQueryOptions } from "./queries/plugin-shell-summary-queries";
+import { appQueryClient } from "../lib/app-query-client";
+import { prefetchPluginModule } from "../lib/plugin-module-preload";
+import { prefetchPluginCss } from "../lib/plugin-css";
+import { warmPluginRuntimeGroups } from "../lib/plugin-runtime-groups";
 
-/**
- * Boot waits for system config; if that never resolves (backend down), plugin
- * routes would otherwise stay blank forever. After this long, a boot that
- * never started counts as settled so a missing panel can say so — a later
- * boot still registers panels normally. A boot that has started is never cut
- * short by this floor: content scripts can take seconds each, and it settles
- * itself when it finishes.
- */
 export const PLUGIN_FRONTEND_SETTLE_FLOOR_MS = 15_000;
+const PRIORITY_PRELOAD_HOLD_MAX_MS = 10_000;
 
-/**
- * Load plugin frontend bundles (plugin design §5.1) once per page load.
- * Boot waits for system config, then for the first route content to paint
- * and the main thread to go idle (bounded by a timeout), so plugin
- * parse/eval never competes with the route chunk on a phone. A plugin panel
- * route boots as soon as config resolves: the plugin is the page there.
- * The server inventory already filters to running, loadable plugins.
- * After boot, the realtime `plugins-changed` broadcast keeps bundles live via
- * schedulePluginFrontendReconcile (no page refresh needed).
- */
 export function usePluginFrontendBoot(): void {
   const systemConfig = useSystemConfig();
   const resolved = systemConfig.data !== undefined;
   useEffect(() => {
-    if (!resolved) return;
-    if (getPluginPanelRoutePluginId(window.location.pathname) !== null) {
-      void bootPluginFrontends();
-      return;
+    const pathname = window.location.pathname;
+    const priorityPluginIds = frontendPriorityPluginIds(pathname);
+    const pageParts = restoredPageLazyParts(pathname);
+    let cancelled = false;
+    void appQueryClient
+      .fetchQuery(pluginShellSummaryQueryOptions())
+      .then((plugins) => {
+        if (cancelled) return;
+        for (const pluginId of priorityPluginIds) {
+          const plugin = plugins.find((candidate) => candidate.id === pluginId);
+          if (
+            !plugin?.enabled ||
+            !["running", "needs-configuration", "degraded"].includes(
+              plugin.status,
+            )
+          ) {
+            continue;
+          }
+          const bundle = plugin.app.bundle;
+          if (bundle === null || !bundle.compatible) continue;
+          warmPluginRuntimeGroups(bundle.runtimeSlots);
+          prefetchPluginModule(bundle.jsUrl);
+          for (const url of bundle.staticChunkUrls) prefetchPluginModule(url);
+          if (bundle.cssUrl !== null) prefetchPluginCss(bundle.cssUrl);
+          if (pageParts.some((part) => namesPlugin(part, pluginId))) {
+            for (const url of bundle.lazyChunkUrls) prefetchPluginModule(url);
+          }
+        }
+      })
+      .catch(() => {});
+    if (
+      priorityPluginIds.length > 0 ||
+      getPluginPanelRoutePluginId(pathname) !== null
+    ) {
+      preloadPluginFrontend();
     }
-    return scheduleDeferredPluginFrontendBoot(
-      () => void bootPluginFrontends(),
-      {
-        whenRoutePainted: whenRouteContentPainted,
-        requestIdle: requestBrowserIdle,
-        setTimeout: (callback, ms) => window.setTimeout(callback, ms),
-        clearTimeout: (id) => window.clearTimeout(id),
-        timeoutMs: PLUGIN_FRONTEND_BOOT_TIMEOUT_MS,
-      },
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  useEffect(() => {
+    if (!resolved) return;
+    const pathname = window.location.pathname;
+    const priorityPluginIds = frontendPriorityPluginIds(pathname);
+    const releaseHold =
+      priorityPluginIds.length > 0 ? holdSplitPreloads() : () => {};
+    const holdTimeout = window.setTimeout(
+      releaseHold,
+      PRIORITY_PRELOAD_HOLD_MAX_MS,
     );
+    const releasePreloads = () => {
+      window.clearTimeout(holdTimeout);
+      releaseHold();
+    };
+    const cleanup = () => {
+      releasePreloads();
+    };
+    const boot = () => void bootPluginFrontends().then(releasePreloads);
+    if (
+      priorityPluginIds.length > 0 ||
+      getPluginPanelRoutePluginId(pathname) !== null
+    ) {
+      boot();
+      return cleanup;
+    }
+    const cancelBoot = scheduleDeferredPluginFrontendBoot(boot, {
+      whenScreenPainted: whenScreenPainted,
+      requestIdle: requestBrowserIdle,
+      setTimeout: (callback, ms) => window.setTimeout(callback, ms),
+      clearTimeout: (id) => window.clearTimeout(id),
+      timeoutMs: PLUGIN_FRONTEND_BOOT_TIMEOUT_MS,
+    });
+    return () => {
+      cancelBoot();
+      cleanup();
+    };
   }, [resolved]);
   useEffect(() => {
     const timeout = window.setTimeout(

@@ -1,5 +1,3 @@
-/** Provider integration tests for completed command output normalization. */
-
 import { describe, expect, it } from "vitest";
 import {
   cleanup,
@@ -49,6 +47,8 @@ for (const providerId of providers) {
         });
 
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222222r",
           threadId,
           options,

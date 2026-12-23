@@ -23,16 +23,10 @@ function readLine(content: string, start: number): MarkdownLine {
   };
 }
 
-function isMapping(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/**
- * Frontmatter is a YAML mapping. A document that merely opens with a thematic
- * break (`---`) followed by prose, a list, or invalid YAML is not frontmatter,
- * so the fenced block must parse to a mapping (or to nothing) before we hide it
- * from the editor. Returns null when the block is not frontmatter.
- */
 function parseFrontmatterMetadata(
   source: string,
 ): Record<string, unknown> | null {
@@ -43,7 +37,7 @@ function parseFrontmatterMetadata(
     return null;
   }
   if (metadata === null || metadata === undefined) return {};
-  return isMapping(metadata) ? metadata : null;
+  return isRecord(metadata) ? metadata : null;
 }
 
 function frontmatterTitle(metadata: Record<string, unknown>): string | null {
@@ -76,4 +70,16 @@ export function parseMarkdownDocument(content: string): MarkdownDocument {
   }
 
   return { frontmatter: "", body: content, title: null };
+}
+
+export function documentHeading(content: string): string | null {
+  const document = parseMarkdownDocument(content);
+  if (document.title) return document.title;
+  const start = document.body.search(/\S/u);
+  if (start === -1) return null;
+  const lineStart = document.body.lastIndexOf("\n", start) + 1;
+  const end = document.body.indexOf("\n", start);
+  const first = document.body.slice(lineStart, end === -1 ? undefined : end);
+  const heading = first.match(/^\s{0,3}#{1,6}[\t ]+(.+?)[\t ]*#*[\t ]*$/);
+  return heading?.[1] ?? null;
 }

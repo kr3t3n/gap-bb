@@ -4,12 +4,21 @@ import * as jsxRuntime from "react/jsx-runtime";
 import clsx from "clsx";
 import { Icon } from "@bb/shared-ui/icon";
 import {
+  HOST_LOADED_RUNTIME_SLOTS,
+  RUNTIME_SLOT_BY_SPECIFIER,
+} from "@bb/plugin-build/runtime-shims";
+import {
   createPluginFrontendPageLifecycle,
   installPluginRuntime,
-  loadPluginFrontends,
+  loadPluginFrontend,
   type PluginFrontendCandidate,
 } from "./plugin-frontend";
-import { pluginSdkAppImplementation } from "./plugin-sdk-app-impl";
+import {
+  pluginSdkAppImplementation,
+  retiredPluginSdkAppMembers,
+} from "./plugin-sdk-app-impl";
+import { settleLazyModules } from "@/test/lazy-modules";
+import { pluginRuntimeGroupsFor } from "./plugin-runtime-groups";
 
 function candidate(
   pluginId: string,
@@ -25,48 +34,16 @@ function candidate(
       sdkMajor: 0,
       sdkVersion: "0.1.0",
       compatible: true,
+      runtimeSlots: [],
+      staticChunkUrls: [],
+      lazyChunkUrls: [],
+      lazyRuntimeSlots: [],
       ...overrides,
     },
   };
 }
 
-describe("loadPluginFrontends", () => {
-  it("imports each compatible bundle, links its CSS, and keeps the module namespace", async () => {
-    const moduleA = { default: { kind: "plugin-app" } };
-    const moduleB = { default: { kind: "other-app" } };
-    const importModule = vi
-      .fn()
-      .mockImplementation(async (url: string) =>
-        url.includes("/plugins/a/") ? moduleA : moduleB,
-      );
-    const injectCss = vi.fn();
-
-    const records = await loadPluginFrontends(
-      [candidate("a"), candidate("b", { cssUrl: null })],
-      { importModule, injectCss, warn: vi.fn() },
-    );
-
-    expect(records.get("a")).toEqual({
-      pluginId: "a",
-      status: "loaded",
-      module: moduleA,
-    });
-    expect(records.get("b")).toEqual({
-      pluginId: "b",
-      status: "loaded",
-      module: moduleB,
-    });
-    expect(importModule).toHaveBeenCalledWith(
-      "/api/v1/plugins/a/assets/app.js?h=abc123",
-    );
-    // CSS only for the plugin that has one.
-    expect(injectCss).toHaveBeenCalledTimes(1);
-    expect(injectCss).toHaveBeenCalledWith(
-      "a",
-      "/api/v1/plugins/a/assets/app.css?h=abc123",
-    );
-  });
-
+describe("loadPluginFrontend", () => {
   it("contains an import failure to its own plugin", async () => {
     const good = { default: {} };
     const importModule = vi.fn().mockImplementation(async (url: string) => {
@@ -77,17 +54,16 @@ describe("loadPluginFrontends", () => {
     });
     const warn = vi.fn();
 
-    const records = await loadPluginFrontends(
-      [candidate("broken"), candidate("fine", { cssUrl: null })],
-      { importModule, injectCss: vi.fn(), warn },
-    );
+    const deps = { importModule, prefetchModule: vi.fn(), warn };
 
-    expect(records.get("broken")).toEqual({
+    expect(await loadPluginFrontend(candidate("broken"), deps)).toEqual({
       pluginId: "broken",
       status: "failed",
       error: "SyntaxError: unexpected token",
     });
-    expect(records.get("fine")).toEqual({
+    expect(
+      await loadPluginFrontend(candidate("fine", { cssUrl: null }), deps),
+    ).toEqual({
       pluginId: "fine",
       status: "loaded",
       module: good,
@@ -98,15 +74,15 @@ describe("loadPluginFrontends", () => {
   });
 
   it("records a bundle that evaluates to a non-module as failed", async () => {
-    const records = await loadPluginFrontends(
-      [candidate("odd", { cssUrl: null })],
+    const record = await loadPluginFrontend(
+      candidate("odd", { cssUrl: null }),
       {
         importModule: async () => undefined,
-        injectCss: vi.fn(),
+        prefetchModule: vi.fn(),
         warn: vi.fn(),
       },
     );
-    expect(records.get("odd")).toMatchObject({
+    expect(record).toMatchObject({
       status: "failed",
       error: expect.stringContaining("module namespace"),
     });
@@ -116,18 +92,16 @@ describe("loadPluginFrontends", () => {
     const importModule = vi.fn();
     const warn = vi.fn();
 
-    const records = await loadPluginFrontends(
-      [
-        candidate("stale", {
-          compatible: false,
-          sdkMajor: 9,
-          sdkVersion: "9.2.0",
-        }),
-      ],
-      { importModule, injectCss: vi.fn(), warn },
+    const record = await loadPluginFrontend(
+      candidate("stale", {
+        compatible: false,
+        sdkMajor: 9,
+        sdkVersion: "9.2.0",
+      }),
+      { importModule, prefetchModule: vi.fn(), warn },
     );
 
-    expect(records.get("stale")).toEqual({
+    expect(record).toEqual({
       pluginId: "stale",
       status: "needs-update",
       sdkMajor: 9,
@@ -147,123 +121,175 @@ describe("installPluginRuntime", () => {
     delete (globalThis as RuntimeHost).__bbPluginRuntime;
   });
 
-  it("exposes the app's own runtime modules on every shim slot, exactly once", () => {
+  it("exposes the app's eager runtime modules, exactly once", () => {
     installPluginRuntime();
     const runtime = (globalThis as RuntimeHost).__bbPluginRuntime as Record<
       string,
       unknown
     >;
-    // The shim slot names `bb plugin build` emits (react ×5 + SDK + the
-    // shared-singleton packages: portal radix families, sonner, vaul,
-    // @pierre/diffs + the host-resident libraries: clsx, tailwind-merge,
-    // class-variance-authority, the shared-ui icon). zod is deliberately
-    // absent: slotting its namespace would stop the boot chunk from
-    // tree-shaking it.
-    expect(Object.keys(runtime).sort()).toEqual([
-      "classVarianceAuthority",
-      "clsx",
-      "jsxDevRuntime",
-      "jsxRuntime",
-      "pierreDiffs",
-      "pierreDiffsReact",
-      "pluginSdkApp",
-      "radixAlertDialog",
-      "radixContextMenu",
-      "radixDialog",
-      "radixDropdownMenu",
-      "radixHoverCard",
-      "radixMenubar",
-      "radixNavigationMenu",
-      "radixPopover",
-      "radixSelect",
-      "radixTooltip",
-      "react",
-      "reactDom",
-      "reactDomClient",
-      "sharedUiIcon",
-      "sonner",
-      "tailwindMerge",
-      "vaul",
-    ]);
-    // Library slots carry the host's own module namespaces: `import clsx
-    // from "clsx"` in a plugin must reach the callable default, and the
-    // Icon must be the host's (one hugeicons map, one IconName set).
+    expect(Object.keys(runtime).sort()).toEqual(
+      [
+        ...[...new Set(Object.values(RUNTIME_SLOT_BY_SPECIFIER))].filter(
+          (slot) => !HOST_LOADED_RUNTIME_SLOTS.includes(slot),
+        ),
+        "loadRuntimeSlot",
+        "useAppContext",
+      ].sort(),
+    );
     expect((runtime.clsx as { default: unknown }).default).toBe(clsx);
     expect((runtime.sharedUiIcon as { Icon: unknown }).Icon).toBe(Icon);
-    // Identity matters: plugins must get the app's own React, not a copy.
     expect((runtime.react as { useState: unknown }).useState).toBe(
       react.useState,
     );
     expect((runtime.jsxRuntime as { jsx: unknown }).jsx).toBe(jsxRuntime.jsx);
-    // The SDK slot carries the real implementation surface (kept in sync
-    // with the facade contract by `satisfies PluginSdkApp`).
-    expect(runtime.pluginSdkApp).toBe(pluginSdkAppImplementation);
+    expect(runtime.pluginSdkApp).toEqual({
+      ...pluginSdkAppImplementation,
+      experimental_useSidebarThreadPullRequest:
+        retiredPluginSdkAppMembers.experimental_useSidebarThreadPullRequest,
+      experimental_useThreadContextKind:
+        retiredPluginSdkAppMembers.experimental_useThreadContextKind,
+    });
 
-    // A second call never replaces an installed runtime.
     installPluginRuntime();
     expect((globalThis as RuntimeHost).__bbPluginRuntime).toBe(runtime);
   });
 
-  it("hands plugins every @pierre/diffs/react export, with the diff components gated", async () => {
+  it("provides @pierre/diffs only to bundles that import it, downloading the bundle meanwhile", async () => {
+    const pierreSlots = () =>
+      Object.keys(
+        (globalThis as RuntimeHost).__bbPluginRuntime as Record<
+          string,
+          unknown
+        >,
+      ).filter((slot) => slot.startsWith("pierre"));
+    const slotsAtImport: string[][] = [];
+    const importModule = vi.fn(async () => {
+      slotsAtImport.push(pierreSlots());
+      return { default: {} };
+    });
     installPluginRuntime();
+
+    const prefetchModule = vi.fn((url: string) =>
+      slotsAtImport.push([`prefetch ${url.split("/")[4]}`, ...pierreSlots()]),
+    );
+    await loadPluginFrontend(candidate("plain", { runtimeSlots: ["react"] }), {
+      importModule,
+      prefetchModule,
+      warn: vi.fn(),
+    });
+    await settleLazyModules(
+      loadPluginFrontend(
+        candidate("differ", { runtimeSlots: ["pierreDiffsReact", "react"] }),
+        { importModule, prefetchModule, warn: vi.fn() },
+      ),
+    );
+
+    expect(slotsAtImport).toEqual([
+      [],
+      ["prefetch differ"],
+      ["pierreDiffs", "pierreDiffsReact"],
+    ]);
     const runtime = (globalThis as RuntimeHost).__bbPluginRuntime as Record<
       string,
       unknown
     >;
+    const pierreDiffs = await import("@pierre/diffs");
     const pierreDiffsReact = await import("@pierre/diffs/react");
+    expect(runtime.pierreDiffs).toBe(pierreDiffs);
     const slot = runtime.pierreDiffsReact as Record<string, unknown>;
-    // The shim destructures the manifest's export list from this slot; a
-    // name missing here becomes `undefined` in every plugin bundle.
     expect(Object.keys(slot).sort()).toEqual(
       Object.keys(pierreDiffsReact).sort(),
     );
-    // Non-component exports pass through unchanged...
     expect(slot.useVirtualizer).toBe(pierreDiffsReact.useVirtualizer);
     expect(slot.WorkerPoolContext).toBe(pierreDiffsReact.WorkerPoolContext);
-    // ...while the diff components wait for the host's worker pool, so a
-    // plugin diff cannot capture "no pool" before the workspace builds it.
     expect(slot.FileDiff).not.toBe(pierreDiffsReact.FileDiff);
     expect(slot.File).not.toBe(pierreDiffsReact.File);
   });
 });
 
+describe("split plugin bundles", () => {
+  it("preloads the entry's static chunks with it and keeps lazy chunks off the load path", async () => {
+    const shared =
+      "/api/v1/plugin-app-assets/0123456789abcdef/chunks/chunk-A.js";
+    const lazySurface =
+      "/api/v1/plugin-app-assets/0123456789abcdef/chunks/DiffTab-B.js";
+    const events: string[] = [];
+    const prefetchModule = vi.fn((url: string) =>
+      events.push(`prefetch ${url}`),
+    );
+    const importModule = vi.fn(async (url: string) => {
+      events.push(`import ${url}`);
+      return { default: {} };
+    });
+
+    const record = await loadPluginFrontend(
+      candidate("split", {
+        jsUrl: "/api/v1/plugin-app-assets/0123456789abcdef/app.js",
+        staticChunkUrls: [shared],
+        lazyChunkUrls: [lazySurface],
+        lazyRuntimeSlots: ["pierreDiffs"],
+      }),
+      { importModule, prefetchModule, warn: vi.fn() },
+    );
+
+    expect(record.status).toBe("loaded");
+    expect(events).toEqual([
+      `prefetch ${shared}`,
+      "import /api/v1/plugin-app-assets/0123456789abcdef/app.js",
+    ]);
+  });
+
+  it("has a host loader for every slot the build loads on demand", () => {
+    for (const slot of HOST_LOADED_RUNTIME_SLOTS) {
+      expect(pluginRuntimeGroupsFor([slot]), slot).toHaveLength(1);
+    }
+  });
+
+  it("gives a chunk's shim the host slot it needs when the chunk first loads", async () => {
+    const runtime = installPluginRuntime() as unknown as Record<
+      string,
+      unknown
+    >;
+    const saved = {
+      pierreDiffs: runtime.pierreDiffs,
+      pierreDiffsReact: runtime.pierreDiffsReact,
+    };
+    delete runtime.pierreDiffs;
+    delete runtime.pierreDiffsReact;
+    try {
+      await settleLazyModules(
+        installPluginRuntime().loadRuntimeSlot("pierreDiffs"),
+      );
+      expect(runtime.pierreDiffs).toBe(await import("@pierre/diffs"));
+      expect(runtime.pierreDiffsReact).toBeDefined();
+    } finally {
+      Object.assign(runtime, saved);
+    }
+  });
+});
+
 describe("createPluginFrontendPageLifecycle", () => {
-  function createDeps(tornDown: boolean) {
+  function createDeps() {
     return {
-      isTornDown: vi.fn(() => tornDown),
-      reboot: vi.fn(),
-      reconcile: vi.fn(),
-      teardown: vi.fn(),
+      restore: vi.fn(),
+      discard: vi.fn(),
     };
   }
 
   it("keeps frontends mounted when the page enters the back/forward cache", () => {
-    const deps = createDeps(false);
+    const deps = createDeps();
     const lifecycle = createPluginFrontendPageLifecycle(deps);
     lifecycle.onPageHide({ persisted: true });
-    expect(deps.teardown).not.toHaveBeenCalled();
-
-    // Restored from bfcache with plugins still mounted: only reconcile.
-    lifecycle.onPageShow({ persisted: true });
-    expect(deps.reconcile).toHaveBeenCalledTimes(1);
-    expect(deps.reboot).not.toHaveBeenCalled();
-  });
-
-  it("tears down on a real unload and reboots if a persisted restore follows a teardown", () => {
-    const deps = createDeps(true);
-    const lifecycle = createPluginFrontendPageLifecycle(deps);
-    lifecycle.onPageHide({ persisted: false });
-    expect(deps.teardown).toHaveBeenCalledTimes(1);
+    expect(deps.discard).not.toHaveBeenCalled();
 
     lifecycle.onPageShow({ persisted: true });
-    expect(deps.reboot).toHaveBeenCalledTimes(1);
-    expect(deps.reconcile).not.toHaveBeenCalled();
+    expect(deps.restore).toHaveBeenCalledTimes(1);
   });
 
-  it("ignores the initial (non-persisted) pageshow", () => {
-    const deps = createDeps(false);
-    createPluginFrontendPageLifecycle(deps).onPageShow({ persisted: false });
-    expect(deps.reboot).not.toHaveBeenCalled();
-    expect(deps.reconcile).not.toHaveBeenCalled();
+  it("discards frontends when the page unloads without entering the cache", () => {
+    const deps = createDeps();
+    createPluginFrontendPageLifecycle(deps).onPageHide({ persisted: false });
+    expect(deps.discard).toHaveBeenCalledTimes(1);
+    expect(deps.restore).not.toHaveBeenCalled();
   });
 });

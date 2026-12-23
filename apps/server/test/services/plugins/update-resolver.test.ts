@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { PLUGIN_SDK_VERSION } from "@bb/domain";
 import {
   createNpmResolverRun,
@@ -13,10 +13,16 @@ import {
   resolveGitUpdate,
   resolveNpmUpdate,
   selectGitSemverTag,
+  type GitCandidateProbe,
 } from "../../../src/services/plugins/update-resolver.js";
 
 const run = promisify(execFile);
 const cleanup: string[] = [];
+const compatibleProbe: GitCandidateProbe = async () => ({
+  outcome: "compatible",
+  devMode: false,
+  packagedBuildProblems: [],
+});
 
 afterEach(async () => {
   await Promise.all(
@@ -67,8 +73,13 @@ function npmIntent(
 describe("npm update candidate selection", () => {
   it("selects an older compatible range candidate and reports the newer block", async () => {
     const resolution = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("^1.0.0", "range"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "1.5.0",
       run: createNpmResolverRun({
         fetch: packumentFetch({
@@ -90,10 +101,47 @@ describe("npm update candidate selection", () => {
     });
   });
 
+  it("reports a compatible npm release outside the saved range", async () => {
+    const resolution = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "release" },
+      intent: npmIntent("^1.0.0", "range"),
+      current: {
+        version: "1.2.0",
+        label: "1.2.0",
+        display: "bb-plugin-matrix@1.2.0",
+      },
+      appVersion: "1.5.0",
+      run: createNpmResolverRun({
+        fetch: packumentFetch({
+          "2.1.0": { bb: ">=2" },
+          "2.0.0": { bb: ">=1" },
+          "3.0.0-beta.1": { bb: ">=1" },
+          "1.2.0": { bb: ">=1" },
+        }),
+      }),
+    });
+
+    expect(resolution).toMatchObject({
+      outcome: "current",
+      rangeUpgrade: {
+        range: "^2.0.0",
+        basis: "release",
+        candidate: { version: "2.0.0", display: "bb-plugin-matrix@2.0.0" },
+        breaking: true,
+        reasons: [],
+      },
+    });
+  });
+
   it("enforces SDK compatibility and returns incompatible when none match", async () => {
     const resolution = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("", "default"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "1.5.0",
       run: createNpmResolverRun({
         fetch: packumentFetch({
@@ -122,15 +170,22 @@ describe("npm update candidate selection", () => {
       "1.0.0-beta.1": {},
     });
     const stable = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("", "default"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "1.0.0",
       run: createNpmResolverRun({ fetch }),
     });
     const prerelease = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent(">=1.0.0-beta.1 <1.0.0", "range"),
       current: {
         version: "1.0.0-alpha.1",
+        label: "1.0.0-alpha.1",
         display: "bb-plugin-matrix@1.0.0-alpha.1",
       },
       appVersion: "1.0.0",
@@ -149,8 +204,13 @@ describe("npm update candidate selection", () => {
 
   it("labels dev mode, ignores engines.bb for selection, and still enforces SDK", async () => {
     const resolution = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("", "default"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "0.0.0",
       run: createNpmResolverRun({
         fetch: packumentFetch({
@@ -175,14 +235,24 @@ describe("npm update candidate selection", () => {
       fetch: packumentFetch({ "1.0.0": {}, "2.0.0": {} }, { next: "2.0.0" }),
     });
     const tagged = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("next", "tag"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "1.0.0",
       run,
     });
     const exact = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("1.0.0", "exact"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "1.0.0",
       run,
     });
@@ -192,14 +262,23 @@ describe("npm update candidate selection", () => {
     });
     expect(exact).toEqual({
       outcome: "pinned",
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
     });
   });
 
   it("binds a registry version when the registry omits integrity", async () => {
     const resolution = await resolveNpmUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       intent: npmIntent("next", "tag"),
-      current: { version: "1.0.0", display: "bb-plugin-matrix@1.0.0" },
+      current: {
+        version: "1.0.0",
+        label: "1.0.0",
+        display: "bb-plugin-matrix@1.0.0",
+      },
       appVersion: "1.0.0",
       run: createNpmResolverRun({
         fetch: async () =>
@@ -254,9 +333,11 @@ describe("git update resolution", () => {
     });
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: { kind: "ref", ref: "main", refKind: "branch" },
         currentCommit: first,
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({ outcome: "current" });
 
@@ -267,9 +348,11 @@ describe("git update resolution", () => {
     ).stdout.trim();
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: { kind: "ref", ref: "main", refKind: "branch" },
         currentCommit: first,
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({
       outcome: "update-available",
@@ -277,36 +360,37 @@ describe("git update resolution", () => {
     });
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: { kind: "ref", ref: "v1", refKind: "tag" },
         currentCommit: first,
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({ outcome: "pinned" });
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: { kind: "ref", ref: first, refKind: "commit" },
         currentCommit: first,
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({ outcome: "pinned" });
   });
 });
 
 describe("git semver tag resolution", () => {
-  async function tagRepo(): Promise<{
-    repo: string;
-    commitOf: Map<string, string>;
-  }> {
-    const repo = await mkdtemp(join(tmpdir(), "bb-git-tags-"));
-    cleanup.push(repo);
+  let template: string;
+  const commitOf = new Map<string, string>();
+
+  beforeAll(async () => {
+    template = await mkdtemp(join(tmpdir(), "bb-git-tags-template-"));
+    const repo = template;
     await run("git", ["init", "-q", "-b", "main"], { cwd: repo });
     await run("git", ["config", "user.email", "test@example.com"], {
       cwd: repo,
     });
     await run("git", ["config", "user.name", "Test"], { cwd: repo });
-    const commitOf = new Map<string, string>();
-    // Annotated (-a) and lightweight tags mix in real repositories; ls-remote
-    // reports the annotated ones twice, with the commit behind a "^{}" ref.
     const releases: Array<{ tag: string; annotated: boolean }> = [
       { tag: "v1.0.0", annotated: false },
       { tag: "v1.1.0", annotated: true },
@@ -333,7 +417,17 @@ describe("git semver tag resolution", () => {
         (await run("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim(),
       );
     }
-    return { repo, commitOf };
+  });
+
+  afterAll(async () => {
+    if (template) await rm(template, { recursive: true, force: true });
+  });
+
+  async function tagRepo() {
+    const repo = await mkdtemp(join(tmpdir(), "bb-git-tags-"));
+    cleanup.push(repo);
+    await cp(template, repo, { recursive: true });
+    return { repo, commitOf: new Map(commitOf) };
   }
 
   it("lists only [prefix]vX.Y.Z tags, peels annotated ones, and orders them", async () => {
@@ -346,15 +440,12 @@ describe("git semver tag resolution", () => {
       "v1.1.0",
       "v1.0.0",
     ]);
-    // v1.2 is not canonical semver, release-3 has no version, and the
-    // notes/ tags belong to another prefix.
     expect(repoWide.map((tag) => tag.version)).toEqual([
       "2.0.0",
       "1.2.0-beta.1",
       "1.1.0",
       "1.0.0",
     ]);
-    // An annotated tag resolves to the commit it tags, not to the tag object.
     expect(repoWide.find((tag) => tag.tag === "v2.0.0")?.commit).toBe(
       commitOf.get("v2.0.0"),
     );
@@ -386,9 +477,6 @@ describe("git semver tag resolution", () => {
     const commit = (
       await run("git", ["rev-parse", "HEAD"], { cwd: repo })
     ).stdout.trim();
-    // One release plus enough unrelated tags to pass the 8 MiB ls-remote cap.
-    // A listing that does not filter on the remote reads all of them and
-    // fails, so a valid plugin range would become unresolvable.
     const lines = ["# pack-refs with: peeled fully-peeled sorted \n"];
     lines.push(`${commit} refs/tags/notes/v1.0.0\n`);
     for (let index = 0; index < 150_000; index += 1) {
@@ -407,7 +495,6 @@ describe("git semver tag resolution", () => {
     expect(selectGitSemverTag({ tags, range: "^1.0.0" })?.tag).toBe("v1.1.0");
     expect(selectGitSemverTag({ tags, range: "*" })?.tag).toBe("v2.0.0");
     expect(selectGitSemverTag({ tags, range: "~1.0.0" })?.tag).toBe("v1.0.0");
-    // A prerelease is only selectable when the range itself names one.
     expect(selectGitSemverTag({ tags, range: ">=1.2.0" })?.tag).toBe("v2.0.0");
     expect(selectGitSemverTag({ tags, range: ">=1.2.0-0 <2.0.0" })?.tag).toBe(
       "v1.2.0-beta.1",
@@ -419,7 +506,12 @@ describe("git semver tag resolution", () => {
     const { repo, commitOf } = await tagRepo();
 
     expect(
-      await resolveGitRange({ url: repo, range: "^1.0.0", tagPrefix: "" }),
+      await resolveGitRange({
+        url: repo,
+        range: "^1.0.0",
+        tagPrefix: "",
+        probeCandidate: compatibleProbe,
+      }),
     ).toEqual({
       outcome: "resolved",
       tag: "v1.1.0",
@@ -431,6 +523,7 @@ describe("git semver tag resolution", () => {
         url: repo,
         range: "^9.0.0",
         tagPrefix: "notes/",
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({
       outcome: "unavailable",
@@ -444,6 +537,7 @@ describe("git semver tag resolution", () => {
 
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: {
           kind: "range",
@@ -452,6 +546,7 @@ describe("git semver tag resolution", () => {
           resolvedTag: "v1.0.0",
         },
         currentCommit: installed,
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({
       outcome: "update-available",
@@ -459,6 +554,7 @@ describe("git semver tag resolution", () => {
     });
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: {
           kind: "range",
@@ -467,11 +563,10 @@ describe("git semver tag resolution", () => {
           resolvedTag: "v1.0.0",
         },
         currentCommit: installed,
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({ outcome: "current" });
 
-    // Retagging a release must never pull different code under the version
-    // the user already accepted — for a range and for an exact-tag pin.
     await run("git", ["tag", "-f", "v1.0.0", "HEAD"], { cwd: repo });
     const moved = (
       await run("git", ["rev-parse", "HEAD"], { cwd: repo })
@@ -486,7 +581,13 @@ describe("git semver tag resolution", () => {
       { kind: "ref" as const, ref: "v1.0.0", refKind: "tag" as const },
     ]) {
       expect(
-        await resolveGitUpdate({ url: repo, intent, currentCommit: installed }),
+        await resolveGitUpdate({
+          rangeUpgradeBasis: { kind: "none" },
+          url: repo,
+          intent,
+          currentCommit: installed,
+          probeCandidate: compatibleProbe,
+        }),
       ).toMatchObject({
         outcome: "unavailable",
         detail: expect.stringContaining(
@@ -494,32 +595,17 @@ describe("git semver tag resolution", () => {
         ),
       });
       expect(
-        await resolveGitUpdate({ url: repo, intent, currentCommit: installed }),
+        await resolveGitUpdate({
+          rangeUpgradeBasis: { kind: "none" },
+          url: repo,
+          intent,
+          currentCommit: installed,
+          probeCandidate: compatibleProbe,
+        }),
       ).toMatchObject({
         detail: expect.stringContaining(`${installed} to ${moved}`),
       });
     }
-  });
-
-  it("carries the selected release tag on the resolution", async () => {
-    const { repo, commitOf } = await tagRepo();
-
-    expect(
-      await resolveGitUpdate({
-        url: repo,
-        intent: {
-          kind: "range",
-          range: "^1.0.0",
-          tagPrefix: "",
-          resolvedTag: "v1.0.0",
-        },
-        currentCommit: commitOf.get("v1.0.0") ?? "",
-      }),
-    ).toMatchObject({
-      outcome: "update-available",
-      candidateGitTag: "v1.1.0",
-      candidate: { version: commitOf.get("v1.1.0") },
-    });
   });
 
   it("walks down to the newest release this bb can run", async () => {
@@ -527,6 +613,7 @@ describe("git semver tag resolution", () => {
     const probed: string[] = [];
 
     const resolution = await resolveGitUpdate({
+      rangeUpgradeBasis: { kind: "none" },
       url: repo,
       intent: {
         kind: "range",
@@ -558,8 +645,6 @@ describe("git semver tag resolution", () => {
       },
     });
 
-    // The newest release is blocked, so the newest runnable one wins and the
-    // blocked release is still reported.
     expect(probed).toEqual(["v2.0.0", "v1.1.0"]);
     expect(resolution).toMatchObject({
       outcome: "update-available",
@@ -577,6 +662,7 @@ describe("git semver tag resolution", () => {
 
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: {
           kind: "range",
@@ -599,12 +685,127 @@ describe("git semver tag resolution", () => {
         }),
       }),
     ).toMatchObject({
-      // The installed release is still the newest runnable one, and the
-      // blocked newer release is named rather than silently dropped.
       outcome: "current",
       blocked: {
         version: { version: commitOf.get("v1.1.0") },
         reasons: [{ engine: "bb" }],
+      },
+    });
+  });
+
+  it("offers the newest release outside a directly installed range as a breaking range change", async () => {
+    const { repo, commitOf } = await tagRepo();
+
+    expect(
+      await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "release" },
+        url: repo,
+        intent: {
+          kind: "range",
+          range: "^1.0.0",
+          tagPrefix: "",
+          resolvedTag: "v1.1.0",
+        },
+        currentCommit: commitOf.get("v1.1.0") ?? "",
+        probeCandidate: compatibleProbe,
+      }),
+    ).toMatchObject({
+      outcome: "current",
+      rangeUpgrade: {
+        range: "^2.0.0",
+        basis: "release",
+        candidate: { version: commitOf.get("v2.0.0"), label: "2.0.0" },
+        candidateGitTag: "v2.0.0",
+        breaking: true,
+        reasons: [],
+      },
+    });
+  });
+
+  it("offers only what the catalog's current range admits", async () => {
+    const { repo, commitOf } = await tagRepo();
+    const intent = {
+      kind: "range" as const,
+      range: "~1.0.0",
+      tagPrefix: "",
+      resolvedTag: "v1.0.0",
+    };
+
+    expect(
+      await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "catalog", range: "^1.0.0" },
+        url: repo,
+        intent,
+        currentCommit: commitOf.get("v1.0.0") ?? "",
+        probeCandidate: compatibleProbe,
+      }),
+    ).toMatchObject({
+      outcome: "current",
+      rangeUpgrade: {
+        range: "^1.0.0",
+        basis: "catalog",
+        candidate: { label: "1.1.0" },
+        breaking: false,
+      },
+    });
+    const unchangedCatalog = await resolveGitUpdate({
+      rangeUpgradeBasis: { kind: "catalog", range: "~1.0.0" },
+      url: repo,
+      intent,
+      currentCommit: commitOf.get("v1.0.0") ?? "",
+      probeCandidate: compatibleProbe,
+    });
+    expect(unchangedCatalog.rangeUpgrade).toBeUndefined();
+  });
+
+  it("falls back to an older out-of-range release when the newest does not run on this bb", async () => {
+    const { repo, commitOf } = await tagRepo();
+    const blockedNewest: GitCandidateProbe = async (candidate) =>
+      candidate.tag === "v2.0.0"
+        ? {
+            outcome: "incompatible",
+            devMode: false,
+            reasons: [
+              {
+                engine: "bb",
+                required: ">=99.0.0",
+                actual: "1.0.0",
+                message: "requires bb >=99.0.0, running bb is 1.0.0",
+              },
+            ],
+          }
+        : compatibleProbe(candidate);
+    const intent = {
+      kind: "range" as const,
+      range: "~1.0.0",
+      tagPrefix: "",
+      resolvedTag: "v1.0.0",
+    };
+
+    expect(
+      await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "release" },
+        url: repo,
+        intent,
+        currentCommit: commitOf.get("v1.0.0") ?? "",
+        probeCandidate: blockedNewest,
+      }),
+    ).toMatchObject({
+      rangeUpgrade: { range: "^1.1.0", candidate: { label: "1.1.0" } },
+    });
+    expect(
+      await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "release" },
+        url: repo,
+        intent: { ...intent, range: "^1.0.0", resolvedTag: "v1.1.0" },
+        currentCommit: commitOf.get("v1.1.0") ?? "",
+        probeCandidate: blockedNewest,
+      }),
+    ).toMatchObject({
+      rangeUpgrade: {
+        range: "^2.0.0",
+        candidate: { label: "2.0.0" },
+        reasons: [{ engine: "bb", required: ">=99.0.0" }],
       },
     });
   });
@@ -615,6 +816,7 @@ describe("git semver tag resolution", () => {
 
     expect(
       await resolveGitUpdate({
+        rangeUpgradeBasis: { kind: "none" },
         url: repo,
         intent: {
           kind: "range",
@@ -623,6 +825,7 @@ describe("git semver tag resolution", () => {
           resolvedTag: "v1.1.0",
         },
         currentCommit: commitOf.get("v1.1.0") ?? "",
+        probeCandidate: compatibleProbe,
       }),
     ).toMatchObject({
       outcome: "unavailable",

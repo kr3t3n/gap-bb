@@ -1,38 +1,37 @@
-/**
- * Claude Code interactive-request ↔ canonical pending-interaction mapping.
- *
- * Maps the claude-code bridge's provider-filtered interactive requests
- * (permission approvals, AskUserQuestion, plan-mode exit) onto the canonical
- * `PendingInteractionPayload`/`PendingInteractionResolution` shapes from
- * `@bb/domain`, and canonical resolutions back onto the Claude interactive
- * response contract — one module for both directions of the bridge's
- * `interaction/request` path.
- */
-
 import {
   type ApprovalPendingInteractionPayload,
   type PendingInteractionApprovalDecision,
   type PendingInteractionApprovalSubject,
   type PendingInteractionGrantedPermissionProfile,
-  type PendingInteractionPayload,
-  type PendingInteractionResolution,
   type PendingInteractionUserQuestionQuestion,
+  type ApprovalInteractionOutcome,
+  type UserQuestionInteractionOutcome,
   type UserQuestionPendingInteractionPayload,
   type UserQuestionPendingInteractionResolution,
-  isApprovalPendingInteractionPayload,
-  isApprovalPendingInteractionResolution,
-  isUserQuestionPendingInteractionPayload,
-  isUserQuestionPendingInteractionResolution,
+  approvalInteractionOutcomeSchema,
+  isApprovalInteractionOutcome,
+  userQuestionInteractionOutcomeSchema,
   ProviderResponseEncodeError,
 } from "@get-bb/plugin-sdk/provider-bridge";
+import { z } from "zod";
+
+export const claudeInteractionOutcomeSchema = z.union([
+  approvalInteractionOutcomeSchema,
+  userQuestionInteractionOutcomeSchema,
+]);
+export type ClaudeInteractionOutcome =
+  | ApprovalInteractionOutcome
+  | UserQuestionInteractionOutcome;
 import {
   buildClaudePlanRejectionMessage,
   buildClaudeSessionPermissionUpdates,
+  CLAUDE_BASH_TOOL_NAME,
   CLAUDE_EXIT_PLAN_MODE_TOOL_NAME,
   claudeExitPlanModeInputSchema,
   isClaudeConcreteFileChangeToolName,
   type ClaudeInteractiveResponse,
   type ClaudePermissionRequestApprovalParams,
+  type ClaudePermissionRule,
   type ClaudeUserQuestion,
   type ClaudeUserQuestionOutput,
   type ClaudeUserQuestionRequestParams,
@@ -42,6 +41,24 @@ import {
   getClaudeFileEditPath,
   parseClaudeBashCommand,
 } from "./tool-classification.js";
+import { experimental_sliceUtf16Head as sliceUtf16Head } from "@get-bb/plugin-sdk/host";
+
+interface ClaudeSessionRulesArgs {
+  permissions: PendingInteractionGrantedPermissionProfile;
+  suggestedRules: ClaudePermissionRule[];
+  toolName: string | null;
+}
+
+function getClaudeSessionRules(
+  args: ClaudeSessionRulesArgs,
+): ClaudePermissionRule[] {
+  if (args.toolName === CLAUDE_BASH_TOOL_NAME) {
+    return args.suggestedRules;
+  }
+  return args.toolName !== null && args.permissions.network?.enabled === true
+    ? [{ toolName: args.toolName }]
+    : [];
+}
 
 function hasClaudeSessionPermissionUpdate(
   args: ClaudePermissionRequestApprovalParams,
@@ -49,7 +66,7 @@ function hasClaudeSessionPermissionUpdate(
   return (
     buildClaudeSessionPermissionUpdates({
       permissions: args.permissions,
-      toolName: args.toolName,
+      rules: getClaudeSessionRules(args),
     }) !== undefined
   );
 }
@@ -57,7 +74,6 @@ function hasClaudeSessionPermissionUpdate(
 function buildClaudeApprovalAvailableDecisions(
   args: ClaudePermissionRequestApprovalParams,
 ): PendingInteractionApprovalDecision[] {
-  // A plan verdict is not a grant, so "allow for session" has nothing to mean.
   if (args.toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
     return ["allow_once", "deny"];
   }
@@ -81,7 +97,7 @@ function buildClaudeApprovalSubject(
     }
   }
 
-  if (args.toolName === "Bash") {
+  if (args.toolName === CLAUDE_BASH_TOOL_NAME) {
     const bashCommand = parseClaudeBashCommand(args.input);
     if (bashCommand) {
       return {
@@ -120,7 +136,6 @@ function buildClaudeApprovalSubject(
   };
 }
 
-/** The canonical approval payload for a Claude permission-approval request. */
 export function buildClaudeApprovalInteractionPayload(
   args: ClaudePermissionRequestApprovalParams,
 ): ApprovalPendingInteractionPayload {
@@ -164,6 +179,7 @@ export function buildClaudeUserQuestionPayload(
           description: option.description,
         })),
         allowFreeText: true,
+        required: true,
       };
     }),
   };
@@ -179,7 +195,7 @@ function buildClaudeUserQuestion(
   }
   return {
     question: question.prompt,
-    header: question.shortLabel ?? question.prompt.slice(0, 12),
+    header: question.shortLabel ?? sliceUtf16Head(question.prompt, 12),
     options: question.options.map((option) => ({
       label: option.label,
       description: option.description ?? option.label,
@@ -289,37 +305,25 @@ function getClaudePermissionUpdateToolName(
 ): string | null {
   switch (payload.subject.kind) {
     case "command":
-      return "Bash";
+      return CLAUDE_BASH_TOOL_NAME;
     case "file_change":
       return null;
     case "permission_grant":
       return payload.subject.toolName;
-    // A plan verdict grants nothing, so it never reaches a session update.
     case "plan":
       return null;
-    // Unsupported until WS5: this bridge raises no tool_use subject yet, so a
-    // resolution for one can only be a wiring bug upstream.
     case "tool_use":
       throw new ProviderResponseEncodeError(
-        "tool_use approval subjects are not produced by the Claude bridge until WS5",
+        "tool_use approval subjects are not produced by the Claude bridge",
       );
   }
 }
 
-/**
- * Map a canonical resolution back onto the Claude interactive response the
- * request payload calls for. Throws `ProviderResponseEncodeError` when the
- * resolution kind does not match the payload — the adapter surfaces that as
- * an encode error, the bridge as a denied request.
- */
-export function buildClaudeInteractiveResponse(args: {
-  payload: PendingInteractionPayload;
-  resolution: PendingInteractionResolution;
-}): ClaudeInteractiveResponse {
-  if (
-    isUserQuestionPendingInteractionPayload(args.payload) &&
-    isUserQuestionPendingInteractionResolution(args.resolution)
-  ) {
+export function buildClaudeInteractiveResponse(
+  args: ClaudeInteractionOutcome,
+  suggestedRules: ClaudePermissionRule[],
+): ClaudeInteractiveResponse {
+  if (!isApprovalInteractionOutcome(args)) {
     return {
       kind: "user_question",
       behavior: "allow",
@@ -328,15 +332,6 @@ export function buildClaudeInteractiveResponse(args: {
         args.resolution,
       ),
     };
-  }
-
-  if (
-    !isApprovalPendingInteractionPayload(args.payload) ||
-    !isApprovalPendingInteractionResolution(args.resolution)
-  ) {
-    throw new ProviderResponseEncodeError(
-      "Claude Code interactive response kind does not match the request payload",
-    );
   }
 
   if (args.resolution.decision === "deny") {
@@ -352,9 +347,6 @@ export function buildClaudeInteractiveResponse(args: {
   }
 
   if (args.resolution.decision === "allow_once") {
-    // Claude canUseTool approvals without updatedPermissions apply only
-    // to the current tool request. Session grants are the only scope
-    // that should mutate Claude's permission state.
     return {
       kind: "permission_request",
       behavior: "allow",
@@ -362,11 +354,16 @@ export function buildClaudeInteractiveResponse(args: {
     };
   }
 
+  const permissions = resolveClaudeGrantedPermissions(
+    args.resolution.grantedPermissions,
+  );
   const updatedPermissions = buildClaudeSessionPermissionUpdates({
-    permissions: resolveClaudeGrantedPermissions(
-      args.resolution.grantedPermissions,
-    ),
-    toolName: getClaudePermissionUpdateToolName(args.payload),
+    permissions,
+    rules: getClaudeSessionRules({
+      permissions,
+      suggestedRules,
+      toolName: getClaudePermissionUpdateToolName(args.payload),
+    }),
   });
 
   return {

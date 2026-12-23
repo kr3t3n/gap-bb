@@ -14,11 +14,6 @@ import {
   TURN_TIMEOUT_MS,
 } from "./shared.js";
 
-/**
- * The parent notification arrives as a fresh turn whose input mentions the
- * child thread, so the mention text is the end-to-end proof that the child
- * reported back.
- */
 async function waitForThreadEventContaining(
   api: Parameters<typeof getThreadEvents>[0],
   threadId: string,
@@ -41,7 +36,7 @@ async function waitForThreadEventContaining(
   );
 }
 
-describe.sequential("fake provider hidden delegation integration", () => {
+describe("fake provider hidden delegation integration", () => {
   it("hides a delegated child of a hidden parent and still notifies the parent", () =>
     withHarness(async (harness) => {
       const project = await createProjectFixture(harness, "Hidden Delegation");

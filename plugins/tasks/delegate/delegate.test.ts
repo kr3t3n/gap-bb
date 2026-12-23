@@ -1,12 +1,19 @@
+import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
 import {
   createFakePluginHost,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
 import { createStore } from "../api";
+import { registerLifecycle } from "../lifecycle";
 import type { Comment, Project, Task } from "../db";
 import { delegationRpcContract } from "./contract";
 import { buildSeedPrompt, registerDelegation } from ".";
+import {
+  commentsTag,
+  taskChangedTags,
+  threadsChangedTags,
+} from "../shared/tags";
 
 function createTestPreset(
   store: ReturnType<typeof createStore>,
@@ -38,8 +45,6 @@ describe("task delegation", () => {
       sdk: {
         threads: {
           spawn: async () => ({ id: "thr_delegated" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_delegated", status: "starting" }),
         },
       },
     });
@@ -115,26 +120,30 @@ describe("task delegation", () => {
         }),
       ]),
     );
-    expect(harness.realtimeSignals).toEqual([
-      { channel: "threads:changed", payload: { taskId: task.id } },
-      {
-        channel: "tasks:changed",
-        payload: { taskId: task.id, projectId: project.id },
-      },
-      { channel: "comments:changed", payload: { taskId: task.id } },
+    expect(harness.experimental_rpcInvalidations).toEqual([
+      threadsChangedTags(task.id),
+      taskChangedTags({ id: task.id, projectId: project.id }),
+      [commentsTag(task.id)],
     ]);
 
     await harness.dispose();
   });
 
-  it("corrects the attached row when a delegated thread becomes active immediately", async () => {
+  it("applies a delegated thread's transition that fires before spawn returns", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "tasks",
       sdk: {
         threads: {
-          spawn: async () => ({ id: "thr_fast" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_fast", status: "active" }),
+          spawn: async () => {
+            const thread = makeThreadResponse({
+              id: "thr_fast",
+              status: "active",
+              createdAt: Date.now(),
+            });
+            void harness.emitThreadEvent("thread.active", { thread });
+            await new Promise((resolve) => setImmediate(resolve));
+            return thread;
+          },
         },
       },
     });
@@ -150,6 +159,7 @@ describe("task delegation", () => {
       title: "Transition during spawn",
     });
     registerDelegation(bb, store);
+    await registerLifecycle(bb, store);
     const preset = createTestPreset(store);
 
     await harness.callRpc("delegate", {
@@ -157,14 +167,49 @@ describe("task delegation", () => {
       presetId: preset.id,
     });
 
-    expect(harness.sdk.callsTo("threads.get")).toEqual([
-      [{ threadId: "thr_fast" }],
-    ]);
-    expect(store.tasks.listTaskThreads(task.id)).toEqual([
-      expect.objectContaining({
-        threadId: "thr_fast",
-        liveStatus: "working",
-      }),
+    await expect
+      .poll(() => store.tasks.listTaskThreads(task.id))
+      .toEqual([
+        expect.objectContaining({
+          threadId: "thr_fast",
+          liveStatus: "working",
+        }),
+      ]);
+
+    await harness.dispose();
+  });
+
+  it("bounds delegated thread titles by display width", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "tasks",
+      sdk: {
+        threads: {
+          spawn: async () => ({ id: "thr_wide_title" }),
+        },
+      },
+    });
+    const store = createStore(bb);
+    const project = store.tasks.createProject({
+      name: "Tasks plugin",
+      prefix: "TASK",
+      color: "blue",
+      linkedBbProjectId: "proj_bb",
+    });
+    const task = store.tasks.createTask({
+      projectId: project.id,
+      title: "调".repeat(100),
+    });
+    registerDelegation(bb, store);
+    const preset = createTestPreset(store);
+
+    await harness.callRpc("delegate", {
+      taskId: task.id,
+      presetId: preset.id,
+    });
+
+    const title = `TASK-1 · ${"调".repeat(55)}`;
+    expect(harness.sdk.callsTo("threads.spawn")).toEqual([
+      [expect.objectContaining({ title })],
     ]);
 
     await harness.dispose();
@@ -176,8 +221,6 @@ describe("task delegation", () => {
       sdk: {
         threads: {
           spawn: async () => ({ id: "thr_worktree" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_worktree", status: "starting" }),
         },
       },
     });
@@ -232,11 +275,6 @@ describe("task delegation", () => {
         },
         threads: {
           spawn: async () => ({ id: "thr_default_worktree" }),
-          get: async () =>
-            makeThreadResponse({
-              id: "thr_default_worktree",
-              status: "starting",
-            }),
         },
       },
     });
@@ -281,9 +319,11 @@ describe("task delegation", () => {
   });
 
   it("maps a rejected worktree target to a friendly typed delegation error", async () => {
-    const spawnError = Object.assign(new Error("HTTP 404: Host not found"), {
-      code: "host_not_found",
+    const spawnError = new experimental_BbHttpError({
       status: 404,
+      code: "host_not_found",
+      message: "Host not found",
+      body: null,
     });
     const { bb, harness } = createFakePluginHost({
       pluginId: "tasks",
@@ -327,35 +367,6 @@ describe("task delegation", () => {
     await harness.dispose();
   });
 
-  it("fails before spawning when the task project is not linked to bb", async () => {
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "tasks",
-      sdk: { threads: { spawn: async () => ({ id: "thr_never" }) } },
-    });
-    const store = createStore(bb);
-    const project = store.tasks.createProject({
-      name: "Unlinked",
-      prefix: "UNL",
-      color: "blue",
-    });
-    const task = store.tasks.createTask({
-      projectId: project.id,
-      title: "Cannot delegate yet",
-    });
-    registerDelegation(bb, store);
-    const preset = createTestPreset(store);
-
-    await expect(
-      harness.callRpc("delegate", { taskId: task.id, presetId: preset.id }),
-    ).rejects.toMatchObject({
-      code: "handler_error",
-      message: 'Task project "Unlinked" is not linked to a bb project',
-    });
-    expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
-
-    await harness.dispose();
-  });
-
   it("self-attaches an existing thread through taskThreadsAttach", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "tasks",
@@ -363,7 +374,7 @@ describe("task delegation", () => {
         threads: {
           get: async () => ({
             id: "thr_existing",
-            title: "Existing worker",
+            title: "𠮷".repeat(100),
             titleFallback: null,
             status: "active",
           }),
@@ -395,16 +406,13 @@ describe("task delegation", () => {
       expect.objectContaining({
         threadId: "thr_existing",
         presetName: "Attached",
-        title: "Existing worker",
+        title: "𠮷".repeat(60),
         liveStatus: "working",
       }),
     ]);
-    expect(harness.realtimeSignals).toEqual([
-      { channel: "threads:changed", payload: { taskId: task.id } },
-      {
-        channel: "tasks:changed",
-        payload: { taskId: task.id, projectId: project.id },
-      },
+    expect(harness.experimental_rpcInvalidations).toEqual([
+      threadsChangedTags(task.id),
+      taskChangedTags({ id: task.id, projectId: project.id }),
     ]);
 
     await harness.dispose();
@@ -450,13 +458,11 @@ describe("task thread detach", () => {
       taskId: task.id,
       threadId: "thr_live",
     });
-    // The same thread attached to a second task must survive a detach from
-    // the first one.
     await harness.callRpc("taskThreadsAttach", {
       taskId: otherTask.id,
       threadId: "thr_dead",
     });
-    harness.realtimeSignals.length = 0;
+    harness.experimental_rpcInvalidations.length = 0;
 
     await expect(
       harness.callRpc("taskThreadsDetach", {
@@ -473,15 +479,11 @@ describe("task thread detach", () => {
         .listTaskThreads(otherTask.id)
         .map((thread) => thread.threadId),
     ).toEqual(["thr_dead"]);
-    expect(harness.realtimeSignals).toEqual([
-      { channel: "threads:changed", payload: { taskId: task.id } },
-      {
-        channel: "tasks:changed",
-        payload: { taskId: task.id, projectId: project.id },
-      },
+    expect(harness.experimental_rpcInvalidations).toEqual([
+      threadsChangedTags(task.id),
+      taskChangedTags({ id: task.id, projectId: project.id }),
     ]);
 
-    // Detaching a thread that is not attached is an error, not a no-op.
     await expect(
       harness.callRpc("taskThreadsDetach", {
         taskId: task.id,

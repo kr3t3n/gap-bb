@@ -1,7 +1,6 @@
 import {
-  lazy,
-  Suspense,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -9,22 +8,34 @@ import {
 } from "react";
 import type { ExperimentalFileOpenOptions } from "@get-bb/plugin-sdk";
 import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import { defineSplit } from "@/lib/define-split";
 
 const MAX_PENDING_EXTERNAL_FILE_INTENTS = 32;
-const LazyAppFileExternalNavigationDispatcher = lazy(() =>
-  import("./AppFileExternalNavigationDispatcher").then(
-    ({ AppFileExternalNavigationDispatcher }) => ({
-      default: AppFileExternalNavigationDispatcher,
-    }),
-  ),
-);
+
+function SettleOnLoadFailure({ onSettled }: { onSettled: () => void }) {
+  useEffect(() => onSettled(), [onSettled]);
+  return null;
+}
+
+const LazyAppFileExternalNavigationDispatcher = defineSplit<{
+  intent: ExperimentalFileOpenOptions;
+  onSettled: () => void;
+}>({
+  id: "app-file-external-navigation-dispatcher",
+  load: () =>
+    import("./AppFileExternalNavigationDispatcher").then(
+      (module) => module.AppFileExternalNavigationDispatcher,
+    ),
+  loading: () => null,
+  error: SettleOnLoadFailure,
+  tier: "intent",
+});
 
 interface ExternalFileIntentRequest {
   id: number;
   intent: ExperimentalFileOpenOptions;
 }
 
-/** App-wide preferred-external file dispatcher; discovery starts on activation. */
 export function AppFileExternalNavigationHost({
   children,
 }: {
@@ -42,8 +53,6 @@ export function AppFileExternalNavigationHost({
       if (queueRef.current.length >= MAX_PENDING_EXTERNAL_FILE_INTENTS) {
         return false;
       }
-      // Public SDK callers are parsed by useBbNavigate before capabilities are
-      // invoked; this host only queues that already-normalized internal value.
       const request = { id: nextRequestIdRef.current, intent };
       nextRequestIdRef.current += 1;
       replaceQueue([...queueRef.current, request]);
@@ -64,13 +73,11 @@ export function AppFileExternalNavigationHost({
     <AppNavigationHostProvider capabilities={capabilities}>
       {children}
       {current === null ? null : (
-        <Suspense fallback={null}>
-          <LazyAppFileExternalNavigationDispatcher
-            key={current.id}
-            intent={current.intent}
-            onSettled={settleCurrent}
-          />
-        </Suspense>
+        <LazyAppFileExternalNavigationDispatcher
+          key={current.id}
+          intent={current.intent}
+          onSettled={settleCurrent}
+        />
       )}
     </AppNavigationHostProvider>
   );

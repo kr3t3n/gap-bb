@@ -1,10 +1,23 @@
 import { z } from "zod";
 import { jsonValueSchema } from "./json-value.js";
-import { PLUGIN_INTERACTION_MAX_TITLE_LENGTH } from "./plugin-interaction-limits.js";
-import { threadEventItemPresentationSchema } from "./item-presentation.js";
-import { extensionKindSchema } from "./provider-extension-kind.js";
+import {
+  PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES,
+  PLUGIN_INTERACTION_MAX_TITLE_LENGTH,
+  jsonByteLength,
+} from "./plugin-interaction-limits.js";
+import {
+  THREAD_EVENT_ITEM_PRESENTATION_DETAIL_MAX_LENGTH,
+  threadEventItemPresentationSchema,
+} from "./item-presentation.js";
+import {
+  extensionKindSchema,
+  isExtensionKind,
+} from "./provider-extension-kind.js";
 
-export { PLUGIN_INTERACTION_MAX_TITLE_LENGTH };
+export {
+  PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES,
+  PLUGIN_INTERACTION_MAX_TITLE_LENGTH,
+};
 
 export const pendingInteractionStatusSchema = z.enum([
   "pending",
@@ -151,29 +164,13 @@ export type PendingInteractionPermissionGrantApprovalSubject = z.infer<
   typeof pendingInteractionPermissionGrantApprovalSubjectSchema
 >;
 
-/**
- * A finished plan waiting for the user's verdict before the agent may act on
- * it. Unlike the other subjects this grants no permission: the decision only
- * says whether the agent leaves plan mode and starts the work.
- */
 const pendingInteractionPlanApprovalSubjectSchema = z.object({
   kind: z.literal("plan"),
   itemId: z.string().min(1),
-  /** The plan body, as Markdown. */
   plan: z.string().min(1),
-  /** Where the provider saved the plan, or null when it kept it in memory. */
   planFilePath: z.string().min(1).nullable(),
 });
 
-/**
- * A generic tool call waiting for approval — any tool that is neither a
- * command nor a file change (an MCP tool, a provider-native tool with no core
- * kind). Policy-bearing like the other approval subjects: `auto` approves it,
- * `accept-edits` asks. `presentation` is the bridge's declarative rendering
- * of the call, so the approval banner reads the same on every client with no
- * tool-name table. The ACP bridge raises it for every permission that is
- * neither a command nor a file change; WS5 (interactions) rewires the rest.
- */
 export const pendingInteractionToolUseApprovalSubjectSchema = z.object({
   kind: z.literal("tool_use"),
   itemId: z.string().min(1),
@@ -205,7 +202,7 @@ export type ApprovalPendingInteractionPayload = z.infer<
   typeof approvalPendingInteractionPayloadSchema
 >;
 
-export const USER_QUESTION_MAX_QUESTIONS = 4;
+export const USER_QUESTION_MAX_QUESTIONS = 10;
 export const USER_QUESTION_MAX_OPTIONS = 4;
 export const USER_QUESTION_MAX_SELECTED = 4;
 export const USER_QUESTION_MAX_FREE_TEXT_LENGTH = 4096;
@@ -268,9 +265,6 @@ const pendingInteractionUserQuestionOptionSchema = z.object({
   label: pendingInteractionUserQuestionOptionLabelSchema,
   description: pendingInteractionUserQuestionOptionDescriptionSchema.optional(),
 });
-export type PendingInteractionUserQuestionOption = z.infer<
-  typeof pendingInteractionUserQuestionOptionSchema
->;
 
 export const pendingInteractionUserQuestionQuestionSchema = z
   .object({
@@ -286,6 +280,7 @@ export const pendingInteractionUserQuestionQuestionSchema = z
       )
       .optional(),
     allowFreeText: z.boolean(),
+    required: z.boolean().default(true),
   })
   .superRefine((question, context) => {
     const optionValues = new Set<string>();
@@ -346,77 +341,41 @@ const pluginPendingInteractionPayloadSchema = z.object({
   kind: z.literal("plugin"),
   title: z.string().trim().min(1).max(PLUGIN_INTERACTION_MAX_TITLE_LENGTH),
   data: jsonValueSchema,
+  presentation: threadEventItemPresentationSchema.optional(),
 });
 type PluginPendingInteractionPayload = z.infer<
   typeof pluginPendingInteractionPayloadSchema
 >;
 
-export const pendingInteractionPayloadSchema = z.discriminatedUnion("kind", [
-  approvalPendingInteractionPayloadSchema,
-  userQuestionPendingInteractionPayloadSchema,
-]);
-export type PendingInteractionPayload = z.infer<
-  typeof pendingInteractionPayloadSchema
->;
-
-// ---------------------------------------------------------------------------
-// The interaction split (docs/provider-plugin-api.md §4).
-//
-// Approvals are the closed, policy-bearing set above: permission modes decide
-// them without the user. Requests are the open set below: they always reach
-// the user (or the plugin that owns them) and a permission mode never answers
-// one. `pendingInteractionPayloadSchema` stays the wire shape every producer
-// emits today; WS5 rewires producers onto this family and the single
-// interaction-lifecycle event, then deletes the `plan` approval subject.
-// ---------------------------------------------------------------------------
-
-/**
- * A finished plan waiting for the user's verdict, as a request rather than an
- * approval: no permission mode may auto-answer "ready to code?". Same fields
- * as `pendingInteractionPlanApprovalSubjectSchema`, which it replaces in WS5.
- */
-export const planReviewInteractionRequestPayloadSchema = z.object({
-  kind: z.literal("plan_review"),
-  itemId: z.string().min(1),
-  /** The plan body, as Markdown. */
-  plan: z.string().min(1),
-  /** Where the provider saved the plan, or null when it kept it in memory. */
-  planFilePath: z.string().min(1).nullable(),
-});
-export type PlanReviewInteractionRequestPayload = z.infer<
-  typeof planReviewInteractionRequestPayloadSchema
->;
-
-/**
- * A plugin-defined request: `kind` is the namespaced `"<pluginId>/<name>"`
- * and the plugin renders it through the existing `pendingInteraction` slot.
- * Any bridge may raise any kind; the server resolves the renderer by the
- * plugin id prefix. The `title` is the client's fallback when no renderer is
- * installed.
- */
 export const pluginExtensionInteractionRequestPayloadSchema = z.object({
   kind: extensionKindSchema,
   title: z.string().trim().min(1).max(PLUGIN_INTERACTION_MAX_TITLE_LENGTH),
-  data: jsonValueSchema,
+  data: jsonValueSchema.refine(
+    (value) => jsonByteLength(value) <= PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES,
+    { message: "Plugin request data exceeds 64 KiB" },
+  ),
 });
 export type PluginExtensionInteractionRequestPayload = z.infer<
   typeof pluginExtensionInteractionRequestPayloadSchema
 >;
 
-/**
- * The open request family. A plain union rather than a discriminated one
- * because the plugin member's `kind` is a namespace pattern, not a literal;
- * the core literals (`user_question`, `plan_review`) contain no "/" so the
- * members never overlap.
- */
 export const interactionRequestPayloadSchema = z.union([
   userQuestionPendingInteractionPayloadSchema,
-  planReviewInteractionRequestPayloadSchema,
   pluginExtensionInteractionRequestPayloadSchema,
 ]);
 export type InteractionRequestPayload = z.infer<
   typeof interactionRequestPayloadSchema
 >;
+
+export const pendingInteractionPayloadSchema = z.union([
+  approvalPendingInteractionPayloadSchema,
+  userQuestionPendingInteractionPayloadSchema,
+  pluginExtensionInteractionRequestPayloadSchema,
+]);
+export type PendingInteractionPayload = z.infer<
+  typeof pendingInteractionPayloadSchema
+>;
+
 type AnyPendingInteractionPayload =
   | PendingInteractionPayload
   | PluginPendingInteractionPayload;
@@ -437,6 +396,12 @@ export function isPluginPendingInteractionPayload(
   payload: AnyPendingInteractionPayload,
 ): payload is PluginPendingInteractionPayload {
   return payload.kind === "plugin";
+}
+
+export function isPluginExtensionInteractionRequestPayload(
+  payload: AnyPendingInteractionPayload,
+): payload is PluginExtensionInteractionRequestPayload {
+  return isExtensionKind(payload.kind);
 }
 
 const approvalDecisionDiscriminatorError =
@@ -486,20 +451,72 @@ export type UserQuestionPendingInteractionResolution = z.infer<
   typeof userQuestionPendingInteractionResolutionSchema
 >;
 
+export const pluginInteractionDescriptionSchema = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(PLUGIN_INTERACTION_MAX_TITLE_LENGTH)
+    .optional(),
+  detail: z
+    .string()
+    .trim()
+    .min(1)
+    .max(THREAD_EVENT_ITEM_PRESENTATION_DETAIL_MAX_LENGTH)
+    .optional(),
+  payload: jsonValueSchema
+    .refine(
+      (value) => jsonByteLength(value) <= PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES,
+      { message: "Plugin interaction description payload exceeds 64 KiB" },
+    )
+    .optional(),
+});
+export type PluginInteractionDescription = z.infer<
+  typeof pluginInteractionDescriptionSchema
+>;
+
 const pluginPendingInteractionResolutionSchema = z.object({
   kind: z.literal("plugin_submitted"),
+  description: pluginInteractionDescriptionSchema.optional(),
 });
 type PluginPendingInteractionResolution = z.infer<
   typeof pluginPendingInteractionResolutionSchema
 >;
+
+export const pluginExtensionInteractionResolutionSchema = z.object({
+  kind: z.literal("request_answer"),
+  value: jsonValueSchema,
+});
+export type PluginExtensionInteractionResolution = z.infer<
+  typeof pluginExtensionInteractionResolutionSchema
+>;
+
+const resolutionDiscriminatorKeys = new Set<PropertyKey>(["decision", "kind"]);
+
+function pendingInteractionResolutionError(issue: z.core.$ZodRawIssue): string {
+  if (issue.code !== "invalid_union") {
+    return approvalDecisionDiscriminatorError;
+  }
+  for (const branch of issue.errors) {
+    const first = branch[0];
+    if (
+      first !== undefined &&
+      !resolutionDiscriminatorKeys.has(first.path[0] ?? "")
+    ) {
+      return first.message;
+    }
+  }
+  return approvalDecisionDiscriminatorError;
+}
 
 export const pendingInteractionResolutionSchema = z.union(
   [
     approvalPendingInteractionResolutionSchema,
     userQuestionPendingInteractionResolutionSchema,
     pluginPendingInteractionResolutionSchema,
+    pluginExtensionInteractionResolutionSchema,
   ],
-  approvalDecisionDiscriminatorError,
+  { error: pendingInteractionResolutionError },
 );
 export type PendingInteractionResolution = z.infer<
   typeof pendingInteractionResolutionSchema
@@ -523,6 +540,48 @@ export function isPluginPendingInteractionResolution(
   return "kind" in resolution && resolution.kind === "plugin_submitted";
 }
 
+export function isPluginExtensionInteractionResolution(
+  resolution: PendingInteractionResolution,
+): resolution is PluginExtensionInteractionResolution {
+  return "kind" in resolution && resolution.kind === "request_answer";
+}
+
+export const approvalInteractionOutcomeSchema = z.object({
+  payload: approvalPendingInteractionPayloadSchema,
+  resolution: approvalPendingInteractionResolutionSchema,
+});
+export type ApprovalInteractionOutcome = z.infer<
+  typeof approvalInteractionOutcomeSchema
+>;
+
+export const userQuestionInteractionOutcomeSchema = z.object({
+  payload: userQuestionPendingInteractionPayloadSchema,
+  resolution: userQuestionPendingInteractionResolutionSchema,
+});
+export type UserQuestionInteractionOutcome = z.infer<
+  typeof userQuestionInteractionOutcomeSchema
+>;
+
+export const pluginExtensionInteractionOutcomeSchema = z.object({
+  payload: pluginExtensionInteractionRequestPayloadSchema,
+  resolution: pluginExtensionInteractionResolutionSchema,
+});
+
+export const providerInteractionOutcomeSchema = z.union([
+  approvalInteractionOutcomeSchema,
+  userQuestionInteractionOutcomeSchema,
+  pluginExtensionInteractionOutcomeSchema,
+]);
+export type ProviderInteractionOutcome = z.infer<
+  typeof providerInteractionOutcomeSchema
+>;
+
+export function isApprovalInteractionOutcome(
+  outcome: ProviderInteractionOutcome,
+): outcome is ApprovalInteractionOutcome {
+  return outcome.payload.kind === "approval";
+}
+
 const pendingInteractionProviderOriginSchema = z.object({
   kind: z.literal("provider"),
   providerId: z.string().min(1),
@@ -542,10 +601,7 @@ export const pendingInteractionCreateSchema = z.object({
   providerId: z.string().min(1),
   providerThreadId: z.string().min(1),
   providerRequestId: z.string().min(1),
-  payload: z.union([
-    approvalPendingInteractionPayloadSchema,
-    userQuestionPendingInteractionPayloadSchema,
-  ]),
+  payload: pendingInteractionPayloadSchema,
 });
 export type PendingInteractionCreate = z.infer<
   typeof pendingInteractionCreateSchema
@@ -561,23 +617,47 @@ const pendingInteractionBaseSchema = z.object({
   resolvedAt: z.number().int().nonnegative().nullable(),
 });
 
-const providerPendingInteractionSchema = pendingInteractionBaseSchema.extend({
-  turnId: z.string().min(1),
-  providerId: z.string().min(1),
-  providerThreadId: z.string().min(1),
-  providerRequestId: z.string().min(1),
-  origin: pendingInteractionProviderOriginSchema.optional(),
-  payload: z.union([
-    approvalPendingInteractionPayloadSchema,
-    userQuestionPendingInteractionPayloadSchema,
-  ]),
-  resolution: z
-    .union([
-      approvalPendingInteractionResolutionSchema,
-      userQuestionPendingInteractionResolutionSchema,
-    ])
-    .nullable(),
-});
+const providerPendingInteractionBaseSchema =
+  pendingInteractionBaseSchema.extend({
+    turnId: z.string().min(1),
+    providerId: z.string().min(1),
+    providerThreadId: z.string().min(1),
+    providerRequestId: z.string().min(1),
+    origin: pendingInteractionProviderOriginSchema.optional(),
+  });
+
+const approvalPendingInteractionSchema =
+  providerPendingInteractionBaseSchema.extend({
+    payload: approvalPendingInteractionPayloadSchema,
+    resolution: approvalPendingInteractionResolutionSchema.nullable(),
+  });
+export type ApprovalPendingInteraction = z.infer<
+  typeof approvalPendingInteractionSchema
+>;
+
+const userQuestionPendingInteractionSchema =
+  providerPendingInteractionBaseSchema.extend({
+    payload: userQuestionPendingInteractionPayloadSchema,
+    resolution: userQuestionPendingInteractionResolutionSchema.nullable(),
+  });
+export type UserQuestionPendingInteraction = z.infer<
+  typeof userQuestionPendingInteractionSchema
+>;
+
+const pluginExtensionPendingInteractionSchema =
+  providerPendingInteractionBaseSchema.extend({
+    payload: pluginExtensionInteractionRequestPayloadSchema,
+    resolution: pluginExtensionInteractionResolutionSchema.nullable(),
+  });
+export type PluginExtensionPendingInteraction = z.infer<
+  typeof pluginExtensionPendingInteractionSchema
+>;
+
+const providerPendingInteractionSchema = z.union([
+  approvalPendingInteractionSchema,
+  userQuestionPendingInteractionSchema,
+  pluginExtensionPendingInteractionSchema,
+]);
 export type ProviderPendingInteraction = z.infer<
   typeof providerPendingInteractionSchema
 >;
@@ -604,4 +684,156 @@ export function isPluginPendingInteraction(
   interaction: PendingInteraction,
 ): interaction is PluginPendingInteraction {
   return interaction.payload.kind === "plugin";
+}
+
+export function isApprovalPendingInteraction(
+  interaction: PendingInteraction,
+): interaction is ApprovalPendingInteraction {
+  return interaction.payload.kind === "approval";
+}
+
+export function isUserQuestionPendingInteraction(
+  interaction: PendingInteraction,
+): interaction is UserQuestionPendingInteraction {
+  return interaction.payload.kind === "user_question";
+}
+
+export function isPluginExtensionPendingInteraction(
+  interaction: PendingInteraction,
+): interaction is PluginExtensionPendingInteraction {
+  return isExtensionKind(interaction.payload.kind);
+}
+
+const interactionLifecycleRecordBaseSchema = z.object({
+  id: z.string().min(1),
+  status: pendingInteractionStatusSchema,
+  statusReason: z.string().nullable(),
+});
+
+const interactionLifecycleProviderOriginSchema = z.object({
+  kind: z.literal("provider"),
+  providerId: z.string().min(1),
+  providerRequestId: z.string().min(1),
+});
+
+const approvalInteractionLifecycleRecordPayloadSchema =
+  approvalPendingInteractionPayloadSchema.omit({ availableDecisions: true });
+
+const approvalInteractionLifecycleSchema =
+  interactionLifecycleRecordBaseSchema.extend({
+    origin: interactionLifecycleProviderOriginSchema,
+    payload: approvalInteractionLifecycleRecordPayloadSchema,
+    resolution: approvalPendingInteractionResolutionSchema.nullable(),
+  });
+export type ApprovalInteractionLifecycle = z.infer<
+  typeof approvalInteractionLifecycleSchema
+>;
+
+const userQuestionInteractionLifecycleSchema =
+  interactionLifecycleRecordBaseSchema.extend({
+    origin: interactionLifecycleProviderOriginSchema,
+    payload: userQuestionPendingInteractionPayloadSchema,
+    resolution: userQuestionPendingInteractionResolutionSchema.nullable(),
+  });
+export type UserQuestionInteractionLifecycle = z.infer<
+  typeof userQuestionInteractionLifecycleSchema
+>;
+
+const pluginInteractionLifecycleSchema =
+  interactionLifecycleRecordBaseSchema.extend({
+    origin: pendingInteractionPluginOriginSchema,
+    payload: pluginPendingInteractionPayloadSchema.omit({ data: true }),
+    resolution: pluginPendingInteractionResolutionSchema.nullable(),
+  });
+export type PluginInteractionLifecycle = z.infer<
+  typeof pluginInteractionLifecycleSchema
+>;
+
+const pluginExtensionInteractionLifecycleSchema =
+  interactionLifecycleRecordBaseSchema.extend({
+    origin: interactionLifecycleProviderOriginSchema,
+    payload: pluginExtensionInteractionRequestPayloadSchema.omit({
+      data: true,
+    }),
+    resolution: pluginExtensionInteractionResolutionSchema
+      .omit({ value: true })
+      .nullable(),
+  });
+
+export const interactionLifecycleSchema = z.union([
+  approvalInteractionLifecycleSchema,
+  userQuestionInteractionLifecycleSchema,
+  pluginInteractionLifecycleSchema,
+  pluginExtensionInteractionLifecycleSchema,
+]);
+export type InteractionLifecycle = z.infer<typeof interactionLifecycleSchema>;
+
+export function isApprovalInteractionLifecycle(
+  lifecycle: InteractionLifecycle,
+): lifecycle is ApprovalInteractionLifecycle {
+  return lifecycle.payload.kind === "approval";
+}
+
+export function isUserQuestionInteractionLifecycle(
+  lifecycle: InteractionLifecycle,
+): lifecycle is UserQuestionInteractionLifecycle {
+  return lifecycle.payload.kind === "user_question";
+}
+
+export function isPluginInteractionLifecycle(
+  lifecycle: InteractionLifecycle,
+): lifecycle is PluginInteractionLifecycle {
+  return lifecycle.payload.kind === "plugin";
+}
+
+export function toInteractionLifecycle(
+  interaction: PendingInteraction,
+): InteractionLifecycle {
+  const base = {
+    id: interaction.id,
+    status: interaction.status,
+    statusReason: interaction.statusReason,
+  };
+  if (isPluginPendingInteraction(interaction)) {
+    const { data: _data, ...payload } = interaction.payload;
+    return {
+      ...base,
+      origin: interaction.origin,
+      payload,
+      resolution: interaction.resolution,
+    };
+  }
+  const origin = {
+    kind: "provider" as const,
+    providerId: interaction.providerId,
+    providerRequestId: interaction.providerRequestId,
+  };
+  if (isApprovalPendingInteraction(interaction)) {
+    const { availableDecisions: _availableDecisions, ...payload } =
+      interaction.payload;
+    return {
+      ...base,
+      origin,
+      payload,
+      resolution: interaction.resolution,
+    };
+  }
+  if (isUserQuestionPendingInteraction(interaction)) {
+    return {
+      ...base,
+      origin,
+      payload: interaction.payload,
+      resolution: interaction.resolution,
+    };
+  }
+  return {
+    ...base,
+    origin,
+    payload: {
+      kind: interaction.payload.kind,
+      title: interaction.payload.title,
+    },
+    resolution:
+      interaction.resolution === null ? null : { kind: "request_answer" },
+  };
 }

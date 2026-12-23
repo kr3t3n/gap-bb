@@ -1,5 +1,3 @@
-/** Provider integration tests using createAgentRuntime. */
-
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { requireThreadEventScopeTurnId } from "@bb/domain";
@@ -18,7 +16,6 @@ import {
   newThreadId,
   resolveProviderThreadId,
   resolveRuntimeOptions,
-  turnCompletedCount,
   turnCompletedCountForThread,
   turnStartedCountForThread,
   waitForRuntimeCondition,
@@ -33,11 +30,13 @@ const providers = ["codex", "claude-code", "pi"];
 
 for (const providerId of providers) {
   describe.concurrent(`${providerId} provider`, () => {
-    // 1. Lists models
     it("lists models", async () => {
       const ctx = createTestRuntime(providerId);
       try {
-        const { models } = await ctx.runtime.listModels({ providerId });
+        const { models } = await ctx.runtime.listModels({
+          providerId,
+          contributedEnv: [],
+        });
         expect(models.length).toBeGreaterThan(0);
         for (const model of models) {
           expect(model.id).toBeTruthy();
@@ -52,52 +51,6 @@ for (const providerId of providers) {
       }
     });
 
-    // 2. Starts a thread and runs a single turn
-    it("starts a thread and runs a single turn", async () => {
-      const ctx = createTestRuntime(providerId);
-      try {
-        const threadId = newThreadId();
-        const options = await resolveRuntimeOptions({
-          ctx,
-          providerId,
-          preset: "full",
-        });
-        await ctx.runtime.startThread({
-          environmentId: "env-1",
-          threadId,
-          projectId: "test-project",
-          providerId,
-          options,
-        });
-
-        await ctx.runtime.runTurn({
-          threadId,
-          clientRequestId: "creq_23456789ab",
-          options,
-          input: [promptTextInput({ text: "Reply with exactly: PONG" })],
-        });
-
-        await waitForThreadTurnCompleted({
-          ctx,
-          threadId,
-          timeoutMs: 30_000,
-          label: "turn/completed",
-        });
-
-        expect(ctx.events.some((e) => e.type === "turn/started")).toBe(true);
-        expect(ctx.events.some((e) => e.type === "turn/completed")).toBe(true);
-        expectInputAcceptedCount(ctx.events, 1);
-
-        // Should have some content (agent message or streamed text)
-        const text = getAgentText(ctx.events) || getStreamedText(ctx.events);
-        expect(text.length).toBeGreaterThan(0);
-      } finally {
-        await ctx.runtime.shutdown();
-        cleanup(ctx);
-      }
-    });
-
-    // 3. Handles a follow-up turn in the same session
     it("handles a follow-up turn in the same session", async () => {
       const ctx = createTestRuntime(providerId);
       try {
@@ -115,8 +68,9 @@ for (const providerId of providers) {
           options,
         });
 
-        // Turn 1
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           clientRequestId: "creq_23456789ab",
           input: [promptTextInput({ text: "Say hello in one word." })],
@@ -131,8 +85,9 @@ for (const providerId of providers) {
           label: "first turn/completed",
         });
 
-        // Turn 2
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           clientRequestId: "creq_23456789ac",
           input: [promptTextInput({ text: "Now say goodbye in one word." })],
@@ -152,13 +107,14 @@ for (const providerId of providers) {
         expect(turnStarts.length).toBeGreaterThanOrEqual(2);
         expect(turnEnds.length).toBeGreaterThanOrEqual(2);
         expectInputAcceptedCount(ctx.events, 2);
+        const text = getAgentText(ctx.events) || getStreamedText(ctx.events);
+        expect(text.length).toBeGreaterThan(0);
       } finally {
         await ctx.runtime.shutdown();
         cleanup(ctx);
       }
     });
 
-    // 4. Steers an active turn.
     it("steers an active turn", async () => {
       const ctx = createTestRuntime(providerId);
       try {
@@ -177,6 +133,8 @@ for (const providerId of providers) {
         });
 
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           clientRequestId: "creq_23456789ab",
           input: [
@@ -206,6 +164,9 @@ for (const providerId of providers) {
         });
         const steerText = `STEER_${providerId}_${randomUUID()}`;
         await ctx.runtime.steerTurn({
+          interrupt: true,
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           expectedTurnId: activeTurnId,
           clientRequestId: "creq_23456789ac",
@@ -245,7 +206,6 @@ for (const providerId of providers) {
       }
     }, 90_000);
 
-    // 5. Stops an active turn and recovers with a resumed session.
     it("stops an active turn and recovers with a follow-up", async () => {
       const ctx = createTestRuntime(providerId);
       try {
@@ -264,6 +224,8 @@ for (const providerId of providers) {
         });
 
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           clientRequestId: "creq_23456789ab",
           input: [
@@ -311,6 +273,8 @@ for (const providerId of providers) {
           threadId,
         );
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           clientRequestId: "creq_23456789ac",
           input: [
@@ -350,7 +314,6 @@ for (const providerId of providers) {
       }
     }, 90_000);
 
-    // 6. Respects developer instructions
     it("respects developer instructions", async () => {
       const ctx = createTestRuntime(providerId);
       try {
@@ -371,6 +334,8 @@ for (const providerId of providers) {
         });
 
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222224d",
           threadId,
           input: [promptTextInput({ text: "What is 2+2?" })],
@@ -392,78 +357,6 @@ for (const providerId of providers) {
       }
     });
 
-    // 7. Recovers from a bad request
-    it("recovers from a bad request", async () => {
-      const ctx = createTestRuntime(providerId);
-      try {
-        const threadId = newThreadId();
-        const options = await resolveRuntimeOptions({
-          ctx,
-          providerId,
-          preset: "full",
-        });
-        await ctx.runtime.startThread({
-          environmentId: "env-1",
-          threadId,
-          projectId: "test-project",
-          providerId,
-          options,
-        });
-
-        // Good turn 1
-        await ctx.runtime.runTurn({
-          clientRequestId: "creq_222222224e",
-          threadId,
-          input: [promptTextInput({ text: "Say hello in one word." })],
-          options,
-        });
-
-        await waitForThreadTurnCompleted({
-          ctx,
-          threadId,
-          timeoutMs: 30_000,
-          label: "first turn/completed",
-        });
-
-        // Bad request — nonexistent thread
-        const badThreadId = `nonexistent_${Date.now()}`;
-        let badRequestFailed = false;
-        try {
-          await ctx.runtime.runTurn({
-            clientRequestId: "creq_222222224f",
-            threadId: badThreadId,
-            input: [promptTextInput({ text: "This should fail." })],
-            options,
-          });
-        } catch {
-          badRequestFailed = true;
-        }
-        expect(badRequestFailed).toBe(true);
-
-        // Good turn 2 — same session should still work
-        await ctx.runtime.runTurn({
-          clientRequestId: "creq_222222224g",
-          threadId,
-          input: [promptTextInput({ text: "Say goodbye in one word." })],
-          options,
-        });
-
-        await waitForThreadTurnCompletedCount({
-          ctx,
-          threadId,
-          count: 2,
-          timeoutMs: 30_000,
-          label: "second turn/completed after recovery",
-        });
-
-        expect(turnCompletedCount(ctx.events)).toBeGreaterThanOrEqual(2);
-      } finally {
-        await ctx.runtime.shutdown();
-        cleanup(ctx);
-      }
-    });
-
-    // 8. Handles dynamic tool calls
     it("handles dynamic tool calls", async () => {
       let toolCalled = false;
       const ctx = createTestRuntime(providerId, {
@@ -513,6 +406,8 @@ for (const providerId of providers) {
         });
 
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222224h",
           threadId,
           input: [

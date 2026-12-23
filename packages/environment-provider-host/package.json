@@ -1,0 +1,82 @@
+{
+  "name": "bb-environment-provider-host",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./branch-options": {
+      "source": "./src/branch-options.ts",
+      "types": "./src/branch-options.ts",
+      "default": "./src/branch-options.ts"
+    },
+    "./git": {
+      "source": "./src/git.ts",
+      "types": "./src/git.ts",
+      "default": "./src/git.ts"
+    },
+    "./git-types": {
+      "source": "./src/git-types.ts",
+      "types": "./src/git-types.ts",
+      "default": "./src/git-types.ts"
+    },
+    "./locks": {
+      "source": "./src/locks.ts",
+      "types": "./src/locks.ts",
+      "default": "./src/locks.ts"
+    },
+    "./process-local-lock": {
+      "source": "./src/process-local-lock.ts",
+      "types": "./src/process-local-lock.ts",
+      "default": "./src/process-local-lock.ts"
+    },
+    "./progress": {
+      "source": "./src/progress.ts",
+      "types": "./src/progress.ts",
+      "default": "./src/progress.ts"
+    },
+    "./remove-tree": {
+      "source": "./src/remove-tree.ts",
+      "types": "./src/remove-tree.ts",
+      "default": "./src/remove-tree.ts"
+    },
+    "./terminal-output": {
+      "source": "./src/terminal-output.ts",
+      "types": "./src/terminal-output.ts",
+      "default": "./src/terminal-output.ts"
+    },
+    "./transcript": {
+      "source": "./src/transcript.ts",
+      "types": "./src/transcript.ts",
+      "default": "./src/transcript.ts"
+    },
+    "./workspace-git": {
+      "source": "./src/workspace-git.ts",
+      "types": "./src/workspace-git.ts",
+      "default": "./src/workspace-git.ts"
+    },
+    "./testing/branch-ref-cases": {
+      "source": "./src/testing/branch-ref-cases.ts",
+      "types": "./src/testing/branch-ref-cases.ts",
+      "default": "./src/testing/branch-ref-cases.ts"
+    }
+  },
+  "scripts": {
+    "clean": "rimraf dist tsconfig.tsbuildinfo",
+    "lint": "oxlint src test",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
+    "test": "vitest run --config vitest.config.ts"
+  },
+  "dependencies": {
+    "@get-bb/plugin-sdk": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@bb/test-helpers": "workspace:*",
+    "@bb/tsconfig": "workspace:*",
+    "@types/node": "^22.20.5",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.1.2"
+  }
+}

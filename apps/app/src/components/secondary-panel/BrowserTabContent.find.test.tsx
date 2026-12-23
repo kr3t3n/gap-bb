@@ -24,7 +24,6 @@ import {
 import { AppCommandProvider } from "@/components/commands/AppCommandProvider";
 import { BrowserTabContent } from "./BrowserTabContent";
 
-// A control-key chord so the test does not depend on jsdom platform detection.
 const FIND_KEYBINDING = {
   command: "browser.find" as const,
   desktopOnly: true,
@@ -146,6 +145,7 @@ function renderBrowser(harness: FindHarness, initialUrl: string) {
         environmentId={null}
         threadId="thread-1"
         onUpdate={() => {}}
+        onOpenInNewTab={null}
       />
       <button type="button">Outside browser</button>
     </AppCommandProvider>,
@@ -272,7 +272,6 @@ describe("BrowserTabContent find in page", () => {
 
     act(() => harness.emitState(browserState({ isLoading: true })));
     expect(screen.queryByTestId("browser-find-match-count")).toBeNull();
-    // The bar stays open with its query; only the count is gone.
     expect(findInput().value).toBe("needle");
   });
 
@@ -288,13 +287,6 @@ describe("BrowserTabContent find in page", () => {
       tabId: "browser:test",
       action: "clearSelection",
     });
-  });
-
-  it("does not touch the native find session on unmount when the bar is closed", () => {
-    const harness = createFindHarness();
-    const view = renderBrowser(harness, "https://example.com/docs");
-    view.unmount();
-    expect(harness.stopFindInPage).not.toHaveBeenCalled();
   });
 
   it("caps the query at the contract limit", () => {

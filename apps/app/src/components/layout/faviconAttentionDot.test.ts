@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { shouldShowFaviconAttentionDot } from "./faviconAttentionDot";
+import {
+  desktopAttentionThreads,
+  shouldShowFaviconAttentionDot,
+} from "./faviconAttentionDot";
 
 type FaviconSidebarThread = Parameters<
   typeof shouldShowFaviconAttentionDot
@@ -73,10 +76,8 @@ describe("shouldShowFaviconAttentionDot", () => {
     expect(
       shouldShowFaviconAttentionDot({
         ...BASE_ARGS,
-        // Viewing an unrelated, already-read thread...
         isThreadView: true,
         thread: { lastReadAt: 30, latestAttentionAt: 20 },
-        // ...while a read background thread is blocked on the user.
         sidebarThreads: [
           makeSidebarThread({
             lastReadAt: 30,
@@ -108,7 +109,6 @@ describe("shouldShowFaviconAttentionDot", () => {
       shouldShowFaviconAttentionDot({
         ...BASE_ARGS,
         isThreadView: true,
-        // Already read, and not represented in the sidebar list.
         thread: { lastReadAt: 30, latestAttentionAt: 20 },
         sidebarThreads: [],
         currentThreadHasPendingInteraction: true,
@@ -182,5 +182,28 @@ describe("shouldShowFaviconAttentionDot", () => {
         ],
       }),
     ).toBe(false);
+  });
+});
+
+it("reports pending threads separately from threads that are only unread, excluding hidden threads", () => {
+  expect(
+    desktopAttentionThreads([
+      makeSidebarThread({ id: "unread" }),
+      makeSidebarThread({
+        id: "pending",
+        lastReadAt: 30,
+        hasPendingInteraction: true,
+      }),
+      makeSidebarThread({ id: "both", hasPendingInteraction: true }),
+      makeSidebarThread({ id: "read", lastReadAt: 30 }),
+      makeSidebarThread({
+        id: "hidden",
+        visibility: "hidden",
+        hasPendingInteraction: true,
+      }),
+    ]),
+  ).toEqual({
+    pendingThreadIds: ["pending", "both"],
+    unreadThreadIds: ["unread"],
   });
 });

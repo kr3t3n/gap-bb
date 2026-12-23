@@ -41,7 +41,14 @@ function formatNetworkUrls(serverUrl) {
 export default {
   stories: [
     "src/**/*.stories.tsx",
-    "../../plugins/provider-retry/**/*.stories.tsx",
+    "../../plugins/automations/*.stories.tsx",
+    "../../plugins/skills/**/*.stories.tsx",
+    "../../plugins/github-pr-status/ui/*.stories.tsx",
+    "../../plugins/git/ui/commit/*.stories.tsx",
+    ".ladle/workflows.stories.tsx",
+    "../../plugins/provider-usage/*.stories.tsx",
+    "../../plugins/environment-git-worktree/*.stories.tsx",
+    "../../plugins/composer/src/**/*.stories.tsx",
   ],
   defaultStory: "",
   viteConfig: "./.ladle/vite.config.ts",

@@ -1,191 +1,213 @@
 // @vitest-environment jsdom
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { Host, ProjectSource } from "@bb/domain";
+import type { Host } from "@bb/domain";
+import { makeHost } from "@bb/test-helpers/domain-fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectlessMachineSlot, ThreadEnvSlot } from "./NewThreadPromptBox";
+import type {
+  SystemEnvironmentProvider,
+  SystemMachineProvider,
+} from "@bb/server-contract";
+import { EnvironmentSlot } from "./NewThreadPromptBox";
 
-const host: Host = {
+const host = makeHost({
   id: "host_test",
   name: "Local host",
-  type: "persistent",
-  status: "connected",
-  lastSeenAt: null,
-  maxPermissionMode: "full",
-  lastRejectedProtocolVersion: null,
-  createdAt: 0,
-  updatedAt: 0,
-};
-
-const sources: readonly ProjectSource[] = [
-  {
-    id: "src_test",
-    projectId: "proj_test",
-    type: "local_path",
-    hostId: host.id,
-    path: "/tmp/project",
-    isDefault: true,
-    createdAt: 0,
-    updatedAt: 0,
-  },
-];
+});
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
 });
 
-describe("ThreadEnvSlot", () => {
-  it("forwards worktree disabled reasons to the environment picker", () => {
-    render(
-      <ThreadEnvSlot
-        environment={{
-          value: `host:${host.id}:local`,
-          onChange: vi.fn(),
-          sources,
-          host,
-          isLocal: true,
-          worktreeDisabledReason: "Project source is not a git repository",
-        }}
-        branch={{
-          value: null,
-          currentBranch: null,
-          isNew: false,
-          options: [],
-          onChange: vi.fn(),
-        }}
-        worktree={{
-          options: [],
-          value: null,
-          onChange: vi.fn(),
-        }}
-      />,
-    );
-
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
-      button: 0,
-    });
-
-    const worktreeItem = screen.getByRole("menuitem", {
-      name: /New worktree/u,
-    });
-
-    expect(worktreeItem.getAttribute("aria-disabled")).toBe("true");
-  });
-
-  it("hides the branch picker when branch controls are not applicable", () => {
-    render(
-      <ThreadEnvSlot
-        environment={{
-          value: `host:${host.id}:local`,
-          onChange: vi.fn(),
-          sources,
-          host,
-          isLocal: true,
-        }}
-        branch={{
-          value: null,
-          currentBranch: null,
-          isNew: false,
-          hidden: true,
-          options: [],
-          triggerLabel: "Unknown checkout",
-          onChange: vi.fn(),
-        }}
-        worktree={{
-          options: [],
-          value: null,
-          onChange: vi.fn(),
-        }}
-      />,
-    );
-
-    expect(screen.queryByText("Unknown checkout")).toBeNull();
-  });
-});
-
-describe("ProjectlessMachineSlot", () => {
+describe("EnvironmentSlot", () => {
   const secondHost: Host = {
     ...host,
     id: "host_second",
     name: "Mac Studio",
   };
 
-  function makeEnvironment(overrides?: {
+  const personalProvider: SystemEnvironmentProvider = {
+    machineProviderId: null,
+    id: "personal-workspace",
+    displayName: "Personal folder",
+    description: "Prepare a workspace for this thread.",
+    icon: "Folder",
+    logoUrl: null,
+    pluginId: "environment-personal-workspace",
+    acceptsEmptyInputs: true,
+    machineAvailability: {},
+    availability: null,
+    requires: {
+      projectCheckout: false,
+      gitCheckout: false,
+      gitRemote: false,
+      projectless: true,
+    },
+    inputs: null,
+  };
+
+  const sandboxProvider: SystemEnvironmentProvider = {
+    machineProviderId: null,
+    id: "modal-sandbox",
+    displayName: "Modal sandbox",
+    description: "Prepare a workspace for this thread.",
+    icon: "Cloud",
+    logoUrl: null,
+    pluginId: "environment-modal-sandbox",
+    acceptsEmptyInputs: true,
+    machineAvailability: {},
+    availability: null,
+    requires: {
+      projectCheckout: false,
+      gitCheckout: false,
+      gitRemote: false,
+      projectless: false,
+    },
+    inputs: null,
+  };
+
+  function makeEnvironment(overrides: {
+    isLoading?: boolean;
     value?: string;
-    onChange?: (value: string) => void;
-    machines?: {
-      hosts: Host[];
-      localDaemonHostId: string | null;
-      primaryHostId: string | null;
-    } | null;
+    providers?: readonly SystemEnvironmentProvider[];
+    machineProviders?: readonly SystemMachineProvider[];
+    onSelectProvider?: (
+      provider: SystemEnvironmentProvider,
+      hostId: string | null,
+    ) => void;
   }) {
     return {
-      value: overrides?.value ?? `host:${host.id}:local`,
-      onChange: overrides?.onChange ?? vi.fn(),
+      value: overrides.value ?? "provider:personal-workspace",
       sources: [],
       host,
       isLocal: true,
-      machines:
-        overrides && "machines" in overrides
-          ? overrides.machines
-          : {
-              hosts: [host, secondHost],
-              localDaemonHostId: host.id,
-              primaryHostId: host.id,
-            },
+      machines: {
+        hosts: [host, secondHost],
+        localDaemonHostId: host.id,
+        primaryHostId: host.id,
+      },
+      isLoading: overrides.isLoading ?? false,
+      providers: overrides.providers ?? [personalProvider],
+      selectedProviderHostId: host.id,
+      onSelectProvider: overrides.onSelectProvider ?? vi.fn(),
+      machineProviders: overrides.machineProviders,
     };
   }
 
-  it("renders no chip without multi-machine host data", () => {
-    render(
-      <ProjectlessMachineSlot
-        environment={makeEnvironment({ machines: null })}
-      />,
-    );
+  function makeWorktree(value: string | null = null) {
+    return {
+      options: [
+        {
+          environmentId: "env_personal",
+          branchName: null,
+          name: "Scratch space",
+          path: null,
+          environmentProviderId: "personal-workspace",
+          threads: [{ id: "thr_1", title: "Earlier personal thread" }],
+        },
+      ],
+      value,
+      onChange: vi.fn(),
+      disabled: false,
+    };
+  }
 
-    expect(screen.queryByRole("button", { name: "Machine" })).toBeNull();
-  });
-
-  it("renders no chip with a single host", () => {
+  it("omits project-only providers from the projectless picker", () => {
     render(
-      <ProjectlessMachineSlot
+      <EnvironmentSlot
+        projectless
         environment={makeEnvironment({
-          machines: {
-            hosts: [host],
-            localDaemonHostId: host.id,
-            primaryHostId: host.id,
-          },
+          value: "provider:personal-workspace",
+          providers: [personalProvider, sandboxProvider],
         })}
+        worktree={makeWorktree()}
       />,
     );
 
-    expect(screen.queryByRole("button", { name: "Machine" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Machine" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Environment" })).toBeNull();
+    expect(screen.queryByText("Modal sandbox")).toBeNull();
   });
 
-  it("encodes a machine pick as that host's personal-local environment value", () => {
-    const onChange = vi.fn();
-    render(
-      <ProjectlessMachineSlot environment={makeEnvironment({ onChange })} />,
-    );
-
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Machine" }), {
-      button: 0,
+  it("keeps an open environment menu mounted while project scope replays", () => {
+    const projectProvider = {
+      ...sandboxProvider,
+      requires: {
+        ...sandboxProvider.requires,
+        projectless: false,
+      },
+    };
+    const environment = makeEnvironment({
+      value: "reuse:env_personal",
+      providers: [personalProvider, projectProvider],
     });
-    fireEvent.click(screen.getByRole("menuitem", { name: /Mac Studio/u }));
+    const queryClient = new QueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <EnvironmentSlot
+          projectless={false}
+          environment={environment}
+          worktree={makeWorktree("env_personal")}
+        />
+      </QueryClientProvider>,
+    );
+    const trigger = screen.getAllByRole("button", { name: "Environment" })[0];
+    fireEvent.click(trigger!);
+    expect(screen.getByRole("dialog", { name: "Environment" })).toBeTruthy();
 
-    expect(onChange).toHaveBeenCalledWith(`host:${secondHost.id}:local`);
-  });
-
-  it("names the selected machine in the chip", () => {
-    render(
-      <ProjectlessMachineSlot
-        environment={makeEnvironment({ value: `host:${secondHost.id}:local` })}
-      />,
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <EnvironmentSlot
+          projectless
+          environment={environment}
+          worktree={makeWorktree("env_personal")}
+        />
+      </QueryClientProvider>,
     );
 
-    expect(
-      screen.getByRole("button", { name: "Machine" }).textContent,
-    ).toContain("Mac Studio");
+    expect(screen.getByRole("dialog", { name: "Environment" })).toBeTruthy();
+    expect(document.querySelector('button[aria-label="Environment"]')).toBe(
+      trigger,
+    );
+  });
+
+  it("keeps an open environment menu mounted while projectless options settle", () => {
+    const loadingEnvironment = makeEnvironment({
+      providers: [personalProvider],
+      isLoading: true,
+    });
+    const queryClient = new QueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <EnvironmentSlot
+          projectless
+          environment={loadingEnvironment}
+          worktree={makeWorktree()}
+        />
+      </QueryClientProvider>,
+    );
+    const trigger = screen.getByRole("button", { name: "Environment" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "Environment" })).toBeTruthy();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <EnvironmentSlot
+          projectless
+          environment={{ ...loadingEnvironment, isLoading: false }}
+          worktree={makeWorktree()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("dialog", { name: "Environment" })).toBeTruthy();
+    expect(document.querySelector('button[aria-label="Environment"]')).toBe(
+      trigger,
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "Environment" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Machine" })).toBeTruthy();
   });
 });

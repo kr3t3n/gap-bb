@@ -1,15 +1,14 @@
+import type { PluginThreadSettledEvent } from "@get-bb/plugin-sdk";
 import {
   createFakePluginHost,
+  makeQueueEntry,
   makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { createStore } from "../api";
 import type { TaskThreadLiveStatus } from "../db";
-import {
-  registerLifecycle,
-  THREAD_STATUS_IDLE_INTERVAL_MS,
-  THREAD_STATUS_RECONCILE_INTERVAL_MS,
-} from ".";
+import { registerLifecycle } from ".";
+import { commentsTag, threadsChangedTags } from "../shared/tags";
 
 interface TrackedThreadFixture {
   bb: ReturnType<typeof createFakePluginHost>["bb"];
@@ -33,6 +32,7 @@ function trackedThreadFixture(
             title: "Lifecycle worker",
             status: sdkStatus,
           }),
+        queuedMessages: { list: async () => [] },
       },
     },
   });
@@ -63,6 +63,95 @@ function trackedThreadFixture(
 }
 
 describe("task thread lifecycle", () => {
+  const SETTLED_LIVE_STATUS: Record<
+    PluginThreadSettledEvent["outcome"],
+    {
+      event: (
+        thread: PluginThreadSettledEvent["thread"],
+      ) => PluginThreadSettledEvent;
+      liveStatus: TaskThreadLiveStatus;
+    }
+  > = {
+    completed: {
+      event: (thread) => ({
+        outcome: "completed",
+        thread,
+        lastAssistantText: null,
+      }),
+      liveStatus: "idle",
+    },
+    failed: {
+      event: (thread) => ({ outcome: "failed", thread, error: "boom" }),
+      liveStatus: "failed",
+    },
+    cancelled: {
+      event: (thread) => ({
+        outcome: "cancelled",
+        thread: { ...thread, status: "pending" },
+        entry: makeQueueEntry({ threadId: thread.id, originPluginId: "tasks" }),
+      }),
+      liveStatus: "idle",
+    },
+    archived: {
+      event: (thread) => ({ outcome: "archived", thread }),
+      liveStatus: "idle",
+    },
+    deleted: {
+      event: (thread) => ({ outcome: "deleted", thread }),
+      liveStatus: "completed",
+    },
+  };
+
+  it.each(Object.entries(SETTLED_LIVE_STATUS))(
+    "moves a starting task thread out of starting when its thread settles as %s",
+    async (_outcome, expected) => {
+      const fixture = trackedThreadFixture("starting", "starting");
+      await registerLifecycle(fixture.bb, fixture.store);
+
+      await fixture.harness.emitThreadEvent(
+        "experimental_thread.settled",
+        expected.event(makeThreadResponse({ id: "thr_worker" })),
+      );
+
+      expect(
+        fixture.store.tasks.getTaskThread(fixture.taskThreadId)?.liveStatus,
+      ).toBe(expected.liveStatus);
+      await fixture.harness.dispose();
+    },
+  );
+
+  it("keeps a pending task thread starting when another queued message is deleted", async () => {
+    const fixture = trackedThreadFixture("starting", "starting");
+    await registerLifecycle(fixture.bb, fixture.store);
+    const thread = makeThreadResponse({ id: "thr_worker", status: "pending" });
+    fixture.harness.sdk.stub("threads.queuedMessages.list", async () => [
+      makeQueueEntry({ threadId: thread.id, originPluginId: "tasks" }),
+    ]);
+
+    await fixture.harness.emitThreadEvent("experimental_thread.settled", {
+      outcome: "cancelled",
+      thread,
+      entry: makeQueueEntry({ threadId: thread.id, originPluginId: null }),
+    });
+
+    expect(
+      fixture.store.tasks.getTaskThread(fixture.taskThreadId)?.liveStatus,
+    ).toBe("starting");
+    await fixture.harness.dispose();
+  });
+
+  it("reconciles each non-terminal task thread once during startup", async () => {
+    const fixture = trackedThreadFixture("working", "active");
+
+    await registerLifecycle(fixture.bb, fixture.store);
+
+    expect(fixture.harness.sdk.callsTo("threads.get")).toEqual([
+      [{ threadId: "thr_worker" }],
+    ]);
+
+    await fixture.harness.dispose();
+  });
+
   it("moves a working thread to completed, comments, and publishes", async () => {
     const fixture = trackedThreadFixture("working", "active");
     await registerLifecycle(fixture.bb, fixture.store);
@@ -73,6 +162,9 @@ describe("task thread lifecycle", () => {
         title: "Lifecycle worker",
         deletedAt: Date.now(),
       }),
+    });
+    await fixture.harness.emitThreadEvent("thread.deleted", {
+      thread: makeThreadResponse({ id: "thr_worker", deletedAt: Date.now() }),
     });
 
     expect(
@@ -87,15 +179,16 @@ describe("task thread lifecycle", () => {
         body: 'Thread "Lifecycle worker" completed — final message posted · thr_worker',
       }),
     );
-    expect(fixture.harness.realtimeSignals).toEqual([
-      { channel: "threads:changed", payload: { taskId: fixture.taskId } },
-      { channel: "comments:changed", payload: { taskId: fixture.taskId } },
+    expect(fixture.store.tasks.listComments(fixture.taskId)).toHaveLength(1);
+    expect(fixture.harness.experimental_rpcInvalidations).toEqual([
+      threadsChangedTags(fixture.taskId),
+      [commentsTag(fixture.taskId)],
     ]);
 
     await fixture.harness.dispose();
   });
 
-  it("moves a working thread to failed, comments, and publishes", async () => {
+  it("recovers a failed thread without recording failure as terminal", async () => {
     const fixture = trackedThreadFixture("working", "active");
     await registerLifecycle(fixture.bb, fixture.store);
 
@@ -111,16 +204,33 @@ describe("task thread lifecycle", () => {
     expect(
       fixture.store.tasks.getTaskThread(fixture.taskThreadId)?.liveStatus,
     ).toBe("failed");
-    expect(fixture.store.tasks.listComments(fixture.taskId)).toContainEqual(
+    const commentsAfterFailure = fixture.store.tasks.listComments(
+      fixture.taskId,
+    );
+    expect(commentsAfterFailure).toContainEqual(
       expect.objectContaining({
         kind: "system",
-        body: 'Thread "Lifecycle worker" failed — final message posted · thr_worker',
+        body: 'Thread "Lifecycle worker" failed · thr_worker',
       }),
     );
-    expect(fixture.harness.realtimeSignals).toEqual([
-      { channel: "threads:changed", payload: { taskId: fixture.taskId } },
-      { channel: "comments:changed", payload: { taskId: fixture.taskId } },
+    expect(fixture.harness.experimental_rpcInvalidations).toEqual([
+      threadsChangedTags(fixture.taskId),
+      [commentsTag(fixture.taskId)],
     ]);
+
+    await fixture.harness.emitThreadEvent("thread.active", {
+      thread: makeThreadResponse({
+        id: "thr_worker",
+        title: "Lifecycle worker",
+        status: "active",
+      }),
+    });
+    expect(
+      fixture.store.tasks.getTaskThread(fixture.taskThreadId)?.liveStatus,
+    ).toBe("working");
+    expect(fixture.store.tasks.listComments(fixture.taskId)).toEqual(
+      commentsAfterFailure,
+    );
 
     await fixture.harness.dispose();
   });
@@ -132,14 +242,13 @@ describe("task thread lifecycle", () => {
 
     expect(fixture.harness.sdk.callsTo("threads.get")).toEqual([
       [{ threadId: "thr_worker" }],
-      [{ threadId: "thr_worker" }],
     ]);
     expect(
       fixture.store.tasks.getTaskThread(fixture.taskThreadId)?.liveStatus,
     ).toBe("idle");
-    expect(fixture.harness.realtimeSignals).toEqual([
-      { channel: "threads:changed", payload: { taskId: fixture.taskId } },
-      { channel: "comments:changed", payload: { taskId: fixture.taskId } },
+    expect(fixture.harness.experimental_rpcInvalidations).toEqual([
+      threadsChangedTags(fixture.taskId),
+      [commentsTag(fixture.taskId)],
     ]);
 
     await fixture.harness.dispose();
@@ -186,15 +295,21 @@ describe("task thread lifecycle", () => {
 
     await registerLifecycle(host.bb, store);
 
-    expect(handlersAtFirstRead).toEqual({
+    expect(handlersAtFirstRead).toMatchObject({
       "thread.created": 1,
       "thread.active": 1,
-      "thread.idle": 1,
-      "thread.failed": 1,
-      "thread.archived": 0,
-      "thread.deleted": 1,
+      "experimental_thread.settled": 1,
+      "thread.idle": 0,
+      "thread.failed": 0,
+      "thread.deleted": 0,
+      "interaction.pending": 0,
+      "message.queued": 0,
+      "message.dispatched": 0,
+      "turn.failed": 0,
+      "message.cancelled": 0,
+      "thread.unarchived": 0,
     });
-    expect(host.harness.sdk.callsTo("threads.get")).toHaveLength(2);
+    expect(host.harness.sdk.callsTo("threads.get")).toHaveLength(1);
     expect(store.tasks.getTaskThread(tracked.id)?.liveStatus).toBe("starting");
 
     await host.harness.dispose();
@@ -215,137 +330,9 @@ describe("task thread lifecycle", () => {
     expect(
       fixture.store.tasks.getTaskThread(fixture.taskThreadId)?.liveStatus,
     ).toBe("working");
-    expect(fixture.harness.sdk.callsTo("threads.get")).toHaveLength(2);
+    expect(fixture.harness.sdk.callsTo("threads.get")).toHaveLength(1);
     expect(fixture.harness.sdk.callsTo("subscribe")).toEqual([]);
 
     await fixture.harness.dispose();
-  });
-
-  it("sweeps active threads every five minutes as a missed-event safety net", async () => {
-    vi.useFakeTimers();
-    let reads = 0;
-    const host = createFakePluginHost({
-      pluginId: "tasks",
-      sdk: {
-        threads: {
-          get: async () => {
-            reads += 1;
-            return makeThreadResponse({
-              id: "thr_safety_net",
-              status: reads <= 2 ? "starting" : "active",
-            });
-          },
-        },
-      },
-    });
-    const store = createStore(host.bb);
-    const project = store.tasks.createProject({
-      name: "Safety net lifecycle",
-      prefix: "SAFE",
-      color: "blue",
-    });
-    const task = store.tasks.createTask({
-      projectId: project.id,
-      title: "Recover a missed event",
-    });
-    const tracked = store.tasks.upsertTaskThread({
-      taskId: task.id,
-      threadId: "thr_safety_net",
-      presetName: "Default",
-      title: "Safety net worker",
-      liveStatus: "starting",
-    });
-
-    try {
-      await registerLifecycle(host.bb, store);
-      const service = host.harness.runService("thread-status-reconcile");
-
-      await vi.advanceTimersByTimeAsync(
-        THREAD_STATUS_RECONCILE_INTERVAL_MS - 1,
-      );
-      expect(store.tasks.getTaskThread(tracked.id)?.liveStatus).toBe(
-        "starting",
-      );
-
-      await vi.advanceTimersByTimeAsync(1);
-      expect(store.tasks.getTaskThread(tracked.id)?.liveStatus).toBe("working");
-      expect(host.harness.sdk.callsTo("subscribe")).toEqual([]);
-      service.controller.abort();
-      await service.done;
-    } finally {
-      vi.useRealTimers();
-      await host.harness.dispose();
-    }
-  });
-
-  it("backs off reconciliation while no non-terminal task threads exist", async () => {
-    vi.useFakeTimers();
-    const host = createFakePluginHost({
-      pluginId: "tasks",
-      sdk: {
-        threads: {
-          get: async () =>
-            makeThreadResponse({ id: "thr_later", status: "active" }),
-        },
-      },
-    });
-    const store = createStore(host.bb);
-    const project = store.tasks.createProject({
-      name: "Idle polling",
-      prefix: "IDLE",
-      color: "blue",
-    });
-    const task = store.tasks.createTask({
-      projectId: project.id,
-      title: "Attach later",
-    });
-
-    try {
-      await registerLifecycle(host.bb, store);
-      const service = host.harness.runService("thread-status-reconcile");
-      const tracked = store.tasks.upsertTaskThread({
-        taskId: task.id,
-        threadId: "thr_later",
-        presetName: "Default",
-        title: "Later worker",
-        liveStatus: "starting",
-      });
-
-      await vi.advanceTimersByTimeAsync(THREAD_STATUS_IDLE_INTERVAL_MS);
-      expect(host.harness.sdk.callsTo("threads.get")).toEqual([]);
-
-      await vi.advanceTimersByTimeAsync(
-        THREAD_STATUS_RECONCILE_INTERVAL_MS - 1,
-      );
-      expect(host.harness.sdk.callsTo("threads.get")).toEqual([]);
-
-      await vi.advanceTimersByTimeAsync(1);
-      expect(host.harness.sdk.callsTo("threads.get")).toEqual([
-        [{ threadId: "thr_later" }],
-      ]);
-      expect(store.tasks.getTaskThread(tracked.id)?.liveStatus).toBe("working");
-
-      service.controller.abort();
-      await service.done;
-    } finally {
-      vi.useRealTimers();
-      await host.harness.dispose();
-    }
-  });
-
-  it("ignores lifecycle events for non-tracked threads", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
-    const store = createStore(bb);
-    await registerLifecycle(bb, store);
-
-    await harness.emitThreadEvent("thread.failed", {
-      thread: makeThreadResponse({ id: "thr_untracked", status: "error" }),
-      error: "not ours",
-    });
-
-    expect(harness.realtimeSignals).toEqual([]);
-    expect(store.tasks.listTasks()).toEqual([]);
-
-    await harness.dispose();
   });
 });

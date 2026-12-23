@@ -14,8 +14,13 @@ interface PreparedWorkflowSource extends ResolvedWorkflowSource {
   validation: WorkflowValidationSummary;
 }
 
+export type ProviderReads = Pick<
+  BbPluginApi["sdk"]["providers"],
+  "list" | "models"
+>;
 export async function prepareWorkflowSource(
   bb: BbPluginApi,
+  providers: ProviderReads,
   context: WorkflowSourceContext,
   input: WorkflowSourceInput,
 ): Promise<PreparedWorkflowSource> {
@@ -42,10 +47,14 @@ export async function prepareWorkflowSource(
     resolved.environmentId,
     {
       listProviders(environmentId) {
-        return bb.sdk.providers.list({ environmentId });
+        return providers.list({ environmentId });
       },
-      loadModels(environmentId, providerId) {
-        return bb.sdk.providers.models({ environmentId, providerId });
+      loadModels(environmentId, providerId, selectedModel) {
+        return providers.models({
+          environmentId,
+          providerId,
+          selectedModel,
+        });
       },
     },
   );

@@ -16,21 +16,33 @@ function websocketUrl(baseUrl: string, path: string): string {
   return url.href;
 }
 
-function openWebSocket(url: string, origin?: string): Promise<WebSocket> {
+function signedIn(
+  headers: Record<string, string> = {},
+): Record<string, string> {
+  if (server === null) throw new Error("start the test server first");
+  return { authorization: server.localAuthorization, ...headers };
+}
+
+function openWebSocket(
+  url: string,
+  origin?: string,
+  headers?: Record<string, string>,
+): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const socket =
-      origin === undefined
-        ? new WebSocket(url)
-        : new WebSocket(url, { origin });
+    const socket = new WebSocket(url, { origin, headers: signedIn(headers) });
     sockets.add(socket);
     socket.once("open", () => resolve(socket));
     socket.once("error", reject);
   });
 }
 
-function rejectedWebSocketStatus(url: string, origin: string): Promise<number> {
+function rejectedWebSocketStatus(
+  url: string,
+  origin?: string,
+  headers?: Record<string, string>,
+): Promise<number> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, { origin });
+    const socket = new WebSocket(url, { origin, headers: signedIn(headers) });
     sockets.add(socket);
     socket.once("open", () =>
       reject(new Error(`WebSocket unexpectedly opened for ${origin}`)),
@@ -44,9 +56,7 @@ function rejectedWebSocketStatus(url: string, origin: string): Promise<number> {
       }
       resolve(status);
     });
-    socket.once("error", () => {
-      // The status-bearing unexpected-response event is asserted above.
-    });
+    socket.once("error", () => {});
   });
 }
 
@@ -90,6 +100,59 @@ describe("browser WebSocket origin boundary", () => {
     ).resolves.toBe(403);
   });
 
+  it("rejects rebinding upgrade hosts with and without Origin", async () => {
+    server = await startTestServer();
+    const host = `attacker.example:${new URL(server.baseUrl).port}`;
+    for (const path of [
+      "/ws",
+      "/ws/terminals/missing-terminal",
+      "/ws/daemon",
+    ]) {
+      for (const origin of [undefined, `http://${host}`]) {
+        expect(
+          await rejectedWebSocketStatus(
+            websocketUrl(server.baseUrl, path),
+            origin,
+            { host },
+          ),
+        ).toBe(403);
+      }
+    }
+  });
+
+  it("accepts direct IP and configured proxy WebSocket hosts", async () => {
+    server = await startTestServer({ appUrl: "https://box.ts.net" });
+    const port = new URL(server.baseUrl).port;
+    const authorization = server.localAuthorization;
+    for (const origin of [
+      `http://192.168.1.5:${port}`,
+      `http://[::1]:${port}`,
+      "https://box.ts.net",
+    ]) {
+      const socket = await openWebSocket(
+        websocketUrl(server.baseUrl, "/ws"),
+        origin,
+        {
+          authorization,
+          host: new URL(origin).host,
+          "x-forwarded-proto": new URL(origin).protocol.slice(0, -1),
+        },
+      );
+      await closeSocket(socket);
+    }
+    const proxied = await openWebSocket(
+      websocketUrl(server.baseUrl, "/ws"),
+      "https://box.ts.net",
+      {
+        authorization,
+        host: new URL(server.baseUrl).host,
+        "x-forwarded-host": "box.ts.net",
+        "x-forwarded-proto": "https",
+      },
+    );
+    await closeSocket(proxied);
+  });
+
   it("accepts trusted browser origins for both browser-facing sockets", async () => {
     server = await startTestServer({
       appUrl: "https://bb.example.test",
@@ -119,9 +182,21 @@ describe("browser WebSocket origin boundary", () => {
     await closeSocket(terminal);
   });
 
-  it("keeps absent-Origin Node SDK realtime and CLI terminal sockets working", async () => {
+  it("keeps signed-in absent-Origin Node SDK realtime and CLI terminal sockets working", async () => {
     server = await startTestServer();
-    const sdk = createNodeBbSdk({ baseUrl: server.baseUrl });
+    const authorization = server.localAuthorization;
+    const signedInSockets = createNodeWebsocketFactory({
+      headers: () => ({ authorization }),
+    });
+    const sdk = createNodeBbSdk({
+      baseUrl: server.baseUrl,
+      fetch: (input, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set("authorization", authorization);
+        return fetch(input, { ...init, headers });
+      },
+      websocket: signedInSockets,
+    });
 
     let stopTarget = (): void => {};
     let stopConnection = (): void => {};
@@ -143,7 +218,7 @@ describe("browser WebSocket origin boundary", () => {
     stopTarget();
     stopConnection();
 
-    const terminalSocket = createNodeWebsocketFactory()(
+    const terminalSocket = signedInSockets(
       websocketUrl(server.baseUrl, "/ws/terminals/missing-terminal"),
     );
     await new Promise<void>((resolve, reject) => {

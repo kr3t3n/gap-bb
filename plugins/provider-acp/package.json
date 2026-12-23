@@ -3,39 +3,140 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Run bb threads with ACP agents (supports Cursor, opencode, omp and more).",
+  "description": "Run bb threads with ACP agents (supports Grok Build, opencode, omp and more).",
   "engines": {
-    "bb": ">=0.0"
+    "bb": ">=0.0",
+    "bbPluginSdk": ">=0.4.90"
   },
   "bb": {
     "name": "ACP providers",
-    "description": "Run bb threads with ACP agents (supports Cursor, opencode, omp and more).",
+    "description": "Run bb threads with ACP agents (supports Grok Build, opencode, omp and more).",
     "branding": {
-      "icon": "./icons/acp.svg"
+      "icon": "./icons/acp.svg",
+      "experimental_icons": {
+        "opencode": "./icons/opencode.svg",
+        "omp": "./icons/omp.svg",
+        "grok-build": "./icons/grok-build.svg",
+        "hermes-agent": "./icons/hermes-agent.svg",
+        "fx": "./icons/fx.svg",
+        "registry-agoragentic-acp": "./icons/registry-agoragentic-acp.svg",
+        "registry-amp-acp": "./icons/registry-amp-acp.svg",
+        "registry-antigravity-acp": "./icons/registry-antigravity-acp.svg",
+        "registry-auggie": "./icons/registry-auggie.svg",
+        "registry-autohand": "./icons/registry-autohand.svg",
+        "registry-bob": "./icons/registry-bob.svg",
+        "registry-claude-acp": "./icons/registry-claude-acp.svg",
+        "registry-cline": "./icons/registry-cline.svg",
+        "registry-codebuddy-code": "./icons/registry-codebuddy-code.svg",
+        "registry-codex-acp": "./icons/registry-codex-acp.svg",
+        "registry-cortex-code": "./icons/registry-cortex-code.svg",
+        "registry-corust-agent": "./icons/registry-corust-agent.svg",
+        "registry-crow-cli": "./icons/registry-crow-cli.svg",
+        "registry-cursor": "./icons/registry-cursor.svg",
+        "registry-deepagents": "./icons/registry-deepagents.svg",
+        "registry-devin": "./icons/registry-devin.svg",
+        "registry-dimcode": "./icons/registry-dimcode.svg",
+        "registry-dirac": "./icons/registry-dirac.svg",
+        "registry-factory-droid": "./icons/registry-factory-droid.svg",
+        "registry-fast-agent": "./icons/registry-fast-agent.svg",
+        "registry-gemini": "./icons/registry-gemini.svg",
+        "registry-github-copilot-cli": "./icons/registry-github-copilot-cli.svg",
+        "registry-glm-acp-agent": "./icons/registry-glm-acp-agent.svg",
+        "registry-goose": "./icons/registry-goose.svg",
+        "registry-grok-build": "./icons/registry-grok-build.svg",
+        "registry-harn": "./icons/registry-harn.svg",
+        "registry-junie": "./icons/registry-junie.svg",
+        "registry-kilo": "./icons/registry-kilo.svg",
+        "registry-kimchi": "./icons/registry-kimchi.svg",
+        "registry-kimi": "./icons/registry-kimi.svg",
+        "registry-kimi-code": "./icons/registry-kimi-code.svg",
+        "registry-kiro": "./icons/registry-kiro.svg",
+        "registry-minimax-code": "./icons/registry-minimax-code.svg",
+        "registry-minion-code": "./icons/registry-minion-code.svg",
+        "registry-mistral-vibe": "./icons/registry-mistral-vibe.svg",
+        "registry-muse-code": "./icons/registry-muse-code.svg",
+        "registry-nova": "./icons/registry-nova.svg",
+        "registry-opencode": "./icons/registry-opencode.svg",
+        "registry-opencode-v2": "./icons/registry-opencode-v2.svg",
+        "registry-pi-acp": "./icons/registry-pi-acp.svg",
+        "registry-poolside": "./icons/registry-poolside.svg",
+        "registry-qoder": "./icons/registry-qoder.svg",
+        "registry-qwen-code": "./icons/registry-qwen-code.svg",
+        "registry-sigit": "./icons/registry-sigit.svg",
+        "registry-stakpak": "./icons/registry-stakpak.svg",
+        "registry-vtcode": "./icons/registry-vtcode.svg"
+      }
     },
     "server": "./server.ts",
-    "host": "./src/bridge/bridge.ts"
+    "app": "./app.tsx",
+    "host": "./src/host.ts",
+    "experimental_providers": [
+      {
+        "kind": "agent",
+        "id": "acp-opencode",
+        "displayName": "OpenCode"
+      },
+      {
+        "kind": "agent",
+        "id": "acp-omp",
+        "displayName": "oh-my-pi"
+      },
+      {
+        "kind": "agent",
+        "id": "acp-grok",
+        "displayName": "Grok Build"
+      },
+      {
+        "kind": "agent",
+        "id": "acp-hermes-agent",
+        "displayName": "Hermes"
+      },
+      {
+        "kind": "agent",
+        "id": "acp-antigravity",
+        "displayName": "Antigravity"
+      },
+      {
+        "kind": "agent",
+        "id": "acp-fx",
+        "displayName": "fx"
+      }
+    ]
   },
   "keywords": [
     "bb-plugin"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
+    "lint": "oxlint --ignore-pattern node_modules --ignore-pattern dist .",
+    "prepare:bundled": "bb-plugin-build prepare-bundled"
   },
   "devDependencies": {
-    "@bb/agent-runtime": "workspace:*",
-    "@bb/domain": "workspace:*",
-    "@bb/host-daemon-contract": "workspace:*",
-    "@bb/provider-bridge-protocol": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "@types/node": "^22.0.0",
+    "@bb/plugin-build": "workspace:*",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "better-sqlite3": "13.0.3",
+    "cron-parser": "^5.10.7",
+    "hono": "4.13.23",
+    "jsdom": "^29.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2",
-    "vitest": "^4.1.11"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
+    "@bb/shared-ui": "workspace:*",
     "@get-bb/plugin-sdk": "workspace:*",
-    "zod": "^4.3.6"
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
   }
 }

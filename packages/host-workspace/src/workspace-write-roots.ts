@@ -3,9 +3,12 @@ import {
   getAbsoluteGitDir,
   getGitCommonDir,
   type GitProcessOptions,
-} from "./git.js";
+} from "bb-environment-provider-host/workspace-git";
 
-function isSamePathOrNestedUnder(childPath: string, parentPath: string): boolean {
+function isSamePathOrNestedUnder(
+  childPath: string,
+  parentPath: string,
+): boolean {
   const relativePath = path.relative(parentPath, childPath);
   return (
     relativePath === "" ||
@@ -34,6 +37,9 @@ function buildCommonGitWriteRoots(commonGitDir: string): string[] {
     path.join(commonGitDir, "objects"),
     path.join(commonGitDir, "refs"),
     path.join(commonGitDir, "logs"),
+    path.join(commonGitDir, "packed-refs"),
+    path.join(commonGitDir, "packed-refs.lock"),
+    path.join(commonGitDir, "packed-refs.new"),
   ];
 }
 

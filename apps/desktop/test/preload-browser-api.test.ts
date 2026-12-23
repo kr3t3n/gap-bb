@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppCommandId } from "@bb/domain";
 import type {
   BbDesktopApi,
@@ -19,6 +19,7 @@ import {
 import {
   BB_DESKTOP_BROWSER_ATTACH_CHANNEL,
   BB_DESKTOP_BROWSER_DETACH_CHANNEL,
+  BB_DESKTOP_BROWSER_SET_THREAD_DISCARDED_CHANNEL,
   BB_DESKTOP_BROWSER_FOCUS_CHANNEL,
   BB_DESKTOP_BROWSER_FOCUSED_CHANNEL,
   BB_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL,
@@ -41,6 +42,7 @@ import {
   BB_DESKTOP_APP_COMMAND_CHANNEL,
   BB_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   BB_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
+  BB_DESKTOP_FOCUS_WINDOW_CHANNEL,
   BB_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   BB_DESKTOP_OPEN_NEW_TAB_CHANNEL,
   BB_DESKTOP_WINDOW_STATE_CHANGED_CHANNEL,
@@ -71,6 +73,14 @@ const electronMock = vi.hoisted(() => {
     isFullScreen: false,
   };
   const invokeCalls: string[] = [];
+  const localServerChoice = {
+    id: "builtin",
+    name: "Local",
+    origin: "http://127.0.0.1:38886",
+    kind: "local",
+    active: true,
+  };
+  const serverChoices = [localServerChoice];
   const listeners = new Map<string, IpcRendererListener>();
   const sendCalls: SendCall[] = [];
   let exposedApi: BbDesktopApi | null = null;
@@ -107,8 +117,16 @@ const electronMock = vi.hoisted(() => {
       },
     },
     ipcRenderer: {
-      invoke(channel: string): Promise<BbDesktopInfo | BbDesktopWindowState> {
+      invoke(channel: string): Promise<unknown> {
         invokeCalls.push(channel);
+        if (channel === "bb-desktop:get-server-choices")
+          return Promise.resolve({
+            servers: serverChoices,
+            connectServersSkipReason: "no-credential",
+          });
+        if (channel === "bb-desktop:browser:list-threads-with-tabs") {
+          return Promise.resolve(["thread-1", "thread-2"]);
+        }
         if (channel === "bb-desktop:get-window-state") {
           return Promise.resolve(desktopWindowState);
         }
@@ -164,9 +182,64 @@ function emitIpcPayload(args: EmitIpcPayloadArgs): void {
 }
 
 describe("desktop preload browser API", () => {
+  let api: BbDesktopApi;
+
+  beforeEach(async () => {
+    api = await loadPreload();
+  }, 30_000);
+
+  it("validates server updates and unsubscribes while sending only opaque selection IDs", async () => {
+    const remote = {
+      id: "remote",
+      name: "Remote",
+      origin: "https://remote.example",
+      kind: "custom",
+      active: false,
+    };
+    const updates = vi.fn();
+    const listUpdates = vi.fn();
+    const stop = api.onServerChoicesChange?.(updates);
+    const stopList = api.onServerListChange?.(listUpdates);
+    emitIpcPayload({
+      channel: "bb-desktop:server-choices-changed",
+      payload: {
+        servers: [{ ...remote, url: "https://user:password@remote.example" }],
+        connectServersSkipReason: null,
+      },
+    });
+    expect(updates).not.toHaveBeenCalled();
+    expect(listUpdates).not.toHaveBeenCalled();
+    const list = { servers: [remote], connectServersSkipReason: null };
+    emitIpcPayload({
+      channel: "bb-desktop:server-choices-changed",
+      payload: list,
+    });
+    expect(updates).toHaveBeenCalledWith([remote]);
+    expect(listUpdates).toHaveBeenCalledWith(list);
+    stop?.();
+    stopList?.();
+    emitIpcPayload({
+      channel: "bb-desktop:server-choices-changed",
+      payload: { servers: [], connectServersSkipReason: null },
+    });
+    expect(updates).toHaveBeenCalledTimes(1);
+    expect(listUpdates).toHaveBeenCalledTimes(1);
+    api.selectServer?.("remote");
+    api.addServer?.();
+    api.signInToConnect?.();
+    expect(electronMock.sendCalls).toEqual(
+      expect.arrayContaining([
+        { channel: "bb-desktop:select-server", payload: "remote" },
+        { channel: "bb-desktop:add-server", payload: undefined },
+        { channel: "bb-desktop:sign-in-to-connect", payload: undefined },
+      ]),
+    );
+  });
+
   it("exposes only the typed browser commands and forwards them over fixed channels", async () => {
-    const api = await loadPreload();
     const attachRequest = {
+      threadId: "thread-1",
+      existingOnly: true as const,
       tabId: "browser:a",
       url: "http://localhost:5173/",
       bounds: { x: 0, y: 0, width: 800, height: 600 },
@@ -198,19 +271,31 @@ describe("desktop preload browser API", () => {
     expect(Object.keys(api.browser).sort()).toEqual([
       "attach",
       "detach",
+      "evaluate",
       "findInPage",
       "focus",
+      "getControl",
+      "getTarget",
       "goBack",
       "goForward",
+      "importCookies",
+      "listImportSources",
+      "listThreadIdsWithTabs",
       "navigate",
+      "onControl",
       "onFindResult",
       "onFocus",
       "onOpenTab",
+      "onPageMessage",
+      "onReveal",
       "onScopedOpenTab",
       "onSnapshot",
       "onState",
+      "openFullDiskAccessSettings",
+      "releaseControl",
       "reload",
       "setBounds",
+      "setThreadDiscarded",
       "setVisible",
       "setVisibleWithoutFocus",
       "stop",
@@ -221,6 +306,11 @@ describe("desktop preload browser API", () => {
 
     api.browser.attach(attachRequest);
     api.browser.detach("browser:a");
+    api.browser.setThreadDiscarded?.({ threadId: "thread-1", discarded: true });
+    await expect(api.browser.listThreadIdsWithTabs?.()).resolves.toEqual([
+      "thread-1",
+      "thread-2",
+    ]);
     api.browser.navigate(navigateRequest);
     api.browser.goBack("browser:a");
     api.browser.goForward("browser:a");
@@ -232,6 +322,8 @@ describe("desktop preload browser API", () => {
     api.browser.setVisibleWithoutFocus?.(visibleRequest);
     api.browser.findInPage?.(findRequest);
     api.browser.stopFindInPage?.(stopFindRequest);
+    expect(api.focusWindow).toBeTypeOf("function");
+    api.focusWindow?.();
     api.setTheme("dark");
     await api.checkForUpdates();
     await expect(api.getWindowState?.()).resolves.toEqual({
@@ -244,6 +336,10 @@ describe("desktop preload browser API", () => {
       {
         channel: BB_DESKTOP_BROWSER_DETACH_CHANNEL,
         payload: { tabId: "browser:a" },
+      },
+      {
+        channel: BB_DESKTOP_BROWSER_SET_THREAD_DISCARDED_CHANNEL,
+        payload: { threadId: "thread-1", discarded: true },
       },
       {
         channel: BB_DESKTOP_BROWSER_NAVIGATE_CHANNEL,
@@ -289,6 +385,7 @@ describe("desktop preload browser API", () => {
         channel: BB_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL,
         payload: stopFindRequest,
       },
+      { channel: BB_DESKTOP_FOCUS_WINDOW_CHANNEL, payload: undefined },
       { channel: BB_DESKTOP_SET_THEME_CHANNEL, payload: "dark" },
     ]);
     expect(electronMock.invokeCalls).toContain(BB_DESKTOP_GET_INFO_CHANNEL);
@@ -303,11 +400,11 @@ describe("desktop preload browser API", () => {
     );
   }, 10_000);
 
-  it("converts zoomed renderer bounds to native window coordinates", async () => {
-    const api = await loadPreload();
+  it("converts zoomed renderer bounds to native window coordinates", () => {
     electronMock.setZoomFactor(1.25);
 
     api.browser.attach({
+      threadId: "thread-1",
       tabId: "browser:zoomed",
       url: "https://example.com/",
       bounds: { x: 800, y: 40, width: 400, height: 600 },
@@ -322,6 +419,7 @@ describe("desktop preload browser API", () => {
       {
         channel: BB_DESKTOP_BROWSER_ATTACH_CHANNEL,
         payload: {
+          threadId: "thread-1",
           tabId: "browser:zoomed",
           url: "https://example.com/",
           bounds: { x: 1000, y: 50, width: 500, height: 750 },
@@ -338,8 +436,54 @@ describe("desktop preload browser API", () => {
     ]);
   });
 
-  it("validates browser event payloads before notifying renderer listeners", async () => {
-    const api = await loadPreload();
+  it("replays the latest validated tab state after listeners remount and bounds retained tabs", () => {
+    const state: BbDesktopBrowserState = {
+      tabId: "browser:0",
+      url: "https://example.com",
+      title: null,
+      faviconUrl: "https://example.com/icon.png",
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      errorText: null,
+    };
+    const first = vi.fn();
+    const unsubscribe = api.browser.onState(first);
+    emitIpcPayload({
+      channel: BB_DESKTOP_BROWSER_STATE_CHANNEL,
+      payload: state,
+    });
+    unsubscribe();
+    emitIpcPayload({
+      channel: BB_DESKTOP_BROWSER_STATE_CHANNEL,
+      payload: { ...state, faviconUrl: null },
+    });
+    emitIpcPayload({
+      channel: BB_DESKTOP_BROWSER_STATE_CHANNEL,
+      payload: { ...state, extra: true },
+    });
+    const restored = vi.fn();
+    const stop = api.browser.onState(restored);
+    expect(restored).toHaveBeenCalledExactlyOnceWith({
+      ...state,
+      faviconUrl: null,
+    });
+    expect(first).toHaveBeenCalledExactlyOnceWith(state);
+    stop();
+    for (let index = 1; index <= 100; index++) {
+      emitIpcPayload({
+        channel: BB_DESKTOP_BROWSER_STATE_CHANNEL,
+        payload: { ...state, tabId: `browser:${index}` },
+      });
+    }
+    const retained: BbDesktopBrowserState[] = [];
+    api.browser.onState((value) => retained.push(value))();
+    expect(retained).toHaveLength(100);
+    expect(retained.some((value) => value.tabId === "browser:0")).toBe(false);
+    expect(retained.at(-1)?.tabId).toBe("browser:100");
+  });
+
+  it("validates browser event payloads before notifying renderer listeners", () => {
     const states: BbDesktopBrowserState[] = [];
     const openTabs: BbDesktopBrowserOpenTabRequest[] = [];
     const scopedOpenTabs: BbDesktopBrowserScopedOpenTabRequest[] = [];
@@ -503,9 +647,7 @@ describe("desktop preload browser API", () => {
     });
   });
 
-  it("answers unhandled close-window requests so main closes the window", async () => {
-    await loadPreload();
-
+  it("answers unhandled close-window requests so main closes the window", () => {
     emitIpcPayload({
       channel: BB_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
       payload: null,

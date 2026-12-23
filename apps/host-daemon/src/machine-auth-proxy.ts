@@ -6,14 +6,32 @@ import http, {
 import https from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 import type { Duplex } from "node:stream";
+import { isLoopbackHostname } from "@bb/config/loopback";
 
 const LOOPBACK_HOST = "127.0.0.1";
-const MACHINE_HEADER = "x-bb-connect-machine";
+
+export interface MachineAuthProxyTarget {
+  url: string;
+  headers: Record<string, string>;
+}
 
 interface StartMachineAuthProxyOptions {
-  machineCredential: string;
-  serverUrl: string;
+  target: () => MachineAuthProxyTarget;
   port?: number;
+}
+
+interface ResolvedProxyTarget {
+  url: URL;
+  headers: Record<string, string>;
+}
+
+function resolveProxyTarget(
+  target: MachineAuthProxyTarget,
+): ResolvedProxyTarget | null {
+  const url = new URL(target.url);
+  return url.protocol === "http:" || url.protocol === "https:"
+    ? { url, headers: target.headers }
+    : null;
 }
 
 export interface MachineAuthProxy {
@@ -21,11 +39,36 @@ export interface MachineAuthProxy {
   close(): Promise<void>;
 }
 
-// Headers no non-browser client sends. `Origin` rides every browser write and
-// WebSocket handshake; `Sec-Fetch-Site` rides every browser fetch, including a
-// blind `no-cors` GET that carries no `Origin`. `Sec-Fetch-Mode` is NOT a
-// discriminator: Node's own `fetch` sends `sec-fetch-mode: cors`, so keying on
-// it would reject the runtime processes this proxy exists to serve.
+const UPSTREAM_READY_TIMEOUT_MS = 10_000;
+const UPSTREAM_READY_ATTEMPTS = 3;
+
+class UpstreamNotReadyError extends Error {
+  constructor() {
+    super(
+      `Upstream connection did not finish connecting within ${UPSTREAM_READY_TIMEOUT_MS} ms`,
+    );
+    this.name = "UpstreamNotReadyError";
+  }
+}
+
+export function signedMachineProxyTarget(args: {
+  hostKey: string;
+  target: MachineAuthProxyTarget;
+  sharesServerDataDir: boolean;
+}): MachineAuthProxyTarget {
+  if (
+    Object.keys(args.target.headers).length === 0 &&
+    args.sharesServerDataDir &&
+    isLoopbackHostname(new URL(args.target.url).hostname)
+  ) {
+    return args.target;
+  }
+  return {
+    url: args.target.url,
+    headers: { authorization: `Bearer ${args.hostKey}`, ...args.target.headers },
+  };
+}
+
 const BROWSER_REQUEST_HEADERS = ["origin", "sec-fetch-site"] as const;
 
 const REJECTED_SOCKET_MESSAGES = {
@@ -36,20 +79,10 @@ const REJECTED_SOCKET_MESSAGES = {
 
 type RejectedSocketStatus = keyof typeof REJECTED_SOCKET_MESSAGES;
 
-/**
- * Whether a web page made this request. This proxy exists for the Node runtime
- * processes it hands `BB_SERVER_URL` to, and it stamps every forwarded request
- * with a machine credential. A page can reach any loopback port it can guess,
- * and a `no-cors` request still acts even though its response stays hidden, so
- * a browsed page must never borrow that credential.
- */
 function isBrowserRequest(headers: IncomingHttpHeaders): boolean {
   return BROWSER_REQUEST_HEADERS.some((name) => headers[name] !== undefined);
 }
 
-// The only authorities that reach this proxy legitimately. It binds 127.0.0.1
-// and hands out `http://127.0.0.1:<port>`, so every real caller sends one of
-// these.
 const LOOPBACK_AUTHORITY_HOSTNAMES = new Set([
   "127.0.0.1",
   "localhost",
@@ -73,14 +106,6 @@ function parseHostAuthority(
   }
 }
 
-/**
- * Whether the request's `Host` is this proxy's own loopback authority.
- *
- * A page on a public hostname that DNS-rebinds to 127.0.0.1 reaches this socket
- * carrying that public name in `Host`. {@link isBrowserRequest} cannot see it:
- * `http://rebind.example` is not a potentially trustworthy URL, so Chromium
- * sends no `Sec-Fetch-*`, and a `no-cors` GET sends no `Origin` either.
- */
 function isProxyLoopbackAuthority(
   host: string | undefined,
   boundPort: number,
@@ -113,147 +138,204 @@ function writeRejectedSocket(
   );
 }
 
-function upstreamHeaders(
-  headers: IncomingHttpHeaders,
-  target: URL,
-  machineCredential: string,
-): IncomingHttpHeaders {
-  return {
-    ...headers,
-    host: target.host,
-    [MACHINE_HEADER]: machineCredential,
-  };
+function rejectedProxyStatus(
+  request: IncomingMessage,
+  boundPort: number | null,
+): Extract<RejectedSocketStatus, 400 | 403> | null {
+  if (
+    boundPort === null ||
+    isBrowserRequest(request.headers) ||
+    !isProxyLoopbackAuthority(request.headers.host, boundPort)
+  ) {
+    return 403;
+  }
+  if (!isOriginFormTarget(request.url)) {
+    return 400;
+  }
+  return null;
+}
+
+function openUpstreamRequest(
+  request: IncomingMessage,
+  target: ResolvedProxyTarget,
+): http.ClientRequest {
+  const requestFn =
+    target.url.protocol === "https:" ? https.request : http.request;
+  return requestFn({
+    protocol: target.url.protocol,
+    hostname: target.url.hostname,
+    port: target.url.port,
+    method: request.method,
+    path: request.url,
+    headers: {
+      ...request.headers,
+      host: target.url.host,
+      ...target.headers,
+    },
+  });
+}
+
+function whenUpstreamReady(
+  upstream: http.ClientRequest,
+  target: ResolvedProxyTarget,
+  onReady: () => void,
+): void {
+  upstream.once("socket", (socket) => {
+    if (upstream.reusedSocket) {
+      onReady();
+      return;
+    }
+    const timer = setTimeout(
+      () => upstream.destroy(new UpstreamNotReadyError()),
+      UPSTREAM_READY_TIMEOUT_MS,
+    );
+    upstream.once("close", () => clearTimeout(timer));
+    socket.once(
+      target.url.protocol === "https:" ? "secureConnect" : "connect",
+      () => {
+        clearTimeout(timer);
+        onReady();
+      },
+    );
+  });
+}
+
+function shouldRetryUpstream(error: Error, attempt: number): boolean {
+  return (
+    error instanceof UpstreamNotReadyError && attempt < UPSTREAM_READY_ATTEMPTS
+  );
 }
 
 function proxyRequest(args: {
   boundPort: number | null;
-  machineCredential: string;
   request: IncomingMessage;
   response: ServerResponse;
-  target: URL;
+  target: ResolvedProxyTarget | null;
 }): void {
-  if (
-    args.boundPort === null ||
-    isBrowserRequest(args.request.headers) ||
-    !isProxyLoopbackAuthority(args.request.headers.host, args.boundPort)
-  ) {
-    args.response.writeHead(403).end();
+  const rejectedStatus = rejectedProxyStatus(args.request, args.boundPort);
+  if (rejectedStatus !== null) {
+    args.response.writeHead(rejectedStatus).end();
     return;
   }
-  if (!isOriginFormTarget(args.request.url)) {
-    args.response.writeHead(400).end();
+  if (args.target === null) {
+    args.response.writeHead(502).end();
     return;
   }
 
-  const requestFn =
-    args.target.protocol === "https:" ? https.request : http.request;
-  const upstream = requestFn(
-    {
-      protocol: args.target.protocol,
-      hostname: args.target.hostname,
-      port: args.target.port,
-      method: args.request.method,
-      path: args.request.url,
-      headers: upstreamHeaders(
-        args.request.headers,
-        args.target,
-        args.machineCredential,
-      ),
-    },
-    (upstreamResponse) => {
+  const target = args.target;
+  let upstream: http.ClientRequest | null = null;
+  args.response.once("close", () => {
+    if (!args.response.writableFinished) upstream?.destroy();
+  });
+  const forward = (attempt: number): void => {
+    const current = openUpstreamRequest(args.request, target);
+    upstream = current;
+    current.once("response", (upstreamResponse) => {
       args.response.writeHead(
         upstreamResponse.statusCode ?? 502,
         upstreamResponse.statusMessage,
         upstreamResponse.headers,
       );
+      args.response.flushHeaders();
+      upstreamResponse.on("error", () => args.response.destroy());
+      upstreamResponse.on("close", () => {
+        if (!upstreamResponse.complete) args.response.destroy();
+      });
       upstreamResponse.pipe(args.response);
-    },
-  );
-  upstream.on("error", () => {
-    if (!args.response.headersSent) {
-      args.response.writeHead(502);
-    }
-    args.response.end();
-  });
-  args.request.pipe(upstream);
+    });
+    current.on("error", (error) => {
+      if (args.response.destroyed) return;
+      if (shouldRetryUpstream(error, attempt)) {
+        forward(attempt + 1);
+        return;
+      }
+      if (args.response.headersSent) {
+        args.response.destroy();
+        return;
+      }
+      args.response
+        .writeHead(error instanceof UpstreamNotReadyError ? 504 : 502)
+        .end();
+    });
+    whenUpstreamReady(current, target, () => args.request.pipe(current));
+  };
+  forward(1);
 }
 
 function proxyUpgrade(args: {
   boundPort: number | null;
   clientSocket: Duplex;
   head: Buffer;
-  machineCredential: string;
   request: IncomingMessage;
-  target: URL;
+  target: ResolvedProxyTarget | null;
 }): void {
-  if (
-    args.boundPort === null ||
-    isBrowserRequest(args.request.headers) ||
-    !isProxyLoopbackAuthority(args.request.headers.host, args.boundPort)
-  ) {
-    writeRejectedSocket(args.clientSocket, 403);
+  const rejectedStatus = rejectedProxyStatus(args.request, args.boundPort);
+  if (rejectedStatus !== null) {
+    writeRejectedSocket(args.clientSocket, rejectedStatus);
     return;
   }
-  if (!isOriginFormTarget(args.request.url)) {
+  if (args.target === null) {
     writeRejectedSocket(args.clientSocket, 400);
     return;
   }
 
-  const requestFn =
-    args.target.protocol === "https:" ? https.request : http.request;
-  const upstreamRequest = requestFn({
-    protocol: args.target.protocol,
-    hostname: args.target.hostname,
-    port: args.target.port,
-    method: args.request.method,
-    path: args.request.url,
-    headers: upstreamHeaders(
-      args.request.headers,
-      args.target,
-      args.machineCredential,
-    ),
-  });
-  upstreamRequest.on("upgrade", (response, upstreamSocket, upstreamHead) => {
-    const statusLine = `HTTP/${response.httpVersion} ${response.statusCode ?? 101} ${response.statusMessage ?? "Switching Protocols"}\r\n`;
-    const headerLines = response.rawHeaders
-      .reduce<string[]>((lines, value, index) => {
-        if (index % 2 === 0)
-          lines.push(`${value}: ${response.rawHeaders[index + 1] ?? ""}\r\n`);
-        return lines;
-      }, [])
-      .join("");
-    args.clientSocket.write(`${statusLine}${headerLines}\r\n`);
-    if (upstreamHead.length > 0) args.clientSocket.write(upstreamHead);
-    if (args.head.length > 0) upstreamSocket.write(args.head);
-    upstreamSocket.pipe(args.clientSocket).pipe(upstreamSocket);
-  });
-  upstreamRequest.on("response", () =>
-    writeRejectedSocket(args.clientSocket, 400),
-  );
-  upstreamRequest.on("error", () => args.clientSocket.destroy());
-  upstreamRequest.end();
+  const target = args.target;
+  let upstreamRequest: http.ClientRequest | null = null;
+  const forward = (attempt: number): void => {
+    const current = openUpstreamRequest(args.request, target);
+    upstreamRequest = current;
+    current.on("upgrade", (response, upstreamSocket, upstreamHead) => {
+      upstreamSocket.on("error", () => upstreamSocket.destroy());
+      upstreamSocket.on("close", () => args.clientSocket.destroy());
+      args.clientSocket.on("close", () => upstreamSocket.destroy());
+      if (args.clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
+      const statusLine = `HTTP/${response.httpVersion} ${response.statusCode ?? 101} ${response.statusMessage ?? "Switching Protocols"}\r\n`;
+      const headerLines = response.rawHeaders
+        .reduce<string[]>((lines, value, index) => {
+          if (index % 2 === 0)
+            lines.push(`${value}: ${response.rawHeaders[index + 1] ?? ""}\r\n`);
+          return lines;
+        }, [])
+        .join("");
+      args.clientSocket.write(`${statusLine}${headerLines}\r\n`);
+      if (upstreamHead.length > 0) args.clientSocket.write(upstreamHead);
+      if (args.head.length > 0) upstreamSocket.write(args.head);
+      upstreamSocket.pipe(args.clientSocket).pipe(upstreamSocket);
+    });
+    current.on("response", () => writeRejectedSocket(args.clientSocket, 400));
+    current.on("error", (error) => {
+      if (!args.clientSocket.destroyed && shouldRetryUpstream(error, attempt)) {
+        forward(attempt + 1);
+        return;
+      }
+      args.clientSocket.destroy();
+    });
+    whenUpstreamReady(current, target, () => current.end());
+  };
+  args.clientSocket.on("error", () => args.clientSocket.destroy());
+  args.clientSocket.on("close", () => upstreamRequest?.destroy());
+  forward(1);
 }
 
 export async function startMachineAuthProxy(
   options: StartMachineAuthProxyOptions,
 ): Promise<MachineAuthProxy> {
-  const target = new URL(options.serverUrl);
-  if (target.protocol !== "http:" && target.protocol !== "https:") {
+  if (resolveProxyTarget(options.target()) === null) {
     throw new Error(
-      `Unsupported machine proxy server protocol: ${target.protocol}`,
+      `Unsupported machine proxy server protocol: ${new URL(options.target().url).protocol}`,
     );
   }
   const sockets = new Set<Socket>();
-  // Read at request time, so the handlers see the port the socket actually
-  // bound rather than the (possibly zero) requested one.
   let boundPort: number | null = null;
   const server = http.createServer((request, response) =>
     proxyRequest({
       boundPort,
-      machineCredential: options.machineCredential,
       request,
       response,
-      target,
+      target: resolveProxyTarget(options.target()),
     }),
   );
   server.on("connect", (_request, socket) => writeRejectedSocket(socket, 405));
@@ -262,9 +344,8 @@ export async function startMachineAuthProxy(
       boundPort,
       clientSocket: socket,
       head,
-      machineCredential: options.machineCredential,
       request,
-      target,
+      target: resolveProxyTarget(options.target()),
     }),
   );
   server.on("connection", (socket) => {
@@ -283,10 +364,6 @@ export async function startMachineAuthProxy(
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    // Accepted trade-off: any same-user local process can use this proxy while
-    // the daemon runs. It is restricted to one server origin and exposes no
-    // durable credential that can be exfiltrated from an agent environment.
-    // Browsed pages are NOT included in that trade: they are rejected above.
     server.listen(options.port ?? 0, LOOPBACK_HOST);
   });
 

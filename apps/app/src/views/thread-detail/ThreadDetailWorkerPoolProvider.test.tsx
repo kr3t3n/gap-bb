@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { useWorkerPool } from "@pierre/diffs/react";
 import type { WorkerPoolManager } from "@pierre/diffs/worker";
 import { useEffect } from "react";
@@ -10,8 +10,14 @@ import {
   useRequirePierreWorkerPool,
 } from "@/lib/pierre-worker-pool-gate";
 import { ThreadDetailWorkerPoolProvider } from "./ThreadDetailWorkerPoolProvider";
+import { settleLazyModules } from "@/test/lazy-modules";
 
-const fakePool = { kind: "fake-pool" } as unknown as WorkerPoolManager;
+let finishPoolInitialization: () => void = () => {};
+let poolInitialization = Promise.resolve();
+const fakePool = {
+  kind: "fake-pool",
+  initialize: () => poolInitialization,
+} as unknown as WorkerPoolManager;
 const acquirePierreWorkerPool = vi.fn((_theme: unknown) => fakePool);
 const releasePierreWorkerPool = vi.fn();
 const themeSyncMounts = vi.fn();
@@ -25,13 +31,11 @@ vi.mock("@/lib/pierre-worker-pool", () => ({
   },
 }));
 
-const flushLoad = () => act(() => new Promise((r) => setTimeout(r, 0)));
-
 class FakeWorker {}
 
 beforeEach(() => {
-  // jsdom has no Worker; the provider treats that as "no pool will exist".
   vi.stubGlobal("Worker", FakeWorker);
+  poolInitialization = Promise.resolve();
 });
 
 afterEach(() => {
@@ -42,7 +46,6 @@ afterEach(() => {
 
 let mountCount = 0;
 
-/** A pane that never asks for a pool: the composer, a plain thread. */
 function PlainPane() {
   const pool = usePierreWorkerPool();
   useEffect(() => {
@@ -55,13 +58,11 @@ function PlainPane() {
   );
 }
 
-/** Stands in for a pierre element: reads pierre's own context. */
 function PierreElement() {
   const pool = useWorkerPool();
   return <>{pool === fakePool ? "ready with pool" : "ready without pool"}</>;
 }
 
-/** A diff consumer: asks for the pool and renders pierre only once ready. */
 function DiffConsumer() {
   const ready = useRequirePierreWorkerPool();
   return (
@@ -84,7 +85,7 @@ describe("ThreadDetailWorkerPoolProvider", () => {
         <PlainPane />
       </ThreadDetailWorkerPoolProvider>,
     );
-    await flushLoad();
+    await settleLazyModules();
 
     expect(acquirePierreWorkerPool).not.toHaveBeenCalled();
     expect(screen.getByTestId("plain-pane").textContent).toBe("no pool");
@@ -99,7 +100,7 @@ describe("ThreadDetailWorkerPoolProvider", () => {
         </>
       </ThreadDetailWorkerPoolProvider>,
     );
-    await flushLoad();
+    await settleLazyModules();
     expect(mountCount).toBe(1);
 
     rerender(
@@ -110,21 +111,17 @@ describe("ThreadDetailWorkerPoolProvider", () => {
         </>
       </ThreadDetailWorkerPoolProvider>,
     );
-    // The consumer must not render pierre before the pool exists: pierre
-    // captures the context value when it creates the diff instance.
     expect(screen.getByTestId("diff-consumer").textContent).toBe("waiting");
 
-    await flushLoad();
+    await settleLazyModules();
     expect(acquirePierreWorkerPool).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("diff-consumer").textContent).toBe(
       "ready with pool",
     );
     expect(screen.getByTestId("plain-pane").textContent).toBe("pool");
     expect(themeSyncMounts).toHaveBeenCalled();
-    // The pane kept its position in the tree while the pool arrived.
     expect(mountCount).toBe(1);
 
-    // A second consumer reuses the pool; no second build.
     rerender(
       <ThreadDetailWorkerPoolProvider>
         <>
@@ -134,11 +131,31 @@ describe("ThreadDetailWorkerPoolProvider", () => {
         </>
       </ThreadDetailWorkerPoolProvider>,
     );
-    await flushLoad();
+    await settleLazyModules();
     expect(acquirePierreWorkerPool).toHaveBeenCalledTimes(1);
 
     unmount();
     expect(releasePierreWorkerPool).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps consumers waiting until the pool's highlighter has initialized", async () => {
+    poolInitialization = new Promise((resolve) => {
+      finishPoolInitialization = resolve;
+    });
+    render(
+      <ThreadDetailWorkerPoolProvider>
+        <DiffConsumer />
+      </ThreadDetailWorkerPoolProvider>,
+    );
+    await settleLazyModules();
+    expect(acquirePierreWorkerPool).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("diff-consumer").textContent).toBe("waiting");
+
+    finishPoolInitialization();
+    await settleLazyModules();
+    expect(screen.getByTestId("diff-consumer").textContent).toBe(
+      "ready with pool",
+    );
   });
 
   it("marks consumers ready at once when the page has no Worker support", async () => {
@@ -151,16 +168,7 @@ describe("ThreadDetailWorkerPoolProvider", () => {
     expect(screen.getByTestId("diff-consumer").textContent).toBe(
       "ready without pool",
     );
-    await flushLoad();
+    await settleLazyModules();
     expect(acquirePierreWorkerPool).not.toHaveBeenCalled();
-  });
-});
-
-describe("useRequirePierreWorkerPool", () => {
-  it("is ready at once outside a workspace gate", () => {
-    render(<DiffConsumer />);
-    expect(screen.getByTestId("diff-consumer").textContent).toBe(
-      "ready without pool",
-    );
   });
 });

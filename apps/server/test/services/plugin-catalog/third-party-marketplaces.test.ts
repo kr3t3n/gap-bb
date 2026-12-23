@@ -1,19 +1,27 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
-  createConnection,
   getInstalledPlugin,
   getPluginMarketplace,
   getPluginMarketplaceIcon,
-  migrate,
   upsertInstalledPlugin,
   type DbConnection,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPluginCatalogService } from "../../../src/services/plugin-catalog/plugin-catalog-service.js";
+import { refreshCuratedMarketplace } from "../../helpers/plugin-catalog.js";
 import type { MarketplaceFetch } from "../../../src/services/plugin-catalog/marketplace-http.js";
 import type { PluginService } from "../../../src/services/plugins/plugin-service.js";
 
@@ -58,13 +66,6 @@ function manifest(
   };
 }
 
-function jsonResponse(body: unknown, headers: Record<string, string> = {}) {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "content-type": "application/json", ...headers },
-  });
-}
-
 function svgResponse(bytes: Buffer) {
   return new Response(new Uint8Array(bytes), {
     status: 200,
@@ -80,8 +81,7 @@ describe("third-party marketplaces", () => {
   const restoreEnv: (() => void)[] = [];
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     installedCatalogEntries = [];
     dataDir = await mkdtemp(join(tmpdir(), "bb-marketplace-data-"));
     cleanup.push(dataDir);
@@ -129,30 +129,24 @@ describe("third-party marketplaces", () => {
     });
   }
 
-  /** A fetch that serves one https marketplace manifest plus its icons. */
   function marketplaceFetch(
     documents: Record<string, unknown>,
     icons: Record<string, Buffer> = {},
   ): MarketplaceFetch {
     return async (url) => {
       const document = documents[url];
-      if (document !== undefined) return jsonResponse(document);
+      if (document !== undefined) return Response.json(document);
       const icon = icons[url];
       if (icon !== undefined) return svgResponse(icon);
       return new Response("not found", { status: 404 });
     };
   }
 
-  /**
-   * Point git at a local fixture for an https URL, for the duration of one
-   * test. A listed entry url must be https, so this is how the real ls-remote
-   * path runs against a real repository without a network.
-   */
   async function useGitUrlRewrite(url: string, repo: string): Promise<void> {
     const configFile = join(dataDir, "gitconfig");
     await writeFile(
       configFile,
-      `[url "${repo}"]\n\tinsteadOf = ${url}\n`,
+      `[url "${repo.replaceAll("\\", "\\\\")}"]\n\tinsteadOf = ${url}\n`,
       "utf8",
     );
     const previous = process.env.GIT_CONFIG_GLOBAL;
@@ -163,11 +157,11 @@ describe("third-party marketplaces", () => {
     });
   }
 
-  /** A real git repository holding a marketplace manifest and a local icon. */
   async function gitMarketplace(args: {
     name: string;
     plugins: unknown[];
     icon?: Buffer;
+    subdirectory?: string;
   }): Promise<string> {
     const repo = await mkdtemp(join(tmpdir(), "bb-marketplace-repo-"));
     cleanup.push(repo);
@@ -176,17 +170,19 @@ describe("third-party marketplaces", () => {
       cwd: repo,
     });
     await run("git", ["config", "user.name", "Test"], { cwd: repo });
+    const catalogDir =
+      args.subdirectory === undefined
+        ? repo
+        : join(repo, ...args.subdirectory.split("/"));
+    await mkdir(catalogDir, { recursive: true });
     await writeFile(
-      join(repo, "marketplace.json"),
+      join(catalogDir, "marketplace.json"),
       JSON.stringify(manifest(args.name, args.plugins)),
     );
     if (args.icon !== undefined) {
-      await mkdir(join(repo, "icons"), { recursive: true });
-      await writeFile(join(repo, "icons", "notes.svg"), args.icon);
+      await mkdir(join(catalogDir, "icons"), { recursive: true });
+      await writeFile(join(catalogDir, "icons", "notes.svg"), args.icon);
     }
-    // -c core.excludesFile=/dev/null: a developer's global gitignore must not
-    // shape the fixture (the common macOS `Icon?` rule matches `icons/` and
-    // silently drops the icon file, failing the icon assertions locally).
     await run("git", ["-c", "core.excludesFile=/dev/null", "add", "."], {
       cwd: repo,
     });
@@ -194,78 +190,667 @@ describe("third-party marketplaces", () => {
     return repo;
   }
 
-  it("adds, refreshes, and removes a git marketplace read from a real checkout", async () => {
-    const repo = await gitMarketplace({
-      name: "acme-plugins",
-      plugins: [entry({ icon: { url: "./icons/notes.svg" } })],
-      icon: VALID_SVG,
+  async function taggedRepo(tag: string): Promise<string> {
+    const repo = await mkdtemp(join(tmpdir(), "bb-plugin-repo-"));
+    cleanup.push(repo);
+    await run("git", ["init", "-q", "-b", "main"], { cwd: repo });
+    await run("git", ["config", "user.email", "test@example.com"], {
+      cwd: repo,
     });
-    const catalog = service({ fetch: marketplaceFetch({}) });
+    await run("git", ["config", "user.name", "Test"], { cwd: repo });
+    await writeFile(join(repo, "file.txt"), tag);
+    await run("git", ["add", "."], { cwd: repo });
+    await run("git", ["commit", "-qm", tag], { cwd: repo });
+    await run("git", ["tag", tag], { cwd: repo });
+    return repo;
+  }
 
-    const added = await catalog.addMarketplace(`git:${repo}@main`);
-    expect(added).toMatchObject({
-      name: "acme-plugins",
-      displayName: "Acme Plugins",
-      official: false,
-      sourceKind: "git",
-      source: `git:${repo}@main`,
-      entryCount: 1,
+  async function headCommit(repo: string): Promise<string> {
+    return (
+      await run("git", ["rev-parse", "HEAD"], { cwd: repo })
+    ).stdout.trim();
+  }
+
+  const UNREACHABLE_GIT_URL = "https://acme-git.test/plugins.git";
+
+  async function allowPartialClones(repo: string): Promise<void> {
+    await run("git", ["config", "uploadpack.allowFilter", "true"], {
+      cwd: repo,
     });
-    expect(added.resolvedCommit).toMatch(/^[0-9a-f]{40}$/u);
-    // Adding a marketplace installs nothing.
-    expect(installedCatalogEntries).toEqual([]);
-    // The icon came from the checkout, not from a URL.
-    expect(
-      getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
-    ).toBe("image/svg+xml");
-    // Nothing survives on disk: the manifest and icons live in the database.
-    expect(
-      await rm(join(dataDir, "marketplaces", "staging"), {
+  }
+
+  async function commitUnreachableBlob(
+    repo: string,
+    path: string,
+  ): Promise<void> {
+    await run("git", ["-c", "core.excludesFile=/dev/null", "add", "."], {
+      cwd: repo,
+    });
+    await mkdir(join(repo, ...path.split("/").slice(0, -1)), {
+      recursive: true,
+    });
+    await writeFile(join(repo, ...path.split("/")), "x".repeat(4096));
+    await run("git", ["update-index", "--add", "--info-only", "--", path], {
+      cwd: repo,
+    });
+    const tree = await run("git", ["write-tree", "--missing-ok"], {
+      cwd: repo,
+    });
+    const commit = await run(
+      "git",
+      [
+        "commit-tree",
+        tree.stdout.trim(),
+        "-p",
+        "HEAD",
+        "-m",
+        "unreachable blob",
+      ],
+      { cwd: repo },
+    );
+    await run("git", ["update-ref", "HEAD", commit.stdout.trim()], {
+      cwd: repo,
+    });
+    await expect(
+      run("git", [
+        "clone",
+        "--quiet",
+        UNREACHABLE_GIT_URL,
+        join(dataDir, "full-clone"),
+      ]),
+    ).rejects.toThrow(/possible repository corruption/u);
+  }
+
+  describe("git marketplace lifecycle", () => {
+    let repo: string;
+
+    beforeEach(async () => {
+      repo = await gitMarketplace({
+        name: "acme-plugins",
+        plugins: [entry({ icon: { url: "./icons/notes.svg" } })],
+        icon: VALID_SVG,
+      });
+    });
+
+    it.each([
+      "catalog-next",
+      "origin/catalog-next",
+      "catalog-release",
+      "commit",
+    ])("reads the selected catalog commit for ref %s", async (ref) => {
+      await run("git", ["checkout", "-qb", "catalog-next"], { cwd: repo });
+      await writeFile(
+        join(repo, "marketplace.json"),
+        JSON.stringify(manifest("acme-plugins", [entry({ id: "next-notes" })])),
+      );
+      await run("git", ["commit", "-qam", "next catalog"], { cwd: repo });
+      await run("git", ["tag", "-am", "catalog release", "catalog-release"], {
+        cwd: repo,
+      });
+      const commit = (
+        await run("git", ["rev-parse", "HEAD"], { cwd: repo })
+      ).stdout.trim();
+      await run("git", ["checkout", "-q", "main"], { cwd: repo });
+      const catalog = service({ fetch: marketplaceFetch({}) });
+
+      const added = await catalog.addMarketplace({
+        source: `git:${repo}@${ref === "commit" ? commit : ref}`,
+        subdirectory: null,
+      });
+
+      expect(added.resolvedCommit).toBe(commit);
+      expect(await catalog.search("Acme Notes")).toEqual([
+        expect.objectContaining({ entryId: "next-notes" }),
+      ]);
+      if (ref === "catalog-next") {
+        await run("git", ["checkout", "-q", "catalog-next"], { cwd: repo });
+        await writeFile(
+          join(repo, "marketplace.json"),
+          JSON.stringify(
+            manifest("acme-plugins", [entry({ id: "refreshed-notes" })]),
+          ),
+        );
+        await run("git", ["commit", "-qam", "refresh catalog"], { cwd: repo });
+        const refreshedCommit = (
+          await run("git", ["rev-parse", "HEAD"], { cwd: repo })
+        ).stdout.trim();
+        await run("git", ["checkout", "-q", "main"], { cwd: repo });
+
+        const [refreshed] = await catalog.refreshMarketplaces({
+          name: "acme-plugins",
+        });
+
+        expect(refreshed).toMatchObject({
+          ok: true,
+          marketplace: { resolvedCommit: refreshedCommit },
+        });
+        expect(await catalog.search("Acme Notes")).toEqual([
+          expect.objectContaining({ entryId: "refreshed-notes" }),
+        ]);
+      }
+    });
+
+    it("re-reads screenshots for an unchanged ref when they were not read from its commit", async () => {
+      await mkdir(join(repo, "screenshots", "notes"), { recursive: true });
+      await writeFile(
+        join(repo, "screenshots", "notes", "board.png"),
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+          "base64",
+        ),
+      );
+      await writeFile(
+        join(repo, "marketplace.json"),
+        JSON.stringify(
+          manifest(
+            "acme-plugins",
+            [entry({ screenshots: ["./screenshots/notes/board.png"] })],
+            { schemaVersion: 2 },
+          ),
+        ),
+      );
+      await run("git", ["-c", "core.excludesFile=/dev/null", "add", "."], {
+        cwd: repo,
+      });
+      await run("git", ["commit", "-qm", "screenshots"], { cwd: repo });
+      const catalog = service({ fetch: marketplaceFetch({}) });
+      const added = await catalog.addMarketplace({
+        source: `git:${repo}@main`,
+        subdirectory: null,
+      });
+      const stored = await catalog.screenshot("acme-plugins", "notes", 0);
+      expect(stored).toMatchObject({ contentType: "image/png" });
+
+      await rm(join(dataDir, "marketplaces", "screenshots"), {
         recursive: true,
-        force: true,
-      }).then(() => true),
-    ).toBe(true);
+      });
+      const [refreshed] = await catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
 
-    // A second commit reaches the store only through a refresh.
-    await writeFile(
-      join(repo, "marketplace.json"),
-      JSON.stringify(
-        manifest("acme-plugins", [
-          entry({ icon: { url: "./icons/notes.svg" } }),
-          entry({ id: "status", displayName: "Acme Status", icon: "Zap" }),
-        ]),
-      ),
-    );
-    await run("git", ["commit", "-qam", "second"], { cwd: repo });
-    const [refreshed] = await catalog.refreshMarketplaces({
-      name: "acme-plugins",
+      expect(refreshed).toMatchObject({
+        ok: true,
+        marketplace: { resolvedCommit: added.resolvedCommit },
+      });
+      expect(
+        await catalog.screenshot("acme-plugins", "notes", 0),
+      ).toMatchObject({ hash: stored?.hash });
     });
-    expect(refreshed).toMatchObject({ name: "acme-plugins", ok: true });
-    expect(refreshed?.marketplace.entryCount).toBe(2);
-    expect(refreshed?.marketplace.resolvedCommit).not.toBe(
-      added.resolvedCommit,
-    );
 
-    const removed = await catalog.removeMarketplace("acme-plugins");
-    expect(removed.convertedPluginIds).toEqual([]);
-    expect(getPluginMarketplace(db, "acme-plugins")).toBeUndefined();
-    expect(
-      getPluginMarketplaceIcon(db, "acme-plugins", "notes"),
-    ).toBeUndefined();
-    expect(catalog.listMarketplaces().map((row) => row.name)).toEqual([
-      "bb-community",
-    ]);
+    it("adds, refreshes, and removes a git marketplace read from a real checkout", async () => {
+      const catalog = service({ fetch: marketplaceFetch({}) });
 
-    const readded = await catalog.addMarketplace(`git:${repo}@main`);
-    expect(readded).toMatchObject({
-      name: "acme-plugins",
-      entryCount: 2,
-      resolvedCommit: refreshed?.marketplace.resolvedCommit,
+      const added = await catalog.addMarketplace({
+        source: `git:${repo}@main`,
+        subdirectory: null,
+      });
+      expect(added).toMatchObject({
+        name: "acme-plugins",
+        displayName: "Acme Plugins",
+        official: false,
+        sourceKind: "git",
+        source: `git:${repo}@main`,
+        entryCount: 1,
+      });
+      expect(added.resolvedCommit).toMatch(/^[0-9a-f]{40}$/u);
+      expect(installedCatalogEntries).toEqual([]);
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
+      ).toBe("image/svg+xml");
+      expect(
+        await rm(join(dataDir, "marketplaces", "staging"), {
+          recursive: true,
+          force: true,
+        }).then(() => true),
+      ).toBe(true);
+
+      await writeFile(
+        join(repo, "marketplace.json"),
+        JSON.stringify(
+          manifest("acme-plugins", [
+            entry({ icon: { url: "./icons/notes.svg" } }),
+            entry({ id: "status", displayName: "Acme Status", icon: "Zap" }),
+          ]),
+        ),
+      );
+      await run("git", ["commit", "-qam", "second"], { cwd: repo });
+      const [refreshed] = await catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+      expect(refreshed).toMatchObject({ name: "acme-plugins", ok: true });
+      expect(refreshed?.marketplace.entryCount).toBe(2);
+      expect(refreshed?.marketplace.resolvedCommit).not.toBe(
+        added.resolvedCommit,
+      );
+
+      const removed = await catalog.removeMarketplace("acme-plugins");
+      expect(removed.convertedPluginIds).toEqual([]);
+      expect(getPluginMarketplace(db, "acme-plugins")).toBeUndefined();
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes"),
+      ).toBeUndefined();
+      expect(catalog.listMarketplaces().map((row) => row.name)).toEqual([
+        "bb-official",
+        "bb-community",
+      ]);
+
+      const readded = await catalog.addMarketplace({
+        source: `git:${repo}@main`,
+        subdirectory: null,
+      });
+      expect(readded).toMatchObject({
+        name: "acme-plugins",
+        entryCount: 2,
+        resolvedCommit: refreshed?.marketplace.resolvedCommit,
+      });
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
+      ).toBe("image/svg+xml");
     });
-    expect(
-      getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
-    ).toBe("image/svg+xml");
+
+    it("refreshes an unchanged ref from the stored catalog without fetching the repository", async () => {
+      const warnings: string[] = [];
+      const catalog = service({
+        fetch: marketplaceFetch({}),
+        warn: (message) => warnings.push(message),
+      });
+      const added = await catalog.addMarketplace({
+        source: `git:${repo}@main`,
+        subdirectory: null,
+      });
+      const icon = getPluginMarketplaceIcon(db, "acme-plugins", "notes");
+      expect(icon?.contentHash).toEqual(expect.any(String));
+      const objects = join(repo, ".git", "objects");
+      for (const fanout of await readdir(objects)) {
+        if (/^[0-9a-f]{2}$/u.test(fanout)) {
+          await rm(join(objects, fanout), { recursive: true });
+        }
+      }
+      await expect(
+        run("git", ["clone", "--quiet", repo, join(dataDir, "full-clone")]),
+      ).rejects.toThrow(/nonexistent object/u);
+
+      const [refreshed] = await catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+
+      expect(refreshed).toMatchObject({
+        name: "acme-plugins",
+        ok: true,
+        error: null,
+        marketplace: { entryCount: 1, resolvedCommit: added.resolvedCommit },
+      });
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes"),
+      ).toMatchObject({
+        contentType: icon?.contentType,
+        contentHash: icon?.contentHash,
+        sourceUrl: "file:icons/notes.svg",
+      });
+      expect(warnings).toEqual([]);
+      expect(
+        await readdir(join(dataDir, "marketplaces", "staging")).catch(() => []),
+      ).toEqual([]);
+    });
+
+    it("fetches only the catalog and its icons when the ref moved", async () => {
+      await allowPartialClones(repo);
+      await useGitUrlRewrite(UNREACHABLE_GIT_URL, `file://${repo}`);
+      const catalog = service({ fetch: marketplaceFetch({}) });
+      const added = await catalog.addMarketplace({
+        source: `git:${UNREACHABLE_GIT_URL}@main`,
+        subdirectory: null,
+      });
+      await mkdir(join(repo, "icons", "status"), { recursive: true });
+      await writeFile(join(repo, "icons", "status", "status.svg"), OTHER_SVG);
+      await writeFile(
+        join(repo, "marketplace.json"),
+        JSON.stringify(
+          manifest("acme-plugins", [
+            entry({ icon: { url: "./icons/notes.svg" } }),
+            entry({
+              id: "status",
+              displayName: "Acme Status",
+              icon: { url: "./icons/status/status.svg" },
+            }),
+          ]),
+        ),
+      );
+      await commitUnreachableBlob(repo, "plugins/alpha/dist/index.js");
+
+      const [refreshed] = await catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+
+      expect(refreshed).toMatchObject({
+        name: "acme-plugins",
+        ok: true,
+        error: null,
+        marketplace: {
+          entryCount: 2,
+          resolvedCommit: await headCommit(repo),
+        },
+      });
+      expect(refreshed?.marketplace.resolvedCommit).not.toBe(
+        added.resolvedCommit,
+      );
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
+      ).toBe("image/svg+xml");
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "status")?.contentHash,
+      ).toEqual(expect.any(String));
+    });
   });
+
+  describe("git marketplace in a subdirectory", () => {
+    let repo: string;
+
+    beforeEach(async () => {
+      repo = await gitMarketplace({
+        name: "acme-plugins",
+        plugins: [entry({ icon: { url: "./icons/notes.svg" } })],
+        icon: VALID_SVG,
+        subdirectory: "tools/bb",
+      });
+      await writeFile(
+        join(repo, "marketplace.json"),
+        JSON.stringify(manifest("root-plugins", [entry({ id: "root" })])),
+      );
+      await run("git", ["add", "marketplace.json"], { cwd: repo });
+      await run("git", ["commit", "-qm", "root catalog"], { cwd: repo });
+    });
+
+    async function stagedCheckouts(): Promise<string[]> {
+      return readdir(join(dataDir, "marketplaces", "staging")).catch(() => []);
+    }
+
+    it("reads the catalog and its icons from the subdirectory on add and on refresh", async () => {
+      const catalog = service({ fetch: marketplaceFetch({}) });
+
+      const added = await catalog.addMarketplace({
+        source: `git:${repo}@main`,
+        subdirectory: "./tools/bb",
+      });
+
+      expect(added).toMatchObject({
+        name: "acme-plugins",
+        sourceKind: "git",
+        source: `git:${repo}@main`,
+        subdirectory: "tools/bb",
+        entryCount: 1,
+      });
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
+      ).toBe("image/svg+xml");
+      expect(await stagedCheckouts()).toEqual([]);
+
+      await writeFile(
+        join(repo, "tools", "bb", "marketplace.json"),
+        JSON.stringify(
+          manifest("acme-plugins", [
+            entry({ icon: { url: "./icons/notes.svg" } }),
+            entry({ id: "status", displayName: "Acme Status", icon: "Zap" }),
+          ]),
+        ),
+      );
+      await run("git", ["commit", "-qam", "second"], { cwd: repo });
+      const [refreshed] = await catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+
+      expect(refreshed).toMatchObject({
+        name: "acme-plugins",
+        ok: true,
+        marketplace: { subdirectory: "tools/bb", entryCount: 2 },
+      });
+      expect(getPluginMarketplace(db, "acme-plugins")).toMatchObject({
+        sourceGitRef: "main",
+        sourceGitSubdirectory: "tools/bb",
+      });
+      expect(
+        catalog
+          .listMarketplaces()
+          .map((marketplace) => [marketplace.name, marketplace.subdirectory]),
+      ).toEqual([
+        ["bb-official", null],
+        ["bb-community", null],
+        ["acme-plugins", "tools/bb"],
+      ]);
+    });
+
+    it("fetches only the subdirectory when the ref moved", async () => {
+      await allowPartialClones(repo);
+      await useGitUrlRewrite(UNREACHABLE_GIT_URL, `file://${repo}`);
+      const catalog = service({ fetch: marketplaceFetch({}) });
+      await catalog.addMarketplace({
+        source: `git:${UNREACHABLE_GIT_URL}@main`,
+        subdirectory: "tools/bb",
+      });
+      await writeFile(
+        join(repo, "tools", "bb", "marketplace.json"),
+        JSON.stringify(
+          manifest("acme-plugins", [
+            entry({ icon: { url: "./icons/notes.svg" } }),
+            entry({ id: "status", displayName: "Acme Status", icon: "Zap" }),
+          ]),
+        ),
+      );
+      await commitUnreachableBlob(repo, "plugins/alpha/dist/index.js");
+
+      const [refreshed] = await catalog.refreshMarketplaces({
+        name: "acme-plugins",
+      });
+
+      expect(refreshed).toMatchObject({
+        name: "acme-plugins",
+        ok: true,
+        error: null,
+        marketplace: {
+          subdirectory: "tools/bb",
+          entryCount: 2,
+          resolvedCommit: await headCommit(repo),
+        },
+      });
+      expect(
+        getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
+      ).toBe("image/svg+xml");
+    });
+
+    it("keeps reading the repository root when no subdirectory is given", async () => {
+      const catalog = service({ fetch: marketplaceFetch({}) });
+
+      const added = await catalog.addMarketplace({
+        source: `git:${repo}@main`,
+        subdirectory: null,
+      });
+
+      expect(added).toMatchObject({ name: "root-plugins", subdirectory: null });
+    });
+
+    it.each([
+      ["../outside", /invalid marketplace subdirectory/u],
+      ["/etc", /invalid marketplace subdirectory/u],
+      ["tools/../..", /invalid marketplace subdirectory/u],
+      [".git", /invalid marketplace subdirectory/u],
+      ["tools\\bb", /invalid marketplace subdirectory/u],
+      [
+        "tools/missing",
+        /"tools\/missing" is not a directory in the repository/u,
+      ],
+      [
+        "tools/bb/marketplace.json",
+        /"tools\/bb\/marketplace.json" is not a directory in the repository/u,
+      ],
+    ])("refuses the subdirectory %s", async (subdirectory, message) => {
+      const catalog = service({ fetch: marketplaceFetch({}) });
+
+      await expect(
+        catalog.addMarketplace({ source: `git:${repo}@main`, subdirectory }),
+      ).rejects.toThrow(message);
+
+      expect(getPluginMarketplace(db, "acme-plugins")).toBeUndefined();
+      expect(await stagedCheckouts()).toEqual([]);
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "refuses a subdirectory that is a symlink out of the checkout",
+      async () => {
+        const outside = await mkdtemp(join(tmpdir(), "bb-marketplace-out-"));
+        cleanup.push(outside);
+        await writeFile(
+          join(outside, "marketplace.json"),
+          JSON.stringify(manifest("acme-plugins", [entry()])),
+        );
+        await symlink(outside, join(repo, "escape"));
+        await run("git", ["add", "escape"], { cwd: repo });
+        await run("git", ["commit", "-qm", "escape"], { cwd: repo });
+        const catalog = service({ fetch: marketplaceFetch({}) });
+
+        await expect(
+          catalog.addMarketplace({
+            source: `git:${repo}@main`,
+            subdirectory: "escape",
+          }),
+        ).rejects.toThrow(
+          /marketplace subdirectory resolves outside its root/u,
+        );
+
+        expect(getPluginMarketplace(db, "acme-plugins")).toBeUndefined();
+        expect(await stagedCheckouts()).toEqual([]);
+      },
+    );
+
+    it.each([ACME_URL, "path:/work/acme-marketplace"])(
+      "refuses a subdirectory for the source %s",
+      async (source) => {
+        const catalog = service({
+          fetch: marketplaceFetch({
+            [ACME_URL]: manifest("acme-plugins", [entry()]),
+          }),
+        });
+
+        await expect(
+          catalog.addMarketplace({ source, subdirectory: "bb" }),
+        ).rejects.toThrow(/a subdirectory applies to git: sources only/u);
+      },
+    );
+  });
+
+  describe.skipIf(process.platform === "win32")(
+    "git marketplace read through symlinks inside the repository",
+    () => {
+      const notes = (iconUrl: string) =>
+        JSON.stringify(
+          manifest("acme-plugins", [entry({ icon: { url: iconUrl } })]),
+        );
+
+      it.each([
+        {
+          layout: "marketplace.json links to catalog/marketplace.json",
+          subdirectory: null,
+          build: async (repo: string) => {
+            await mkdir(join(repo, "catalog", "icons"), { recursive: true });
+            await writeFile(
+              join(repo, "catalog", "marketplace.json"),
+              notes("./catalog/icons/notes.svg"),
+            );
+            await writeFile(
+              join(repo, "catalog", "icons", "notes.svg"),
+              VALID_SVG,
+            );
+            await symlink(
+              join("catalog", "marketplace.json"),
+              join(repo, "marketplace.json"),
+            );
+          },
+        },
+        {
+          layout: "the subdirectory tools/bb links to catalog",
+          subdirectory: "tools/bb",
+          build: async (repo: string) => {
+            await mkdir(join(repo, "catalog", "icons"), { recursive: true });
+            await mkdir(join(repo, "tools"), { recursive: true });
+            await writeFile(
+              join(repo, "catalog", "marketplace.json"),
+              notes("./icons/notes.svg"),
+            );
+            await writeFile(
+              join(repo, "catalog", "icons", "notes.svg"),
+              VALID_SVG,
+            );
+            await symlink(join("..", "catalog"), join(repo, "tools", "bb"));
+          },
+        },
+        {
+          layout: "icons/notes.svg links to assets/notes.svg",
+          subdirectory: null,
+          build: async (repo: string) => {
+            await mkdir(join(repo, "assets"), { recursive: true });
+            await mkdir(join(repo, "icons"), { recursive: true });
+            await writeFile(
+              join(repo, "marketplace.json"),
+              notes("./icons/notes.svg"),
+            );
+            await writeFile(join(repo, "assets", "notes.svg"), VALID_SVG);
+            await symlink(
+              join("..", "assets", "notes.svg"),
+              join(repo, "icons", "notes.svg"),
+            );
+          },
+        },
+        {
+          layout: "icons links to assets/icons",
+          subdirectory: null,
+          build: async (repo: string) => {
+            await mkdir(join(repo, "assets", "icons"), { recursive: true });
+            await writeFile(
+              join(repo, "marketplace.json"),
+              notes("./icons/notes.svg"),
+            );
+            await writeFile(
+              join(repo, "assets", "icons", "notes.svg"),
+              VALID_SVG,
+            );
+            await symlink(join("assets", "icons"), join(repo, "icons"));
+          },
+        },
+      ])("reads the catalog when $layout", async ({ subdirectory, build }) => {
+        const repo = await mkdtemp(join(tmpdir(), "bb-marketplace-repo-"));
+        cleanup.push(repo);
+        await run("git", ["init", "-q", "-b", "main"], { cwd: repo });
+        await run("git", ["config", "user.email", "test@example.com"], {
+          cwd: repo,
+        });
+        await run("git", ["config", "user.name", "Test"], { cwd: repo });
+        await build(repo);
+        await run("git", ["-c", "core.excludesFile=/dev/null", "add", "."], {
+          cwd: repo,
+        });
+        await run("git", ["commit", "-qm", "catalog"], { cwd: repo });
+        const warnings: string[] = [];
+        const catalog = service({
+          fetch: marketplaceFetch({}),
+          warn: (message) => warnings.push(message),
+        });
+
+        const added = await catalog.addMarketplace({
+          source: `git:${repo}@main`,
+          subdirectory,
+        });
+
+        expect(added).toMatchObject({
+          name: "acme-plugins",
+          entryCount: 1,
+          resolvedCommit: await headCommit(repo),
+        });
+        expect(
+          getPluginMarketplaceIcon(db, "acme-plugins", "notes")?.contentType,
+        ).toBe("image/svg+xml");
+        expect(warnings).toEqual([]);
+      });
+    },
+  );
 
   it("removes a checkout left by a prior process crash", async () => {
     const repo = await gitMarketplace({
@@ -282,7 +867,10 @@ describe("third-party marketplaces", () => {
     await writeFile(join(staleCheckout, "marketplace.json"), "stale");
 
     const catalog = service({ fetch: marketplaceFetch({}) });
-    await catalog.addMarketplace(`git:${repo}@main`);
+    await catalog.addMarketplace({
+      source: `git:${repo}@main`,
+      subdirectory: null,
+    });
 
     expect(await stat(staleCheckout).catch(() => null)).toBeNull();
   });
@@ -302,7 +890,10 @@ describe("third-party marketplaces", () => {
     );
     const catalog = service({ fetch: marketplaceFetch({}) });
 
-    const added = await catalog.addMarketplace(`path:${directory}`);
+    const added = await catalog.addMarketplace({
+      source: `path:${directory}`,
+      subdirectory: null,
+    });
     expect(added).toMatchObject({
       name: "acme-plugins",
       sourceKind: "path",
@@ -313,31 +904,170 @@ describe("third-party marketplaces", () => {
     expect(getPluginMarketplaceIcon(db, "acme-plugins", "notes")).toBeDefined();
   });
 
-  it("refuses a name collision and the reserved bb-community name", async () => {
+  it("stores a path marketplace's screenshots and serves them from the catalog", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "bb-marketplace-shots-"));
+    cleanup.push(directory);
+    await mkdir(join(directory, "screenshots", "notes"), { recursive: true });
+
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    await writeFile(join(directory, "screenshots", "notes", "board.png"), png);
+    await writeFile(
+      join(directory, "screenshots", "notes", "broken.png"),
+      "not a png",
+    );
+    await writeFile(
+      join(directory, "marketplace.json"),
+      JSON.stringify(
+        manifest(
+          "acme-plugins",
+          [
+            entry({
+              category: "utilities",
+              screenshots: [
+                "./screenshots/notes/board.png",
+                "./screenshots/notes/broken.png",
+                "./screenshots/notes/missing.png",
+              ],
+            }),
+          ],
+          { schemaVersion: 2 },
+        ),
+      ),
+    );
+    const warnings: string[] = [];
+    const catalog = service({
+      fetch: marketplaceFetch({}),
+      warn: (message) => warnings.push(message),
+    });
+    await catalog.addMarketplace({
+      source: `path:${directory}`,
+      subdirectory: null,
+    });
+
+    const stored = await catalog.screenshot("acme-plugins", "notes", 0);
+    expect(stored).toMatchObject({ contentType: "image/png" });
+    expect(Buffer.from(stored?.bytes ?? []).equals(png)).toBe(true);
+    expect(
+      await catalog.screenshot("acme-plugins", "notes", 1),
+    ).toBeUndefined();
+    expect(
+      await catalog.screenshot("acme-plugins", "notes", 2),
+    ).toBeUndefined();
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          "broken.png was skipped: screenshot is not a PNG file",
+        ),
+        expect.stringContaining("missing.png was skipped"),
+      ]),
+    );
+
+    const result = (await catalog.search("")).find(
+      (candidate) => candidate.entryId === "notes",
+    );
+    expect(result?.screenshots).toEqual([
+      `/api/v1/plugin-catalog/screenshots/acme-plugins/notes/0?h=${stored?.hash}`,
+    ]);
+
+    const screenshotsDir = join(
+      dataDir,
+      "marketplaces",
+      "screenshots",
+      "acme-plugins",
+    );
+    const firstWrite = await stat(screenshotsDir);
+    await catalog.refreshMarketplaces({ name: "acme-plugins" });
+    expect((await stat(screenshotsDir)).ino).toBe(firstWrite.ino);
+
+    await writeFile(
+      join(directory, "screenshots", "notes", "board.png"),
+      Buffer.concat([png, Buffer.from([0])]),
+    );
+    await catalog.refreshMarketplaces({ name: "acme-plugins" });
+    const changed = await catalog.screenshot("acme-plugins", "notes", 0);
+    expect(changed?.hash).not.toBe(stored?.hash);
+    expect(
+      (await catalog.search("")).find(
+        (candidate) => candidate.entryId === "notes",
+      )?.screenshots,
+    ).toEqual([
+      `/api/v1/plugin-catalog/screenshots/acme-plugins/notes/0?h=${changed?.hash}`,
+    ]);
+
+    await catalog.removeMarketplace("acme-plugins");
+    expect(
+      await catalog.screenshot("acme-plugins", "notes", 0),
+    ).toBeUndefined();
+    expect(await readdir(join(dataDir, "marketplaces", "screenshots"))).toEqual(
+      [],
+    );
+  });
+
+  it("rejects a bundled source from a fetched marketplace", async () => {
+    const bundledUrl = "https://acme.test/bundled-marketplace.json";
+    const catalog = service({
+      fetch: marketplaceFetch({
+        [bundledUrl]: {
+          schemaVersion: 2,
+          name: "acme-bundled",
+          displayName: "Acme Bundled",
+          plugins: [entry({ source: { bundled: { plugin: "docs" } } })],
+        },
+      }),
+    });
+
+    await expect(
+      catalog.addMarketplace({ source: bundledUrl, subdirectory: null }),
+    ).rejects.toThrow(/not allowed in fetched or third-party documents/u);
+  });
+
+  it("refuses name collisions and reserved marketplace names", async () => {
     const catalog = service({
       fetch: marketplaceFetch({
         [ACME_URL]: manifest("acme-plugins", [entry()]),
         "https://impostor.test/marketplace.json": manifest("bb-community", [
           entry(),
         ]),
+        "https://official-impostor.test/marketplace.json": manifest(
+          "bb-official",
+          [entry()],
+        ),
         "https://other.test/marketplace.json": manifest("acme-plugins", [
           entry({ id: "other" }),
         ]),
       }),
     });
 
-    await catalog.addMarketplace(ACME_URL);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
     await expect(
-      catalog.addMarketplace("https://other.test/marketplace.json"),
+      catalog.addMarketplace({
+        source: "https://other.test/marketplace.json",
+        subdirectory: null,
+      }),
     ).rejects.toThrow('marketplace "acme-plugins" is already added');
     await expect(
-      catalog.addMarketplace("https://impostor.test/marketplace.json"),
+      catalog.addMarketplace({
+        source: "https://impostor.test/marketplace.json",
+        subdirectory: null,
+      }),
     ).rejects.toThrow(/"bb-community" is reserved/);
+    await expect(
+      catalog.addMarketplace({
+        source: "https://official-impostor.test/marketplace.json",
+        subdirectory: null,
+      }),
+    ).rejects.toThrow(/"bb-official" is reserved/);
     await expect(catalog.removeMarketplace("bb-community")).rejects.toThrow(
       /cannot be removed/,
     );
-    // The impostor never became a row, and bb-community kept its own catalog.
+    await expect(catalog.removeMarketplace("bb-official")).rejects.toThrow(
+      /cannot be removed/,
+    );
     expect(catalog.listMarketplaces().map((row) => row.name)).toEqual([
+      "bb-official",
       "bb-community",
       "acme-plugins",
     ]);
@@ -354,13 +1084,16 @@ describe("third-party marketplaces", () => {
           }),
         ]),
         [ACME_URL]: manifest("acme-plugins", [
-          entry({ source: { npm: { package: "bb-plugin-notes" } } }),
+          entry({ source: { npm: { package: "acme-notes" } } }),
         ]),
       }),
     });
-    await catalog.refresh(1_000);
-    await catalog.addMarketplace(ACME_URL);
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
+    expect(
+      (await catalog.search("notes")).map((result) => result.marketplace),
+    ).toEqual(["bb-community", "acme-plugins"]);
     await expect(catalog.install({ entryId: "notes" })).rejects.toThrow(
       "notes@bb-community, notes@acme-plugins",
     );
@@ -372,7 +1105,7 @@ describe("third-party marketplaces", () => {
         marketplace: "acme-plugins",
         confirmedSource: {
           kind: "npm",
-          package: "bb-plugin-notes",
+          package: "acme-notes",
           resolvedVersion: "1.4.2",
           resolvedIntegrity: "sha512-listed",
         },
@@ -383,32 +1116,142 @@ describe("third-party marketplaces", () => {
         marketplace: "acme-plugins",
         entryId: "notes",
         pluginId: "notes",
-        source: "npm:bb-plugin-notes",
+        source: "npm:acme-notes",
         selection: { kind: "root" },
-        // The confirmed version and integrity travel to the installer, which
-        // refuses anything else.
         expectedNpmVersion: "1.4.2",
         expectedNpmIntegrity: "sha512-listed",
       },
     ]);
   });
 
-  it("names a bundled official plugin with <id>@bb-community", async () => {
+  it("lists one plugin for entries that share an id and source across marketplaces", async () => {
+    const catalog = service({
+      fetch: marketplaceFetch({
+        [OFFICIAL_URL]: manifest("bb-community", [
+          entry({
+            source: {
+              git: {
+                url: "https://github.com/acme/plugins.git",
+                subdir: "notes",
+                range: "^1.0.0",
+              },
+            },
+          }),
+        ]),
+        [ACME_URL]: manifest("acme-plugins", [
+          entry({
+            displayName: "Acme Notes (vendored listing)",
+            source: {
+              git: {
+                url: "https://github.com/Acme/plugins/",
+                subdir: "./notes",
+                range: "^1.2.0",
+              },
+            },
+          }),
+        ]),
+      }),
+    });
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
+
+    const [only, ...rest] = await catalog.search("acme plugins");
+    expect(rest).toEqual([]);
+    expect(only).toMatchObject({
+      marketplace: "bb-community",
+      displayName: "Acme Notes",
+      installed: false,
+      conflictingInstallSource: null,
+      listings: [
+        {
+          marketplace: "bb-community",
+          entryId: "notes",
+          official: true,
+          source:
+            "git:https://github.com/acme/plugins.git@^1.0.0#notes (tags vX.Y.Z)",
+        },
+        {
+          marketplace: "acme-plugins",
+          marketplaceDisplayName: "Acme Plugins",
+          entryId: "notes",
+          official: false,
+          source:
+            "git:https://github.com/Acme/plugins/@^1.2.0#./notes (tags vX.Y.Z)",
+        },
+      ],
+    });
+
+    upsertInstalledPlugin(db, {
+      id: "notes",
+      source: "git:https://github.com/Acme/plugins/@semver:^1.2.0",
+      provenance: {
+        kind: "catalog",
+        marketplace: "acme-plugins",
+        entryId: "notes",
+      },
+      sourceIntent: {
+        kind: "git",
+        url: "https://github.com/Acme/plugins/",
+        subdirectory: "notes",
+        selector: {
+          kind: "range",
+          range: "^1.2.0",
+          tagPrefix: "",
+          resolvedTag: "v1.2.0",
+        },
+      },
+      exactResolution: { kind: "git", commit: "a".repeat(40) },
+      updateState: {
+        lastCheckAt: null,
+        availableCompatibleVersion: null,
+        newestIncompatibleVersion: null,
+        statusDetail: null,
+      },
+      activeArtifactId: null,
+      rootDir: "/managed/notes",
+      version: "1.2.0",
+      enabled: true,
+    });
+    expect(await catalog.search("notes")).toMatchObject([
+      {
+        marketplace: "acme-plugins",
+        displayName: "Acme Notes (vendored listing)",
+        installed: true,
+        conflictingInstallSource: null,
+        listings: [
+          { marketplace: "bb-community" },
+          { marketplace: "acme-plugins" },
+        ],
+      },
+    ]);
+
+    await useGitUrlRewrite(
+      "https://github.com/acme/plugins.git",
+      await taggedRepo("v1.0.0"),
+    );
+    const plan = await catalog.installPlan({ entryId: "notes" });
+    if (plan.kind !== "marketplace") throw new Error("expected a listing");
+    await expect(
+      catalog.install({
+        entryId: "notes",
+        confirmedSource: plan.resolvedSource,
+      }),
+    ).rejects.toThrow("catalog installation stopped by test");
+    expect(installedCatalogEntries).toMatchObject([
+      {
+        marketplace: "bb-community",
+        source: "git:https://github.com/acme/plugins.git@semver:^1.0.0",
+        selection: { kind: "subdirectory", path: "notes" },
+      },
+    ]);
+  });
+
+  it("names a bundled official plugin with <id>@bb-official", async () => {
     const catalog = createPluginCatalogService({
       db,
       appVersion: "1.0.0",
       marketplaceUrl: OFFICIAL_URL,
       dataDir,
-      bundledPlugins: [
-        {
-          name: "docs",
-          pluginId: "docs",
-          rootDir: join(dataDir, "missing-bundled-plugin"),
-          autoInstall: false,
-          defaultEnabled: true,
-          category: "Context & knowledge",
-        },
-      ],
       plugins: {
         installOfficialPlugin: async (name: string) => {
           installedCatalogEntries.push({ bundled: name });
@@ -425,11 +1268,9 @@ describe("third-party marketplaces", () => {
       fetch: marketplaceFetch({ [OFFICIAL_URL]: manifest("bb-community", []) }),
     });
 
-    // The store lists bundled plugins under bb-community, so the qualified form
-    // the Browse card sends must resolve to the bundled copy.
     await expect(
-      catalog.install({ entryId: "docs", marketplace: "bb-community" }),
-    ).rejects.toThrow(/bundled installation stopped by test|unavailable/u);
+      catalog.install({ entryId: "docs", marketplace: "bb-official" }),
+    ).rejects.toThrow(/bundled installation stopped by test/u);
     await expect(
       catalog.install({ entryId: "docs", marketplace: "acme-plugins" }),
     ).rejects.toThrow('unknown marketplace "acme-plugins"');
@@ -444,8 +1285,8 @@ describe("third-party marketplaces", () => {
         ]),
       }),
     });
-    await catalog.refresh(1_000);
-    await catalog.addMarketplace(ACME_URL);
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
     await expect(
       catalog.install({
@@ -469,14 +1310,14 @@ describe("third-party marketplaces", () => {
     const catalog = service({
       fetch: async (url) =>
         url === ACME_URL
-          ? jsonResponse(
+          ? Response.json(
               manifest("acme-plugins", [
                 entry({ source: { npm: { package: packageName } } }),
               ]),
             )
           : new Response("not found", { status: 404 }),
     });
-    await catalog.addMarketplace(ACME_URL);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
     const plan = await catalog.installPlan({
       entryId: "notes",
       marketplace: "acme-plugins",
@@ -502,7 +1343,7 @@ describe("third-party marketplaces", () => {
         [ACME_URL]: manifest("acme-plugins", [entry()]),
       }),
     });
-    await catalog.addMarketplace(ACME_URL);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
     upsertInstalledPlugin(db, {
       id: "notes",
       source: "git:https://github.com/acme/plugins.git@semver:^1.0.0",
@@ -538,8 +1379,6 @@ describe("third-party marketplaces", () => {
     const removed = await catalog.removeMarketplace("acme-plugins");
     expect(removed.convertedPluginIds).toEqual(["notes"]);
 
-    // Provenance became direct, and every field the update pipeline reads is
-    // untouched — the plugin keeps tracking its recorded git range.
     const row = getInstalledPlugin(db, "notes");
     expect(row).toMatchObject({
       provenance: "direct",
@@ -553,7 +1392,6 @@ describe("third-party marketplaces", () => {
       sourceGitResolvedTag: "notes/v1.0.0",
       gitResolvedCommit: "a".repeat(40),
       enabled: true,
-      removedAt: null,
     });
   });
 
@@ -577,8 +1415,8 @@ describe("third-party marketplaces", () => {
         },
       ),
     });
-    await catalog.refresh(1_000);
-    await catalog.addMarketplace(ACME_URL);
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
     const official = getPluginMarketplaceIcon(
       db,
@@ -587,7 +1425,6 @@ describe("third-party marketplaces", () => {
     );
     const acme = getPluginMarketplaceIcon(db, "acme-plugins", "notes");
     expect(official?.contentHash).not.toBe(acme?.contentHash);
-    // Neither marketplace can read the other's rows.
     expect(
       getPluginMarketplaceIcon(db, "bb-community", "notes"),
     ).toBeUndefined();
@@ -595,7 +1432,6 @@ describe("third-party marketplaces", () => {
       getPluginMarketplaceIcon(db, "acme-plugins", "official-notes"),
     ).toBeUndefined();
 
-    // Removing one marketplace drops only its icons.
     await catalog.removeMarketplace("acme-plugins");
     expect(
       getPluginMarketplaceIcon(db, "bb-community", "official-notes"),
@@ -605,6 +1441,67 @@ describe("third-party marketplaces", () => {
     ).toBeUndefined();
   });
 
+  it("stops reading, listing, and installing from a disabled marketplace", async () => {
+    const fetched: string[] = [];
+    const documents = marketplaceFetch({
+      [OFFICIAL_URL]: manifest("bb-community", [
+        entry({ id: "official-notes" }),
+      ]),
+      [ACME_URL]: manifest("acme-plugins", [
+        entry({ source: { npm: { package: "bb-plugin-notes" } } }),
+      ]),
+    });
+    const catalog = service({
+      fetch: async (url, init) => {
+        fetched.push(url);
+        return documents(url, init);
+      },
+    });
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
+
+    await expect(
+      catalog.setMarketplaceEnabled("bb-official", false),
+    ).rejects.toThrow("cannot be disabled");
+    expect(
+      await catalog.setMarketplaceEnabled("bb-community", false),
+    ).toMatchObject({ name: "bb-community", enabled: false, canDisable: true });
+    await catalog.setMarketplaceEnabled("acme-plugins", false);
+    fetched.length = 0;
+
+    expect(await catalog.search("")).toEqual([]);
+    expect(catalog.status().pluginCount).toBe(0);
+    expect(
+      (await catalog.refreshMarketplaces()).map((result) => result.name),
+    ).toEqual(["bb-official"]);
+    await expect(
+      catalog.refreshMarketplaces({ name: "bb-community" }),
+    ).rejects.toThrow('marketplace "bb-community" is disabled');
+    await expect(
+      catalog.install({ entryId: "notes", marketplace: "acme-plugins" }),
+    ).rejects.toThrow('marketplace "acme-plugins" is disabled');
+    await expect(catalog.install({ entryId: "notes" })).rejects.toThrow(
+      'unknown plugin catalog entry "notes"',
+    );
+    catalog.startPeriodicRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    catalog.stopPeriodicRefresh();
+    expect(fetched).toEqual([]);
+    expect(
+      catalog.listMarketplaces().map((row) => [row.name, row.enabled]),
+    ).toEqual([
+      ["bb-official", true],
+      ["bb-community", false],
+      ["acme-plugins", false],
+    ]);
+
+    await catalog.setMarketplaceEnabled("acme-plugins", true);
+    await expect.poll(() => fetched).toContain(ACME_URL);
+    expect((await catalog.search("")).map((result) => result.entryId)).toEqual([
+      "notes",
+    ]);
+  });
+
   it("leaves bb-community serving when a third-party refresh fails", async () => {
     const warnings: string[] = [];
     let acmeFails = false;
@@ -612,37 +1509,41 @@ describe("third-party marketplaces", () => {
       warn: (message) => warnings.push(message),
       fetch: async (url) => {
         if (url === OFFICIAL_URL) {
-          return jsonResponse(
+          return Response.json(
             manifest("bb-community", [entry({ id: "official-notes" })]),
           );
         }
         if (url === ACME_URL) {
           if (acmeFails) return new Response("boom", { status: 503 });
-          return jsonResponse(manifest("acme-plugins", [entry()]));
+          return Response.json(manifest("acme-plugins", [entry()]));
         }
         return new Response("not found", { status: 404 });
       },
     });
-    await catalog.refresh(1_000);
-    await catalog.addMarketplace(ACME_URL);
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
     acmeFails = true;
 
     const results = await catalog.refreshMarketplaces({ attemptedAt: 2_000 });
     expect(results).toMatchObject([
+      { name: "bb-official", ok: true },
       { name: "bb-community", ok: true },
       { name: "acme-plugins", ok: false },
     ]);
-    expect(results[1]?.error).toContain("503");
+    expect(results[2]?.error).toContain("503");
 
-    // The official catalog refreshed normally, and the failed marketplace kept
-    // serving its last-known-good catalog.
     const marketplaces = catalog.listMarketplaces();
     expect(marketplaces[0]).toMatchObject({
-      name: "bb-community",
+      name: "bb-official",
       lastRefreshAt: 2_000,
       lastError: null,
     });
     expect(marketplaces[1]).toMatchObject({
+      name: "bb-community",
+      lastRefreshAt: 2_000,
+      lastError: null,
+    });
+    expect(marketplaces[2]).toMatchObject({
       name: "acme-plugins",
       entryCount: 1,
       lastAttemptAt: 2_000,
@@ -666,8 +1567,8 @@ describe("third-party marketplaces", () => {
         ]),
       }),
     });
-    await catalog.refresh(1_000);
-    await catalog.addMarketplace(ACME_URL);
+    await refreshCuratedMarketplace(catalog, 1_000);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
     const results = await catalog.search("");
     expect(
@@ -678,8 +1579,6 @@ describe("third-party marketplaces", () => {
       ]),
     ).toEqual([
       ["bb-community", "Interface", "official-notes"],
-      // A third-party marketplace has no curated vocabulary, so its first tag
-      // becomes the section label.
       ["acme-plugins", "Git Tools", "notes"],
       ["acme-plugins", "Git Tools", "zebra"],
     ]);
@@ -692,9 +1591,6 @@ describe("third-party marketplaces", () => {
   });
 
   describe("install plans", () => {
-    // A listed git url must be https, so the fixture repository is reached
-    // through git's own `insteadOf` rewrite. The resolver still runs the real
-    // ls-remote path against a real repository with real tags.
     it("resolves a third-party git range to its current tag and commit", async () => {
       const repo = await mkdtemp(join(tmpdir(), "bb-plugin-repo-"));
       cleanup.push(repo);
@@ -733,7 +1629,7 @@ describe("third-party marketplaces", () => {
           ]),
         }),
       });
-      await catalog.addMarketplace(ACME_URL);
+      await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
       const plan = await catalog.installPlan({
         entryId: "notes",
@@ -752,8 +1648,6 @@ describe("third-party marketplaces", () => {
           subdir: "plugins/notes",
           range: "^1.0.0",
           tagPrefix: "notes/",
-          // The range excludes v2.0.0, and the plan names the commit the
-          // selected tag points at right now.
           resolvedTag: "notes/v1.2.0",
           resolvedCommit: expected,
         },
@@ -768,7 +1662,6 @@ describe("third-party marketplaces", () => {
             entry({
               source: {
                 git: {
-                  // The ".invalid" TLD never resolves, so ls-remote fails fast.
                   url: "https://acme.invalid/missing.git",
                   ref: "v9.9.9",
                 },
@@ -777,7 +1670,7 @@ describe("third-party marketplaces", () => {
           ]),
         }),
       });
-      await catalog.addMarketplace(ACME_URL);
+      await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
       const plan = await catalog.installPlan({
         entryId: "notes",
@@ -796,80 +1689,56 @@ describe("third-party marketplaces", () => {
       ).toBeDefined();
     });
 
-    it("describes an npm listing by package, range, and registry", async () => {
-      const catalog = service({
-        fetch: marketplaceFetch({
-          [ACME_URL]: manifest("acme-plugins", [
-            entry({
-              source: {
-                npm: {
-                  package: "bb-plugin-notes",
-                  tag: "beta",
-                  registry: "https://npm.acme.test",
-                },
-              },
-            }),
-          ]),
-        }),
-      });
-      await catalog.addMarketplace(ACME_URL);
-
-      const plan = await catalog.installPlan({
-        entryId: "notes",
-        marketplace: "acme-plugins",
-      });
-      expect(plan).toMatchObject({
-        kind: "marketplace",
-        source: "npm:bb-plugin-notes@beta",
-        resolvedSource: {
-          kind: "npm",
-          package: "bb-plugin-notes",
-          tag: "beta",
-          registry: "https://npm.acme.test",
-        },
-      });
-    });
-
-    it("names the official catalog without a network round trip", async () => {
+    it("resolves and binds a bb-community git range like a third-party listing", async () => {
+      const repo = await taggedRepo("v1.1.0");
+      const expected = await headCommit(repo);
+      const listedUrl = "https://community.test/bb-plugins.git";
+      await useGitUrlRewrite(listedUrl, repo);
       const catalog = service({
         fetch: marketplaceFetch({
           [OFFICIAL_URL]: manifest("bb-community", [
             entry({
-              id: "official-notes",
-              source: {
-                git: {
-                  // Unreachable on purpose: an official plan must not resolve.
-                  url: "https://github.invalid/bb/plugins.git",
-                  range: "^1.0.0",
-                },
-              },
+              id: "community-notes",
+              source: { git: { url: listedUrl, range: "^1.0.0" } },
             }),
           ]),
         }),
       });
-      await catalog.refresh(1_000);
+      await refreshCuratedMarketplace(catalog, 1_000);
 
-      const plan = await catalog.installPlan({ entryId: "official-notes" });
+      const plan = await catalog.installPlan({ entryId: "community-notes" });
       expect(plan).toMatchObject({
         kind: "marketplace",
         marketplace: "bb-community",
         official: true,
+        author: { name: "Acme", url: "https://github.com/acme" },
         resolvedSource: {
           kind: "git",
-          url: "https://github.invalid/bb/plugins.git",
+          url: listedUrl,
           range: "^1.0.0",
+          resolvedTag: "v1.1.0",
+          resolvedCommit: expected,
         },
       });
       if (plan.kind !== "marketplace") throw new Error("expected a listing");
-      expect(
-        plan.resolvedSource.kind === "git"
-          ? plan.resolvedSource.unresolvedReason
-          : undefined,
-      ).toBeUndefined();
+      await expect(
+        catalog.install({ entryId: "community-notes" }),
+      ).rejects.toThrow(
+        "install refused: confirm the marketplace source first",
+      );
+      await expect(
+        catalog.install({
+          entryId: "community-notes",
+          confirmedSource: plan.resolvedSource,
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
+      expect(installedCatalogEntries).toMatchObject([
+        { marketplace: "bb-community", expectedGitCommit: expected },
+      ]);
     });
   });
 
-  it("refuses an oversize local manifest before reading it", async () => {
+  it("adds a local manifest larger than 1 MiB", async () => {
     const directory = await mkdtemp(join(tmpdir(), "bb-marketplace-big-"));
     cleanup.push(directory);
     const padded = manifest("acme-plugins", [
@@ -881,10 +1750,14 @@ describe("third-party marketplaces", () => {
     );
     const catalog = service({ fetch: marketplaceFetch({}) });
 
-    await expect(catalog.addMarketplace(`path:${directory}`)).rejects.toThrow(
-      /marketplace manifest exceeds/u,
-    );
-    expect(getPluginMarketplace(db, "acme-plugins")).toBeUndefined();
+    await catalog.addMarketplace({
+      source: `path:${directory}`,
+      subdirectory: null,
+    });
+    expect(getPluginMarketplace(db, "acme-plugins")?.lastError).toBeNull();
+    expect(await catalog.search("Acme Notes")).toEqual([
+      expect.objectContaining({ entryId: "notes" }),
+    ]);
   });
 
   it("binds an npm install to the exact version it confirmed", async () => {
@@ -903,13 +1776,12 @@ describe("third-party marketplaces", () => {
         integrity: `sha512-${resolvedVersion}`,
       }),
     });
-    await catalog.addMarketplace(ACME_URL);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
 
     const plan = await catalog.installPlan({
       entryId: "notes",
       marketplace: "acme-plugins",
     });
-    // The plan names exact code, not just the range the listing tracks.
     expect(plan).toMatchObject({
       kind: "marketplace",
       resolvedSource: {
@@ -922,8 +1794,6 @@ describe("third-party marketplaces", () => {
     });
     if (plan.kind !== "marketplace") throw new Error("expected a marketplace");
 
-    // The range now resolves elsewhere: the confirmation no longer describes
-    // what the install would fetch, so the install refuses.
     resolvedVersion = "1.5.0";
     await expect(
       catalog.install({
@@ -934,7 +1804,6 @@ describe("third-party marketplaces", () => {
     ).rejects.toThrow(/source changed after confirmation/u);
     expect(installedCatalogEntries).toEqual([]);
 
-    // Confirming the current resolution installs, bound to that exact pair.
     const current = await catalog.installPlan({
       entryId: "notes",
       marketplace: "acme-plugins",
@@ -957,37 +1826,6 @@ describe("third-party marketplaces", () => {
     ]);
   });
 
-  it("refuses an npm install whose version cannot be resolved", async () => {
-    const npmEntry = entry({
-      source: { npm: { package: "bb-plugin-notes", tag: "beta" } },
-    });
-    const catalog = service({
-      fetch: marketplaceFetch({
-        [OFFICIAL_URL]: manifest("bb-community", []),
-        [ACME_URL]: manifest("acme-plugins", [npmEntry]),
-      }),
-      resolveNpm: async () => ({
-        outcome: "unavailable" as const,
-        detail: "registry is unreachable",
-      }),
-    });
-    await catalog.addMarketplace(ACME_URL);
-
-    const plan = await catalog.installPlan({
-      entryId: "notes",
-      marketplace: "acme-plugins",
-    });
-    if (plan.kind !== "marketplace") throw new Error("expected a marketplace");
-    await expect(
-      catalog.install({
-        entryId: "notes",
-        marketplace: "acme-plugins",
-        confirmedSource: plan.resolvedSource,
-      }),
-    ).rejects.toThrow(/npm source could not be resolved/u);
-    expect(installedCatalogEntries).toEqual([]);
-  });
-
   it("holds the marketplace lock across an install", async () => {
     const order: string[] = [];
     let release = (): void => {};
@@ -1004,8 +1842,6 @@ describe("third-party marketplaces", () => {
           }),
         ]),
       }),
-      // The install re-resolves the source; hold it there so a removal has a
-      // real window to delete the row underneath the install.
       resolveNpm: async () => {
         resolveCalls += 1;
         if (resolveCalls > 1) await gate;
@@ -1016,7 +1852,7 @@ describe("third-party marketplaces", () => {
         };
       },
     });
-    await catalog.addMarketplace(ACME_URL);
+    await catalog.addMarketplace({ source: ACME_URL, subdirectory: null });
     const plan = await catalog.installPlan({
       entryId: "notes",
       marketplace: "acme-plugins",
@@ -1043,8 +1879,6 @@ describe("third-party marketplaces", () => {
       "catalog installation stopped by test",
     );
     await expect(removal).resolves.toMatchObject({ convertedPluginIds: [] });
-    // The removal waited: it cannot delete or retarget the row between the
-    // install plan and the catalog provenance write.
     expect(order).toEqual(["install", "removal"]);
     expect(installedCatalogEntries).toEqual([
       expect.objectContaining({ marketplace: "acme-plugins" }),
@@ -1060,22 +1894,31 @@ describe("third-party marketplaces", () => {
       }),
     });
 
-    await expect(catalog.addMarketplace(ACME_URL)).rejects.toThrow(
-      /invalid marketplace manifest/u,
-    );
+    await expect(
+      catalog.addMarketplace({ source: ACME_URL, subdirectory: null }),
+    ).rejects.toThrow(/invalid marketplace manifest/u);
     expect(getPluginMarketplace(db, "a".repeat(65))).toBeUndefined();
   });
 
   it("refuses a marketplace source bb cannot interpret", async () => {
     const catalog = service({ fetch: marketplaceFetch({}) });
-    await expect(catalog.addMarketplace("acme/marketplace")).rejects.toThrow(
-      /expected "https:/u,
-    );
     await expect(
-      catalog.addMarketplace("http://acme.test/marketplace.json"),
+      catalog.addMarketplace({
+        source: "acme/marketplace",
+        subdirectory: null,
+      }),
+    ).rejects.toThrow(/expected "https:/u);
+    await expect(
+      catalog.addMarketplace({
+        source: "http://acme.test/marketplace.json",
+        subdirectory: null,
+      }),
     ).rejects.toThrow(/plain http is refused/u);
     await expect(
-      catalog.addMarketplace("git:https://acme.test/repo.git@^1.0.0"),
+      catalog.addMarketplace({
+        source: "git:https://acme.test/repo.git@^1.0.0",
+        subdirectory: null,
+      }),
     ).rejects.toThrow(/names one branch, tag, or commit/u);
   });
 });

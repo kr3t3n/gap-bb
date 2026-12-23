@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   collectLogPayloads,
@@ -18,15 +19,21 @@ const searchResult = {
   iconUrl: null,
   iconTinted: false,
   category: "Developer tools",
+  screenshots: [],
+  collections: [],
   source: "builtin:linear",
   repositoryUrl: null,
-  marketplace: "bb-community",
+  marketplace: "bb-official",
   marketplaceDisplayName: "BB Official",
-  publisherKey: "builtin",
+  publisherKey: "bb-official",
   publisherLabel: "BB Official",
   official: true,
+  listings: [],
   author: null,
   installed: false,
+  installedByDefault: false,
+  conflictingInstallSource: null,
+  installs: null,
   compatible: true,
   incompatibleReason: null,
 };
@@ -41,7 +48,6 @@ const bundledPlan = {
   incompatibleReason: null,
 };
 
-/** A third-party listing that ranges over the repository's release tags. */
 const thirdPartyPlan = {
   kind: "marketplace",
   entryId: "notes",
@@ -75,12 +81,16 @@ const installedPlugin = {
   provenance: "catalog",
   isOrphanedBuiltin: false,
   catalogEntryId: "linear",
+  offeredBy: null,
   publisherLabel: "BB Community",
   sourceDisplay: "builtin · linear",
+  sourceNotice: null,
   updateState: {},
   enabled: true,
   description: "Linear issue tools",
   name: "Linear",
+  screenshots: [],
+  collections: [],
   icon: null,
   iconUrl: null,
   status: "running",
@@ -94,6 +104,8 @@ const installedPlugin = {
   app: { hasApp: false, bundle: null },
   logoUrl: null,
   logoDarkUrl: null,
+  providerIds: [],
+  icons: {},
 };
 
 function json(value: object, status = 200): Response {
@@ -108,44 +120,61 @@ describe("bb plugin catalog", () => {
   const register: CommandRegistrar = (program) =>
     registerPluginCommands(program, () => "http://server");
 
-  it("renders catalog search without marketplace qualifiers", async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(json({ results: [searchResult] }));
-
-    await runCommand(["plugin", "search", "lin"], register);
-
-    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("Linear issue tools");
-    expect(output).toContain("compatible");
-    expect(output).not.toContain("Marketplace");
-  });
-
-  it("names the marketplace once a third-party listing appears", async () => {
+  it("names the installed plugin that holds a listing's id", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       json({
         results: [
-          searchResult,
           {
             ...searchResult,
-            entryId: "notes",
-            pluginId: "notes",
-            displayName: "Acme Notes",
-            marketplace: "acme-plugins",
-            marketplaceDisplayName: "Acme Plugins",
-            publisherKey: "acme-plugins",
-            publisherLabel: "Acme Plugins",
-            official: false,
-            author: { name: "Acme", url: null },
+            conflictingInstallSource: "path:/Users/me/git/linear",
           },
         ],
       }),
     );
 
-    await runCommand(["plugin", "search", ""], register);
+    await runCommand(["plugin", "search", "lin"], register);
+
+    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(output).toContain("id in use by path:/Users/me/git/linear");
+    expect(output).not.toContain("compatible");
+  });
+
+  it("names every marketplace that lists the same plugin source", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      json({
+        results: [
+          {
+            ...searchResult,
+            marketplace: "bb-community",
+            marketplaceDisplayName: "BB Community",
+            listings: [
+              {
+                marketplace: "bb-community",
+                marketplaceDisplayName: "BB Community",
+                publisherLabel: "BB Community",
+                entryId: "linear",
+                official: true,
+                source: "npm:bb-plugin-linear",
+              },
+              {
+                marketplace: "acme-plugins",
+                marketplaceDisplayName: "Acme Plugins",
+                publisherLabel: "Acme Plugins",
+                entryId: "linear",
+                official: false,
+                source: "npm:bb-plugin-linear",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    await runCommand(["plugin", "search", "lin"], register);
 
     const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
     expect(output).toContain("Marketplace");
-    expect(output).toContain("Acme Plugins");
-    expect(output).toContain("BB Official");
+    expect(output).toContain("BB Community, Acme");
   });
 
   it("outputs raw catalog search results as JSON", async () => {
@@ -167,7 +196,8 @@ describe("bb plugin catalog", () => {
 
     expect(fetch).toHaveBeenCalledTimes(1);
     const body = JSON.parse(String(vi.mocked(fetch).mock.calls[0]?.[1]?.body));
-    expect(body.source).toMatch(/^path:.*\/linear$/);
+    expect(body.source.startsWith("path:")).toBe(true);
+    expect(body.source.endsWith(`${sep}linear`)).toBe(true);
   });
 
   it("installs a pasted GitHub repository URL as a direct source", async () => {
@@ -247,8 +277,6 @@ describe("bb plugin catalog", () => {
         ),
     ).toEqual(["git:github.com/acme/bb-plugins@semver:linear/:^1.2.0"]);
 
-    // A prefix means nothing without a range spec, and it must not silently
-    // rewrite a spec that already states its selector.
     const errorSpy = vi.mocked(console.error);
     for (const args of [
       ["plugin", "install", "git:github.com/acme/bb-plugins", "--yes"],
@@ -292,6 +320,46 @@ describe("bb plugin catalog", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])(
+    "fails an install whose plugin cannot load (json: %s)",
+    async (json_) => {
+      const broken = {
+        ...installedPlugin,
+        status: "error",
+        statusDetail: "server.js threw on load",
+      };
+      vi.mocked(fetch).mockResolvedValueOnce(
+        json({ ok: true, plugin: broken }),
+      );
+
+      await expect(
+        runCommand(
+          [
+            "plugin",
+            "install",
+            "path:/linear",
+            "--yes",
+            ...(json_ ? ["--json"] : []),
+          ],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+
+      expect(console.error).toHaveBeenCalledWith(
+        "Error: server.js threw on load",
+      );
+      if (json_) {
+        expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+          JSON.stringify(
+            { ok: false, plugin: broken, error: "server.js threw on load" },
+            null,
+            2,
+          ),
+        ]);
+      }
+    },
+  );
+
   it("keeps install --json free of human trust preamble output", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       json({ ok: true, plugin: installedPlugin }),
@@ -319,8 +387,6 @@ describe("bb plugin catalog", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       "http://server/api/v1/plugin-catalog/search?q=linear",
     );
-    // The plan is the routing authority: the confirmation describes what the
-    // server would install, not what the CLI guessed.
     expect(fetchMock.mock.calls[1]?.[0]).toBe(
       "http://server/api/v1/plugin-catalog/install-plan?entryId=linear",
     );
@@ -362,6 +428,40 @@ describe("bb plugin catalog", () => {
     );
     expect(output).toContain("subdirectory: plugins/notes");
     expect(output).toContain("semver range: ^1.0.0 (tags notes/vX.Y.Z)");
+    expect(output).toContain("resolves to tag: notes/v1.2.0");
+    expect(output).toContain(`resolves to commit: ${"b".repeat(40)}`);
+  });
+
+  it("confirms a bb-community listing's resolved source like a third-party one", async () => {
+    const communityPlan = {
+      ...thirdPartyPlan,
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+      publisherKey: "bb-community",
+      publisherLabel: "BB Community",
+      official: true,
+    };
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(json({ plan: communityPlan }))
+      .mockResolvedValueOnce(json({ ok: true, plugin: installedPlugin }));
+
+    await runCommand(
+      ["plugin", "install", "notes@bb-community", "--yes"],
+      register,
+    );
+
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      entryId: "notes",
+      marketplace: "bb-community",
+      confirmedSource: communityPlan.resolvedSource,
+    });
+    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(output).toContain("Installing Acme Notes (notes@bb-community)");
+    expect(output).toContain(
+      "marketplace: BB Community — ships with BB, not reviewed by BB",
+    );
+    expect(output).toContain("author: Acme (https://github.com/acme)");
     expect(output).toContain("resolves to tag: notes/v1.2.0");
     expect(output).toContain(`resolves to commit: ${"b".repeat(40)}`);
   });
@@ -436,22 +536,6 @@ describe("bb plugin catalog", () => {
     expect(readlineMocks.question).toHaveBeenCalledWith("Install? [y/N] ");
   });
 
-  it("routes entry@marketplace to that marketplace without a search", async () => {
-    const fetchMock = vi.mocked(fetch);
-    fetchMock
-      .mockResolvedValueOnce(json({ plan: bundledPlan }))
-      .mockResolvedValueOnce(json({ ok: true, plugin: installedPlugin }));
-
-    await runCommand(
-      ["plugin", "install", "linear@bb-community", "--yes"],
-      register,
-    );
-
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "http://server/api/v1/plugin-catalog/install-plan?entryId=linear&marketplace=bb-community",
-    );
-  });
-
   it("reports both interpretations and direct-source escape hatches", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(json({ results: [] }));
 
@@ -468,8 +552,6 @@ describe("bb plugin catalog", () => {
 
   it("no longer advertises the remote catalog command group", async () => {
     const pluginHelp = await getHelpOutput(["plugin"], register);
-    // Neither a `catalog` nor a `marketplace` command may come back; the words
-    // themselves are fine because `search` describes what it reads.
     expect(pluginHelp).not.toMatch(/^\s+catalog/mu);
     expect(pluginHelp).not.toMatch(/^\s+marketplace/mu);
     expect(pluginHelp).not.toMatch(/^\s+submit\b/mu);

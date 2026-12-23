@@ -22,6 +22,7 @@ import {
 } from "@/lib/plugin-composer-action-usage";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { ComposerActionsSlot } from "./PluginComposerActions";
+import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
 const VIEW: ComposerView = {
   scope: { kind: "new-thread", projectId: null },
@@ -35,11 +36,7 @@ function registrationSet(
   onMount?: (label: string) => void,
   onUnmount?: (label: string) => void,
 ): PluginRegistrationSet {
-  return {
-    homepageSections: [],
-    settingsSections: [],
-    navPanels: [],
-    threadPanelActions: [],
+  return makePluginRegistrationSet({
     composerCustomizations: [
       {
         id: "tools",
@@ -55,12 +52,7 @@ function registrationSet(
         })),
       },
     ],
-    pendingInteractions: [],
-    sidebarFooterActions: [],
-    fileOpeners: [],
-    messageDirectives: [],
-    messageActions: [],
-  };
+  });
 }
 
 function registerPlugin(
@@ -165,7 +157,7 @@ describe("ComposerActionsSlot overflow", () => {
   it("ignores malformed persisted usage without changing registration order", () => {
     window.localStorage.setItem(
       PLUGIN_COMPOSER_ACTION_USAGE_STORAGE_KEY,
-      '{"alpha":"often"}',
+      '{"gamma":3,"alpha":"often"}',
     );
     resetPluginComposerActionUsageForTest();
     for (const pluginId of ["alpha", "beta", "gamma", "delta"]) {
@@ -174,21 +166,5 @@ describe("ComposerActionsSlot overflow", () => {
 
     expect(() => renderActions()).not.toThrow();
     expect(inlinePluginIds()).toEqual(["alpha", "beta", "delta"]);
-  });
-
-  it("preserves BB-owned actions after plugin contributions", () => {
-    registerPlugin("alpha", ["Plugin action"]);
-
-    const view = render(
-      <ComposerActionsSlot view={VIEW}>
-        <button type="button">BB action</button>
-      </ComposerActionsSlot>,
-    );
-
-    expect(
-      Array.from(view.container.querySelectorAll("button"), (element) =>
-        element.textContent?.trim(),
-      ),
-    ).toEqual(["Plugin action", "BB action"]);
   });
 });

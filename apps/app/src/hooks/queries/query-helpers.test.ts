@@ -1,36 +1,26 @@
 import { describe, expect, it } from "vitest";
+import type { ThreadListEntry } from "@bb/domain";
 import type {
-  ThreadListEntry,
-  ThreadWithRuntime,
-  WorkspaceStatus,
-} from "@bb/domain";
-import {
-  makeWorkspaceMergeBase,
-  makeWorkspaceStatus,
-  makeWorkspaceWorkingTree,
-} from "@bb/test-helpers";
-import type {
-  EnvironmentDiffBranchesResponse,
-  EnvironmentStatusResponse,
   ProjectBranchesResponse,
+  SidebarBootstrapResponse,
   ThreadResponse,
   ThreadTimelineResponse,
 } from "@bb/server-contract";
 import {
-  getCachedEnvironmentRefWorkspaceStateInvalidationQueryKeys,
-  getEnvironmentWorkspaceStateInvalidationQueryKeys,
-  optimisticallyInsertThread,
-} from "../cache-owners/query-cache";
+  makeProjectWithThreadsResponse,
+  makeSidebarBootstrapResponse,
+} from "@/test/fixtures/projects";
 import {
-  environmentDiffFilesQueryKeyPrefix,
-  environmentDiffPatchQueryKeyPrefix,
-  environmentWorkStatusQueryKey,
+  makeThreadResponse as makeThreadResponseFixture,
+  makeThreadTimelineResponse as makeThreadTimelineResponseFixture,
+} from "@/test/fixtures/thread-responses";
+import { optimisticallyInsertThread } from "../cache-owners/query-cache";
+import {
+  sidebarNavigationQueryKey,
   threadListQueryKey,
   threadsQueryKey,
 } from "./query-keys";
 import {
-  resolveEnvironmentMergeBaseBranchesPlaceholder,
-  resolveEnvironmentWorkStatusPlaceholder,
   resolveProjectSourceBranchesPlaceholder,
   resolveThreadPlaceholder,
   resolveThreadTimelinePlaceholder,
@@ -38,41 +28,21 @@ import {
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { HttpError } from "@/lib/api";
 import { BbHttpError } from "@/lib/sdk";
-import { isTransientReadError, requireEnabledQueryArg } from "./query-helpers";
-
-describe("requireEnabledQueryArg", () => {
-  it("returns the value when present", () => {
-    expect(
-      requireEnabledQueryArg({
-        value: "thr_1",
-        hookName: "useThread",
-        argName: "thread id",
-      }),
-    ).toBe("thr_1");
-  });
-
-  it("keeps a numeric zero rather than treating it as missing", () => {
-    expect(
-      requireEnabledQueryArg({
-        value: 0,
-        hookName: "useCount",
-        argName: "count",
-      }),
-    ).toBe(0);
-  });
-
-  it.each([null, undefined, ""])("throws when the value is %p", (value) => {
-    expect(() =>
-      requireEnabledQueryArg({
-        value,
-        hookName: "useThread",
-        argName: "thread id",
-      }),
-    ).toThrow("useThread: thread id is required when query is enabled");
-  });
-});
+import { isTransientReadError } from "./query-helpers";
 
 describe("isTransientReadError", () => {
+  it("retries coded transport errors but never HTTP failures", () => {
+    expect(
+      isTransientReadError({ code: "transport_error", message: "Offline" }),
+    ).toBe(true);
+    expect(
+      isTransientReadError({
+        code: "handler_error",
+        status: 500,
+        message: "Failed to fetch",
+      }),
+    ).toBe(false);
+  });
   it("matches browser transport failures but not HTTP responses", () => {
     expect(isTransientReadError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isTransientReadError(new TypeError("Load failed"))).toBe(true);
@@ -98,20 +68,6 @@ describe("isTransientReadError", () => {
   });
 });
 
-function makeStatusResponse(
-  state: WorkspaceStatus["workingTree"]["state"],
-): EnvironmentStatusResponse {
-  return {
-    outcome: "available",
-    workspace: makeWorkspaceStatus({
-      workingTree: makeWorkspaceWorkingTree({ state }),
-      checkout: { kind: "branch", branchName: "feature", headSha: null },
-      branch: { currentBranch: "feature", defaultBranch: "main" },
-      mergeBase: makeWorkspaceMergeBase({ baseRef: "origin/main" }),
-    }),
-  };
-}
-
 function makeProjectBranchesResponse(): ProjectBranchesResponse {
   return {
     branches: ["main"],
@@ -124,6 +80,7 @@ function makeProjectBranchesResponse(): ProjectBranchesResponse {
     defaultBranch: "main",
     defaultBranchRelation: "equal",
     defaultWorktreeBaseBranch: "origin/main",
+    isWorktree: false,
     hasUncommittedChanges: false,
     operation: { kind: "none" },
     originDefaultBranch: "origin/main",
@@ -133,121 +90,57 @@ function makeProjectBranchesResponse(): ProjectBranchesResponse {
   };
 }
 
-function makeEnvironmentDiffBranchesResponse(): EnvironmentDiffBranchesResponse {
-  return {
-    branches: ["main"],
-    branchesTruncated: false,
-    remoteBranches: ["origin/main"],
-    remoteBranchesTruncated: false,
-    selectedBranch: null,
-  };
-}
-
-function makeThreadWithRuntime(
-  thread: Partial<ThreadWithRuntime> = {},
-): ThreadWithRuntime {
-  return {
+function makeThreadResponse(
+  thread: Partial<ThreadResponse> = {},
+): ThreadResponse {
+  return makeThreadResponseFixture({
     id: "thread-1",
     projectId: "project-1",
-    providerId: "codex",
     createdAt: 1,
     status: "active",
     updatedAt: 1,
     lastReadAt: null,
     latestAttentionAt: 1,
     environmentId: "env-1",
-    title: null,
-    titleFallback: null,
-    sectionId: null,
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    archivedAt: null,
-    pinnedAt: null,
-    deletedAt: null,
     runtime: {
       displayStatus: "waiting-for-host",
-      hostReconnectGraceExpiresAt: null,
     },
+    canSpawnChild: false,
+    failedTurn: null,
     ...thread,
-  };
+  });
+}
+
+function makeSidebarNavigation(): SidebarBootstrapResponse {
+  return makeSidebarBootstrapResponse({
+    projects: [
+      makeProjectWithThreadsResponse({
+        id: "project-1",
+        name: "Project",
+        createdAt: 1,
+        updatedAt: 1,
+      }),
+    ],
+  });
 }
 
 function makeThreadTimelineResponse(
   rows: ThreadTimelineResponse["rows"],
 ): ThreadTimelineResponse {
-  return {
-    activePromptMode: null,
-    activeThinking: null,
-    activeWorkflows: [],
-    activeBackgroundCommands: [],
-    pendingTodos: null,
-    goal: null,
-    modelFallback: null,
-    maxSeq: 0,
+  return makeThreadTimelineResponseFixture({
     rows,
     timelinePage: {
-      kind: "latest",
-      segmentLimit: 20,
       returnedSegmentCount: rows.length > 0 ? 1 : 0,
-      hasOlderRows: false,
       olderCursor: null,
+      historySnapshot: "snapshot-1",
+      olderRowsSourceSeqEnd: null,
     },
-  };
-}
-
-describe("resolveEnvironmentWorkStatusPlaceholder", () => {
-  it("reuses previous work status only for the same thread query", () => {
-    const previousStatus = makeStatusResponse("clean");
-    const previousNotApplicableStatus: EnvironmentStatusResponse = {
-      outcome: "not_applicable",
-      reason: "non_git_environment",
-      message: "Workspace status is not available for non-git environments",
-    };
-
-    expect(
-      resolveEnvironmentWorkStatusPlaceholder(
-        previousStatus,
-        ["environmentWorkStatus", "thread-1", null],
-        "thread-1",
-      ),
-    ).toBe(previousStatus);
-
-    expect(
-      resolveEnvironmentWorkStatusPlaceholder(
-        previousStatus,
-        ["environmentWorkStatus", "thread-1", null],
-        "thread-2",
-      ),
-    ).toBeUndefined();
-
-    expect(
-      resolveEnvironmentWorkStatusPlaceholder(
-        previousNotApplicableStatus,
-        ["environmentWorkStatus", "thread-1", null],
-        "thread-1",
-      ),
-    ).toBe(previousNotApplicableStatus);
-
-    expect(
-      resolveEnvironmentWorkStatusPlaceholder(
-        previousNotApplicableStatus,
-        ["environmentWorkStatus", "thread-1", null],
-        "thread-2",
-      ),
-    ).toBeUndefined();
   });
-});
+}
 
 describe("resolveThreadPlaceholder", () => {
   it("reuses previous thread data only for the same thread query", () => {
-    const previousThread: ThreadResponse = {
-      ...makeThreadWithRuntime({ id: "thread-1" }),
-      activeBackgroundAgentCount: 0,
-      canSpawnChild: false,
-    };
+    const previousThread = makeThreadResponse({ id: "thread-1" });
 
     expect(
       resolveThreadPlaceholder(
@@ -279,6 +172,7 @@ describe("resolveThreadTimelinePlaceholder", () => {
         text: "Done",
         sourceSeqStart: 1,
         sourceSeqEnd: 1,
+        messageSeq: 1,
         startedAt: 1,
         createdAt: 1,
         attachments: null,
@@ -400,154 +294,101 @@ describe("resolveProjectSourceBranchesPlaceholder", () => {
   });
 });
 
-describe("resolveEnvironmentMergeBaseBranchesPlaceholder", () => {
-  it("reuses previous branch data only when the environment, limit, and selected branch match", () => {
-    const previousBranches = makeEnvironmentDiffBranchesResponse();
-
-    expect(
-      resolveEnvironmentMergeBaseBranchesPlaceholder({
-        previousData: previousBranches,
-        previousQueryKey: [
-          "environmentMergeBaseBranches",
-          "env-1",
-          "",
-          50,
-          "origin/main",
-        ],
-        environmentId: "env-1",
-        limit: 50,
-        selectedBranch: "origin/main",
-      }),
-    ).toBe(previousBranches);
-
-    expect(
-      resolveEnvironmentMergeBaseBranchesPlaceholder({
-        previousData: previousBranches,
-        previousQueryKey: [
-          "environmentMergeBaseBranches",
-          "env-1",
-          "",
-          50,
-          "origin/main",
-        ],
-        environmentId: "env-2",
-        limit: 50,
-        selectedBranch: "origin/main",
-      }),
-    ).toBeUndefined();
-
-    expect(
-      resolveEnvironmentMergeBaseBranchesPlaceholder({
-        previousData: previousBranches,
-        previousQueryKey: [
-          "environmentMergeBaseBranches",
-          "env-1",
-          "",
-          50,
-          "origin/main",
-        ],
-        environmentId: "env-1",
-        limit: 50,
-        selectedBranch: "main",
-      }),
-    ).toBeUndefined();
-  });
-});
-
-describe("getEnvironmentWorkspaceStateInvalidationQueryKeys", () => {
-  it("targets workspace-derived status and the observer-backed diff TOC, but never the observer-less patch cache", () => {
-    const queryKeys = getEnvironmentWorkspaceStateInvalidationQueryKeys({
-      environmentId: "env-1",
-    });
-
-    expect(queryKeys).toEqual([
-      ["environmentWorkStatus", "env-1"],
-      ["environmentPullRequest", "env-1"],
-      ["environmentDiffFiles", "env-1"],
-      ["environmentFilePreview", "env-1"],
-    ]);
-    // The patch cache is observer-less; invalidation is a no-op for it, so it
-    // must be evicted (removeEnvironmentDiffPatchQueries) rather than appearing
-    // in any invalidate-key list.
-    expect(queryKeys).not.toContainEqual(
-      environmentDiffPatchQueryKeyPrefix("env-1"),
-    );
-  });
-});
-
-describe("getCachedEnvironmentRefWorkspaceStateInvalidationQueryKeys", () => {
-  it("targets only merge-base-dependent work status and the diff TOC/patch caches", () => {
-    const { queryClient } = createQueryClientTestHarness();
-
-    queryClient.setQueryData(
-      environmentWorkStatusQueryKey("env-1", null),
-      null,
-    );
-    queryClient.setQueryData(
-      environmentWorkStatusQueryKey("env-1", "main"),
-      null,
-    );
-    queryClient.setQueryData(
-      environmentWorkStatusQueryKey("env-2", "main"),
-      null,
-    );
-
-    const queryKeys =
-      getCachedEnvironmentRefWorkspaceStateInvalidationQueryKeys(queryClient, {
-        environmentId: "env-1",
-      });
-
-    // Only the merge-base-scoped work status for env-1, plus the observer-backed
-    // diff TOC cache (invalidated by prefix — a moved merge base affects every
-    // ref-derived diff target). The observer-less patch cache is absent: it is
-    // evicted separately via removeEnvironmentDiffPatchQueries.
-    expect(queryKeys).toHaveLength(2);
-    expect(queryKeys).toContainEqual(
-      environmentWorkStatusQueryKey("env-1", "main"),
-    );
-    expect(queryKeys).toContainEqual(
-      environmentDiffFilesQueryKeyPrefix("env-1"),
-    );
-    expect(queryKeys).not.toContainEqual(
-      environmentDiffPatchQueryKeyPrefix("env-1"),
-    );
-    expect(queryKeys).not.toContainEqual(
-      environmentWorkStatusQueryKey("env-1", null),
-    );
-    expect(queryKeys).not.toContainEqual(
-      environmentWorkStatusQueryKey("env-2", "main"),
-    );
-  });
-});
-
 describe("optimisticallyInsertThread", () => {
   it("does not treat the prefix-only threads key as an active thread list", () => {
     const { queryClient } = createQueryClientTestHarness();
     queryClient.setQueryData(threadsQueryKey(), []);
 
-    optimisticallyInsertThread(queryClient, makeThreadWithRuntime());
+    optimisticallyInsertThread(queryClient, makeThreadResponse());
 
     expect(
       queryClient.getQueryData<ThreadListEntry[]>(threadsQueryKey()),
     ).toEqual([]);
   });
 
-  it("preserves the server-provided runtime state", () => {
+  it("places a new thread on its selected machine in the first cached sidebar row", () => {
+    const { queryClient } = createQueryClientTestHarness();
+    queryClient.setQueryData(
+      sidebarNavigationQueryKey(),
+      makeSidebarNavigation(),
+    );
+
+    optimisticallyInsertThread(
+      queryClient,
+      makeThreadResponse(),
+      "host-selected",
+    );
+
+    expect(
+      queryClient.getQueryData<SidebarBootstrapResponse>(
+        sidebarNavigationQueryKey(),
+      )?.projects[0]?.threads[0]?.environmentHostId,
+    ).toBe("host-selected");
+  });
+
+  it("projects queued work into the thread list and sidebar immediately", () => {
     const { queryClient } = createQueryClientTestHarness();
     const threadListKey = threadListQueryKey({
       archived: false,
       projectId: "project-1",
     });
     queryClient.setQueryData(threadListKey, []);
+    queryClient.setQueryData(
+      sidebarNavigationQueryKey(),
+      makeSidebarNavigation(),
+    );
 
-    optimisticallyInsertThread(queryClient, makeThreadWithRuntime());
+    optimisticallyInsertThread(
+      queryClient,
+      makeThreadResponse({ queuedMessageCount: 1 }),
+    );
 
-    const [thread] =
-      queryClient.getQueryData<ThreadListEntry[]>(threadListKey) ?? [];
-    expect(thread?.runtime).toEqual({
-      displayStatus: "waiting-for-host",
-      hostReconnectGraceExpiresAt: null,
+    expect(
+      queryClient.getQueryData<ThreadListEntry[]>(threadListKey)?.[0]
+        ?.queuedWork,
+    ).toBe("waiting");
+    expect(
+      queryClient.getQueryData<SidebarBootstrapResponse>(
+        sidebarNavigationQueryKey(),
+      )?.projects[0]?.threads[0]?.queuedWork,
+    ).toBe("waiting");
+  });
+
+  it("adds queued work without replacing newer realtime row state", () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const threadListKey = threadListQueryKey({
+      archived: false,
+      projectId: "project-1",
     });
+    queryClient.setQueryData(threadListKey, []);
+    queryClient.setQueryData(
+      sidebarNavigationQueryKey(),
+      makeSidebarNavigation(),
+    );
+    optimisticallyInsertThread(
+      queryClient,
+      makeThreadResponse({
+        runtime: {
+          displayStatus: "active",
+          failure: null,
+        },
+      }),
+    );
+
+    optimisticallyInsertThread(
+      queryClient,
+      makeThreadResponse({ queuedMessageCount: 1 }),
+    );
+
+    const listThread =
+      queryClient.getQueryData<ThreadListEntry[]>(threadListKey)?.[0];
+    const sidebarThread = queryClient.getQueryData<SidebarBootstrapResponse>(
+      sidebarNavigationQueryKey(),
+    )?.projects[0]?.threads[0];
+    expect(listThread?.runtime.displayStatus).toBe("active");
+    expect(listThread?.queuedWork).toBe("waiting");
+    expect(sidebarThread?.runtime.displayStatus).toBe("active");
+    expect(sidebarThread?.queuedWork).toBe("waiting");
   });
 
   it("respects the originKind filter when inserting source-derived threads", () => {
@@ -560,11 +401,9 @@ describe("optimisticallyInsertThread", () => {
     });
     queryClient.setQueryData(forkListKey, []);
 
-    // A hidden thread (a side chat, say) must not contaminate the parent's
-    // fork-filtered list.
     optimisticallyInsertThread(
       queryClient,
-      makeThreadWithRuntime({
+      makeThreadResponse({
         id: "side-chat-1",
         sourceThreadId: "source-1",
         originKind: "fork",
@@ -575,10 +414,9 @@ describe("optimisticallyInsertThread", () => {
       [],
     );
 
-    // A fork of the same parent does belong in the fork list.
     optimisticallyInsertThread(
       queryClient,
-      makeThreadWithRuntime({
+      makeThreadResponse({
         id: "fork-1",
         sourceThreadId: "source-1",
         originKind: "fork",

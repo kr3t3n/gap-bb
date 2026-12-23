@@ -1,17 +1,21 @@
+import type { ThreadEvent } from "@bb/domain";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { HostDaemonAcpLaunchSpec } from "@bb/host-daemon-contract";
 import {
+  deprioritizeAgentWorkload,
+  preferOutOfMemoryKill,
   sanitizeInheritedChildProcessEnv,
-  spawnPortablePipedProcess,
-  stopProcessGroupLeaderFirst,
-  supportsProcessGroups,
+  spawnManagedProcess,
+  type ManagedProcess,
 } from "@bb/process-utils";
 import type { BridgeProtocolAdapter } from "./bridge-protocol-adapter.js";
 import type { CreateBridgeAdapterOptions } from "./provider-adapter.js";
+import {
+  bridgeLaunchProcessKey,
+  providerProcessKey,
+} from "./bridge-launch-process-key.js";
 import { createProviderForId } from "./provider-registry.js";
-import { filterSkillRootsForProvider } from "./runtime-skill-roots.js";
 import {
   ignoredJsonRpcResultSchema,
   PROVIDER_BRIDGE_RECORD_DIR_ENV,
@@ -26,10 +30,11 @@ import type {
   AgentRuntimeProcessExitThreadState,
   AgentRuntimeSkillRoot,
 } from "./types.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
-export interface RuntimeProviderProcess {
+export interface RuntimeProviderProcess extends ManagedProcess {
   adapter: BridgeProtocolAdapter;
-  child: ChildProcess;
+  bridgeLaunchKey: string;
   expectedShutdownExpectations: number;
   exitFinalized: Promise<void>;
   identity: RuntimeProviderIdentityState;
@@ -46,14 +51,13 @@ interface RuntimeProviderProcessLineArgs {
   providerProcess: RuntimeProviderProcess;
 }
 
+interface RuntimeProviderDeferredEventsArgs {
+  events: ThreadEvent[];
+  providerProcess: RuntimeProviderProcess;
+  sourceThreadId: string;
+}
+
 interface RuntimeProviderProcessManagerArgs {
-  additionalWorkspaceWriteRoots: readonly string[];
-  /**
-   * Builds the adapter for a provider process. Defaults to the bridge
-   * registry (`createProviderForId`); the process-lifecycle tests substitute
-   * an adapter whose process spec points at a raw script, to exercise spawn,
-   * stderr and exit mechanics below the protocol.
-   */
   createAdapter?: (
     providerId: string,
     options: CreateBridgeAdapterOptions,
@@ -61,11 +65,6 @@ interface RuntimeProviderProcessManagerArgs {
   bridgeBundleDir: string | undefined;
   bridgeNodeEnv?: Record<string, string>;
   bridgeNodeExecutablePath?: string;
-  /**
-   * Snapshots a thread's turn/provider state for the process-exit
-   * notification. Invoked before `onProviderThreadDetached` clears the
-   * state, so exit consumers still see what the dead process was running.
-   */
   captureThreadExitState: (
     threadId: string,
   ) => AgentRuntimeProcessExitThreadState;
@@ -74,11 +73,9 @@ interface RuntimeProviderProcessManagerArgs {
   ) => RuntimeProviderIdentityState;
   env: Record<string, string> | undefined;
   getNextRequestId: () => number;
+  handleDeferredEvents: (args: RuntimeProviderDeferredEventsArgs) => void;
   handleStdoutLine: (args: RuntimeProviderProcessLineArgs) => void;
   onProcessExit: AgentRuntimeOptions["onProcessExit"];
-  onProviderIdentityWaitersInterrupted: (
-    providerProcess: RuntimeProviderProcess,
-  ) => void;
   onProviderThreadDetached: (threadId: string) => void;
   onStderr: AgentRuntimeOptions["onStderr"];
   skillRoots: readonly AgentRuntimeSkillRoot[];
@@ -86,8 +83,8 @@ interface RuntimeProviderProcessManagerArgs {
 }
 
 interface EnsureRuntimeProviderArgs {
-  acpLaunchSpec?: HostDaemonAcpLaunchSpec;
-  bridgeLaunch?: AgentRuntimeBridgeLaunch;
+  bridgeLaunch: AgentRuntimeBridgeLaunch;
+  skillRoots?: readonly AgentRuntimeSkillRoot[];
   processKey: string;
   providerId: string;
 }
@@ -101,6 +98,16 @@ interface ShutdownRuntimeProviderArgs {
   processKey: string;
   providerId: string;
   timeoutMs?: number;
+}
+
+export interface RekeyedProviderProcess {
+  fromProcessKey: string;
+  toProcessKey: string;
+}
+
+export interface ReconfigureProviderSkillRootsResult {
+  rekeyedProcesses: RekeyedProviderProcess[];
+  unappliedProcessCount: number;
 }
 
 interface CleanupFailedStartupArgs {
@@ -117,6 +124,7 @@ interface TerminateProviderProcessArgs {
 
 interface SpawnProviderArgs {
   adapter: BridgeProtocolAdapter;
+  bridgeLaunchKey: string;
   processKey: string;
   providerId: string;
 }
@@ -130,53 +138,15 @@ interface ProviderProcessExitedErrorArgs {
   providerId: string;
   status: ProviderProcessExitStatus;
   stderrTail: Buffer;
+  expected: boolean;
 }
 
 const PROVIDER_STDERR_TAIL_MAX_BYTES = 4_000;
 const PROVIDER_PROCESS_CLOSE_GRACE_MS = 1_000;
 
-const BRIDGE_PROCESS_KEY_MARKER = "#bridge:";
-
-interface BridgeProcessKeyParts {
-  /** Everything before the artifact hash (provider id, thread-scoped prefix). */
-  base: string;
-  /** The plugin artifact hash the process was spawned from. */
-  hash: string;
-  /** Any launch-fingerprint suffix that follows the hash (e.g. `#acp:…`). */
-  suffix: string;
-}
-
-/**
- * Split a plugin-bridge process key into the parts that identify the same
- * provider configuration (`base` + `suffix`) and the artifact it was spawned
- * from (`hash`). Non-bridge keys return null.
- */
-function parseBridgeProcessKey(
-  processKey: string,
-): BridgeProcessKeyParts | null {
-  const markerIndex = processKey.indexOf(BRIDGE_PROCESS_KEY_MARKER);
-  if (markerIndex === -1) {
-    return null;
-  }
-  const base = processKey.slice(0, markerIndex);
-  const rest = processKey.slice(markerIndex + BRIDGE_PROCESS_KEY_MARKER.length);
-  const suffixIndex = rest.indexOf("#");
-  if (suffixIndex === -1) {
-    return { base, hash: rest, suffix: "" };
-  }
-  return {
-    base,
-    hash: rest.slice(0, suffixIndex),
-    suffix: rest.slice(suffixIndex),
-  };
-}
-
-/** Same provider configuration, any artifact/declaration generation. */
-function bridgeConfigurationKey(parts: BridgeProcessKeyParts): string {
-  return `${parts.base}\u0000${parts.suffix}`;
-}
-
 class ProviderProcessExitedError extends Error {
+  readonly code: "provider_process_exited" | undefined;
+
   constructor(args: ProviderProcessExitedErrorArgs) {
     const stderr = formatProviderStderr(args.stderrTail);
     super(
@@ -184,6 +154,7 @@ class ProviderProcessExitedError extends Error {
         (stderr ? `\nstderr: ${stderr}` : ""),
     );
     this.name = "ProviderProcessExitedError";
+    this.code = args.expected ? undefined : "provider_process_exited";
   }
 }
 
@@ -191,20 +162,110 @@ export class RuntimeProviderProcessManager {
   private readonly args: RuntimeProviderProcessManagerArgs;
   private readonly processes = new Map<string, RuntimeProviderProcess>();
   private readonly providerStarting = new Map<string, Promise<void>>();
-  /**
-   * The artifact+declaration hash most recently ensured for each bridge
-   * configuration (`base` + `suffix` of the process key). A process whose own
-   * hash differs from this has been superseded by a plugin update and is kept
-   * alive only by the threads that already run on it.
-   */
-  private readonly currentBridgeHashByConfiguration = new Map<string, string>();
+  private readonly providerRetiring = new Map<string, Promise<void>>();
+  private readonly currentProcessKeyByProviderId = new Map<string, string>();
+  private skillRoots: readonly AgentRuntimeSkillRoot[];
   private shuttingDown = false;
 
   constructor(args: RuntimeProviderProcessManagerArgs) {
     this.args = args;
+    this.skillRoots = args.skillRoots;
+  }
+
+  async reconfigureSkillRoots(
+    skillRoots: readonly AgentRuntimeSkillRoot[],
+  ): Promise<ReconfigureProviderSkillRootsResult> {
+    this.skillRoots = skillRoots;
+    const rekeyedProcesses: RekeyedProviderProcess[] = [];
+    let unappliedProcessCount = 0;
+    for (const [processKey, providerProcess] of [...this.processes]) {
+      const nextProcessKey = providerProcessKey({
+        bridgeLaunchKey: providerProcess.bridgeLaunchKey,
+        providerId: providerProcess.providerId,
+        skillRoots,
+      });
+      if (nextProcessKey === processKey) {
+        continue;
+      }
+      const applied = await this.reconfigureProcessSkillRoots({
+        providerProcess,
+        skillRoots,
+      });
+      if (!applied) {
+        unappliedProcessCount += 1;
+        continue;
+      }
+      if (
+        this.processes.has(nextProcessKey) ||
+        this.providerStarting.has(nextProcessKey)
+      ) {
+        continue;
+      }
+      this.processes.delete(processKey);
+      providerProcess.processKey = nextProcessKey;
+      this.processes.set(nextProcessKey, providerProcess);
+      if (
+        this.currentProcessKeyByProviderId.get(providerProcess.providerId) ===
+        processKey
+      ) {
+        this.currentProcessKeyByProviderId.set(
+          providerProcess.providerId,
+          nextProcessKey,
+        );
+      }
+      rekeyedProcesses.push({
+        fromProcessKey: processKey,
+        toProcessKey: nextProcessKey,
+      });
+    }
+    return { rekeyedProcesses, unappliedProcessCount };
+  }
+
+  private async reconfigureProcessSkillRoots(args: {
+    providerProcess: RuntimeProviderProcess;
+    skillRoots: readonly AgentRuntimeSkillRoot[];
+  }): Promise<boolean> {
+    const { providerProcess } = args;
+    const processKey = providerProcess.processKey;
+    if (
+      hasChildProcessExited(providerProcess.child) ||
+      this.providerStarting.has(processKey) ||
+      this.providerRetiring.has(processKey)
+    ) {
+      return false;
+    }
+    const plan = providerProcess.adapter.buildCommandPlan({
+      type: "skills/reconfigure",
+      skillRoots: args.skillRoots,
+    });
+    if (plan.kind !== "request") {
+      return false;
+    }
+    try {
+      await sendJsonRpcRequest({
+        child: providerProcess.child,
+        message: plan,
+        pending: providerProcess.pending,
+        getNextId: this.args.getNextRequestId,
+        resultSchema: ignoredJsonRpcResultSchema,
+      });
+    } catch (error) {
+      this.args.onStderr?.(
+        `Provider "${providerProcess.providerId}" did not apply the changed skill catalog: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+    return this.processes.get(processKey) === providerProcess;
   }
 
   async ensureProvider(args: EnsureRuntimeProviderArgs): Promise<void> {
+    if (this.shuttingDown) return;
+    const retirement = this.providerRetiring.get(args.processKey);
+    if (retirement !== undefined) {
+      await retirement;
+      if (this.shuttingDown) return;
+    }
+
     const existing = this.providerStarting.get(args.processKey);
     if (existing) {
       await existing;
@@ -215,9 +276,8 @@ export class RuntimeProviderProcessManager {
     if (existingProcess !== undefined) {
       if (!hasChildProcessExited(existingProcess.child)) return;
       await existingProcess.exitFinalized;
+      if (this.shuttingDown) return;
 
-      // Another caller may have started the replacement while this caller
-      // waited for the exited process to finish draining its stdio.
       const concurrentStart = this.providerStarting.get(args.processKey);
       if (concurrentStart !== undefined) {
         await concurrentStart;
@@ -227,37 +287,27 @@ export class RuntimeProviderProcessManager {
     }
 
     const startPromise = (async () => {
-      const adapter = this.getAdapter(
-        args.providerId,
-        args.acpLaunchSpec,
-        args.bridgeLaunch,
-      );
+      const adapter = this.getAdapter(args.providerId, args.bridgeLaunch);
       const providerProcess = this.spawnProvider({
         adapter,
+        bridgeLaunchKey: bridgeLaunchProcessKey(args.bridgeLaunch),
         processKey: args.processKey,
         providerId: args.providerId,
       });
 
       try {
         if (hasChildProcessExited(providerProcess.child)) {
-          const stderr = formatProviderStderr(
+          const formattedStderr = formatProviderStderr(
             providerProcess.stderrTail,
-          )?.slice(0, 500);
+          );
+          const stderr =
+            formattedStderr === null
+              ? null
+              : sliceUtf16Head(formattedStderr, 500);
           throw new Error(
             `Provider "${args.providerId}" exited during startup with ${formatChildProcessExitStatus(providerProcess.child)}` +
               (stderr ? `\nstderr: ${stderr}` : ""),
           );
-        }
-
-        const initCmd = adapter.buildCommandPlan({ type: "initialize" });
-        if (initCmd.kind === "request") {
-          await sendJsonRpcRequest({
-            child: providerProcess.child,
-            message: initCmd,
-            pending: providerProcess.pending,
-            getNextId: this.args.getNextRequestId,
-            resultSchema: ignoredJsonRpcResultSchema,
-          });
         }
 
         for (const request of adapter.buildPostInitializeRequests()) {
@@ -271,18 +321,16 @@ export class RuntimeProviderProcessManager {
             });
             request.onResult(result);
           } catch (error) {
+            if (this.shuttingDown) return;
             if (request.required) throw error;
           }
         }
 
-        const providerSkillRoots = filterSkillRootsForProvider({
-          providerId: args.providerId,
-          skillRoots: this.args.skillRoots,
-        });
-        if (providerSkillRoots.length > 0) {
+        const skillRoots = args.skillRoots ?? this.skillRoots;
+        if (skillRoots.length > 0) {
           const skillRootsCmd = adapter.buildCommandPlan({
             type: "skills/configure",
-            skillRoots: providerSkillRoots,
+            skillRoots,
           });
           if (skillRootsCmd.kind === "request") {
             await sendJsonRpcRequest({
@@ -295,6 +343,7 @@ export class RuntimeProviderProcessManager {
           }
         }
       } catch (startupError) {
+        if (this.shuttingDown) return;
         await this.cleanupFailedStartup({
           processKey: args.processKey,
           providerId: args.providerId,
@@ -319,76 +368,24 @@ export class RuntimeProviderProcessManager {
     await this.retireStaleBridgeProcesses(args);
   }
 
-  /**
-   * A plugin update changes the bridge artifact hash, which is part of the
-   * process key, so the new artifact spawns a fresh process beside the old
-   * one. Threads keep their process until they are released, but a process
-   * that owns no thread (model listing, maintenance) has nothing left to
-   * retire it — it would leak one node process per superseded artifact until
-   * daemon shutdown. Retire those here.
-   */
   private async retireStaleBridgeProcesses(
     args: EnsureRuntimeProviderArgs,
   ): Promise<void> {
-    const current = parseBridgeProcessKey(args.processKey);
-    if (current === null) {
-      return;
-    }
-    this.currentBridgeHashByConfiguration.set(
-      bridgeConfigurationKey(current),
-      current.hash,
-    );
+    this.currentProcessKeyByProviderId.set(args.providerId, args.processKey);
+    const bridgeLaunchKey = bridgeLaunchProcessKey(args.bridgeLaunch);
     const staleKeys = [...this.processes.entries()]
-      .filter(([processKey, providerProcess]) => {
-        if (
-          processKey === args.processKey ||
-          providerProcess.providerId !== args.providerId ||
-          providerProcess.identity.threadIds.size > 0
-        ) {
-          return false;
-        }
-        const other = parseBridgeProcessKey(processKey);
-        return (
-          other !== null &&
-          other.base === current.base &&
-          other.suffix === current.suffix &&
-          other.hash !== current.hash
-        );
-      })
+      .filter(
+        ([processKey, providerProcess]) =>
+          processKey !== args.processKey &&
+          providerProcess.providerId === args.providerId &&
+          providerProcess.bridgeLaunchKey !== bridgeLaunchKey &&
+          providerProcess.identity.threadIds.size === 0,
+      )
       .map(([processKey]) => processKey);
 
     for (const processKey of staleKeys) {
       await this.shutdownProvider({ processKey, providerId: args.providerId });
     }
-  }
-
-  /**
-   * The other half of {@link retireStaleBridgeProcesses}: a superseded process
-   * that still owned a thread survived that sweep, and the sweep only runs
-   * when a process is ensured. Releasing its last thread is the moment it
-   * becomes retirable, so the release path calls this — otherwise a plugin
-   * updated mid-session leaks its old bridge process until daemon shutdown.
-   */
-  async retireSupersededBridgeProcessIfIdle(
-    providerProcess: RuntimeProviderProcess,
-  ): Promise<void> {
-    if (providerProcess.identity.threadIds.size > 0) {
-      return;
-    }
-    const parts = parseBridgeProcessKey(providerProcess.processKey);
-    if (parts === null) {
-      return;
-    }
-    const currentHash = this.currentBridgeHashByConfiguration.get(
-      bridgeConfigurationKey(parts),
-    );
-    if (currentHash === undefined || currentHash === parts.hash) {
-      return;
-    }
-    await this.shutdownProvider({
-      processKey: providerProcess.processKey,
-      providerId: providerProcess.providerId,
-    });
   }
 
   requireProviderProcess(
@@ -417,6 +414,9 @@ export class RuntimeProviderProcessManager {
   }
 
   async shutdownProvider(args: ShutdownRuntimeProviderArgs): Promise<void> {
+    const existingRetirement = this.providerRetiring.get(args.processKey);
+    if (existingRetirement !== undefined) return existingRetirement;
+
     const providerProcess = this.processes.get(args.processKey);
     if (!providerProcess) {
       return;
@@ -428,13 +428,20 @@ export class RuntimeProviderProcessManager {
     }
 
     providerProcess.expectedShutdownExpectations += 1;
-    await this.terminateProviderProcess({
+    const retirement = this.terminateProviderProcess({
       providerProcess,
       timeoutMs: args.timeoutMs,
+    }).then(async () => {
+      if (hasChildProcessExited(providerProcess.child)) {
+        await providerProcess.exitFinalized;
+      }
     });
-    if (hasChildProcessExited(providerProcess.child)) {
-      await providerProcess.exitFinalized;
-    }
+    this.providerRetiring.set(args.processKey, retirement);
+    await retirement.finally(() => {
+      if (this.providerRetiring.get(args.processKey) === retirement) {
+        this.providerRetiring.delete(args.processKey);
+      }
+    });
   }
 
   async shutdown(): Promise<void> {
@@ -442,22 +449,11 @@ export class RuntimeProviderProcessManager {
     const shutdownPromises: Promise<void>[] = [];
 
     for (const [processKey, providerProcess] of this.processes) {
-      if (!hasChildProcessExited(providerProcess.child)) {
-        // Leader first: the bridge handles SIGTERM by closing its CLI
-        // sessions gracefully. Group SIGTERM/SIGKILL only on escalation.
-        shutdownPromises.push(
-          stopProcessGroupLeaderFirst({
-            child: providerProcess.child,
-            timeoutMs: 5000,
-            killGraceMs: 0,
-          }),
-        );
-      }
+      shutdownPromises.push(this.terminateProviderProcess({ providerProcess }));
       for (const [, pending] of providerProcess.pending) {
         pending.reject(new Error("Runtime shutting down"));
       }
       providerProcess.pending.clear();
-      this.args.onProviderIdentityWaitersInterrupted(providerProcess);
 
       for (const threadId of providerProcess.identity.threadIds) {
         this.args.onProviderThreadDetached(threadId);
@@ -470,13 +466,10 @@ export class RuntimeProviderProcessManager {
 
   private getAdapter(
     providerId: string,
-    acpLaunchSpec: HostDaemonAcpLaunchSpec | undefined,
-    bridgeLaunch: AgentRuntimeBridgeLaunch | undefined,
+    bridgeLaunch: AgentRuntimeBridgeLaunch,
   ): BridgeProtocolAdapter {
     const adapterOptions = {
-      additionalWorkspaceWriteRoots: this.args.additionalWorkspaceWriteRoots,
-      ...(acpLaunchSpec !== undefined ? { acpLaunchSpec } : {}),
-      ...(bridgeLaunch !== undefined ? { bridgeLaunch } : {}),
+      bridgeLaunch,
       bridgeBundleDir: this.args.bridgeBundleDir,
       ...(this.args.bridgeNodeEnv !== undefined
         ? { bridgeNodeEnv: this.args.bridgeNodeEnv }
@@ -499,31 +492,29 @@ export class RuntimeProviderProcessManager {
       ...this.args.env,
       ...processConfig.env,
     };
-    // Record mode: the daemon forwards one root directory; each bridge
-    // process records under its provider's subdirectory so the layout is
-    // `<root>/<providerId>/<threadId>/<direction>.ndjson`.
     const recordRoot = env[PROVIDER_BRIDGE_RECORD_DIR_ENV];
     if (recordRoot !== undefined && recordRoot !== "") {
       env[PROVIDER_BRIDGE_RECORD_DIR_ENV] = join(recordRoot, args.providerId);
     }
 
-    // Lead a process group so shutdown can also reap grandchildren the
-    // provider CLI starts (background dev servers, MCP servers, ...).
-    const child = spawnPortablePipedProcess({
+    const managed = spawnManagedProcess({
       command: processConfig.command,
       args: processConfig.args,
       cwd: this.args.workspacePath,
-      detached: supportsProcessGroups(),
       env,
     });
+    const { child } = managed;
+    deprioritizeAgentWorkload(child.pid);
+    preferOutOfMemoryKill(child.pid);
     let finalizeExit: () => void = () => undefined;
     const exitFinalized = new Promise<void>((resolve) => {
       finalizeExit = resolve;
     });
 
     const providerProcess: RuntimeProviderProcess = {
-      child,
+      ...managed,
       adapter: args.adapter,
+      bridgeLaunchKey: args.bridgeLaunchKey,
       expectedShutdownExpectations: 0,
       exitFinalized,
       interactiveRequestScope: randomUUID(),
@@ -535,10 +526,20 @@ export class RuntimeProviderProcessManager {
       stderrTail: Buffer.alloc(0),
     };
 
-    // Bounded rather than `readline`: a bridge is plugin-delivered code, and
-    // one runaway or never-terminated line on its stdout would otherwise grow
-    // a buffer inside the daemon until the whole host process dies. The stderr
-    // tail beside it has always been bounded this way.
+    args.adapter.onDeferredEvents((sourceThreadId, events) => {
+      if (
+        this.shuttingDown ||
+        !this.isCurrentProviderProcess({ providerProcess })
+      ) {
+        return;
+      }
+      this.args.handleDeferredEvents({
+        events,
+        providerProcess,
+        sourceThreadId,
+      });
+    });
+
     readBoundedLines({
       input: child.stdout,
       onLine: (line) => {
@@ -619,14 +620,7 @@ export class RuntimeProviderProcessManager {
         signal: signal ?? null,
       };
       exitStatus = status;
-      // `exit` can precede the final stdout/stderr data events. Prefer
-      // `close`, which fires after stdio closes, so final provider output is
-      // consumed before pending requests and diagnostics are settled. Bound
-      // the wait because a descendant can inherit and hold a pipe open.
       closeGraceTimer = setTimeout(() => {
-        // Stop an inherited pipe from outliving its provider entry. Otherwise
-        // a descendant can emit stale protocol messages after the replacement
-        // process has become current, and the unread streams remain retained.
         child.stdout.destroy();
         child.stderr.destroy();
         handleExit(status);
@@ -659,7 +653,6 @@ export class RuntimeProviderProcessManager {
       pending.reject(args.startupError);
     }
     args.providerProcess.pending.clear();
-    this.args.onProviderIdentityWaitersInterrupted(args.providerProcess);
 
     await this.terminateProviderProcess({
       providerProcess: args.providerProcess,
@@ -669,17 +662,14 @@ export class RuntimeProviderProcessManager {
   private async terminateProviderProcess(
     args: TerminateProviderProcessArgs,
   ): Promise<void> {
-    if (hasChildProcessExited(args.providerProcess.child)) {
-      return;
-    }
-
-    // Leader first: the bridge handles SIGTERM by closing its CLI sessions
-    // gracefully. Group SIGTERM/SIGKILL only on escalation.
-    await stopProcessGroupLeaderFirst({
-      child: args.providerProcess.child,
-      timeoutMs: args.timeoutMs ?? 5000,
-      killGraceMs: 1000,
+    const result = await args.providerProcess.stop({
+      gracePeriodMs: args.timeoutMs ?? 5000,
     });
+    if (result.treeTermination === "unverified") {
+      this.args.onStderr?.(
+        "Provider process exited, but descendant cleanup could not be confirmed",
+      );
+    }
   }
 
   private handleProviderProcessError(args: ProviderProcessErrorArgs): void {
@@ -696,7 +686,6 @@ export class RuntimeProviderProcessManager {
       );
     }
     args.providerProcess.pending.clear();
-    this.args.onProviderIdentityWaitersInterrupted(args.providerProcess);
 
     this.args.onProcessExit?.({
       providerId: args.providerId,
@@ -717,9 +706,16 @@ export class RuntimeProviderProcessManager {
       args.providerProcess,
     );
     this.processes.delete(args.providerProcess.processKey);
+    if (!expected) {
+      void this.terminateProviderProcess({
+        providerProcess: args.providerProcess,
+      }).catch((error: Error) => {
+        this.args.onStderr?.(
+          `Provider process cleanup failed: ${error.message}`,
+        );
+      });
+    }
     const threadIds = [...args.providerProcess.identity.threadIds];
-    // Snapshot per-thread state before detaching clears it; the exit
-    // notification below is the last place this state is observable.
     const threads = threadIds.map((threadId) =>
       this.args.captureThreadExitState(threadId),
     );
@@ -732,11 +728,11 @@ export class RuntimeProviderProcessManager {
           providerId: args.providerId,
           status: { code: args.code, signal: args.signal },
           stderrTail: args.providerProcess.stderrTail,
+          expected,
         }),
       );
     }
     args.providerProcess.pending.clear();
-    this.args.onProviderIdentityWaitersInterrupted(args.providerProcess);
 
     this.args.onProcessExit?.({
       providerId: args.providerId,
@@ -758,12 +754,7 @@ export class RuntimeProviderProcessManager {
   }
 }
 
-/**
- * Whether a child process has terminated, covering both normal exits
- * (`exitCode`) and signal terminations (`signalCode`). Node reports a
- * signal-killed child with a null `exitCode` and a set `signalCode`.
- */
-function hasChildProcessExited(child: ChildProcess): boolean {
+export function hasChildProcessExited(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
 }
 
@@ -852,7 +843,6 @@ function consumeProviderStderrChunk(args: {
 function consumeExpectedProviderProcessShutdown(
   providerProcess: RuntimeProviderProcess,
 ): boolean {
-  // One process exit consumes all outstanding explicit shutdown requests.
   const expected = providerProcess.expectedShutdownExpectations > 0;
   providerProcess.expectedShutdownExpectations = 0;
   return expected;

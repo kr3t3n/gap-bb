@@ -1,22 +1,21 @@
-/**
- * Codex interactive requests: decoding codex's approval requests into canonical
- * pending interactions, and encoding canonical resolutions back into codex
- * approval responses — including the permission-profile mapping both
- * directions need.
- */
-
+import { z } from "zod";
 import {
   ProviderRequestDecodeError as ProviderRequestDecodeErrorValue,
   ProviderResponseEncodeError,
-  type BuildInteractiveResponseArgs,
+  isApprovalInteractionOutcome,
+  providerInteractionOutcomeSchema,
+  userQuestionInteractionOutcomeSchema,
+  type ApprovalInteractionOutcome,
   type DecodedInteractiveRequest,
   type ProviderInboundRequest,
   type PendingInteractionApprovalDecision,
   type PendingInteractionGrantablePermissionProfile,
   type PendingInteractionGrantedPermissionProfile,
   type PendingInteractionRequestedPermissionProfile,
-  isApprovalPendingInteractionPayload,
-  isApprovalPendingInteractionResolution,
+  type ProviderInteractionOutcome,
+  type UnansweredInteractionCause,
+  type UserQuestionInteractionOutcome,
+  type UserQuestionPendingInteractionPayload,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { CodexMacOsPermissionItem } from "./extension-kinds.js";
 import { normalizePendingInteractionRequestedPermissionProfile } from "./pending-interaction-normalization.js";
@@ -24,9 +23,19 @@ import type { CommandExecutionRequestApprovalResponse } from "./generated/codex-
 import type { FileChangeRequestApprovalResponse } from "./generated/codex-app-server/schema/v2/FileChangeRequestApprovalResponse.js";
 import type { PermissionsRequestApprovalResponse } from "./generated/codex-app-server/schema/v2/PermissionsRequestApprovalResponse.js";
 import {
+  CODEX_MCP_ELICITATION_CANCEL_RESPONSE,
+  normalizeCodexMcpElicitation,
+  parseCodexMcpElicitation,
+  buildCodexMcpElicitationResponse,
+  type CodexNativeMcpElicitationResponse,
+} from "./mcp-elicitation.js";
+import { CODEX_MCP_ELICITATION_KIND } from "./mcp-elicitation-permission.js";
+import { codexMcpElicitationTitle } from "./mcp-elicitation-title.js";
+import {
   codexCommandExecutionRequestApprovalParamsSchema,
   codexFileChangeRequestApprovalParamsSchema,
   codexPermissionsRequestApprovalParamsSchema,
+  codexToolRequestUserInputParamsSchema,
 } from "./schemas.js";
 import type {
   CodexAdditionalPermissions,
@@ -35,10 +44,12 @@ import type {
   CodexSimpleCommandApprovalDecision,
 } from "./schemas.js";
 
-type CodexInteractiveResponse =
+export type CodexInteractiveResponse =
   | CommandExecutionRequestApprovalResponse
   | FileChangeRequestApprovalResponse
-  | PermissionsRequestApprovalResponse;
+  | PermissionsRequestApprovalResponse
+  | { answers: Record<string, { answers: string[] }> }
+  | CodexNativeMcpElicitationResponse;
 
 function assertNever(value: never): never {
   throw new ProviderResponseEncodeError(`Unexpected value: ${String(value)}`);
@@ -46,7 +57,7 @@ function assertNever(value: never): never {
 
 function requireGrantedPermissions(
   args: Extract<
-    BuildInteractiveResponseArgs["resolution"],
+    ApprovalInteractionOutcome["resolution"],
     { decision: "allow_once" | "allow_for_session" }
   >,
 ) {
@@ -88,14 +99,130 @@ function filterSessionDecisionWithoutGrant(
   return filtered;
 }
 
+function buildCodexUserQuestionId(
+  questionId: string,
+  optionIndex: number,
+): string {
+  return `${questionId}:option-${optionIndex + 1}`;
+}
+
+function buildCodexUserQuestionPayload(params: {
+  questions: Array<{
+    id: string;
+    header: string;
+    question: string;
+    isSecret: boolean;
+    options: Array<{ label: string; description: string }> | null;
+  }>;
+}): UserQuestionPendingInteractionPayload {
+  const payload = userQuestionInteractionOutcomeSchema.shape.payload.safeParse({
+    kind: "user_question",
+    questions: params.questions.map((question) => ({
+      id: question.id,
+      prompt: question.question,
+      shortLabel: question.header,
+      multiSelect: false,
+      options: question.options?.map((option, optionIndex) => ({
+        value: buildCodexUserQuestionId(question.id, optionIndex),
+        label: option.label,
+        description: option.description,
+      })),
+      allowFreeText: true,
+      required: true,
+    })),
+  });
+  if (!payload.success) {
+    throw new ProviderRequestDecodeErrorValue(payload.error.message);
+  }
+  return payload.data;
+}
+
+function buildCodexUserQuestionResponse(args: UserQuestionInteractionOutcome): {
+  answers: Record<string, { answers: string[] }>;
+} {
+  const answers: Record<string, { answers: string[] }> = {};
+  for (const question of args.payload.questions) {
+    const answer = args.resolution.answers[question.id];
+    if (!answer) {
+      throw new ProviderResponseEncodeError(
+        `Missing answer for user question '${question.id}'`,
+      );
+    }
+    const selected = answer.selected.map((value) => {
+      const option = question.options?.find(
+        (candidate) => candidate.value === value,
+      );
+      if (!option) {
+        throw new ProviderResponseEncodeError(
+          `Unknown selected option '${value}' for user question '${question.id}'`,
+        );
+      }
+      return option.label;
+    });
+    const values = answer.freeText ? [...selected, answer.freeText] : selected;
+    if (values.length === 0) {
+      throw new ProviderResponseEncodeError(
+        `Answer for user question '${question.id}' is empty`,
+      );
+    }
+    answers[question.id] = { answers: values };
+  }
+  return { answers };
+}
+
+export const CODEX_QUESTION_REQUEST_METHODS = [
+  "mcpServer/elicitation/request",
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "item/permissions/requestApproval",
+  "item/tool/requestUserInput",
+] as const;
+
+type CodexQuestionRequestMethod =
+  (typeof CODEX_QUESTION_REQUEST_METHODS)[number];
+
+export function isCodexQuestionRequestMethod(
+  method: string,
+): method is CodexQuestionRequestMethod {
+  return CODEX_QUESTION_REQUEST_METHODS.some(
+    (questionMethod) => questionMethod === method,
+  );
+}
+
 export function decodeCodexInteractiveRequest(
   request: ProviderInboundRequest,
 ): DecodedInteractiveRequest | null {
   if (typeof request.id !== "string" && typeof request.id !== "number") {
     return null;
   }
+  const method = request.method;
+  if (!isCodexQuestionRequestMethod(method)) {
+    return null;
+  }
 
-  switch (request.method) {
+  switch (method) {
+    case "mcpServer/elicitation/request": {
+      try {
+        const { threadId, turnId, elicitation } = normalizeCodexMcpElicitation(
+          request.params,
+        );
+        return {
+          requestId: request.id,
+          method: request.method,
+          providerThreadId: threadId,
+          turnId,
+          payload: {
+            kind: CODEX_MCP_ELICITATION_KIND,
+            title: codexMcpElicitationTitle(elicitation),
+            data: elicitation,
+          },
+        };
+      } catch (error) {
+        throw new ProviderRequestDecodeErrorValue(
+          `Invalid Codex MCP elicitation envelope: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     case "item/commandExecution/requestApproval": {
       const parsed = codexCommandExecutionRequestApprovalParamsSchema.safeParse(
         request.params,
@@ -207,24 +334,124 @@ export function decodeCodexInteractiveRequest(
         },
       };
     }
-    default:
-      return null;
+    case "item/tool/requestUserInput": {
+      const parsed = codexToolRequestUserInputParamsSchema.safeParse(
+        request.params,
+      );
+      if (!parsed.success) {
+        return null;
+      }
+      if (parsed.data.questions.some((question) => question.isSecret)) {
+        throw new ProviderRequestDecodeErrorValue(
+          "Codex secret user input is not supported by the BB question form",
+        );
+      }
+      return {
+        requestId: request.id,
+        method: request.method,
+        providerThreadId: parsed.data.threadId,
+        turnId: parsed.data.turnId,
+        payload: buildCodexUserQuestionPayload(parsed.data),
+      };
+    }
+  }
+}
+
+const requestAnswerResolutionSchema = z.object({
+  kind: z.literal("request_answer"),
+});
+
+export type CodexInteractiveResult =
+  | { kind: "answered"; response: CodexInteractiveResponse }
+  | {
+      kind: "unanswered";
+      cause: UnansweredInteractionCause;
+      response: CodexInteractiveResponse | null;
+    };
+
+export function buildCodexInteractiveResult(
+  payload: DecodedInteractiveRequest["payload"],
+  runtimeResult: PromiseSettledResult<unknown>,
+): CodexInteractiveResult {
+  const response =
+    payload.kind === CODEX_MCP_ELICITATION_KIND
+      ? CODEX_MCP_ELICITATION_CANCEL_RESPONSE
+      : null;
+  if (runtimeResult.status === "rejected") {
+    return {
+      kind: "unanswered",
+      cause: {
+        kind: "runtime-error",
+        message:
+          runtimeResult.reason instanceof Error
+            ? runtimeResult.reason.message
+            : String(runtimeResult.reason),
+      },
+      response,
+    };
+  }
+  const outcome = providerInteractionOutcomeSchema.safeParse({
+    payload,
+    resolution: runtimeResult.value,
+  });
+  if (
+    !outcome.success ||
+    (payload.kind === CODEX_MCP_ELICITATION_KIND &&
+      !requestAnswerResolutionSchema.safeParse(runtimeResult.value).success)
+  ) {
+    return {
+      kind: "unanswered",
+      cause: { kind: "unreadable-resolution" },
+      response,
+    };
+  }
+  try {
+    return {
+      kind: "answered",
+      response: buildCodexInteractiveResponse(outcome.data),
+    };
+  } catch (error) {
+    if (!(error instanceof ProviderResponseEncodeError)) throw error;
+    return {
+      kind: "unanswered",
+      cause: { kind: "unmappable-answer", detail: error.message },
+      response: null,
+    };
   }
 }
 
 export function buildCodexInteractiveResponse(
-  args: BuildInteractiveResponseArgs,
+  args: ProviderInteractionOutcome,
 ): CodexInteractiveResponse {
-  if (
-    !isApprovalPendingInteractionPayload(args.request.payload) ||
-    !isApprovalPendingInteractionResolution(args.resolution)
-  ) {
-    throw new ProviderResponseEncodeError(
-      "Codex user-question interactive requests are unsupported",
+  if (args.payload.kind === "user_question") {
+    return buildCodexUserQuestionResponse(
+      userQuestionInteractionOutcomeSchema.parse(args),
     );
   }
-
-  switch (args.request.payload.subject.kind) {
+  if (!isApprovalInteractionOutcome(args)) {
+    if (args.payload.kind !== CODEX_MCP_ELICITATION_KIND) {
+      throw new ProviderResponseEncodeError(
+        `Unsupported Codex interaction outcome: ${args.payload.kind}`,
+      );
+    }
+    if (
+      !("kind" in args.resolution) ||
+      args.resolution.kind !== "request_answer"
+    ) {
+      return CODEX_MCP_ELICITATION_CANCEL_RESPONSE;
+    }
+    try {
+      return buildCodexMcpElicitationResponse(
+        parseCodexMcpElicitation(args.payload.data),
+        args.resolution.value,
+      );
+    } catch (error) {
+      throw new ProviderResponseEncodeError(
+        `Invalid Codex MCP elicitation response: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  switch (args.payload.subject.kind) {
     case "command": {
       const response: CommandExecutionRequestApprovalResponse = {
         decision: toCodexCommandApprovalDecision(args.resolution.decision),
@@ -257,24 +484,18 @@ export function buildCodexInteractiveResponse(
       };
       return response;
     }
-    // Plan review is Claude's ExitPlanMode approval; Codex never raises one.
     case "plan":
       throw new ProviderResponseEncodeError(
         "Codex plan-review interactive requests are unsupported",
       );
-    // Unsupported until WS5: this bridge raises no tool_use subject yet.
     case "tool_use":
       throw new ProviderResponseEncodeError(
-        "tool_use approval subjects are not produced by the Codex bridge until WS5",
+        "tool_use approval subjects are not produced by the Codex bridge",
       );
     default:
-      return assertNever(args.request.payload.subject);
+      return assertNever(args.payload.subject);
   }
 }
-
-// ---------------------------------------------------------------------------
-// Permission-profile and approval-decision mapping
-// ---------------------------------------------------------------------------
 
 const codexToPendingInteractionApprovalDecision = {
   accept: "allow_once",
@@ -332,13 +553,6 @@ function toPendingInteractionPermissionProfile(
   });
 }
 
-/**
- * The grantable part of a codex permission profile. A macOS profile is not
- * grantable through bb's provider-neutral permission layer; it rides the
- * timeline as a `provider-codex/macos-permission` item instead
- * (`extractCodexMacOsPermissionRequest`), so the approval it came with still
- * reaches the user.
- */
 function toPendingInteractionGrantablePermissionProfile(
   permissions: CodexAdditionalPermissions | CodexRequestedPermissionProfile,
 ): PendingInteractionGrantablePermissionProfile {
@@ -355,11 +569,6 @@ export interface CodexMacOsPermissionRequest {
   item: CodexMacOsPermissionItem;
 }
 
-/**
- * The macOS permission profile a command approval asks for, when it asks for
- * one. Decoded beside the approval (never instead of it) so the bridge can
- * put the profile on the timeline as its own row.
- */
 export function extractCodexMacOsPermissionRequest(
   request: ProviderInboundRequest,
 ): CodexMacOsPermissionRequest | null {

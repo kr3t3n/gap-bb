@@ -4,7 +4,6 @@ import {
   type FrameScheduler,
 } from "./deferred-realization";
 
-/** Manual scheduler: frames and timers fire only when the test says so. */
 function fakeScheduler() {
   const frames = new Map<number, () => void>();
   const timers = new Map<ReturnType<typeof setTimeout>, () => void>();
@@ -69,13 +68,5 @@ describe("scheduleDeferredRealization", () => {
     flushFrame();
     fireTimers();
     expect(calls).toBe(0);
-  });
-
-  it("realizes synchronously with zero frames", () => {
-    const { scheduler, timers } = fakeScheduler();
-    let calls = 0;
-    scheduleDeferredRealization(() => calls++, scheduler, { frames: 0 });
-    expect(calls).toBe(1);
-    expect(timers.size).toBe(0);
   });
 });

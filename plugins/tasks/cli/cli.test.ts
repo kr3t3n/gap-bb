@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -19,10 +19,8 @@ import { describe, expect, it, vi } from "vitest";
 import { createStore } from "../api";
 import plugin from "../server";
 import { registerTasksCli } from "./index";
+import { attachmentsChangedTags } from "../shared/tags";
 
-// Passthrough mock with one injectable failure: files named boom.bin fail at
-// blob-write time, simulating a post-preflight persistence error so the
-// create --attach partial-failure path is deterministic.
 vi.mock("../attachments", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../attachments")>();
   const saveAttachmentFromBytes: typeof actual.saveAttachmentFromBytes = async (
@@ -38,11 +36,6 @@ vi.mock("../attachments", async (importOriginal) => {
   return { ...actual, saveAttachmentFromBytes };
 });
 
-// Fake bb.sdk.files backed by the local filesystem, mimicking the host
-// daemon's transport contract (missing-path errors, the 25 MB read cap, and
-// utf8-vs-base64 content encoding). The CLI reaches invoking-machine files
-// only through bb.sdk.files, so these tests stub it instead of relying on
-// the plugin touching the server's disk.
 function localFilesSdk() {
   return {
     read: async ({ path }: { path: string }) => {
@@ -95,12 +88,15 @@ describe("bb tasks CLI", () => {
     await plugin(bb);
 
     expect(stdout(await harness.runCli(["--help"]))).toContain(
-      "seed-demo                      Create sample data (requires --yes)",
+      "bb tasks seed-demo          Create sample folders, projects, labels, tasks, and comments",
     );
     await expect(harness.runCli(["seed-demo"])).resolves.toMatchObject({
       exitCode: 1,
-      stderr: "seed-demo creates sample data; re-run with --yes",
+      stderr: "seed-demo creates sample data; re-run with --yes\n",
     });
+    expect(stdout(await harness.runCli(["seed-demo", "--help"]))).toContain(
+      "--yes",
+    );
 
     await harness.dispose();
   });
@@ -248,7 +244,13 @@ describe("bb tasks CLI", () => {
           kind: "agent",
           body: "Ready for review.",
           threadTitle: "CLI provider worker",
-          provider: { id: "codex", name: "Codex", logoUrl: null },
+          provider: {
+            id: "codex",
+            name: "Codex",
+            logoUrl: null,
+            icon: null,
+            strings: { iconTint: null },
+          },
         }),
       ]),
     );
@@ -265,6 +267,52 @@ describe("bb tasks CLI", () => {
     expect(agentRow).toContain("agent");
     expect(agentRow).toContain("CLI provider worker");
     expect(agentRow).toContain("Codex");
+
+    await harness.dispose();
+  });
+
+  it("moves a task to another project and still resolves its old key", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
+    await plugin(bb);
+
+    for (const [name, prefix] of [
+      ["Operations", "OPS"],
+      ["Home", "HOME"],
+    ]) {
+      stdout(
+        await harness.runCli([
+          "project",
+          "create",
+          "--name",
+          name!,
+          "--prefix",
+          prefix!,
+        ]),
+      );
+    }
+    stdout(
+      await harness.runCli(["create", "--project", "OPS", "--title", "Wander"]),
+    );
+
+    expect(
+      stdout(await harness.runCli(["move", "ops-1", "--project", "home"])),
+    ).toBe("Moved OPS-1 to HOME-1  Wander");
+    expect(
+      JSON.parse(stdout(await harness.runCli(["show", "OPS-1", "--json"]))),
+    ).toMatchObject({ task: { key: "HOME-1" } });
+    expect(
+      JSON.parse(
+        stdout(
+          await harness.runCli([
+            "move",
+            "OPS-1",
+            "--project",
+            "HOME",
+            "--json",
+          ]),
+        ),
+      ),
+    ).toMatchObject({ task: { key: "HOME-1" }, previousKey: "HOME-1" });
 
     await harness.dispose();
   });
@@ -402,45 +450,52 @@ describe("bb tasks CLI", () => {
       );
     }
 
-    await expect(
-      harness.runCli(["update", "REL-3", "--parent", "REL-1", "--no-parent"]),
-    ).resolves.toEqual({
-      exitCode: 1,
-      stdout: "",
-      stderr: "--parent and --no-parent cannot be combined",
-    });
+    const conflicting = await harness.runCli([
+      "update",
+      "REL-3",
+      "--parent",
+      "REL-1",
+      "--no-parent",
+    ]);
+    expect(conflicting).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(conflicting.stderr).toContain(
+      "--parent and --no-parent cannot be combined",
+    );
+    expect(conflicting.stderr).toContain(
+      "Usage:\n  bb tasks update <key-or-id>",
+    );
     await expect(harness.runCli(["update", "REL-3"])).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "no task changes were provided",
+      stderr: "no task changes were provided\n",
     });
     await expect(
       harness.runCli(["update", "REL-3", "--parent", "REL-3"]),
     ).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "A task cannot be its own parent",
+      stderr: "A task cannot be its own parent\n",
     });
     await expect(
       harness.runCli(["update", "REL-3", "--parent", "OTH-1"]),
     ).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "A sub-task must belong to the same project as its parent",
+      stderr: "A sub-task must belong to the same project as its parent\n",
     });
     await expect(
       harness.runCli(["update", "REL-3", "--parent", "REL-2"]),
     ).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "Tasks support at most one level of sub-tasks",
+      stderr: "Tasks support at most one level of sub-tasks\n",
     });
     await expect(
       harness.runCli(["update", "REL-3", "--parent", "REL-1"]),
     ).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "A task with sub-tasks cannot itself become a sub-task",
+      stderr: "A task with sub-tasks cannot itself become a sub-task\n",
     });
 
     const unchanged = JSON.parse(
@@ -536,9 +591,29 @@ describe("bb tasks CLI", () => {
       "No priority",
     ]);
 
+    const commaFiltered = JSON.parse(
+      stdout(
+        await harness.runCli([
+          "list",
+          "--project",
+          "SRT",
+          "--priority",
+          "high,urgent",
+          "--status",
+          "backlog",
+          "--json",
+        ]),
+      ),
+    );
+    expect(
+      commaFiltered.tasks.map((task: { title: string }) => task.title).sort(),
+    ).toEqual(["High later", "High soon", "Urgent undated"]);
+
     const invalid = await harness.runCli(["list", "--sort", "sideways"]);
     expect(invalid.exitCode).not.toBe(0);
-    expect(invalid.stderr).toContain("invalid sort");
+    expect(invalid.stderr).toContain(
+      "invalid value 'sideways' for --sort. Expected one of: manual, priority, due",
+    );
 
     await harness.dispose();
   });
@@ -618,7 +693,7 @@ describe("bb tasks CLI", () => {
     ]);
     expect(invalidLimit.exitCode).toBe(1);
     expect(invalidLimit.stderr).toContain(
-      "--limit must be an integer from 1 to 500",
+      "invalid value '501' for --limit. Expected an integer between 1 and 500",
     );
 
     await harness.dispose();
@@ -668,7 +743,7 @@ describe("bb tasks CLI", () => {
       exitCode: 1,
       stdout: "",
       stderr:
-        "no tracker project is linked to BB project proj_missing; pass --project or link one with bb tasks project update",
+        "no tracker project is linked to BB project proj_missing; pass --project or link one with bb tasks project update\n",
     });
 
     await harness.dispose();
@@ -704,14 +779,26 @@ describe("bb tasks CLI", () => {
       "almost-done",
     ]);
     expect(invalidStatus).toMatchObject({ exitCode: 1, stdout: "" });
-    expect(invalidStatus.stderr).toContain("status:");
-    expect(invalidStatus.stderr).toContain("Invalid option");
-    expect(invalidStatus.stderr).not.toContain("\n");
+    expect(invalidStatus.stderr).toContain(
+      "invalid value 'almost-done' for --status. Expected one of: backlog, todo, in_progress, in_review, done, canceled",
+    );
+
+    const invalidDueDate = await harness.runCli([
+      "update",
+      "ERR-1",
+      "--due",
+      "2026-02-31",
+    ]);
+    expect(invalidDueDate).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(invalidDueDate.stderr).toContain(
+      "must be a valid calendar date in YYYY-MM-DD format",
+    );
+    expect(invalidDueDate.stderr.trimEnd()).not.toContain("\n");
 
     await expect(harness.runCli(["show", "ERR-404"])).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "task not found: ERR-404",
+      stderr: "task not found: ERR-404\n",
     });
 
     await harness.dispose();
@@ -762,7 +849,7 @@ describe("bb tasks CLI", () => {
       ]),
     ).resolves.toMatchObject({
       exitCode: 1,
-      stderr: "folder not found: Missing parent",
+      stderr: "folder not found: Missing parent\n",
     });
     const folders = JSON.parse(
       stdout(await harness.runCli(["folder", "list", "--json"])),
@@ -837,7 +924,7 @@ describe("bb tasks CLI", () => {
     ).resolves.toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: "folder not found: Missing",
+      stderr: "folder not found: Missing\n",
     });
     await expect(harness.runCli(["folder", "delete"])).resolves.toMatchObject({
       exitCode: 1,
@@ -854,8 +941,6 @@ describe("bb tasks CLI", () => {
       movedFolderIds: [child.id],
     });
 
-    // Nothing is destroyed: the project and subfolder move to the top level
-    // and the task is untouched.
     expect(
       JSON.parse(stdout(await harness.runCli(["folder", "list", "--json"])))
         .folders,
@@ -872,7 +957,6 @@ describe("bb tasks CLI", () => {
         .task,
     ).toMatchObject({ id: task.id });
 
-    // A second delete by id of the now-empty child folder reports no moves.
     expect(stdout(await harness.runCli(["folder", "delete", child.id]))).toBe(
       "Deleted folder Child",
     );
@@ -880,7 +964,7 @@ describe("bb tasks CLI", () => {
       harness.runCli(["folder", "delete", child.id]),
     ).resolves.toMatchObject({
       exitCode: 1,
-      stderr: `folder not found: ${child.id}`,
+      stderr: `folder not found: ${child.id}\n`,
     });
 
     await harness.dispose();
@@ -889,10 +973,6 @@ describe("bb tasks CLI", () => {
   it("fails folder delete when another client removed the folder first", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
     const store = createStore(bb);
-    // Same real store and SQLite database; only the delete is wrapped so a
-    // competing client's delete lands between the CLI's lookup and its own
-    // delete. The store then reports `deleted: false`, which must not read
-    // as success.
     const racingStore = {
       ...store,
       tasks: {
@@ -919,7 +999,14 @@ describe("bb tasks CLI", () => {
       "--json",
     ]);
     expect(asJson.exitCode).toBe(1);
-    expect(asJson.stdout).toBe("");
+    expect(JSON.parse(asJson.stdout)).toEqual({
+      ok: false,
+      error: {
+        code: "folder_not_found",
+        message: "folder not found: Racing (it was deleted by another client)",
+      },
+    });
+    expect(asJson.stderr).toContain("folder not found: Racing");
     expect(store.tasks.getFolder(folder.id)).toBeUndefined();
 
     await harness.dispose();
@@ -953,7 +1040,7 @@ describe("bb tasks CLI", () => {
           "--reasoning",
           "high",
           "--service-tier",
-          "fast",
+          "none",
           "--permission",
           "accept-edits",
           "--environment",
@@ -973,7 +1060,7 @@ describe("bb tasks CLI", () => {
       providerId: "codex",
       modelId: "gpt-5.6-sol",
       reasoningLevel: "high",
-      serviceTier: "fast",
+      serviceTier: "none",
       permissionMode: "accept-edits",
       environmentKind: "new-worktree",
       baseBranch: "main",
@@ -986,7 +1073,7 @@ describe("bb tasks CLI", () => {
     expect(shown).toContain("Environment   worktree");
     expect(shown).toContain("Base branch   main");
     expect(shown).toContain("Machine       host_air");
-    expect(shown).toContain("Service tier  fast");
+    expect(shown).toContain("Service tier  none");
 
     const updated = JSON.parse(
       stdout(
@@ -996,8 +1083,7 @@ describe("bb tasks CLI", () => {
           "CLI worker",
           "--reasoning",
           "ultra",
-          "--service-tier",
-          "none",
+          "--clear-service-tier",
           "--name",
           "CLI reviewer",
           "--environment",
@@ -1058,24 +1144,26 @@ describe("bb tasks CLI", () => {
       "full",
     ];
 
-    await expect(
-      harness.runCli([...required, "--environment", "branch"]),
-    ).resolves.toMatchObject({
-      exitCode: 1,
-      stderr:
-        "invalid --environment branch; expected project-default or worktree",
-    });
+    const invalidEnvironment = await harness.runCli([
+      ...required,
+      "--environment",
+      "branch",
+    ]);
+    expect(invalidEnvironment.exitCode).toBe(1);
+    expect(invalidEnvironment.stderr).toContain(
+      "invalid value 'branch' for --environment. Expected one of: project-default, worktree",
+    );
     await expect(
       harness.runCli([...required, "--base-branch", "main"]),
     ).resolves.toMatchObject({
       exitCode: 1,
-      stderr: "--base-branch requires --environment worktree",
+      stderr: "--base-branch requires --environment worktree\n",
     });
     await expect(
       harness.runCli([...required, "--machine", "missing"]),
     ).resolves.toMatchObject({
       exitCode: 1,
-      stderr: "--machine requires --environment worktree",
+      stderr: "--machine requires --environment worktree\n",
     });
 
     await harness.dispose();
@@ -1221,11 +1309,9 @@ describe("bb tasks CLI", () => {
     );
 
     expect(stdout(await harness.runCli(["--help"]))).toContain(
-      "detach                         Detach an agent thread from a task",
+      "bb tasks detach             Detach an agent thread from a task",
     );
 
-    // An orchestrator attaches a worker, it dies, and a replacement is
-    // attached: the list must lead with the live replacement.
     stdout(
       await harness.runCli(["attach", "DET-1", "--thread", "thr_dead_worker"]),
     );
@@ -1253,10 +1339,9 @@ describe("bb tasks CLI", () => {
       harness.runCli(["detach", "DET-1", "--thread", "thr_dead_worker"]),
     ).resolves.toMatchObject({
       exitCode: 1,
-      stderr: "Thread thr_dead_worker is not attached to DET-1",
+      stderr: "Thread thr_dead_worker is not attached to DET-1\n",
     });
 
-    // Without --thread the command targets the invoking thread, like attach.
     const previousThreadId = process.env.BB_THREAD_ID;
     process.env.BB_THREAD_ID = "thr_live_worker";
     try {
@@ -1266,7 +1351,7 @@ describe("bb tasks CLI", () => {
       delete process.env.BB_THREAD_ID;
       await expect(harness.runCli(["detach", "DET-1"])).resolves.toMatchObject({
         exitCode: 1,
-        stderr: "missing --thread and BB_THREAD_ID is not set",
+        stderr: "missing --thread and BB_THREAD_ID is not set\n",
       });
     } finally {
       if (previousThreadId === undefined) delete process.env.BB_THREAD_ID;
@@ -1277,6 +1362,42 @@ describe("bb tasks CLI", () => {
         .taskThreads,
     ).toEqual([]);
 
+    await harness.dispose();
+  });
+
+  it("refuses file input on a hostless thread without --machine", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "tasks",
+      sdk: { files: localFilesSdk() },
+    });
+    await plugin(bb);
+    stdout(
+      await harness.runCli([
+        "project",
+        "create",
+        "--name",
+        "Hostless",
+        "--prefix",
+        "HLS",
+      ]),
+    );
+    harness.sdk.stub("threads.get", async ({ threadId }) =>
+      makeThreadResponse({ id: threadId, environmentId: null }),
+    );
+    const result = await harness.runCli(
+      [
+        "create",
+        "--project",
+        "hls",
+        "--title",
+        "Input",
+        "--description-file",
+        "/tmp/dummy.txt",
+      ],
+      { threadId: "thr-hostless", cwd: "/tmp" },
+    );
+    expect(result.stderr).toContain("pass --machine <name-or-id>");
+    expect(harness.sdk.callsTo("files.read")).toEqual([]);
     await harness.dispose();
   });
 
@@ -1307,7 +1428,6 @@ describe("bb tasks CLI", () => {
         ]),
       );
 
-      // A bad path fails before anything is created — no half-built task.
       const missing = await harness.runCli([
         "create",
         "--project",
@@ -1320,7 +1440,6 @@ describe("bb tasks CLI", () => {
       expect(missing.exitCode).toBe(1);
       expect(missing.stderr).toContain("attachment source is not a file");
 
-      // Preflight also enforces the shared 25 MB upload limit.
       const hugePath = join(directory, "huge.bin");
       await writeFile(hugePath, "");
       await truncate(hugePath, 25 * 1024 * 1024 + 1);
@@ -1419,7 +1538,6 @@ describe("bb tasks CLI", () => {
         ]),
       );
 
-      // JSON mode: middle file fails, both neighbors are still attempted.
       const mixed = await harness.runCli([
         "create",
         "--project",
@@ -1446,13 +1564,11 @@ describe("bb tasks CLI", () => {
       expect(payload.failedAttachments).toEqual([
         { path: boomPath, error: "simulated blob write failure" },
       ]);
-      // Both successes really persisted on the created task.
       const listed = JSON.parse(
         stdout(await harness.runCli(["attachment", "list", "MIX-1", "--json"])),
       );
       expect(listed.attachments).toHaveLength(2);
 
-      // Human mode reports the same outcome with a per-file recovery command.
       const human = await harness.runCli([
         "create",
         "--project",
@@ -1495,39 +1611,39 @@ describe("bb tasks CLI", () => {
                 : threadId === "thr_absent_pr"
                   ? "env_absent"
                   : null,
+            workEnvironmentIds: [],
           }),
         },
-        environments: {
-          pullRequest: async ({ environmentId }: { environmentId: string }) =>
-            environmentId === "env_absent"
-              ? { outcome: "absent" }
-              : {
-                  outcome: "available",
-                  pullRequest: {
-                    number: 12,
-                    title: "BB-15 Show PRs in tasks",
-                    state: "draft",
-                    url: "https://github.com/acme/bb/pull/12",
-                    baseRefName: "main",
-                    headRefName: "bb/bb-15",
-                    updatedAt: "2026-07-16T10:00:00.000Z",
-                    checks: {
-                      state: "pending",
-                      totalCount: 1,
-                      passedCount: 0,
-                      failedCount: 0,
-                      pendingCount: 1,
-                    },
-                    review: { state: "none", reviewRequestCount: 0 },
-                    mergeability: {
-                      state: "draft",
-                      mergeStateStatus: null,
-                      mergeable: null,
-                    },
-                    attention: "draft",
+        plugins: githubPrStatusRpc((environmentId) =>
+          environmentId === "env_absent"
+            ? { outcome: "absent" }
+            : {
+                outcome: "available",
+                pullRequest: {
+                  number: 12,
+                  title: "BB-15 Show PRs in tasks",
+                  state: "draft",
+                  url: "https://github.com/acme/bb/pull/12",
+                  baseRefName: "main",
+                  headRefName: "bb/bb-15",
+                  updatedAt: "2026-07-16T10:00:00.000Z",
+                  checks: {
+                    state: "pending",
+                    totalCount: 1,
+                    passedCount: 0,
+                    failedCount: 0,
+                    pendingCount: 1,
                   },
+                  review: { state: "none", reviewRequestCount: 0 },
+                  mergeability: {
+                    state: "draft",
+                    mergeStateStatus: null,
+                    mergeable: null,
+                  },
+                  attention: "draft",
                 },
-        },
+              },
+        ),
       },
     });
     await plugin(bb);
@@ -1564,8 +1680,6 @@ describe("bb tasks CLI", () => {
     expect(shown).toContain("Pull requests");
     expect(shown).toContain("#12  draft  BB-15 Show PRs in tasks");
     expect(shown).toContain("https://github.com/acme/bb/pull/12");
-    // Genuine absence (no environment, or gh reported no PR) stays quiet —
-    // it must not read as a failed lookup.
     expect(shown).not.toContain("PR lookup unavailable");
 
     const payload = JSON.parse(
@@ -1599,12 +1713,10 @@ describe("bb tasks CLI", () => {
             environmentId: "env_down",
           }),
         },
-        environments: {
-          pullRequest: async () => ({
-            outcome: "unavailable",
-            message: "gh pr view failed: authentication required",
-          }),
-        },
+        plugins: githubPrStatusRpc(() => ({
+          outcome: "unavailable",
+          message: "gh pr view failed: authentication required",
+        })),
       },
     });
     await plugin(bb);
@@ -1695,7 +1807,7 @@ describe("bb tasks CLI", () => {
         isImage: false,
       });
 
-      const signalsBeforePng = harness.realtimeSignals.length;
+      const signalsBeforePng = harness.experimental_rpcInvalidations.length;
       const pngAttachment = JSON.parse(
         stdout(
           await harness.runCli([
@@ -1714,15 +1826,9 @@ describe("bb tasks CLI", () => {
         sizeBytes: 8,
         isImage: true,
       });
-      expect(harness.realtimeSignals.slice(signalsBeforePng)).toEqual([
-        {
-          channel: "tasks:changed",
-          payload: {
-            taskId: pngAttachment.taskId,
-            projectId: expect.any(String),
-          },
-        },
-      ]);
+      expect(
+        harness.experimental_rpcInvalidations.slice(signalsBeforePng),
+      ).toEqual([attachmentsChangedTags(pngAttachment.taskId, null)]);
 
       stdout(
         await harness.runCli([
@@ -1732,7 +1838,8 @@ describe("bb tasks CLI", () => {
           `![pixel](/api/v1/plugins/tasks/http/attachments/download?attachmentId=${pngAttachment.id})`,
         ]),
       );
-      const signalsBeforeReferencedRemove = harness.realtimeSignals.length;
+      const signalsBeforeReferencedRemove =
+        harness.experimental_rpcInvalidations.length;
       const referencedRemove = await harness.runCli([
         "attachment",
         "remove",
@@ -1742,7 +1849,7 @@ describe("bb tasks CLI", () => {
       expect(referencedRemove.stderr).toContain(
         "is used in the task description",
       );
-      expect(harness.realtimeSignals).toHaveLength(
+      expect(harness.experimental_rpcInvalidations).toHaveLength(
         signalsBeforeReferencedRemove,
       );
 
@@ -1833,7 +1940,6 @@ describe("bb tasks CLI", () => {
         afterRemove.attachments.map((entry: { id: string }) => entry.id),
       ).not.toContain(attachment.id);
 
-      // Removing an already-gone id is an explicit CLI error, not a silent 0.
       const removeMissing = await harness.runCli([
         "attachment",
         "remove",
@@ -1869,147 +1975,154 @@ describe("bb tasks CLI", () => {
     }
   });
 
-  it("routes file flags to the invoking thread's machine and honors --machine", async () => {
-    // Files that exist only on the remote enrolled machine, never on the
-    // server's filesystem — the CLI must reach them via bb.sdk.files with
-    // the resolved hostId.
-    const remoteFiles = new Map<string, Buffer>([
-      ["/remote/notes.md", Buffer.from("remote description\n", "utf8")],
-      [
-        "/remote/shot.png",
-        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-      ],
-    ]);
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "tasks",
-      sdk: {
-        threads: {
-          get: async ({ threadId }: { threadId: string }) =>
-            makeThreadResponse({ id: threadId, environmentId: "env-remote" }),
-        },
-        environments: {
-          get: async () => ({ hostId: "machine-remote" }),
-        },
-        hosts: {
-          list: async () => [{ id: "machine-remote", name: "Remote Laptop" }],
-        },
-        files: {
-          read: async ({ path }: { path: string }) => {
-            const contents = remoteFiles.get(path);
-            if (!contents) throw new Error(`Path does not exist: ${path}`);
-            const contentEncoding = isUtf8(contents) ? "utf8" : "base64";
-            return {
+  it.each([
+    ["/remote", "/remote", "/"],
+    ["C:", "C:", "\\"],
+    ["//server/share/remote", "\\\\server\\share\\remote", "\\"],
+  ])(
+    "routes file flags from %s to the invoking machine",
+    async (remoteDir, canonicalRoot, separator) => {
+      const remoteJoin = (_root: string, ...parts: string[]) =>
+        `${canonicalRoot}${separator}${parts.join(separator)}`;
+      const remoteFiles = new Map<string, Buffer>([
+        [
+          remoteJoin(remoteDir, "notes.md"),
+          Buffer.from("remote description\n", "utf8"),
+        ],
+        [
+          remoteJoin(remoteDir, "shot.png"),
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        ],
+      ]);
+      const { bb, harness } = createFakePluginHost({
+        pluginId: "tasks",
+        sdk: {
+          threads: {
+            get: async ({ threadId }: { threadId: string }) =>
+              makeThreadResponse({ id: threadId, environmentId: "env-remote" }),
+          },
+          environments: {
+            get: async () => ({ hostId: "machine-remote" }),
+          },
+          hosts: {
+            list: async () => [{ id: "machine-remote", name: "Remote Laptop" }],
+          },
+          files: {
+            read: async ({ path }: { path: string }) => {
+              const contents = remoteFiles.get(path);
+              if (!contents) throw new Error(`Path does not exist: ${path}`);
+              const contentEncoding = isUtf8(contents) ? "utf8" : "base64";
+              return {
+                path,
+                content: contents.toString(contentEncoding),
+                contentEncoding,
+                sizeBytes: contents.byteLength,
+              };
+            },
+            write: async ({
               path,
-              content: contents.toString(contentEncoding),
+              content,
               contentEncoding,
-              sizeBytes: contents.byteLength,
-            };
-          },
-          write: async ({
-            path,
-            content,
-            contentEncoding,
-          }: {
-            path: string;
-            content: string;
-            contentEncoding?: "utf8" | "base64";
-          }) => {
-            remoteFiles.set(path, Buffer.from(content, contentEncoding));
-            return { outcome: "written", path };
+            }: {
+              path: string;
+              content: string;
+              contentEncoding?: "utf8" | "base64";
+            }) => {
+              remoteFiles.set(path, Buffer.from(content, contentEncoding));
+              return { outcome: "written", path };
+            },
           },
         },
-      },
-    });
-    await plugin(bb);
-    const threadCtx = { threadId: "thr_remote_worker", cwd: "/remote" };
+      });
+      await plugin(bb);
+      const threadCtx = { threadId: "thr_remote_worker", cwd: remoteDir };
 
-    stdout(
-      await harness.runCli([
-        "project",
-        "create",
-        "--name",
-        "Remote",
-        "--prefix",
-        "REM",
-      ]),
-    );
-    const created = JSON.parse(
+      stdout(
+        await harness.runCli([
+          "project",
+          "create",
+          "--name",
+          "Remote",
+          "--prefix",
+          "REM",
+        ]),
+      );
+      const created = JSON.parse(
+        stdout(
+          await harness.runCli(
+            [
+              "create",
+              "--project",
+              "REM",
+              "--title",
+              "Remote files",
+              "--description-file",
+              "notes.md",
+              "--attach",
+              "shot.png",
+              "--json",
+            ],
+            threadCtx,
+          ),
+        ),
+      );
+      expect(created.task).toMatchObject({
+        key: "REM-1",
+        description: "remote description\n",
+      });
+      expect(created.attachments).toEqual([
+        expect.objectContaining({ fileName: "shot.png", mime: "image/png" }),
+      ]);
+      for (const [args] of harness.sdk.callsTo("files.read")) {
+        expect(args).toMatchObject({ hostId: "machine-remote" });
+      }
+
       stdout(
         await harness.runCli(
           [
-            "create",
-            "--project",
-            "REM",
-            "--title",
-            "Remote files",
-            "--description-file",
-            "notes.md",
-            "--attach",
-            "shot.png",
-            "--json",
+            "attachment",
+            "get",
+            created.attachments[0].id,
+            "--out",
+            "fetched/shot.png",
           ],
           threadCtx,
         ),
-      ),
-    );
-    expect(created.task).toMatchObject({
-      key: "REM-1",
-      description: "remote description\n",
-    });
-    expect(created.attachments).toEqual([
-      expect.objectContaining({ fileName: "shot.png", mime: "image/png" }),
-    ]);
-    // Every client file read resolved the thread's machine.
-    for (const [args] of harness.sdk.callsTo("files.read")) {
-      expect(args).toMatchObject({ hostId: "machine-remote" });
-    }
-
-    stdout(
-      await harness.runCli(
+      );
+      expect(harness.sdk.callsTo("files.write")).toEqual([
         [
-          "attachment",
-          "get",
-          created.attachments[0].id,
-          "--out",
-          "fetched/shot.png",
+          expect.objectContaining({
+            hostId: "machine-remote",
+            path: remoteJoin(remoteDir, "fetched", "shot.png"),
+            contentEncoding: "base64",
+            createParents: true,
+          }),
         ],
-        threadCtx,
-      ),
-    );
-    expect(harness.sdk.callsTo("files.write")).toEqual([
-      [
-        expect.objectContaining({
-          hostId: "machine-remote",
-          path: "/remote/fetched/shot.png",
-          contentEncoding: "base64",
-          createParents: true,
-        }),
-      ],
-    ]);
-    expect(remoteFiles.get("/remote/fetched/shot.png")).toEqual(
-      remoteFiles.get("/remote/shot.png"),
-    );
+      ]);
+      expect(
+        remoteFiles.get(remoteJoin(remoteDir, "fetched", "shot.png")),
+      ).toEqual(remoteFiles.get(remoteJoin(remoteDir, "shot.png")));
 
-    // --machine overrides by name without any thread context.
-    stdout(
-      await harness.runCli([
-        "attachment",
-        "add",
-        "REM-1",
-        "--file",
-        "/remote/notes.md",
-        "--machine",
-        "Remote Laptop",
-      ]),
-    );
-    const lastRead = harness.sdk.callsTo("files.read").at(-1)!;
-    expect(lastRead[0]).toMatchObject({
-      hostId: "machine-remote",
-      path: "/remote/notes.md",
-    });
+      stdout(
+        await harness.runCli([
+          "attachment",
+          "add",
+          "REM-1",
+          "--file",
+          remoteJoin(remoteDir, "notes.md"),
+          "--machine",
+          "Remote Laptop",
+        ]),
+      );
+      const lastRead = harness.sdk.callsTo("files.read").at(-1)!;
+      expect(lastRead[0]).toMatchObject({
+        hostId: "machine-remote",
+        path: remoteJoin(remoteDir, "notes.md"),
+      });
 
-    await harness.dispose();
-  });
+      await harness.dispose();
+    },
+  );
 
   it("returns a friendly dispatch error when the task project is not linked", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
@@ -2059,9 +2172,8 @@ describe("bb tasks CLI", () => {
     expect(result).toEqual({
       exitCode: 1,
       stdout: "",
-      stderr: 'Task project "Unlinked CLI" is not linked to a bb project',
+      stderr: 'Task project "Unlinked CLI" is not linked to a bb project\n',
     });
-    // "delegate" stays as a hidden compatibility alias for "dispatch".
     const aliased = await harness.runCli([
       "delegate",
       "UNL-1",
@@ -2069,10 +2181,232 @@ describe("bb tasks CLI", () => {
       "CLI worker",
     ]);
     expect(aliased.stderr).toBe(
-      'Task project "Unlinked CLI" is not linked to a bb project',
+      'Task project "Unlinked CLI" is not linked to a bb project\n',
     );
     expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
 
     await harness.dispose();
   });
+
+  it("prints help at every level and never runs a command for it", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
+    await plugin(bb);
+
+    const top = await harness.runCli(["--help"]);
+    expect(top).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(top.stdout).toContain("bb tasks list               List and filter");
+
+    const statusHelp = stdout(await harness.runCli(["status", "--help"]));
+    expect(statusHelp).toContain("Plugin health only");
+    expect(statusHelp).toContain("bb tasks list --status <status>");
+
+    const listHelp = stdout(await harness.runCli(["list", "-h"]));
+    expect(listHelp).toContain("--limit <1-500>");
+    expect(listHelp).toContain("default: 100");
+    expect(listHelp).toContain(
+      "--status <backlog|todo|in_progress|in_review|done|canceled>",
+    );
+
+    const createHelp = stdout(await harness.runCli(["create", "--help"]));
+    expect(createHelp).toContain("--title <value>");
+    expect(createHelp).toContain("required");
+    expect(createHelp).toContain("--description-file <path>");
+    expect(createHelp).toContain("At most one of:");
+
+    const groupHelp = stdout(await harness.runCli(["preset", "--help"]));
+    expect(groupHelp).toContain("bb tasks preset list");
+    expect(groupHelp).toContain("bb tasks preset delete");
+
+    for (const group of [
+      "project",
+      "folder",
+      "label",
+      "attachment",
+      "preset",
+    ]) {
+      const help = await harness.runCli([group, "--help"]);
+      expect(help.exitCode, group).toBe(0);
+      expect(help.stdout, group).toContain(`bb tasks ${group} `);
+    }
+
+    const bareGroup = await harness.runCli(["preset"]);
+    expect(bareGroup.exitCode).toBe(1);
+    expect(bareGroup.stdout).toContain("bb tasks preset show");
+
+    const unknownSubcommand = await harness.runCli(["preset", "bogus"]);
+    expect(unknownSubcommand.exitCode).toBe(1);
+    expect(unknownSubcommand.stderr).toContain("unknown command: preset bogus");
+
+    expect(
+      JSON.parse(stdout(await harness.runCli(["preset", "list", "--json"])))
+        .presets,
+    ).toEqual([]);
+
+    await harness.dispose();
+  });
+
+  it("rejects unknown flags and stray arguments instead of ignoring them", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
+    await plugin(bb);
+    stdout(
+      await harness.runCli([
+        "project",
+        "create",
+        "--name",
+        "Strict",
+        "--prefix",
+        "STR",
+      ]),
+    );
+
+    const unknownOption = await harness.runCli(["list", "--lim", "5"]);
+    expect(unknownOption).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(unknownOption.stderr).toContain("unknown option '--lim'");
+    expect(unknownOption.stderr).toContain("(Did you mean --limit?)");
+    expect(unknownOption.stderr).toContain("Usage:\n  bb tasks list");
+
+    const strayTitle = await harness.runCli([
+      "create",
+      "--project",
+      "STR",
+      "Ship the strict parser",
+    ]);
+    expect(strayTitle).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(strayTitle.stderr).toContain(
+      "unexpected argument 'Ship the strict parser'",
+    );
+    expect(strayTitle.stderr).toContain(
+      "the task title belongs in --title <title>.",
+    );
+    expect(
+      JSON.parse(stdout(await harness.runCli(["list", "--json"]))).tasks,
+    ).toEqual([]);
+
+    const unknownCommand = await harness.runCli(["lst"]);
+    expect(unknownCommand.exitCode).toBe(1);
+    expect(unknownCommand.stderr).toContain("unknown command 'lst'");
+    expect(unknownCommand.stderr).toContain("Did you mean list?");
+
+    await harness.dispose();
+  });
+
+  it("reports every missing required value at once, in JSON when asked", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
+    await plugin(bb);
+
+    const missing = await harness.runCli(["preset", "create"]);
+    expect(missing).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(missing.stderr).toContain(
+      "missing required options: --name, --provider, --model, --reasoning, --permission",
+    );
+
+    const envelope = await harness.runCli(["preset", "create", "--json"]);
+    expect(envelope.exitCode).toBe(1);
+    expect(JSON.parse(envelope.stdout)).toMatchObject({
+      ok: false,
+      error: {
+        code: "missing_required",
+        message: expect.stringContaining("--name, --provider"),
+      },
+    });
+    expect(envelope.stderr).toContain("missing required options:");
+
+    const missingKey = await harness.runCli(["attach"]);
+    expect(missingKey.exitCode).toBe(1);
+    expect(missingKey.stderr).toContain(
+      "missing required arguments: <key-or-id>",
+    );
+    expect(missingKey.stderr).toContain(
+      "Usage:\n  bb tasks attach <key-or-id>",
+    );
+    expect(missingKey.stderr).not.toContain("bb tasks project create");
+
+    await harness.dispose();
+  });
+
+  it("answers `bb tasks get` and points --project at tracker projects", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "tasks" });
+    await plugin(bb);
+    stdout(
+      await harness.runCli([
+        "project",
+        "create",
+        "--name",
+        "Linked",
+        "--prefix",
+        "LINK",
+        "--link-bb-project",
+        "proj_linked",
+      ]),
+    );
+    const task = JSON.parse(
+      stdout(
+        await harness.runCli([
+          "create",
+          "--project",
+          "LINK",
+          "--title",
+          "Addressed by key",
+          "--json",
+        ]),
+      ),
+    ).task;
+
+    expect(
+      JSON.parse(stdout(await harness.runCli(["get", "link-1", "--json"])))
+        .task,
+    ).toMatchObject({ id: task.id, key: "LINK-1" });
+
+    const unknownBbProject = await harness.runCli([
+      "list",
+      "--project",
+      "proj_unknown",
+    ]);
+    expect(unknownBbProject.exitCode).toBe(1);
+    expect(unknownBbProject.stderr).toContain(
+      "project not found: proj_unknown",
+    );
+    expect(unknownBbProject.stderr).toContain("is a bb project id");
+    expect(unknownBbProject.stderr).toContain("bb tasks project list");
+
+    const linkedBbProject = await harness.runCli([
+      "list",
+      "--project",
+      "proj_linked",
+      "--json",
+    ]);
+    expect(linkedBbProject.exitCode).toBe(1);
+    expect(JSON.parse(linkedBbProject.stdout)).toMatchObject({
+      ok: false,
+      error: {
+        code: "project_not_found",
+        hint: "proj_linked is a bb project id; its tracker project is LINK — re-run with --project LINK",
+      },
+    });
+
+    const missingProject = await harness.runCli(["label", "list"], {
+      projectId: "proj_linked",
+    });
+    expect(missingProject.exitCode).toBe(1);
+    expect(missingProject.stderr).toContain(
+      "missing required option --project",
+    );
+    expect(missingProject.stderr).toContain("re-run with --project LINK");
+
+    await harness.dispose();
+  });
 });
+
+function githubPrStatusRpc(lookup: (environmentId: string) => unknown) {
+  return {
+    async callRpc<TOutput>(args: {
+      input?: unknown;
+      outputSchema: { parse(value: unknown): TOutput };
+    }): Promise<TOutput> {
+      const { keys } = args.input as { keys: string[] };
+      return args.outputSchema.parse(
+        Object.fromEntries(keys.map((key) => [key, lookup(key)])),
+      );
+    },
+  };
+}

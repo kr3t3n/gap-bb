@@ -1,12 +1,12 @@
-import { getThread } from "@bb/db";
-import { threadSchema, type ProjectSourceCheckout } from "@bb/domain";
-import { threadResponseSchema } from "@bb/server-contract";
-import { describe, expect, it } from "vitest";
 import {
-  registerTestHostRpcCapture,
-  requireManagedWorktreeEnvironmentProvisionLiveCommand,
-  waitForQueuedCommand,
-} from "../helpers/commands.js";
+  type JsonValue,
+  threadSchema,
+  type GitSourceInspection,
+} from "@bb/domain";
+import type { HostDaemonRpcCommand } from "@bb/host-daemon-contract";
+import { threadResponseSchema } from "@bb/server-contract";
+import { describe, expect, it, vi } from "vitest";
+import { registerTestHostRpcCapture } from "../helpers/commands.js";
 import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
@@ -18,24 +18,35 @@ import {
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { installFakeGitWorktreeProvider } from "../helpers/environment-provider.js";
 
 const SOURCE_PATH = "/tmp/named-base-branch-source";
 
 function buildCheckout(
-  defaultBranchRelation: ProjectSourceCheckout["defaultBranchRelation"],
-): ProjectSourceCheckout {
+  defaultBranchRelation: GitSourceInspection["defaultBranchRelation"],
+): GitSourceInspection {
   return {
-    branches: ["main"],
-    branchesTruncated: false,
+    isWorktree: false,
     checkout: { kind: "branch", branchName: "main", headSha: "abc123" },
     defaultBranch: "main",
     defaultBranchRelation,
     hasUncommittedChanges: false,
     operation: { kind: "none" },
     originDefaultBranch: "origin/main",
-    remoteBranches: ["origin/main"],
-    remoteBranchesTruncated: false,
-    selectedBranch: null,
+    defaultWorktreeBaseBranch: "origin/main",
+  };
+}
+
+function buildDetachedSingleBranchCheckout(): GitSourceInspection {
+  return {
+    isWorktree: false,
+    checkout: { kind: "detached", headSha: "abc123" },
+    defaultBranch: null,
+    defaultBranchRelation: null,
+    hasUncommittedChanges: false,
+    operation: { kind: "none" },
+    originDefaultBranch: null,
+    defaultWorktreeBaseBranch: null,
   };
 }
 
@@ -43,15 +54,24 @@ async function createNamedBaseBranchThread(
   harness: TestAppHarness,
   args: {
     baseBranch: string;
-    defaultBranchRelation: ProjectSourceCheckout["defaultBranchRelation"];
+    onInspectGitCheckout?: (
+      command: Extract<
+        HostDaemonRpcCommand,
+        { type: "host.inspect_git_checkout" }
+      >,
+    ) => void;
   },
-): Promise<string | null> {
+): Promise<JsonValue> {
+  const provider = installFakeGitWorktreeProvider();
   const { host, session } = seedHostSession(harness.deps);
   seedPrimaryHost(harness.deps, host.id);
   registerTestHostRpcCapture(harness, {
     hostId: host.id,
     sessionId: session.id,
-    listBranchesResult: buildCheckout(args.defaultBranchRelation),
+    gitSourceInspectionResult: buildCheckout("local-behind"),
+    ...(args.onInspectGitCheckout
+      ? { onInspectGitCheckout: args.onInspectGitCheckout }
+      : {}),
   });
   const { project } = seedProjectWithSource(harness.deps, {
     hostId: host.id,
@@ -78,67 +98,102 @@ async function createNamedBaseBranchThread(
   });
   expect(response.status).toBe(201);
   threadSchema.parse(await readJson(response));
-  const queued = await waitForQueuedCommand(
-    harness,
-    ({ command }) => command.type === "environment.provision",
-  );
-  return requireManagedWorktreeEnvironmentProvisionLiveCommand(queued).command
-    .baseBranch;
+  const context = await provider.waitForProvision();
+  return context.inputs;
 }
 
 describe("named managed-worktree base branch", () => {
-  // Issue #1770: `--base-branch main` used to reach the daemon verbatim, and
-  // the daemon only fetches remote-qualified bases, so a checkout whose local
-  // main was behind origin seeded every new worktree from the stale commit.
-  it("bases on origin when the named default branch is behind origin", async () => {
+  it("accepts an explicit base for a detached single-branch checkout", async () => {
     await withTestHarness(async (harness) => {
-      await expect(
-        createNamedBaseBranchThread(harness, {
-          baseBranch: "main",
-          defaultBranchRelation: "local-behind",
-        }),
-      ).resolves.toBe("origin/main");
-    });
-  });
-
-  it("keeps the named default branch when local is ahead of origin", async () => {
-    await withTestHarness(async (harness) => {
-      await expect(
-        createNamedBaseBranchThread(harness, {
-          baseBranch: "main",
-          defaultBranchRelation: "local-ahead",
-        }),
-      ).resolves.toBe("main");
-    });
-  });
-
-  it("passes a named non-default branch through unchanged", async () => {
-    await withTestHarness(async (harness) => {
-      await expect(
-        createNamedBaseBranchThread(harness, {
-          baseBranch: "release/2026-05",
-          defaultBranchRelation: "local-behind",
-        }),
-      ).resolves.toBe("release/2026-05");
-    });
-  });
-
-  it("keeps a fork on its source branch even when local main is behind origin", async () => {
-    await withTestHarness(async (harness) => {
+      const provider = installFakeGitWorktreeProvider();
       const { host, session } = seedHostSession(harness.deps);
+      seedPrimaryHost(harness.deps, host.id);
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
-        listBranchesResult: buildCheckout("local-behind"),
+        gitCheckoutInspectionResult: {
+          checkout: buildDetachedSingleBranchCheckout().checkout,
+        },
       });
       const { project } = seedProjectWithSource(harness.deps, {
         hostId: host.id,
         path: SOURCE_PATH,
       });
-      // An unmanaged checkout sitting on local main. A fork continues that
-      // conversation, so it must start from the branch the source is on.
+
+      const response = await harness.app.request("/api/v1/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          origin: "sdk",
+          projectId: project.id,
+          providerId: "codex",
+          input: [{ type: "text", text: "Spawn a thread" }],
+          environment: {
+            type: "host",
+            hostId: host.id,
+            workspace: {
+              type: "managed-worktree",
+              baseBranch: { kind: "named", name: "v1.0" },
+            },
+          },
+        }),
+      });
+      expect(response.status).toBe(201);
+      threadSchema.parse(await readJson(response));
+      const context = await provider.waitForProvision();
+      expect(context.inputs).toEqual({
+        branch: { kind: "named", name: "v1.0" },
+      });
+    });
+  });
+
+  it("checks checkout eligibility before handing the named branch to the worktree provider", async () => {
+    await withTestHarness(async (harness) => {
+      const onInspectGitCheckout = vi.fn();
+      const inputs = await createNamedBaseBranchThread(harness, {
+        baseBranch: "main",
+        onInspectGitCheckout,
+      });
+      expect(inputs).toEqual({ branch: { kind: "named", name: "main" } });
+      expect(onInspectGitCheckout).toHaveBeenCalledWith({
+        type: "host.inspect_git_checkout",
+        path: SOURCE_PATH,
+      });
+    });
+  });
+
+  it("does not reinterpret an origin-qualified branch", async () => {
+    await withTestHarness(async (harness) => {
+      const onInspectGitCheckout = vi.fn();
+      const inputs = await createNamedBaseBranchThread(harness, {
+        baseBranch: "origin/main",
+        onInspectGitCheckout,
+      });
+      expect(inputs).toEqual({
+        branch: { kind: "named", name: "origin/main" },
+      });
+      expect(onInspectGitCheckout).toHaveBeenCalledWith({
+        type: "host.inspect_git_checkout",
+        path: SOURCE_PATH,
+      });
+    });
+  });
+
+  it("passes a fork's explicitly named base branch through unchanged", async () => {
+    await withTestHarness(async (harness) => {
+      const provider = installFakeGitWorktreeProvider();
+      const { host, session } = seedHostSession(harness.deps);
+      registerTestHostRpcCapture(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        gitSourceInspectionResult: buildCheckout("local-behind"),
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: SOURCE_PATH,
+      });
       const environment = seedEnvironment(harness.deps, {
-        branchName: "main",
+        branchName: "feature/source",
         hostId: host.id,
         path: SOURCE_PATH,
         projectId: project.id,
@@ -166,23 +221,24 @@ describe("named managed-worktree base branch", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           sourceThreadId: sourceThread.id,
-          workspace: "isolated",
+          environment: {
+            type: "host",
+            hostId: host.id,
+            workspace: {
+              type: "managed-worktree",
+              baseBranch: { kind: "named", name: "main" },
+            },
+          },
         }),
       });
       expect(response.status).toBe(201);
       const fork = threadResponseSchema.parse(await readJson(response));
-      const forkEnvironmentId = getThread(harness.db, fork.id)?.environmentId;
-      expect(forkEnvironmentId).not.toBeNull();
-      const queued = await waitForQueuedCommand(
-        harness,
-        ({ command }) =>
-          command.type === "environment.provision" &&
-          command.environmentId === forkEnvironmentId,
-      );
-      expect(
-        requireManagedWorktreeEnvironmentProvisionLiveCommand(queued).command
-          .baseBranch,
-      ).toBe("main");
+      const context = await provider.waitForProvision();
+      expect(context.thread.id).toBe(fork.id);
+      expect(context.host?.id).toBe(host.id);
+      expect(context.inputs).toEqual({
+        branch: { kind: "named", name: "main" },
+      });
     });
   });
 });

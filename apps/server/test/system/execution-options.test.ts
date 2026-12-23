@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { getAppSettings, setAppSettings } from "@bb/db";
+import { getAppSettings, setAppSettings, updateHost } from "@bb/db";
+import { createDeferredPromise } from "@bb/test-helpers";
 import {
   hostDaemonServerWsMessageSchema,
   type HostDaemonOnlineRpcRequestMessage,
@@ -12,24 +13,54 @@ import {
 } from "../../src/services/system/execution-options.js";
 import { ApiError } from "../../src/errors.js";
 import { availableModelFixture } from "../helpers/available-models.js";
+import { listQueuedCommands } from "../helpers/commands.js";
 import {
   registerHostRpcResponder,
   registerProviderHostRpcResponder,
+  type HostRpcHandlerResult,
 } from "../helpers/host-rpc.js";
 import {
   seedEnvironment,
+  seedHost,
   seedHostSession,
   seedProjectWithSource,
-  seedSession,
 } from "../helpers/seed.js";
+import { advanceUntilSettled } from "../helpers/fake-timers.js";
+import { requireRegistration } from "../helpers/provider-model-catalogs.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 import {
   createTestProviderRegistry,
   registerFirstPartyProviders,
+  configuredAcpProvider,
 } from "../helpers/provider-registry.js";
 import { createProviderRegistryService } from "../../src/services/providers/provider-registry.js";
 
 const registry = await createTestProviderRegistry();
+
+const INSTALLED_ONLY_PROVIDER_IDS = [
+  "acp-opencode",
+  "acp-omp",
+  "acp-hermes-agent",
+  "acp-antigravity",
+  "acp-fx",
+] as const;
+
+function registerInstalledOnlyProviderFixtures(harness: TestAppHarness): void {
+  const pluginId = "provider-acp";
+  harness.deps.pluginHostArtifacts.set(pluginId, {
+    digest: "a".repeat(64),
+    byteLength: 1,
+    path: "/unused/provider-acp.mjs",
+    generation: "test-provider-discovery",
+  });
+  for (const providerId of INSTALLED_ONLY_PROVIDER_IDS) {
+    const registration = registry.get(providerId);
+    if (registration === null) {
+      throw new Error(`Missing provider fixture ${providerId}`);
+    }
+    harness.deps.providerRegistry.register(registration);
+  }
+}
 
 function providerDiscoveryHealth(installed: boolean) {
   return {
@@ -47,6 +78,13 @@ function providerDiscoveryHealth(installed: boolean) {
     },
   };
 }
+
+const EXAMPLE_AGENT_SETTING = {
+  id: "example-agent",
+  displayName: "Example Agent",
+  command: "example-agent",
+  args: ["acp"],
+};
 
 describe("appendCustomModels", () => {
   it("appends custom models for the requested provider after the catalog", () => {
@@ -110,7 +148,8 @@ describe("appendCustomModels", () => {
       codexModels[0].supportedReasoningEfforts.map(
         (effort) => effort.reasoningEffort,
       ),
-    ).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    ).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(codexModels[0].defaultReasoningEffort).toBe("medium");
 
     const { models: piModels } = appendCustomModels(registry, {
       customModels: [{ providerId: "pi", model: "custom-model" }],
@@ -147,27 +186,11 @@ describe("appendCustomModels", () => {
       defaultReasoningEffort: "medium",
       isDefault: false,
     });
-    // Dynamic ACP ids resolve to the shared ACP policy ladder, the same one
-    // that validates reasoning overrides for these providers.
     expect(
       models[0].supportedReasoningEfforts.map(
         (effort) => effort.reasoningEffort,
       ),
     ).toEqual(["low", "medium", "high", "xhigh", "max"]);
-  });
-
-  it("falls back to the model id when displayName is omitted", () => {
-    const { models } = appendCustomModels(registry, {
-      customModels: [
-        { providerId: "claude-code", model: "claude-example-preview" },
-      ],
-      models: [],
-      providerId: "claude-code",
-      selectedOnlyModels: [],
-    });
-
-    expect(models).toHaveLength(1);
-    expect(models[0].displayName).toBe("claude-example-preview");
   });
 
   it("keeps the catalog entry when a custom model id collides", () => {
@@ -208,8 +231,6 @@ describe("appendCustomModels", () => {
       selectedOnlyModels: [retiredModel],
     });
 
-    // The catalog's accurate metadata wins over the synthesized entry, and the
-    // promoted model leaves the selected-only pool so it never appears twice.
     expect(models).toEqual([retiredModel]);
     expect(selectedOnlyModels).toEqual([]);
   });
@@ -235,23 +256,6 @@ describe("appendCustomModels", () => {
 
     expect(models).toHaveLength(1);
     expect(models[0].displayName).toBe("First");
-  });
-
-  it("returns the catalog unchanged when no custom models match", () => {
-    const catalogModel = availableModelFixture({ model: "claude-opus-4-8" });
-    const retiredModel = availableModelFixture({ model: "claude-opus-4-6" });
-
-    const { models, selectedOnlyModels } = appendCustomModels(registry, {
-      customModels: [
-        { providerId: "pi", model: "anthropic/claude-example-preview" },
-      ],
-      models: [catalogModel],
-      providerId: "claude-code",
-      selectedOnlyModels: [retiredModel],
-    });
-
-    expect(models).toEqual([catalogModel]);
-    expect(selectedOnlyModels).toEqual([retiredModel]);
   });
 });
 
@@ -281,6 +285,7 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "codex",
           code: "provider_unavailable",
+          detail: null,
         });
       },
     );
@@ -338,7 +343,7 @@ describe("resolveSystemExecutionOptions", () => {
         responder.requests.filter(
           (request) => request.command.type === "provider.health",
         ),
-      ).toHaveLength(4);
+      ).toHaveLength(5);
       const modelRequest = responder.requests.find(
         (request) => request.command.type === "provider.list_models",
       );
@@ -352,174 +357,6 @@ describe("resolveSystemExecutionOptions", () => {
               command: "opencode",
               args: ["acp"],
               env: {},
-            },
-          },
-        },
-      });
-    });
-  });
-
-  it("includes installed Grok Build and sends its plugin launch spec when loading models", async () => {
-    await withTestHarness({}, async (harness) => {
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-execution-options-known-grok-installed",
-      });
-      const catalogModel = availableModelFixture({
-        model: "grok-4.5",
-      });
-      const responder = registerHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        handle: (request) => {
-          if (request.command.type === "provider.health") {
-            return {
-              ok: true,
-              result: providerDiscoveryHealth(
-                request.command.providerId === "acp-grok",
-              ),
-            };
-          }
-          if (request.command.type === "provider.list_models") {
-            return {
-              ok: true,
-              result: {
-                models: [catalogModel],
-                selectedOnlyModels: [],
-              },
-            };
-          }
-          throw new Error(`Unexpected RPC command ${request.command.type}`);
-        },
-      });
-
-      const response = await resolveSystemExecutionOptions(harness.deps, {
-        hostId: host.id,
-        providerId: "acp-grok",
-      });
-
-      expect(response.providers).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            id: "acp-grok",
-            displayName: "Grok Build",
-            available: true,
-          }),
-        ]),
-      );
-      expect(response.models).toEqual([catalogModel]);
-      const grokModelRequest = responder.requests.find(
-        (request) => request.command.type === "provider.list_models",
-      );
-      expect(grokModelRequest?.command).toMatchObject({
-        type: "provider.list_models",
-        providerId: "acp-grok",
-        bridgeLaunch: {
-          providerOptions: {
-            acpLaunchSpec: {
-              displayName: "Grok Build",
-              command: "grok",
-              args: ["agent", "stdio"],
-              env: {},
-              modelCli: {
-                listArgs: ["models"],
-                selectFlag: "--model",
-                primaryModels: ["grok-4.5", "grok-composer-2.5-fast"],
-              },
-              permissionCli: {
-                full: ["--always-approve"],
-                insertAfterArgs: 1,
-              },
-              reasoningCli: {
-                flag: "--reasoning-effort",
-                supportedLevels: ["low", "medium", "high"],
-                levelValues: {
-                  none: "low",
-                  xhigh: "high",
-                  ultracode: "high",
-                  max: "high",
-                },
-                defaultLevel: "high",
-              },
-            },
-          },
-        },
-      });
-    });
-  });
-
-  it("includes installed Hermes Agent and sends its plugin launch spec when loading models", async () => {
-    await withTestHarness({}, async (harness) => {
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-execution-options-known-hermes-installed",
-      });
-      const catalogModel = availableModelFixture({
-        model: "openrouter:openai/gpt-5.5",
-      });
-      const responder = registerHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        handle: (request) => {
-          if (request.command.type === "provider.health") {
-            return {
-              ok: true,
-              result: providerDiscoveryHealth(
-                request.command.providerId === "acp-hermes-agent",
-              ),
-            };
-          }
-          if (request.command.type === "provider.list_models") {
-            return {
-              ok: true,
-              result: {
-                models: [catalogModel],
-                selectedOnlyModels: [],
-              },
-            };
-          }
-          throw new Error(`Unexpected RPC command ${request.command.type}`);
-        },
-      });
-
-      const response = await resolveSystemExecutionOptions(harness.deps, {
-        hostId: host.id,
-        providerId: "acp-hermes-agent",
-      });
-
-      expect(response.providers).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            id: "acp-hermes-agent",
-            displayName: "Hermes Agent",
-            available: true,
-          }),
-        ]),
-      );
-      expect(response.models).toEqual([catalogModel]);
-      const hermesModelRequest = responder.requests.find(
-        (request) => request.command.type === "provider.list_models",
-      );
-      expect(hermesModelRequest?.command).toMatchObject({
-        type: "provider.list_models",
-        providerId: "acp-hermes-agent",
-        bridgeLaunch: {
-          providerOptions: {
-            acpLaunchSpec: {
-              displayName: "Hermes Agent",
-              command: "hermes",
-              args: ["acp"],
-              env: {},
-              nativeReasoning: {
-                configId: "reasoning_effort",
-                supportedLevels: [
-                  "none",
-                  "low",
-                  "medium",
-                  "high",
-                  "xhigh",
-                  "max",
-                ],
-                defaultLevel: "medium",
-              },
             },
           },
         },
@@ -556,6 +393,85 @@ describe("resolveSystemExecutionOptions", () => {
     });
   });
 
+  it("skips provider discovery while the host is suspended", async () => {
+    await withTestHarness({}, async (harness) => {
+      const warn = vi.fn();
+      harness.deps.logger = { ...harness.deps.logger, warn };
+      const host = seedHost(harness.deps, {
+        id: "host-execution-options-suspended",
+      });
+      updateHost(harness.db, harness.hub, host.id, {
+        phase: "suspended",
+        suspendedAt: 123,
+      });
+      const request = vi.spyOn(harness.hub, "requestHostOnlineRpc");
+
+      const response = await resolveSystemExecutionOptions(harness.deps, {
+        hostId: host.id,
+        providerId: "codex",
+      });
+
+      expect(response.providers.map((provider) => provider.id)).toEqual([
+        "codex",
+        "claude-code",
+        "pi",
+        "acp-grok",
+      ]);
+      expect(response.modelLoadError).toEqual({
+        providerId: "codex",
+        code: "failed",
+        detail: "Host is suspended",
+      });
+      expect(request).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    });
+  });
+
+  it("spends one command timeout across installed-only provider discovery", async () => {
+    await withTestHarness(
+      { seedFirstPartyProviders: false },
+      async (harness) => {
+        registerInstalledOnlyProviderFixtures(harness);
+        const { host, session } = seedHostSession(harness.deps, {
+          id: "host-execution-options-provider-discovery-budget",
+        });
+        let pendingProviders: ReturnType<
+          typeof listSystemProviderInfos
+        > | null = null;
+        vi.useFakeTimers();
+        try {
+          let settled = false;
+          pendingProviders = listSystemProviderInfos(harness.deps, {
+            hostId: host.id,
+          }).then((providers) => {
+            settled = true;
+            return providers;
+          });
+
+          await vi.advanceTimersByTimeAsync(0);
+          expect(listQueuedCommands(harness, "provider.health")).toHaveLength(
+            3,
+          );
+          await vi.advanceTimersByTimeAsync(29_999);
+          expect(settled).toBe(false);
+
+          const providers = await advanceUntilSettled(pendingProviders, 1);
+          expect(settled).toBe(true);
+          expect(listQueuedCommands(harness, "provider.health")).toHaveLength(
+            6,
+          );
+          expect(providers.map((provider) => provider.id)).not.toContain(
+            "acp-opencode",
+          );
+        } finally {
+          harness.hub.unregisterDaemon(session.id);
+          vi.useRealTimers();
+          await pendingProviders?.catch(() => undefined);
+        }
+      },
+    );
+  });
+
   it.each([
     {
       name: "status returns 502",
@@ -570,16 +486,7 @@ describe("resolveSystemExecutionOptions", () => {
     async ({ failStatusRequest }) => {
       await withTestHarness(
         {
-          customAcpAgents: [
-            {
-              id: "example-agent",
-              displayName: "Example Agent",
-              command: "example-agent",
-              args: ["acp"],
-              env: {},
-              supportsManualCompaction: false,
-            },
-          ],
+          extraProviders: [await configuredAcpProvider(EXAMPLE_AGENT_SETTING)],
         },
         async (harness) => {
           const warn = vi.fn();
@@ -649,7 +556,7 @@ describe("resolveSystemExecutionOptions", () => {
             responder.requests.filter(
               (request) => request.command.type === "provider.health",
             ),
-          ).toHaveLength(failStatusRequest ? 0 : 4);
+          ).toHaveLength(failStatusRequest ? 0 : 5);
           expect(
             responder.requests.filter(
               (request) => request.command.type === "provider.list_models",
@@ -677,19 +584,114 @@ describe("resolveSystemExecutionOptions", () => {
     },
   );
 
+  it("applies the provider discovery fallback to every concurrent reader", async () => {
+    await withTestHarness({}, async (harness) => {
+      const warn = vi.fn();
+      harness.deps.logger = { ...harness.deps.logger, warn };
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-execution-options-shared-provider-fallback",
+      });
+      let releaseHealthFailure = (): void => {};
+      const healthFailure = new Promise<HostRpcHandlerResult>((resolve) => {
+        releaseHealthFailure = () =>
+          resolve({
+            ok: false,
+            errorCode: "host_unavailable",
+            errorMessage: "Host is not connected",
+          });
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          return healthFailure;
+        },
+      });
+
+      const first = listSystemProviderInfos(harness.deps, { hostId: host.id });
+      await vi.waitFor(() => {
+        expect(responder.requests.length).toBeGreaterThan(0);
+      });
+      const second = listSystemProviderInfos(harness.deps, {
+        hostId: host.id,
+      });
+      releaseHealthFailure();
+
+      const [firstProviders, secondProviders] = await Promise.all([
+        first,
+        second,
+      ]);
+      expect(secondProviders).toEqual(firstProviders);
+      const healthProviderIds = responder.requests.map((request) => {
+        if (request.command.type !== "provider.health") {
+          throw new Error(`Unexpected RPC command ${request.command.type}`);
+        }
+        return request.command.providerId;
+      });
+      expect(new Set(healthProviderIds).size).toBe(healthProviderIds.length);
+      expect(warn).toHaveBeenCalled();
+    });
+  });
+
+  it("keeps another host's provider answers when one host probe fails", async () => {
+    await withTestHarness({}, async (harness) => {
+      const healthy = seedHostSession(harness.deps, {
+        id: "host-provider-cache-healthy",
+      });
+      const healthyResponder = registerHostRpcResponder(harness, {
+        hostId: healthy.host.id,
+        sessionId: healthy.session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          return {
+            ok: true,
+            result: providerDiscoveryHealth(true),
+          };
+        },
+      });
+      await listSystemProviderInfos(harness.deps, {
+        hostId: healthy.host.id,
+      });
+      const healthyProbeCount = healthyResponder.requests.length;
+      expect(healthyProbeCount).toBeGreaterThan(0);
+
+      const failing = seedHostSession(harness.deps, {
+        id: "host-provider-cache-failing",
+      });
+      registerHostRpcResponder(harness, {
+        hostId: failing.host.id,
+        sessionId: failing.session.id,
+        handle: (request) => {
+          if (request.command.type !== "provider.health") {
+            throw new Error(`Unexpected RPC command ${request.command.type}`);
+          }
+          return {
+            ok: false,
+            errorCode: "host_unavailable",
+            errorMessage: "Host is not connected",
+          };
+        },
+      });
+      await listSystemProviderInfos(harness.deps, {
+        hostId: failing.host.id,
+      });
+      await listSystemProviderInfos(harness.deps, {
+        hostId: healthy.host.id,
+      });
+
+      expect(healthyResponder.requests).toHaveLength(healthyProbeCount);
+    });
+  });
+
   it("keeps configured providers and custom models when no host can be resolved", async () => {
     await withTestHarness(
       {
-        customAcpAgents: [
-          {
-            id: "example-agent",
-            displayName: "Example Agent",
-            command: "example-agent",
-            args: ["acp"],
-            env: {},
-            supportsManualCompaction: false,
-          },
-        ],
+        extraProviders: [await configuredAcpProvider(EXAMPLE_AGENT_SETTING)],
         customModels: [
           {
             providerId: "codex",
@@ -723,6 +725,7 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "codex",
           code: "failed",
+          detail: "Local host daemon is not initialized",
         });
         const hostLookupWarning = warn.mock.calls.find(
           ([, message]) =>
@@ -735,77 +738,6 @@ describe("resolveSystemExecutionOptions", () => {
           errorStatus: 502,
         });
         expect(hostLookupWarning?.[0]).not.toHaveProperty("err");
-      },
-    );
-  });
-
-  it("uses the custom ACP config when it collides with a plugin provider", async () => {
-    await withTestHarness(
-      {
-        customAcpAgents: [
-          {
-            id: "opencode",
-            displayName: "Custom opencode",
-            command: "custom-opencode",
-            args: ["serve"],
-            env: { CUSTOM_OPENCODE: "1" },
-            supportsManualCompaction: false,
-          },
-        ],
-      },
-      async (harness) => {
-        const { host, session } = seedHostSession(harness.deps, {
-          id: "host-execution-options-known-acp-override",
-        });
-        const responder = registerHostRpcResponder(harness, {
-          hostId: host.id,
-          sessionId: session.id,
-          handle: (request) => {
-            if (request.command.type === "provider.health") {
-              // acp-omp, acp-grok, and acp-hermes-agent are installed-only
-              // plugin providers that
-              // are not overridden by custom config here, so the server probes
-              // host install status for them.
-              return { ok: true, result: providerDiscoveryHealth(false) };
-            }
-            if (request.command.type === "provider.list_models") {
-              return {
-                ok: true,
-                result: { models: [], selectedOnlyModels: [] },
-              };
-            }
-            throw new Error(`Unexpected RPC command ${request.command.type}`);
-          },
-        });
-
-        const response = await resolveSystemExecutionOptions(harness.deps, {
-          hostId: host.id,
-          providerId: "acp-opencode",
-        });
-
-        const opencodeProviders = response.providers.filter(
-          (provider) => provider.id === "acp-opencode",
-        );
-        expect(opencodeProviders).toHaveLength(1);
-        expect(opencodeProviders[0].displayName).toBe("Custom opencode");
-        expect(
-          responder.requests.filter(
-            (request) => request.command.type === "provider.health",
-          ),
-        ).toHaveLength(3);
-        const modelRequest = responder.requests.find(
-          (request) => request.command.type === "provider.list_models",
-        );
-        expect(modelRequest?.command).toMatchObject({
-          type: "provider.list_models",
-          providerId: "acp-opencode",
-          acpLaunchSpec: {
-            displayName: "Custom opencode",
-            command: "custom-opencode",
-            args: ["serve"],
-            env: { CUSTOM_OPENCODE: "1" },
-          },
-        });
       },
     );
   });
@@ -844,15 +776,9 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "claude-code",
           code: "failed",
+          detail: "Provider failed",
         });
-        // A transient failure serves the provisional alias catalog, and custom
-        // models stay appended after it.
         expect(response.models.map((model) => model.model)).toEqual([
-          "claude-fable-5",
-          "claude-opus-5[1m]",
-          "claude-opus-4-8[1m]",
-          "claude-opus-4-7[1m]",
-          "claude-sonnet-5",
           "claude-example-preview",
         ]);
         expect(response.selectedOnlyModels).toEqual([]);
@@ -910,8 +836,6 @@ describe("resolveSystemExecutionOptions", () => {
           "claude-opus-5",
           "claude-example-preview",
         ]);
-        // The toggle filters after the memoized probe, so it never re-probes
-        // the daemon.
         expect(
           responder.requests.filter(
             (request) => request.command.type === "provider.list_models",
@@ -932,8 +856,6 @@ describe("resolveSystemExecutionOptions", () => {
         const { host, session } = seedHostSession(harness.deps, {
           id: "host-provider-models-streamer-mode",
         });
-        // A provider whose only models come from config.json must still
-        // resolve a default for a thread created without an explicit model.
         registerProviderHostRpcResponder(harness, {
           hostId: host.id,
           sessionId: session.id,
@@ -958,16 +880,25 @@ describe("resolveSystemExecutionOptions", () => {
     );
   });
 
-  it("serves the curated Claude catalog when the model probe fails transiently", async () => {
+  it("serves a provider's declared fallback models when the model probe fails transiently", async () => {
     await withTestHarness({}, async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
-        id: "host-execution-options-claude-provisional",
+        id: "host-execution-options-provisional",
+      });
+      const base = requireRegistration(harness, "claude-code");
+      harness.deps.providerRegistry.register({
+        ...base,
+        info: { ...base.info, id: "fallback-probe" },
+        fallbackModels: [
+          availableModelFixture({ model: "fallback-a", isDefault: true }),
+          availableModelFixture({ model: "fallback-b" }),
+        ],
       });
       registerProviderHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
         modelErrorsByProviderId: {
-          "claude-code": {
+          "fallback-probe": {
             errorCode: "command_timeout",
             errorMessage: "Model probe timed out",
           },
@@ -976,27 +907,18 @@ describe("resolveSystemExecutionOptions", () => {
 
       const response = await resolveSystemExecutionOptions(harness.deps, {
         hostId: host.id,
-        providerId: "claude-code",
+        providerId: "fallback-probe",
       });
 
-      // The catalog is provisional, so the error must still be reported:
-      // callers gate thread model recovery on `modelLoadError` being null.
       expect(response.modelLoadError).toEqual({
-        providerId: "claude-code",
+        providerId: "fallback-probe",
         code: "timeout",
+        detail: "Model probe timed out",
       });
       expect(response.models.map((model) => model.model)).toEqual([
-        "claude-fable-5",
-        "claude-opus-5[1m]",
-        "claude-opus-4-8[1m]",
-        "claude-opus-4-7[1m]",
-        "claude-sonnet-5",
+        "fallback-a",
+        "fallback-b",
       ]);
-      expect(
-        response.models
-          .filter((model) => model.isDefault)
-          .map((model) => model.model),
-      ).toEqual(["claude-opus-5[1m]"]);
     });
   });
 
@@ -1026,74 +948,33 @@ describe("resolveSystemExecutionOptions", () => {
           providerId: "claude-code",
         });
 
-        // These are actionable setup states the app routes to an install/auth
-        // prompt. Offering models would only defer the failure to submit time.
         expect(response.modelLoadError).toEqual({
           providerId: "claude-code",
           code: errorCode,
+          detail: "Claude Code is not usable",
         });
         expect(response.models).toEqual([]);
       });
     },
   );
 
-  it("logs model load fallback errors without stack-bearing err objects", async () => {
-    await withTestHarness(async (harness) => {
-      const warn = vi.fn();
-      harness.deps.logger = { ...harness.deps.logger, warn };
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-execution-options-concise-model-log",
-      });
-      registerProviderHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        modelErrorsByProviderId: {
-          codex: {
-            errorCode: "command_failed",
-            errorMessage: "model list failed",
-          },
-        },
-      });
-
-      await resolveSystemExecutionOptions(harness.deps, {
-        hostId: host.id,
-        providerId: "codex",
-      });
-
-      const providerModelWarning = warn.mock.calls.find(
-        ([, message]) => message === "Failed to resolve provider models",
-      );
-      expect(providerModelWarning).toBeDefined();
-      expect(providerModelWarning?.[0]).toMatchObject({
-        errorCode: "command_failed",
-        errorMessage: "model list failed",
-        errorRetryable: false,
-        errorStatus: 502,
-        hostId: host.id,
-        providerId: "codex",
-      });
-      expect(providerModelWarning?.[0]).not.toHaveProperty("err");
-    });
-  });
-
-  it("includes custom ACP agents and sends their launch spec when loading models", async () => {
+  it("lists a configured ACP agent and sends its launch spec when loading models", async () => {
     await withTestHarness(
       {
-        customAcpAgents: [
-          {
+        extraProviders: [
+          await configuredAcpProvider({
             id: "example-agent",
             displayName: "Example Agent",
             command: "example-agent",
             args: ["acp", "--stdio"],
             env: { EXAMPLE_TOKEN: "test-token" },
-            supportsManualCompaction: false,
             cwd: "/tmp/example-agent",
             modelCli: {
               listArgs: ["models", "--json"],
               selectFlag: "--model",
               primaryModels: ["example/default"],
             },
-          },
+          }),
         ],
       },
       async (harness) => {
@@ -1125,9 +1006,12 @@ describe("resolveSystemExecutionOptions", () => {
               id: "acp-example-agent",
               displayName: "Example Agent",
               available: true,
-              composerActions: [{ kind: "skills", trigger: "/" }],
+              composerActions: [
+                { kind: "skills", trigger: "/" },
+                { kind: "skills", trigger: "$" },
+              ],
               capabilities: expect.objectContaining({
-                supportsFork: true,
+                supportsFork: false,
                 supportsServiceTier: true,
                 permissionModes: ["accept-edits", "full"],
               }),
@@ -1141,23 +1025,27 @@ describe("resolveSystemExecutionOptions", () => {
           responder.requests.filter(
             (request) => request.command.type === "provider.health",
           ),
-        ).toHaveLength(4);
+        ).toHaveLength(5);
         const modelRequest = responder.requests.find(
           (request) => request.command.type === "provider.list_models",
         );
         expect(modelRequest?.command).toMatchObject({
           type: "provider.list_models",
           providerId: "acp-example-agent",
-          acpLaunchSpec: {
-            displayName: "Example Agent",
-            command: "example-agent",
-            args: ["acp", "--stdio"],
-            env: { EXAMPLE_TOKEN: "test-token" },
-            cwd: "/tmp/example-agent",
-            modelCli: {
-              listArgs: ["models", "--json"],
-              selectFlag: "--model",
-              primaryModels: ["example/default"],
+          bridgeLaunch: {
+            providerOptions: {
+              acpLaunchSpec: {
+                displayName: "Example Agent",
+                command: "example-agent",
+                args: ["acp", "--stdio"],
+                env: { EXAMPLE_TOKEN: "test-token" },
+                cwd: "/tmp/example-agent",
+                modelCli: {
+                  listArgs: ["models", "--json"],
+                  selectFlag: "--model",
+                  primaryModels: ["example/default"],
+                },
+              },
             },
           },
         });
@@ -1165,9 +1053,6 @@ describe("resolveSystemExecutionOptions", () => {
     );
   });
 
-  // The HTTP listener deliberately starts serving before plugins load, and
-  // providers now exist only while their plugin is loaded, so a request that
-  // lands in that window must wait instead of reporting no providers at all.
   it("waits for plugin provider registrations before answering with an empty registry", async () => {
     await withTestHarness(
       { seedFirstPartyProviders: false },
@@ -1185,12 +1070,11 @@ describe("resolveSystemExecutionOptions", () => {
         });
 
         const providersPromise = listSystemProviderInfos(harness.deps, {});
-        // Plugin startup lands after the request already began.
         await registerFirstPartyProviders(registry);
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["codex", "claude-code", "pi", "acp-cursor"],
+          ["codex", "claude-code", "pi", "acp-grok"],
         );
       },
     );
@@ -1222,6 +1106,7 @@ describe("resolveSystemExecutionOptions", () => {
             "provider-claude-code",
             "provider-codex",
           ],
+          artifacts: harness.deps.pluginHostArtifacts,
         });
 
         const response = await optionsPromise;
@@ -1230,99 +1115,33 @@ describe("resolveSystemExecutionOptions", () => {
         ]);
         expect(response.modelLoadError).toBeNull();
 
-        // Full plugin startup is intentionally still outstanding. It may
-        // complete later and invalidate this partial boot-time roster.
         registry.markRegistrationsSettled();
       },
     );
   });
 
-  // Custom ACP ids run on the ACP plugin's bridge and are never registered
-  // themselves, so with that plugin disabled they have no bridge anywhere.
-  it("omits custom ACP agents when no ACP provider plugin is registered", async () => {
-    await withTestHarness(
-      {
-        seedFirstPartyProviders: false,
-        customAcpAgents: [
-          {
-            id: "example-agent",
-            displayName: "Example Agent",
-            command: "example-agent",
-            args: ["acp", "--stdio"],
-            env: {},
-            supportsManualCompaction: false,
-          },
-        ],
-      },
-      async (harness) => {
-        await registerFirstPartyProviders(harness.deps.providerRegistry, {
-          excludePluginIds: ["provider-acp"],
-        });
-        const { host, session } = seedHostSession(harness.deps, {
-          id: "host-execution-options-no-acp-plugin",
-        });
-        const responder = registerProviderHostRpcResponder(harness, {
-          hostId: host.id,
-          sessionId: session.id,
-        });
-
-        const providers = await listSystemProviderInfos(harness.deps, {
-          hostId: host.id,
-        });
-
-        expect(providers.map((provider) => provider.id)).toEqual([
-          "codex",
-          "claude-code",
-          "pi",
-        ]);
-        // Nothing ACP to offer, so the host is never probed for installed-only
-        // plugin providers either.
-        expect(
-          responder.requests.map((request) => request.command.type),
-        ).toEqual([]);
-      },
-    );
-  });
-
-  it("surfaces provider auth-required model load failures", async () => {
+  it("returns no models for an unknown provider instead of the first provider's catalog", async () => {
     await withTestHarness({}, async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
-        id: "host-execution-options-auth-required",
+        id: "host-execution-options-unknown-provider",
       });
       const responder = registerProviderHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
-        modelErrorsByProviderId: {
-          "acp-cursor": {
-            errorCode: "auth_required",
-            errorMessage: "Cursor agent is not authenticated.",
-          },
-        },
       });
 
       const response = await resolveSystemExecutionOptions(harness.deps, {
         hostId: host.id,
-        providerId: "acp-cursor",
+        providerId: "totally-not-a-provider",
       });
 
-      expect(response.modelLoadError).toEqual({
-        providerId: "acp-cursor",
-        code: "auth_required",
-      });
-      expect(
-        responder.requests.filter(
-          (request) => request.command.type === "provider.health",
-        ),
-      ).toHaveLength(4);
-      const modelRequest = responder.requests.find(
-        (request) => request.command.type === "provider.list_models",
-      );
-      expect(modelRequest?.command).toMatchObject({
-        type: "provider.list_models",
-        providerId: "acp-cursor",
-      });
       expect(response.models).toEqual([]);
       expect(response.selectedOnlyModels).toEqual([]);
+      expect(
+        responder.requests.filter(
+          (request) => request.command.type === "provider.list_models",
+        ),
+      ).toEqual([]);
     });
   });
 
@@ -1331,19 +1150,16 @@ describe("resolveSystemExecutionOptions", () => {
     ["auth required", "auth_required", "auth_required"],
     ["launch failure", "command_failed", "failed"],
   ] as const)(
-    "surfaces dynamic ACP model-load %s errors with the custom provider identity",
+    "surfaces a configured ACP agent's model-load %s error under its own identity",
     async (_name, hostErrorCode, expectedCode) => {
       await withTestHarness(
         {
-          customAcpAgents: [
-            {
+          extraProviders: [
+            await configuredAcpProvider({
               id: "broken-agent",
               displayName: "Broken Agent",
               command: "broken-agent",
-              args: [],
-              env: {},
-              supportsManualCompaction: false,
-            },
+            }),
           ],
         },
         async (harness) => {
@@ -1369,6 +1185,7 @@ describe("resolveSystemExecutionOptions", () => {
           expect(response.modelLoadError).toEqual({
             providerId: "acp-broken-agent",
             code: expectedCode,
+            detail: "model list failed",
           });
           expect(response.providers).toEqual(
             expect.arrayContaining([
@@ -1384,10 +1201,6 @@ describe("resolveSystemExecutionOptions", () => {
   );
 });
 
-/**
- * A daemon socket that holds every `provider.list_models` request until the
- * test releases it, so two callers can be observed sharing one probe.
- */
 function registerHeldModelListResponder(
   harness: TestAppHarness,
   args: { hostId: string; sessionId: string; modelId: string },
@@ -1400,6 +1213,11 @@ function registerHeldModelListResponder(
     close() {},
     send(data: string) {
       const message = hostDaemonServerWsMessageSchema.parse(JSON.parse(data));
+      if (
+        message.type === "provider-session-policy.replace" ||
+        message.type === "server-routes.replace"
+      )
+        return;
       if (message.type !== "host-rpc.request") {
         throw new Error(`Unexpected daemon websocket message ${message.type}`);
       }
@@ -1459,7 +1277,7 @@ function seedEnvironmentPath(
   }).id;
 }
 
-describe("resolveSystemExecutionOptions model probe memo", () => {
+describe("resolveSystemExecutionOptions provider model catalog", () => {
   it("serves a host-scoped catalog to every environment on the host from one probe without the workspace path", async () => {
     await withTestHarness({}, async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
@@ -1509,46 +1327,6 @@ describe("resolveSystemExecutionOptions model probe memo", () => {
     });
   });
 
-  it("keeps a workspace-scoped catalog keyed by workspace path", async () => {
-    await withTestHarness({}, async (harness) => {
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-model-memo-workspace-scoped",
-      });
-      const responder = registerProviderHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        modelsByProviderId: {
-          pi: {
-            models: [availableModelFixture({ model: "anthropic/opus" })],
-            selectedOnlyModels: [],
-          },
-        },
-      });
-      const environmentA = seedEnvironmentPath(harness, {
-        hostId: host.id,
-        path: "/tmp/memo-pi-a",
-      });
-      const environmentB = seedEnvironmentPath(harness, {
-        hostId: host.id,
-        path: "/tmp/memo-pi-b",
-      });
-
-      for (const environmentId of [environmentA, environmentA, environmentB]) {
-        await resolveSystemExecutionOptions(harness.deps, {
-          environmentId,
-          providerId: "pi",
-        });
-      }
-
-      expect(
-        responder.requests
-          .map((request) => request.command)
-          .filter((command) => command.type === "provider.list_models")
-          .map((command) => command.cwd),
-      ).toEqual(["/tmp/memo-pi-a", "/tmp/memo-pi-b"]);
-    });
-  });
-
   it("shares one in-flight probe between concurrent readers", async () => {
     await withTestHarness({}, async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
@@ -1586,87 +1364,59 @@ describe("resolveSystemExecutionOptions model probe memo", () => {
     });
   });
 
-  it("does not memoize a failed probe and re-probes after the daemon reconnects", async () => {
+  it("serves expired installed-only answers without waiting and revalidates each provider once in the background", async () => {
     await withTestHarness({}, async (harness) => {
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-model-memo-invalidation",
-      });
-      const catalogModel = availableModelFixture({ model: "gpt-5" });
-      let failProbe = true;
-      const responder = registerHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        handle: (request) => {
-          if (request.command.type === "provider.health") {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(1_800_000_000_000);
+        const { host, session } = seedHostSession(harness.deps, {
+          id: "host-installed-only-serve-stale",
+        });
+        const heldHealth = createDeferredPromise<void>();
+        let expired = false;
+        const responder = registerHostRpcResponder(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          handle: async (request) => {
+            if (request.command.type !== "provider.health") {
+              throw new Error(`Unexpected RPC command ${request.command.type}`);
+            }
+            const opencode = request.command.providerId === "acp-opencode";
+            if (expired && opencode) {
+              await heldHealth.promise;
+            }
             return {
               ok: true,
-              result: providerDiscoveryHealth(false),
+              result: providerDiscoveryHealth(!expired && opencode),
             };
-          }
-          if (request.command.type !== "provider.list_models") {
-            throw new Error(`Unexpected RPC command ${request.command.type}`);
-          }
-          if (failProbe) {
-            return {
-              ok: false,
-              errorCode: "command_timeout",
-              errorMessage: "Model probe timed out",
-            };
-          }
-          return {
-            ok: true,
-            result: { models: [catalogModel], selectedOnlyModels: [] },
-          };
-        },
-      });
-      const query = { hostId: host.id, providerId: "codex" };
-
-      const failed = await resolveSystemExecutionOptions(harness.deps, query);
-      expect(failed.modelLoadError).toEqual({
-        providerId: "codex",
-        code: "timeout",
-      });
-
-      failProbe = false;
-      const recovered = await resolveSystemExecutionOptions(
-        harness.deps,
-        query,
-      );
-      expect(recovered.modelLoadError).toBeNull();
-      expect(recovered.models).toEqual([catalogModel]);
-      await resolveSystemExecutionOptions(harness.deps, query);
-      expect(
-        responder.requests.filter(
-          (request) => request.command.type === "provider.list_models",
-        ),
-      ).toHaveLength(2);
-
-      // A reconnected daemon may run a different CLI or account: its first
-      // probe must not be answered from the previous session's memo.
-      harness.hub.unregisterDaemon(session.id);
-      const nextSession = seedSession(harness.deps, host.id);
-      const nextResponder = registerProviderHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: nextSession.id,
-        modelsByProviderId: {
-          codex: {
-            models: [availableModelFixture({ model: "gpt-6" })],
-            selectedOnlyModels: [],
           },
-        },
-      });
-      const afterReconnect = await resolveSystemExecutionOptions(
-        harness.deps,
-        query,
-      );
-      expect(afterReconnect.models.map((model) => model.model)).toEqual([
-        "gpt-6",
-      ]);
-      expect(
-        nextResponder.requests.filter(
-          (request) => request.command.type === "provider.list_models",
-        ),
-      ).toHaveLength(1);
+        });
+        const healthCount = () => responder.requests.length;
+        const listIds = async () =>
+          (
+            await listSystemProviderInfos(harness.deps, { hostId: host.id })
+          ).map((provider) => provider.id);
+        expect(await listIds()).toContain("acp-opencode");
+        const probeCount = healthCount();
+        expect(probeCount).toBeGreaterThan(1);
+
+        vi.setSystemTime(1_800_000_000_000 + 5 * 60_000);
+        expired = true;
+        expect(await listIds()).toContain("acp-opencode");
+        await vi.waitFor(() => {
+          expect(healthCount()).toBe(2 * probeCount);
+        });
+        expect(await listIds()).toContain("acp-opencode");
+        expect(healthCount()).toBe(2 * probeCount);
+
+        heldHealth.resolve();
+        await vi.waitFor(async () => {
+          expect(await listIds()).not.toContain("acp-opencode");
+        });
+        expect(healthCount()).toBe(2 * probeCount);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

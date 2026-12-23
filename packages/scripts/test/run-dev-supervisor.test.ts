@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  calculateUnexpectedRestartDelay,
   runDevSupervisorWithRuntime,
   type DevSupervisorChildProcess,
   type DevSupervisorChildSpawnRequest,
@@ -18,11 +17,7 @@ import type {
   ProcessExitResult,
 } from "../src/lib/process-helpers.js";
 import type { WritePidFileRequest } from "../src/lib/pid-file.js";
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve(value: T): void;
-}
+import { createDeferredPromise } from "@bb/test-helpers";
 
 interface FakeRuntimeWaiter {
   predicate(): boolean;
@@ -55,23 +50,6 @@ interface CreateSupervisorOptionsArgs {
 }
 
 const SERVICE_NAME = "scripts-test-dev-supervisor";
-
-function createDeferred<T>(): Deferred<T> {
-  let resolvePromise: ((value: T) => void) | undefined;
-  const promise = new Promise<T>((resolve) => {
-    resolvePromise = resolve;
-  });
-
-  return {
-    promise,
-    resolve(value: T): void {
-      if (!resolvePromise) {
-        throw new Error("Deferred promise was not initialized");
-      }
-      resolvePromise(value);
-    },
-  };
-}
 
 function createUnexpectedExitPlan(runtimeMs: number): ExitingFakeChildPlan {
   return {
@@ -133,7 +111,7 @@ class FakeTimer implements DevSupervisorTimer {
 class FakeChildProcess implements DevSupervisorChildProcess {
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
-  private readonly exitDeferred = createDeferred<ProcessExitResult>();
+  private readonly exitDeferred = createDeferredPromise<ProcessExitResult>();
 
   constructor(
     private readonly runtime: FakeDevSupervisorRuntime,
@@ -309,7 +287,7 @@ class FakeDevSupervisorRuntime implements DevSupervisorRuntime {
       return Promise.resolve();
     }
 
-    const deferred = createDeferred<void>();
+    const deferred = createDeferredPromise<void>();
     this.waiters.push({
       predicate,
       resolve: () => {
@@ -340,23 +318,6 @@ class FakeDevSupervisorRuntime implements DevSupervisorRuntime {
 }
 
 describe("runDevSupervisor", () => {
-  it("calculates capped exponential restart delays", () => {
-    const baseArgs = {
-      initialDelayMs: 1_000,
-      maxDelayMs: 10_000,
-    };
-
-    expect(calculateUnexpectedRestartDelay({ ...baseArgs, attempt: 1 })).toBe(
-      1_000,
-    );
-    expect(calculateUnexpectedRestartDelay({ ...baseArgs, attempt: 2 })).toBe(
-      2_000,
-    );
-    expect(calculateUnexpectedRestartDelay({ ...baseArgs, attempt: 5 })).toBe(
-      10_000,
-    );
-  });
-
   it("keeps running and respawns after an unexpected child exit", async () => {
     const runtime = new FakeDevSupervisorRuntime([
       createUnexpectedExitPlan(0),
@@ -435,8 +396,6 @@ describe("runDevSupervisor", () => {
     runtime.runNextTimer(1_000);
     await runtime.waitForActiveTimerDelay(2_000);
     runtime.runNextTimer(2_000);
-    // A child that runs long enough to be considered stable starts a fresh
-    // crash sequence, so its next restart uses the initial backoff.
     await runtime.waitForActiveTimerDelay(1_000);
 
     expect(runtime.stderr).toContain(

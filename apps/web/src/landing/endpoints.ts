@@ -1,39 +1,40 @@
-// First-party HTTP endpoints for the marketing page, ported from the old
-// standalone landing worker (apps/landing/src/worker.ts). Routing now lives in
-// TanStack server routes (routes/download.macos.tsx, routes/api.subscribe.tsx);
-// this module keeps the framework-free request/response logic testable.
 import {
-  DOWNLOAD_MACOS_FALLBACK_URL,
-  DOWNLOAD_MACOS_RELEASE_ASSET_BASE_URL,
-  DOWNLOAD_MACOS_VERSION_FEED_URL,
+  DESKTOP_DOWNLOADS,
+  DOWNLOAD_FALLBACK_URL,
+  DOWNLOAD_RELEASE_ASSET_BASE_URL,
+  CAMPAIGN_PARAM_NAMES,
+  CLICK_ID_PARAM_NAMES,
+  VISIT_PARAM_NAMES,
 } from "./site";
-import type { CtaPlacement } from "./site";
+import type { CtaPlacement, DesktopPlatform } from "./site";
 
 const POSTHOG_CAPTURE_URL = "https://us.i.posthog.com/capture/?ip=0";
-const DOWNLOAD_EVENT_NAME = "landing_download_macos_clicked";
-const DOWNLOAD_TARGET = "macos";
 const TRACKING_SOURCE = "landing_worker_redirect";
 const MAX_URL_PROPERTY_LENGTH = 2048;
 const RESEND_CONTACTS_URL = "https://api.resend.com/audiences";
 const MAX_EMAIL_LENGTH = 254;
-const MACOS_INSTALLER_EXTENSION = ".dmg";
-// Permissive single-line email shape; Resend does the authoritative validation.
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const POSTHOG_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_PATH_LENGTH = 512;
 
 type DownloadPlacement = CtaPlacement | "direct";
 
 type MarketingEnv = {
   LANDING_POSTHOG_KEY?: string;
-  // Set in production via wrangler secret / vars; unset on forks and local dev,
-  // where /api/subscribe reports that signup is not configured.
   RESEND_API_KEY?: string;
   RESEND_AUDIENCE_ID?: string;
 };
 
 type DownloadEventProperties = {
-  "$current_url": string;
-  "$referrer"?: string;
-  download_target: typeof DOWNLOAD_TARGET;
+  $current_url: string;
+  $referrer?: string;
+  $session_id?: string;
+  download_target: DesktopPlatform;
+  first_page?: string;
+  first_referrer?: string;
+  gbraid?: string;
+  gclid?: string;
   placement: DownloadPlacement;
   tracking_source: typeof TRACKING_SOURCE;
   utm_campaign?: string;
@@ -41,55 +42,136 @@ type DownloadEventProperties = {
   utm_medium?: string;
   utm_source?: string;
   utm_term?: string;
+  wbraid?: string;
 };
 
 type PostHogCapturePayload = {
   api_key: string;
   distinct_id: string;
-  event: typeof DOWNLOAD_EVENT_NAME;
+  event: `landing_download_${DesktopPlatform}_clicked`;
   properties: DownloadEventProperties;
   timestamp: string;
 };
 
 type TrackDownloadClickArgs = {
+  platform: DesktopPlatform;
   postHogKey: string | undefined;
   request: Request;
   requestUrl: URL;
 };
 
-export async function handleDownloadMacos(
+export async function handleDownload(
+  platform: DesktopPlatform,
   request: Request,
   env: MarketingEnv,
   waitUntil: (promise: Promise<void>) => void,
 ): Promise<Response> {
   const requestUrl = new URL(request.url);
-  waitUntil(
-    trackDownloadClick({
-      postHogKey: env.LANDING_POSTHOG_KEY,
-      request,
-      requestUrl,
-    }),
+  const range = request.headers.get("range");
+  if (isFirstByteRequest(range)) {
+    waitUntil(
+      trackDownloadClick({
+        platform,
+        postHogKey: env.LANDING_POSTHOG_KEY,
+        request,
+        requestUrl,
+      }),
+    );
+  }
+  const asset = await resolveInstallerAsset(platform);
+  if (!asset) {
+    return redirectResponse(DOWNLOAD_FALLBACK_URL);
+  }
+  return streamInstaller(asset, range, request.headers.get("if-range"));
+}
+
+type InstallerAsset = {
+  name: string;
+  url: string;
+};
+
+function isFirstByteRequest(range: string | null): boolean {
+  return range === null || /^bytes=0-/.test(range.trim());
+}
+
+async function fetchInstaller(
+  url: string,
+  range: string | null,
+): Promise<Response | null> {
+  try {
+    return await fetch(
+      url,
+      range === null ? undefined : { headers: { range } },
+    );
+  } catch {
+    return null;
+  }
+}
+
+function matchesValidator(headers: Headers, validator: string): boolean {
+  const trimmed = validator.trim();
+  return (
+    trimmed === headers.get("etag") || trimmed === headers.get("last-modified")
   );
-  const location = await resolveMacosDownloadUrl();
-  return redirectResponse(location);
+}
+
+async function streamInstaller(
+  asset: InstallerAsset,
+  range: string | null,
+  ifRange: string | null,
+): Promise<Response> {
+  let upstream = await fetchInstaller(asset.url, range);
+  if (
+    upstream?.status === 206 &&
+    ifRange !== null &&
+    !matchesValidator(upstream.headers, ifRange)
+  ) {
+    await upstream.body?.cancel();
+    upstream = await fetchInstaller(asset.url, null);
+  }
+  if (
+    !upstream ||
+    (upstream.status !== 200 && upstream.status !== 206) ||
+    !upstream.body
+  ) {
+    return redirectResponse(DOWNLOAD_FALLBACK_URL);
+  }
+
+  const headers = new Headers({
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-store",
+    "Content-Disposition": `attachment; filename="${asset.name}"`,
+    "Content-Type": "application/octet-stream",
+    "X-Content-Type-Options": "nosniff",
+  });
+  for (const name of [
+    "content-length",
+    "content-range",
+    "etag",
+    "last-modified",
+  ]) {
+    const value = upstream.headers.get(name);
+    if (value) {
+      headers.set(name, value);
+    }
+  }
+  return new Response(upstream.body, { headers, status: upstream.status });
 }
 
 function jsonResponse(body: object, status: number): Response {
   return new Response(JSON.stringify(body), {
-    headers: { "Cache-Control": "no-store", "content-type": "application/json" },
+    headers: {
+      "Cache-Control": "no-store",
+      "content-type": "application/json",
+    },
     status,
   });
 }
 
-// Adds the submitted email to the bb marketing audience in Resend. Same-origin
-// only (the form lives on this site), so no CORS handling is needed.
 export async function handleSubscribe(
   request: Request,
   env: MarketingEnv,
 ): Promise<Response> {
-  if (request.method !== "POST") {
-    return jsonResponse({ error: "Method not allowed." }, 405);
-  }
   if (!env.RESEND_API_KEY || !env.RESEND_AUDIENCE_ID) {
     return jsonResponse({ error: "Email signup is not configured." }, 503);
   }
@@ -116,9 +198,6 @@ export async function handleSubscribe(
     return jsonResponse({ error: "Could not reach the signup service." }, 502);
   }
 
-  // Resend returns 2xx for new contacts and, for an already-subscribed email,
-  // either 2xx or an "already exists" error — both mean the visitor is on the
-  // list, so treat them as success.
   if (resendResponse.ok || (await isAlreadySubscribed(resendResponse))) {
     return jsonResponse({ ok: true }, 200);
   }
@@ -164,27 +243,39 @@ function redirectResponse(location: string): Response {
   });
 }
 
-async function resolveMacosDownloadUrl(): Promise<string> {
+async function resolveInstallerAsset(
+  platform: DesktopPlatform,
+): Promise<InstallerAsset | null> {
+  const download = DESKTOP_DOWNLOADS[platform];
   try {
-    const response = await fetch(DOWNLOAD_MACOS_VERSION_FEED_URL, {
+    const response = await fetch(download.versionFeedUrl, {
       headers: { accept: "application/json" },
     });
     if (!response.ok) {
-      return DOWNLOAD_MACOS_FALLBACK_URL;
+      return null;
     }
 
-    const assetName = findMacosInstallerAssetName(await response.json());
+    const assetName = findInstallerAssetName(
+      await response.json(),
+      download.installerExtension,
+    );
     if (!assetName) {
-      return DOWNLOAD_MACOS_FALLBACK_URL;
+      return null;
     }
 
-    return `${DOWNLOAD_MACOS_RELEASE_ASSET_BASE_URL}/${encodeURIComponent(assetName)}`;
+    return {
+      name: assetName,
+      url: `${DOWNLOAD_RELEASE_ASSET_BASE_URL}/${encodeURIComponent(assetName)}`,
+    };
   } catch {
-    return DOWNLOAD_MACOS_FALLBACK_URL;
+    return null;
   }
 }
 
-function findMacosInstallerAssetName(feed: unknown): string | null {
+function findInstallerAssetName(
+  feed: unknown,
+  installerExtension: string,
+): string | null {
   if (!isRecord(feed) || !Array.isArray(feed.files)) {
     return null;
   }
@@ -193,19 +284,21 @@ function findMacosInstallerAssetName(feed: unknown): string | null {
     if (!isRecord(file) || typeof file.url !== "string") {
       continue;
     }
-    if (isMacosInstallerAssetName(file.url)) {
+    if (isInstallerAssetName(file.url, installerExtension)) {
       return file.url;
     }
   }
   return null;
 }
 
-function isMacosInstallerAssetName(value: string): boolean {
+function isInstallerAssetName(
+  value: string,
+  installerExtension: string,
+): boolean {
   return (
-    value.length > MACOS_INSTALLER_EXTENSION.length &&
-    value.endsWith(MACOS_INSTALLER_EXTENSION) &&
-    !value.includes("/") &&
-    !value.includes("\\")
+    value.length > installerExtension.length &&
+    value.endsWith(installerExtension) &&
+    /^[A-Za-z0-9._-]+$/.test(value)
   );
 }
 
@@ -213,18 +306,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-async function trackDownloadClick(
-  args: TrackDownloadClickArgs,
-): Promise<void> {
+async function trackDownloadClick(args: TrackDownloadClickArgs): Promise<void> {
   if (!args.postHogKey) {
     return;
   }
 
   const payload: PostHogCapturePayload = {
     api_key: args.postHogKey,
-    distinct_id: crypto.randomUUID(),
-    event: DOWNLOAD_EVENT_NAME,
+    distinct_id:
+      parsePostHogId(args.requestUrl.searchParams.get("visitor_id")) ??
+      crypto.randomUUID(),
+    event: `landing_download_${args.platform}_clicked`,
     properties: buildDownloadEventProperties({
+      platform: args.platform,
       request: args.request,
       requestUrl: args.requestUrl,
     }),
@@ -239,6 +333,7 @@ async function trackDownloadClick(
 }
 
 type BuildDownloadEventPropertiesArgs = {
+  platform: DesktopPlatform;
   request: Request;
   requestUrl: URL;
 };
@@ -246,11 +341,32 @@ type BuildDownloadEventPropertiesArgs = {
 function buildDownloadEventProperties(
   args: BuildDownloadEventPropertiesArgs,
 ): DownloadEventProperties {
-  const referrer = args.request.headers.get("referer");
+  const globalPrivacyControl = args.request.headers.get("Sec-GPC") === "1";
+  const requestUrl = new URL(args.requestUrl);
+  for (const name of VISIT_PARAM_NAMES) {
+    requestUrl.searchParams.delete(name);
+  }
+  let referrer = args.request.headers.get("referer");
+  if (globalPrivacyControl) {
+    for (const name of CLICK_ID_PARAM_NAMES) {
+      requestUrl.searchParams.delete(name);
+    }
+    if (referrer) {
+      try {
+        const referrerUrl = new URL(referrer);
+        for (const name of CLICK_ID_PARAM_NAMES) {
+          referrerUrl.searchParams.delete(name);
+        }
+        referrer = referrerUrl.href;
+      } catch {
+        referrer = null;
+      }
+    }
+  }
   const referrerSearchParams = readReferrerSearchParams(referrer);
   const properties: DownloadEventProperties = {
-    $current_url: truncateProperty(args.requestUrl.href),
-    download_target: DOWNLOAD_TARGET,
+    $current_url: truncateProperty(requestUrl.href),
+    download_target: args.platform,
     placement: parseDownloadPlacement(args.requestUrl.searchParams),
     tracking_source: TRACKING_SOURCE,
   };
@@ -259,13 +375,58 @@ function buildDownloadEventProperties(
     properties.$referrer = truncateProperty(referrer);
   }
 
+  const searchParams = args.requestUrl.searchParams;
+  const sessionId = parsePostHogId(searchParams.get("session_id"));
+  if (sessionId) {
+    properties.$session_id = sessionId;
+  }
+  const firstPage = parseFirstPage(searchParams.get("first_page"));
+  if (firstPage) {
+    properties.first_page = firstPage;
+  }
+  const firstReferrer = parseFirstReferrer(searchParams.get("first_referrer"));
+  if (firstReferrer) {
+    properties.first_referrer = firstReferrer;
+  }
+
   addUtmProperties({
     properties,
     referrerSearchParams,
-    requestSearchParams: args.requestUrl.searchParams,
+    requestSearchParams: requestUrl.searchParams,
   });
 
   return properties;
+}
+
+function parsePostHogId(value: string | null): string | null {
+  return value && POSTHOG_ID_PATTERN.test(value) ? value : null;
+}
+
+function parseFirstPage(value: string | null): string | null {
+  if (
+    !value ||
+    value.length > MAX_PATH_LENGTH ||
+    !/^\/(?!\/)[^\s?#\\]*$/.test(value)
+  ) {
+    return null;
+  }
+  return value;
+}
+
+function parseFirstReferrer(value: string | null): string | null {
+  if (!value) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return null;
+  }
+  return url.origin;
 }
 
 function parseDownloadPlacement(
@@ -280,12 +441,16 @@ function parseDownloadPlacement(
       return "closer";
     case "footer":
       return "footer";
+    case "download_page":
+      return "download_page";
     default:
       return "direct";
   }
 }
 
-function readReferrerSearchParams(referrer: string | null): URLSearchParams | null {
+function readReferrerSearchParams(
+  referrer: string | null,
+): URLSearchParams | null {
   if (!referrer) {
     return null;
   }
@@ -304,46 +469,15 @@ type AddUtmPropertiesArgs = {
 };
 
 function addUtmProperties(args: AddUtmPropertiesArgs): void {
-  const source = getTrackingParam({
-    name: "utm_source",
-    referrerSearchParams: args.referrerSearchParams,
-    requestSearchParams: args.requestSearchParams,
-  });
-  const medium = getTrackingParam({
-    name: "utm_medium",
-    referrerSearchParams: args.referrerSearchParams,
-    requestSearchParams: args.requestSearchParams,
-  });
-  const campaign = getTrackingParam({
-    name: "utm_campaign",
-    referrerSearchParams: args.referrerSearchParams,
-    requestSearchParams: args.requestSearchParams,
-  });
-  const term = getTrackingParam({
-    name: "utm_term",
-    referrerSearchParams: args.referrerSearchParams,
-    requestSearchParams: args.requestSearchParams,
-  });
-  const content = getTrackingParam({
-    name: "utm_content",
-    referrerSearchParams: args.referrerSearchParams,
-    requestSearchParams: args.requestSearchParams,
-  });
-
-  if (source) {
-    args.properties.utm_source = source;
-  }
-  if (medium) {
-    args.properties.utm_medium = medium;
-  }
-  if (campaign) {
-    args.properties.utm_campaign = campaign;
-  }
-  if (term) {
-    args.properties.utm_term = term;
-  }
-  if (content) {
-    args.properties.utm_content = content;
+  for (const name of CAMPAIGN_PARAM_NAMES) {
+    const value = getTrackingParam({
+      name,
+      referrerSearchParams: args.referrerSearchParams,
+      requestSearchParams: args.requestSearchParams,
+    });
+    if (value) {
+      args.properties[name] = value;
+    }
   }
 }
 

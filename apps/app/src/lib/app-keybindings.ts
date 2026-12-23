@@ -1,9 +1,18 @@
-import type { AppCommandContext, AppKeybinding, AppShortcut } from "@bb/domain";
+import type {
+  AppCommandContext,
+  AppCommandContextKey,
+  AppKeybinding,
+  AppShortcut,
+} from "@bb/domain";
 import { isMacKeyboardPlatform } from "@bb/domain";
 
 export interface AppShortcutPresentation {
   ariaKeyshortcuts: string;
   label: string;
+}
+
+export function browserPlatform(): string {
+  return typeof navigator === "undefined" ? "" : navigator.platform;
 }
 
 export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
@@ -22,15 +31,78 @@ export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function matchesAppCommandContext(
-  binding: AppKeybinding,
-  context: AppCommandContext,
-): boolean {
+export function isTypeaheadKeyboardTarget(target: EventTarget | null): boolean {
   return (
-    binding.when.all.every((key) => context[key]) &&
-    binding.when.none.every((key) => !context[key])
+    target instanceof HTMLElement &&
+    target.closest('[role="menu"], [role="menubar"], [role="listbox"]') !== null
   );
 }
+
+function isAppCommandContextActive(
+  binding: Pick<AppKeybinding, "command">,
+  context: AppCommandContext,
+  pluginPageId: string | null,
+  key: AppCommandContextKey,
+): boolean {
+  if (key !== "pluginPage") return context[key];
+  return (
+    pluginPageId !== null &&
+    binding.command.startsWith(`plugin:${pluginPageId}/`)
+  );
+}
+
+function appKeybindingPage(
+  binding: Pick<AppKeybinding, "command" | "when">,
+): string | null {
+  if (binding.when.all.includes("settingsPage")) return "settings";
+  if (!binding.when.all.includes("pluginPage")) return null;
+  return binding.command.slice(0, binding.command.indexOf("/") + 1);
+}
+
+export function isPageScopedAppKeybinding(
+  binding: Pick<AppKeybinding, "command" | "when">,
+): boolean {
+  return appKeybindingPage(binding) !== null;
+}
+
+export function canAppKeybindingsFireTogether(
+  left: Pick<AppKeybinding, "command" | "when">,
+  right: Pick<AppKeybinding, "command" | "when">,
+): boolean {
+  const leftPage = appKeybindingPage(left);
+  const rightPage = appKeybindingPage(right);
+  return leftPage === null || rightPage === null || leftPage === rightPage;
+}
+
+export function isAppCommandWhenSatisfied(
+  binding: Pick<AppKeybinding, "command" | "when">,
+  context: AppCommandContext,
+  pluginPageId: string | null,
+): boolean {
+  return binding.when.all.every((key) =>
+    isAppCommandContextActive(binding, context, pluginPageId, key),
+  );
+}
+
+export function matchesAppCommandContext(
+  binding: Pick<AppKeybinding, "command" | "when">,
+  context: AppCommandContext,
+  pluginPageId: string | null,
+): boolean {
+  return (
+    isAppCommandWhenSatisfied(binding, context, pluginPageId) &&
+    binding.when.none.every(
+      (key) => !isAppCommandContextActive(binding, context, pluginPageId, key),
+    )
+  );
+}
+
+const SHORTCUT_KEY_GLYPHS: Readonly<Record<string, string>> = {
+  ArrowUp: "↑",
+  ArrowDown: "↓",
+  ArrowLeft: "←",
+  ArrowRight: "→",
+};
 
 export function formatAppShortcut(
   shortcut: AppShortcut,
@@ -40,7 +112,9 @@ export function formatAppShortcut(
   const showMeta = shortcut.meta || (shortcut.mod && useMetaForMod);
   const showControl = shortcut.control || (shortcut.mod && !useMetaForMod);
   const key =
-    shortcut.key.length === 1 ? shortcut.key.toUpperCase() : shortcut.key;
+    shortcut.key.length === 1
+      ? shortcut.key.toUpperCase()
+      : (SHORTCUT_KEY_GLYPHS[shortcut.key] ?? shortcut.key);
 
   if (useMetaForMod) {
     const parts: string[] = [];
@@ -77,4 +151,47 @@ export function formatAppShortcutAria(
     shortcut.key.length === 1 ? shortcut.key.toUpperCase() : shortcut.key,
   );
   return parts.join("+");
+}
+
+export function presentAppShortcut(
+  shortcut: AppShortcut,
+  platform: string,
+): AppShortcutPresentation {
+  return {
+    ariaKeyshortcuts: formatAppShortcutAria(shortcut, platform),
+    label: formatAppShortcut(shortcut, platform),
+  };
+}
+
+export function appShortcutMatchesQuery(
+  shortcut: AppShortcut,
+  platform: string,
+  query: string,
+): boolean {
+  const tokens = query
+    .toLowerCase()
+    .split(/[\s+]+/u)
+    .filter((token) => token.length > 0);
+  if (query.trimEnd().endsWith("+")) tokens.push("+");
+  if (tokens.length === 0) return false;
+  const useMetaForMod = isMacKeyboardPlatform(platform);
+  const modifiers = new Set<string>();
+  if (shortcut.mod) modifiers.add("mod");
+  if (shortcut.meta || (shortcut.mod && useMetaForMod)) {
+    modifiers.add("cmd");
+    modifiers.add("command");
+    modifiers.add("meta");
+  }
+  if (shortcut.control || (shortcut.mod && !useMetaForMod)) {
+    modifiers.add("ctrl");
+    modifiers.add("control");
+  }
+  if (shortcut.alt) {
+    modifiers.add("alt");
+    modifiers.add("opt");
+    modifiers.add("option");
+  }
+  if (shortcut.shift) modifiers.add("shift");
+  const key = shortcut.key.toLowerCase();
+  return tokens.every((token) => modifiers.has(token) || key.includes(token));
 }

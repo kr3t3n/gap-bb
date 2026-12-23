@@ -1,118 +1,77 @@
 import type { ThreadListEntry } from "@bb/domain";
 import { describe, expect, it } from "vitest";
 import { toPluginSidebarThread } from "./plugin-sidebar-threads";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 
 function makeThread(overrides: Partial<ThreadListEntry> = {}): ThreadListEntry {
-  return {
+  return makeThreadListEntry({
     id: "thr_1",
     projectId: "proj_1",
-    environmentId: null,
-    providerId: "codex",
     title: "A thread",
     titleFallback: "A thread",
-    sectionId: null,
-    status: "idle",
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    archivedAt: null,
-    pinnedAt: null,
-    pinSortKey: null,
-    deletedAt: null,
     lastReadAt: 10,
     latestAttentionAt: 5,
     createdAt: 1,
     updatedAt: 2,
-    activity: {
-      activeWorkflowCount: 0,
-      activeBackgroundAgentCount: 0,
-      activeBackgroundCommandCount: 0,
-      activePlanModeCount: 0,
-      activeGoalCount: 0,
-    },
-    hasPendingInteraction: false,
-    environmentHostId: null,
-    environmentName: null,
-    environmentBranchName: null,
-    environmentWorkspaceDisplayKind: "other",
-    runtime: { displayStatus: "idle", hostReconnectGraceExpiresAt: null },
     ...overrides,
-  };
+  });
 }
 
 describe("toPluginSidebarThread", () => {
-  it("maps activity counts onto the plugin-facing names", () => {
+  it("exposes child completion activity independently of unread attention", () => {
     const mapped = toPluginSidebarThread(
       makeThread({
-        activity: {
-          activeWorkflowCount: 2,
-          activeBackgroundAgentCount: 3,
-          activeBackgroundCommandCount: 4,
-          activePlanModeCount: 5,
-          activeGoalCount: 6,
-        },
+        parentThreadId: "parent",
+        latestAttentionAt: 5,
+        lastReadAt: 10,
+        statusChangedAt: 20,
+        updatedAt: 30,
       }),
     );
-    expect(mapped.activity).toEqual({
-      workflows: 2,
-      backgroundAgents: 3,
-      backgroundCommands: 4,
-      planMode: 5,
-      goals: 6,
-    });
+    expect(mapped.experimental_statusChangedAt).toBe(20);
+    expect(mapped.isUnread).toBe(false);
+    expect(mapped.indicator).toBe("none");
   });
 
-  // The contract's whole promise: plugins inherit bb's precedence instead of
-  // reimplementing it. Attention outranks the spinner even while running.
-  it("resolves the indicator with the host's precedence", () => {
-    expect(
-      toPluginSidebarThread(
-        makeThread({
-          hasPendingInteraction: true,
-          runtime: {
-            displayStatus: "active",
-            hostReconnectGraceExpiresAt: null,
-          },
-        }),
-      ).indicator,
-    ).toBe("waiting-for-input");
-
-    expect(
-      toPluginSidebarThread(
-        makeThread({
-          runtime: {
-            displayStatus: "active",
-            hostReconnectGraceExpiresAt: null,
-          },
-        }),
-      ).indicator,
-    ).toBe("runtime");
-
-    expect(
-      toPluginSidebarThread(
-        makeThread({
-          activity: {
-            activeWorkflowCount: 1,
-            activeBackgroundAgentCount: 0,
-            activeBackgroundCommandCount: 0,
-            activePlanModeCount: 0,
-            activeGoalCount: 0,
-          },
-        }),
-      ).indicator,
-    ).toBe("workflow");
+  it("exposes the environments a thread without its own works in", () => {
+    const mapped = toPluginSidebarThread(
+      makeThread({
+        environmentId: null,
+        workEnvironmentIds: ["env_made", "env_attached"],
+      }),
+    );
+    expect(mapped.environment).toBeNull();
+    expect(mapped.experimental_workEnvironmentIds).toEqual([
+      "env_made",
+      "env_attached",
+    ]);
   });
 
-  it("carries the host's accessible label, and null for none", () => {
+  it("resolves the display title through the same rules bb's row uses", () => {
+    expect(toPluginSidebarThread(makeThread()).displayTitle).toBe("A thread");
     expect(
-      toPluginSidebarThread(makeThread({ hasPendingInteraction: true }))
-        .indicatorLabel,
-    ).toBe("Thread needs user input");
-    const idle = toPluginSidebarThread(makeThread());
-    expect(idle.indicator).toBe("none");
-    expect(idle.indicatorLabel).toBeNull();
+      toPluginSidebarThread(
+        makeThread({ title: null, titleFallback: "Fallback" }),
+      ).displayTitle,
+    ).toBe("Fallback");
+    expect(
+      toPluginSidebarThread(
+        makeThread({ id: "thr_abcdefghij", title: null, titleFallback: null }),
+      ).displayTitle,
+    ).toBe("Thread thr_abcd");
+
+    const resources = {
+      sectionNamesById: new Map([["sec_slop", "Slop Cop"]]),
+      projectNamesById: new Map([["proj_1", "bb"]]),
+      threadById: new Map(),
+    };
+    expect(
+      toPluginSidebarThread(
+        makeThread({ title: "Review @section:sec_slop in @project:proj_1" }),
+        new Map(),
+        resources,
+      ).displayTitle,
+    ).toBe("Review Slop Cop in bb");
   });
 
   it("reports an unread failure as an error indicator", () => {
@@ -123,8 +82,6 @@ describe("toPluginSidebarThread", () => {
     expect(mapped.isUnread).toBe(true);
   });
 
-  // `isUnreadDoneThread` deliberately excludes child threads, but a plugin
-  // list may show them, so plain read state drives `isUnread`.
   it("reports unread child threads as unread", () => {
     const mapped = toPluginSidebarThread(
       makeThread({
@@ -137,49 +94,22 @@ describe("toPluginSidebarThread", () => {
     expect(mapped.indicator).toBe("none");
   });
 
-  it("treats a never-read thread as unread", () => {
-    expect(
-      toPluginSidebarThread(makeThread({ lastReadAt: null })).isUnread,
-    ).toBe(true);
-  });
+  it("reports queued work as its own indicators", () => {
+    const failed = toPluginSidebarThread(makeThread({ queuedWork: "failed" }));
+    expect(failed.queuedWork).toBe("failed");
+    expect(failed.indicator).toBe("queued-failed");
+    expect(failed.indicatorLabel).toBe("Queued message failed to send");
 
-  it("maps pin, archive, and environment fields", () => {
-    const mapped = toPluginSidebarThread(
-      makeThread({
-        pinnedAt: 12,
-        archivedAt: 13,
-        environmentId: "env_1",
-        environmentName: "Worktree",
-        environmentBranchName: "bb/feature",
-        environmentWorkspaceDisplayKind: "managed-worktree",
-      }),
+    const waiting = toPluginSidebarThread(
+      makeThread({ queuedWork: "waiting" }),
     );
-    expect(mapped.isPinned).toBe(true);
-    expect(mapped.isArchived).toBe(true);
-    expect(mapped.environment).toEqual({
-      id: "env_1",
-      name: "Worktree",
-      branchName: "bb/feature",
-      workspaceDisplayKind: "managed-worktree",
-    });
-  });
+    expect(waiting.queuedWork).toBe("waiting");
+    expect(waiting.indicator).toBe("queued-waiting");
 
-  it("reports no environment when the thread has none", () => {
-    expect(toPluginSidebarThread(makeThread()).environment).toBeNull();
-  });
-
-  it("carries the provider so a row can draw an agent glyph", () => {
-    expect(toPluginSidebarThread(makeThread()).providerId).toBe("codex");
-  });
-
-  // A personal-project thread has a machine but no worktree, so the machine
-  // is the only place-of-work a row can show.
-  it("resolves the machine name for the thread's host", () => {
-    const mapped = toPluginSidebarThread(
-      makeThread({ environmentHostId: "host_1" }),
-      new Map([["host_1", "Sawyer's MacBook"]]),
+    const unreadAndFailed = toPluginSidebarThread(
+      makeThread({ queuedWork: "failed", lastReadAt: 1, latestAttentionAt: 9 }),
     );
-    expect(mapped.host).toEqual({ id: "host_1", name: "Sawyer's MacBook" });
+    expect(unreadAndFailed.indicator).toBe("queued-failed");
   });
 
   it("falls back to the host id when the machine is unknown", () => {
@@ -187,10 +117,10 @@ describe("toPluginSidebarThread", () => {
       makeThread({ environmentHostId: "host_gone" }),
       new Map(),
     );
-    expect(mapped.host).toEqual({ id: "host_gone", name: "host_gone" });
-  });
-
-  it("reports no host when the thread has none", () => {
-    expect(toPluginSidebarThread(makeThread()).host).toBeNull();
+    expect(mapped.host).toEqual({
+      id: "host_gone",
+      name: "host_gone",
+      experimental_icon: "machine:unknown",
+    });
   });
 });

@@ -1,29 +1,25 @@
-import type {
-  PermissionMode,
-  PromptInput,
-  ReasoningLevel,
-  ServiceTier,
-  ThreadRuntimeDisplayStatus,
+import {
+  isStandaloneBuiltinClearCommand,
+  isStandaloneBuiltinCompactCommand,
+  type PermissionMode,
+  type PromptInput,
+  type ReasoningLevel,
+  type ServiceTier,
+  type ThreadRuntimeDisplayStatus,
 } from "@bb/domain";
 import type {
-  CreateQueuedMessageRequest,
   ExistingThreadExecutionInputSources,
   SendMessageRequest,
 } from "@bb/server-contract";
 import type { FollowUpSubmitMode } from "./follow-up-submit-mode.js";
 
-/** `POST /threads/:id/messages` body plus the thread id it targets. */
 export interface SendMessageMutationRequest extends SendMessageRequest {
-  id: string;
-}
-
-export interface CreateQueuedFollowUpRequest extends CreateQueuedMessageRequest {
   id: string;
 }
 
 export interface SendQueuedMessageByIdRequest {
   id: string;
-  mode: "auto";
+  mode: "steer";
   queuedMessageId: string;
 }
 
@@ -52,10 +48,7 @@ interface BaseFollowUpRequestArgs {
 }
 
 interface BuildAutoFollowUpRequestArgs extends BaseFollowUpRequestArgs {
-  execution: FollowUpExecutionSelection;
-}
-
-interface BuildCreateQueuedFollowUpRequestArgs extends BaseFollowUpRequestArgs {
+  compactFirst: boolean;
   execution: FollowUpExecutionSelection;
 }
 
@@ -84,15 +77,6 @@ interface CanSubmitFollowUpShortcutArgs {
 
 interface BuildFollowUpSubmitModeArgs {
   hasPendingInteraction: boolean;
-  isDefaultExecutionOptionsLoading: boolean;
-  isPendingInteractionsInitialLoading: boolean;
-  isStopRequested: boolean;
-  onStop: () => void;
-  runtimeDisplayStatus: ThreadRuntimeDisplayStatus;
-}
-
-interface BuildSideChatSubmitModeArgs {
-  childThreadId: string | null;
   isDefaultExecutionOptionsLoading: boolean;
   isStopRequested: boolean;
   onStop: () => void;
@@ -123,9 +107,9 @@ export function shouldQueueFollowUpMessage(
 ): boolean {
   return (
     displayStatus === "active" ||
-    displayStatus === "host-reconnecting" ||
     displayStatus === "provisioning" ||
     displayStatus === "starting" ||
+    displayStatus === "stopping" ||
     displayStatus === "waiting-for-host"
   );
 }
@@ -133,16 +117,12 @@ export function shouldQueueFollowUpMessage(
 export function buildFollowUpSubmitMode({
   hasPendingInteraction,
   isDefaultExecutionOptionsLoading,
-  isPendingInteractionsInitialLoading,
   isStopRequested,
   onStop,
   runtimeDisplayStatus,
 }: BuildFollowUpSubmitModeArgs): FollowUpSubmitMode {
   if (isStopRequested) {
-    return { kind: "blocked", reason: "stopping" };
-  }
-  if (isPendingInteractionsInitialLoading) {
-    return { kind: "blocked", reason: "loading-pending-interactions" };
+    return { kind: "queue-while-stopping" };
   }
   if (hasPendingInteraction) {
     return { kind: "blocked", reason: "pending-interaction" };
@@ -156,28 +136,6 @@ export function buildFollowUpSubmitMode({
   return { kind: "ready" };
 }
 
-export function buildSideChatSubmitMode({
-  childThreadId,
-  isDefaultExecutionOptionsLoading,
-  isStopRequested,
-  onStop,
-  runtimeDisplayStatus,
-}: BuildSideChatSubmitModeArgs): FollowUpSubmitMode {
-  if (childThreadId === null) {
-    return isDefaultExecutionOptionsLoading
-      ? { kind: "blocked", reason: "loading-execution-options" }
-      : { kind: "ready" };
-  }
-  return buildFollowUpSubmitMode({
-    hasPendingInteraction: false,
-    isDefaultExecutionOptionsLoading,
-    isPendingInteractionsInitialLoading: false,
-    isStopRequested,
-    onStop,
-    runtimeDisplayStatus,
-  });
-}
-
 export function canSubmitFollowUpShortcut({
   hasPromptDraftInput,
   isFollowUpSubmitting,
@@ -186,12 +144,25 @@ export function canSubmitFollowUpShortcut({
   runtimeDisplayStatus,
   submitModeKind,
 }: CanSubmitFollowUpShortcutArgs): boolean {
+  if (isFollowUpSubmitting || isQueueMutationPending) {
+    return false;
+  }
+  const canSteerActiveWork =
+    (runtimeDisplayStatus === "active" ||
+      runtimeDisplayStatus === "provisioning" ||
+      runtimeDisplayStatus === "starting") &&
+    submitModeKind === "queue";
+  if (hasPromptDraftInput) {
+    return (
+      canSteerActiveWork ||
+      (runtimeDisplayStatus === "waiting-for-host" &&
+        submitModeKind === "queue")
+    );
+  }
   return (
-    runtimeDisplayStatus === "active" &&
-    submitModeKind === "queue" &&
-    !isFollowUpSubmitting &&
-    !isQueueMutationPending &&
-    (queuedMessageCount > 0 || hasPromptDraftInput)
+    queuedMessageCount > 0 &&
+    (canSteerActiveWork ||
+      (runtimeDisplayStatus === "idle" && submitModeKind === "ready"))
   );
 }
 
@@ -210,6 +181,7 @@ export function resolveDefaultExecutionOptionsState({
 }
 
 export function buildAutoFollowUpRequest({
+  compactFirst,
   execution,
   input,
   threadId,
@@ -223,7 +195,18 @@ export function buildAutoFollowUpRequest({
     input,
     mode: "queue-if-active",
     ...buildSharedThreadExecutionRequestFields(execution),
+    ...(compactFirst &&
+    !isStandaloneBuiltinCompactCommand(input) &&
+    !isStandaloneBuiltinClearCommand(input)
+      ? { compactFirst: true }
+      : {}),
   };
+}
+
+export function canCompactBeforeSend(
+  displayStatus: ThreadRuntimeDisplayStatus,
+): boolean {
+  return displayStatus === "idle" || displayStatus === "error";
 }
 
 function buildSteerFollowUpRequest({
@@ -235,29 +218,10 @@ function buildSteerFollowUpRequest({
     return null;
   }
 
-  // The composer picker stays editable while a turn runs. Without the
-  // selection the server resolves the steer from the thread's last execution,
-  // i.e. the active turn's tuple, and silently ignores the new pick.
   return {
     id: threadId,
     input,
     mode: "steer-if-active",
-    ...buildSharedThreadExecutionRequestFields(execution),
-  };
-}
-
-export function buildCreateQueuedFollowUpRequest({
-  execution,
-  input,
-  threadId,
-}: BuildCreateQueuedFollowUpRequestArgs): CreateQueuedFollowUpRequest | null {
-  if (input.length === 0) {
-    return null;
-  }
-
-  return {
-    id: threadId,
-    input,
     ...buildSharedThreadExecutionRequestFields(execution),
   };
 }
@@ -268,16 +232,11 @@ function buildSendQueuedMessageByIdRequest({
 }: BuildSendQueuedMessageByIdRequestArgs): SendQueuedMessageByIdRequest {
   return {
     id: threadId,
-    mode: "auto",
+    mode: "steer",
     queuedMessageId,
   };
 }
 
-/**
- * Cmd+Enter on an active follow-up composer sends current draft input as an
- * explicit steer. If the composer is empty, it sends only the current queue
- * head through the same auto path as the queued-card "Send now" action.
- */
 export function buildFollowUpShortcutRequest({
   execution,
   input,

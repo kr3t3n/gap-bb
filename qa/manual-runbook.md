@@ -313,11 +313,6 @@ bb thread wait "$PROTOCOL_CHILD_ID" --status idle --timeout 240
 bb thread show "$PROTOCOL_PARENT_ID" --json | jq '.thread | {id, parentThreadId, providerId, status}'
 bb thread show "$PROTOCOL_CHILD_ID" --json | jq '.thread | {id, parentThreadId, providerId, status}'
 bb thread output "$PROTOCOL_CHILD_ID"
-if bb manager list; then
-  echo "expected bb manager list to fail"
-  exit 1
-fi
-bb manager list 2>&1 | rg "Managers were replaced by parent threads|bb thread"
 printf 'thread protocol smoke started at UTC minute: %s\n' "$THREAD_PROTOCOL_STARTED_AT"
 rg -n "invalid-message|1008|host_unavailable|command_result_type_mismatch|Ignoring host RPC response" \
   "$SERVER_LOG_DIR" "$DAEMON_LOG_DIR" || true
@@ -327,7 +322,6 @@ Expected result:
 
 - the parent and child threads reach `idle`
 - the child thread reports the parent thread ID
-- `bb manager list` exits non-zero with a parent-thread replacement message
 - server and daemon logs have no matching protocol disconnect or host-RPC
   mismatch entries at or after `$THREAD_PROTOCOL_STARTED_AT`
 
@@ -345,16 +339,17 @@ WORKTREE_THREAD_ID=$(bb thread spawn \
 
 bb thread wait "$WORKTREE_THREAD_ID" --status idle --timeout 120
 WORKTREE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$WORKTREE_THREAD_ID" | jq -r '.environmentId')
+WORKTREE_BASE_BRANCH=$(bb environment show "$WORKTREE_ENV_ID" --json | jq -er '.mergeBaseBranch // .baseBranch // .defaultBranch')
 
 bb thread show "$WORKTREE_THREAD_ID"
 bb thread output "$WORKTREE_THREAD_ID"
-bb thread show "$WORKTREE_THREAD_ID" --work-status
-bb thread show "$WORKTREE_THREAD_ID" --git-diff --diff-target uncommitted
-bb thread show "$WORKTREE_THREAD_ID" --git-diff --diff-target branch_committed
-bb thread show "$WORKTREE_THREAD_ID" --git-diff --diff-target all
+bb git status "$WORKTREE_ENV_ID" --merge-base-branch "$WORKTREE_BASE_BRANCH"
+bb git diff "$WORKTREE_ENV_ID" --target uncommitted
+bb git diff "$WORKTREE_ENV_ID" --target branch_committed --merge-base-branch "$WORKTREE_BASE_BRANCH"
+bb git diff "$WORKTREE_ENV_ID" --target all --merge-base-branch "$WORKTREE_BASE_BRANCH"
 curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID" | jq
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID/status" | jq
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_ID/diff/branches" | jq
+bb git status "$WORKTREE_ENV_ID" --json | jq
+bb git branches "$WORKTREE_ENV_ID" --json | jq
 ```
 
 Verify Codex-backed helper inference for environment commit. This catches
@@ -375,7 +370,8 @@ MERGE_BASE_BRANCH=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$WORKTREE_ENV_
 
 bb environment update "$WORKTREE_ENV_ID" --merge-base-branch "$MERGE_BASE_BRANCH"
 bb environment show "$WORKTREE_ENV_ID" --json | jq -e --arg branch "$MERGE_BASE_BRANCH" '.mergeBaseBranch == $branch'
-bb thread show "$WORKTREE_THREAD_ID" --work-status --git-diff --diff-target all
+bb git status "$WORKTREE_ENV_ID" --merge-base-branch "$MERGE_BASE_BRANCH"
+bb git diff "$WORKTREE_ENV_ID" --target all --merge-base-branch "$MERGE_BASE_BRANCH"
 
 bb environment update "$WORKTREE_ENV_ID" --clear-merge-base-branch
 bb environment show "$WORKTREE_ENV_ID" --json | jq -e '.mergeBaseBranch == null'
@@ -416,7 +412,7 @@ bb thread wait "$DIRTY_ARCHIVE_THREAD_ID" --status idle --timeout 120
 DIRTY_ARCHIVE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$DIRTY_ARCHIVE_THREAD_ID" | jq -r '.environmentId')
 DIRTY_ARCHIVE_ENV_PATH=$(curl -fsS "$BB_SERVER_URL/api/v1/environments/$DIRTY_ARCHIVE_ENV_ID" | jq -er '.path')
 printf 'dirty archive safety\n' > "$DIRTY_ARCHIVE_ENV_PATH/dirty-archive.txt"
-bb thread show "$DIRTY_ARCHIVE_THREAD_ID" --work-status
+bb git status "$DIRTY_ARCHIVE_ENV_ID"
 
 bb thread archive "$DIRTY_ARCHIVE_THREAD_ID"
 
@@ -687,6 +683,20 @@ Expected result:
   error, or an equivalent explicit interruption/error event, for the interrupted
   RPC.
 
+Drop the daemon's connection without stopping it (pause the network, or kill
+the Connect tunnel) for less than 30 s during active work:
+
+Expected result:
+
+- The daemon logs `Disconnected from server; resuming the session`, then
+  `Reconnected; resuming the server session` with the same `sessionId`; it
+  does not call `/internal/session/open` again.
+- The server logs `Daemon WebSocket closed; holding its session for a
+  reconnect`, then `Daemon WebSocket resumed its session`. The host stays
+  `connected`, open terminals keep their output, and the active turn finishes.
+- A drop longer than 30 s ends the session as `expired`; the daemon then opens
+  a new session.
+
 Kill the daemon during active work:
 
 ```bash
@@ -786,7 +796,7 @@ bb thread wait "$PROVIDER_WORKTREE_THREAD_ID" --status idle --timeout 120
 PROVIDER_WORKTREE_ENV_ID=$(curl -fsS "$BB_SERVER_URL/api/v1/threads/$PROVIDER_WORKTREE_THREAD_ID" | jq -r '.environmentId')
 
 bb thread output "$PROVIDER_WORKTREE_THREAD_ID"
-curl -fsS "$BB_SERVER_URL/api/v1/environments/$PROVIDER_WORKTREE_ENV_ID/status" | jq
+bb git status "$PROVIDER_WORKTREE_ENV_ID" --json | jq
 ```
 
 Run a pending-interaction pass with permission-restricted turns:
@@ -905,7 +915,9 @@ Expected result:
 - `accept-edits` turns allow workspace changes but surface pending interactions
   for the explicit outside-workspace probes; inspect them with
   `bb thread interactions list/show`.
-- `bb thread tell` is rejected while the thread is awaiting user interaction.
+- `bb thread tell` reports the message as held while the thread is awaiting
+  user interaction and delivers it after the interaction settles;
+  `--mode start` is still rejected with 409 `awaiting_user_interaction`.
 - `approve`, `deny`, and `grant` resolve their matching interaction kinds.
 - Approved/granted threads continue to `idle`; denied threads either reply with the denial handling text or clearly record the denied approval in the log.
 

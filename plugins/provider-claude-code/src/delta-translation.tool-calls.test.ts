@@ -4,20 +4,9 @@ import {
   createClaudeDeltaHarness,
 } from "./delta-test-harness.js";
 
-/**
- * Tool-use and tool-result translation on the delta path — the claude
- * event-translation tool-call shard, ported fixture-for-fixture through
- * deltas and a real assembler. Item ids are assembler-minted: asserted via
- * the provider↔bb map (`harness.itemId`) instead of the old raw call ids.
- *
- * This shard stays separate from delta-translation.test.ts purely for
- * volume, exactly as before.
- */
-
 describe("claude tool-use translation (delta path)", () => {
   it("emits item/started for tool use blocks", () => {
     const harness = createClaudeDeltaHarness();
-    // First send an assistant message to start a turn
     harness.translate({
       type: "assistant",
       message: {
@@ -49,6 +38,7 @@ describe("claude tool-use translation (delta path)", () => {
         item: expect.objectContaining({
           type: "commandExecution",
           id: harness.itemId("tool-1"),
+          command: "ls",
           status: "pending",
         }),
       }),
@@ -373,10 +363,6 @@ describe("claude tool-use translation (delta path)", () => {
       session_id: "sess-1",
     });
 
-    // Grammar v3: the Agent call is a foreground delegation whose child is
-    // identified by the call id (the SDK streams the sub-agent's messages
-    // under `parent_tool_use_id`); the sub-agent type and model ride the
-    // presentation detail.
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "item/started",
@@ -499,7 +485,6 @@ describe("claude tool-use translation (delta path)", () => {
       },
       session_id: "sess-1",
     });
-    // A background delegation settles on the thread-scoped event family.
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "item/delegation/completed",
@@ -520,6 +505,95 @@ describe("claude tool-use translation (delta path)", () => {
       }),
     );
   });
+
+  const imageBlock = {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" },
+  };
+
+  it.each([
+    {
+      name: "an image result",
+      content: [imageBlock],
+      isError: false,
+      expected: { type: "imageView" },
+    },
+    {
+      name: "mixed text and image",
+      content: [{ type: "text", text: "64x64 PNG" }, imageBlock],
+      isError: false,
+      expected: { type: "imageView" },
+    },
+    {
+      name: "a text result at an image path",
+      content: "not actually an image",
+      isError: false,
+      expected: { type: "fileRead", status: "completed" },
+    },
+    {
+      name: "a failed read",
+      content: [imageBlock],
+      isError: true,
+      expected: { type: "fileRead", status: "failed" },
+    },
+  ])(
+    "settles an image-path Read once from its result: $name",
+    ({ content, isError, expected }) => {
+      const harness = createClaudeDeltaHarness();
+      const opened = harness.translate({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tool-read-image",
+              name: "Read",
+              input: { file_path: "/workspace/diagram.png" },
+            },
+          ],
+        },
+        session_id: "sess-1",
+      });
+      expect(opened.filter((event) => event.type === "item/started")).toEqual(
+        [],
+      );
+
+      const settled = harness.translate({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tool-read-image",
+              content,
+              is_error: isError,
+            },
+          ],
+        },
+        session_id: "sess-1",
+      });
+      const lifecycle = settled.filter(
+        (event) =>
+          event.type === "item/started" || event.type === "item/completed",
+      );
+      expect(lifecycle.map((event) => event.type)).toEqual([
+        "item/started",
+        "item/completed",
+      ]);
+      const item = {
+        type: expected.type,
+        id: harness.itemId("tool-read-image"),
+        path: "/workspace/diagram.png",
+      };
+      expect(lifecycle[0]).toMatchObject({ item });
+      expect(lifecycle[1]).toMatchObject({ item: { ...expected, ...item } });
+      if (expected.type === "imageView") {
+        expect(lifecycle[1]).not.toHaveProperty("item.presentation");
+      }
+    },
+  );
 
   it("maps Read, Grep, and Glob to fileRead and search items with presentation", () => {
     const harness = createClaudeDeltaHarness();
@@ -614,8 +688,6 @@ describe("claude tool-use translation (delta path)", () => {
       }),
     );
 
-    // The results settle the same items; file contents and match lists are
-    // not row data, so the canonical items carry no output.
     const closed = harness.translate({
       type: "user",
       message: {
@@ -741,8 +813,6 @@ describe("claude tool-use translation (delta path)", () => {
         item: expect.objectContaining({
           type: "commandExecution",
           id: harness.itemId("tool-1"),
-          // Child-first parent: the assembler mints the parent's bb id on
-          // first reference instead of leaking the raw provider id.
           parentToolCallId: harness.itemId("agent-parent-1"),
         }),
       }),
@@ -754,7 +824,6 @@ describe("claude tool-use translation (delta path)", () => {
 describe("claude tool-result translation (delta path)", () => {
   it("emits item/completed for user tool results", () => {
     const harness = createClaudeDeltaHarness();
-    // Start a turn
     harness.translate({
       type: "assistant",
       message: { role: "assistant", content: [{ type: "text", text: "x" }] },
@@ -784,72 +853,6 @@ describe("claude tool-result translation (delta path)", () => {
           type: "commandExecution",
           id: harness.itemId("tool-1"),
           status: "completed",
-        }),
-      }),
-    );
-  });
-
-  it("closes a task-list call with its text result and folds the structured result into the plan", () => {
-    const harness = createClaudeDeltaHarness();
-
-    harness.translate({
-      type: "assistant",
-      message: {
-        role: "assistant",
-        content: [
-          {
-            type: "tool_use",
-            id: "task-create-1",
-            name: "TaskCreate",
-            input: {
-              subject: "Add task support",
-              description: "Track Claude Task tools",
-              activeForm: "Adding task support",
-            },
-          },
-        ],
-      },
-      session_id: "sess-1",
-    });
-
-    // The SDK carries the structured result on the message envelope; the
-    // block's content is the friendly text every tool row shows.
-    const events = harness.translate({
-      type: "user",
-      message: {
-        role: "user",
-        content: [
-          {
-            type: "tool_result",
-            tool_use_id: "task-create-1",
-            content: "Task #task-1 created successfully: Add task support",
-          },
-        ],
-      },
-      session_id: "sess-1",
-      tool_use_result: {
-        task: { id: "task-1", subject: "Add task support" },
-      },
-    });
-
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "item/completed",
-        item: expect.objectContaining({
-          type: "toolCall",
-          id: harness.itemId("task-create-1"),
-          tool: "TaskCreate",
-          result: "Task #task-1 created successfully: Add task support",
-          status: "completed",
-        }),
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "item/completed",
-        item: expect.objectContaining({
-          type: "planSteps",
-          steps: [{ step: "Add task support", status: "pending" }],
         }),
       }),
     );
@@ -1218,11 +1221,230 @@ describe("claude tool-result translation (delta path)", () => {
           cwd: "/repo",
           aggregatedOutput:
             "Error: Exit code 2\ngrep: parentheses not balanced",
-          exitCode: 1,
+          exitCode: 2,
           status: "failed",
         }),
       }),
     );
+  });
+
+  it.each([
+    {
+      name: "content header",
+      content: "Exit code 127\nbash: nope: command not found",
+      toolUseResult: { stdout: "", stderr: "bash: nope: command not found" },
+      exitCode: 127,
+    },
+    {
+      name: "string tool_use_result header",
+      content: "(Bash completed with no output)",
+      toolUseResult: "Error: Exit code 2\ngrep: parentheses not balanced",
+      exitCode: 2,
+    },
+    {
+      name: "no header",
+      content: "permission denied",
+      toolUseResult: { stdout: "", stderr: "permission denied" },
+      exitCode: 1,
+    },
+    {
+      name: "header not on the first line",
+      content: "log line\nExit code 23",
+      toolUseResult: { stdout: "log line\nExit code 23", stderr: "" },
+      exitCode: 1,
+    },
+  ])(
+    "reports the real exit code of a failed Bash command ($name)",
+    ({ content, toolUseResult, exitCode }) => {
+      const harness = createClaudeDeltaHarness();
+      harness.translate({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tool-1",
+              name: "Bash",
+              input: { command: "nope", cwd: "/repo" },
+            },
+          ],
+        },
+        session_id: "sess-1",
+      });
+
+      const events = harness.translate({
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tool-1",
+              content,
+              is_error: true,
+              tool_use_result: toolUseResult,
+            },
+          ],
+        },
+        session_id: "sess-1",
+      });
+
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "item/completed",
+          item: expect.objectContaining({
+            type: "commandExecution",
+            exitCode,
+            status: "failed",
+          }),
+        }),
+      );
+    },
+  );
+
+  it("keeps exit code 0 for successful Bash output that looks like a header", () => {
+    const harness = createClaudeDeltaHarness();
+    harness.translate({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "tool-1",
+            name: "Bash",
+            input: { command: "echo 'Exit code 3'", cwd: "/repo" },
+          },
+        ],
+      },
+      session_id: "sess-1",
+    });
+
+    const events = harness.translate({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "tool-1",
+            content: "Exit code 3",
+            is_error: false,
+          },
+        ],
+      },
+      session_id: "sess-1",
+    });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "commandExecution",
+          exitCode: 0,
+          status: "completed",
+        }),
+      }),
+    );
+  });
+
+  function runBashWithDescription(
+    harness: ReturnType<typeof createClaudeDeltaHarness>,
+    toolUseId: string,
+    description: unknown,
+  ): (string | undefined)[] {
+    const started = harness.translate({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: toolUseId,
+            name: "Bash",
+            input: { command: "ls -a", cwd: "/repo", description },
+          },
+        ],
+      },
+      session_id: "sess-1",
+    });
+    const completed = harness.translate({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: toolUseId,
+            content: "README.md",
+            is_error: false,
+          },
+        ],
+      },
+      session_id: "sess-1",
+    });
+
+    return (
+      [
+        [started, "item/started"],
+        [completed, "item/completed"],
+      ] as const
+    ).map(([events, type]) => {
+      const item = events.find((event) => event.type === type);
+      expect(item).toMatchObject({
+        item: {
+          type: "commandExecution",
+          command: "ls -a",
+          presentation: { title: "ls -a" },
+        },
+      });
+      return item?.type === type && item.item.type === "commandExecution"
+        ? item.item.description
+        : undefined;
+    });
+  }
+
+  it.each([
+    { input: "List workspace files", description: "List workspace files" },
+    { input: "  List workspace files\n", description: "List workspace files" },
+    { input: "   ", description: undefined },
+    { input: 42, description: undefined },
+    { input: undefined, description: undefined },
+  ])(
+    "carries the Bash description on the command item when command descriptions are on ($input)",
+    ({ input, description }) => {
+      const harness = createClaudeDeltaHarness({
+        commandDescriptionsEnabled: true,
+      });
+
+      expect(runBashWithDescription(harness, "tool-1", input)).toEqual([
+        description,
+        description,
+      ]);
+    },
+  );
+
+  it("leaves the Bash description off the command item when command descriptions are off", () => {
+    const harness = createClaudeDeltaHarness();
+
+    expect(
+      runBashWithDescription(harness, "tool-1", "List workspace files"),
+    ).toEqual([undefined, undefined]);
+  });
+
+  it("applies a command descriptions change to the next command", () => {
+    const harness = createClaudeDeltaHarness();
+
+    harness.translator.configureCommandDescriptions(true);
+    expect(
+      runBashWithDescription(harness, "tool-1", "List workspace files"),
+    ).toEqual(["List workspace files", "List workspace files"]);
+
+    harness.translator.configureCommandDescriptions(false);
+    expect(
+      runBashWithDescription(harness, "tool-2", "List workspace files"),
+    ).toEqual([undefined, undefined]);
   });
 
   it("recovers missing tool names from prior tool uses", () => {

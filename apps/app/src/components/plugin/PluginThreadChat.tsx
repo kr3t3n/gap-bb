@@ -1,46 +1,70 @@
 import { useCallback, useContext, useMemo, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
+import { useImmediateRouteNavigate } from "@/components/ui/app-route-anchor";
 import type {
-  ThreadChatMessageAction,
+  ExperimentalThreadChatMessageAction,
   ThreadChatProps,
 } from "@get-bb/plugin-sdk";
+import { CORE_PLUGIN_ID } from "@bb/domain";
+import {
+  collectThreadChatMessageActions,
+  type RetiredThreadChatMessageAction,
+} from "@/lib/plugin-message-actions";
 import {
   formatEnvironmentDisplay,
   type EnvironmentDisplayHostContext,
 } from "@bb/core-ui";
 import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
-import { Skeleton } from "@bb/shared-ui/skeleton";
 import { cn } from "@bb/shared-ui/lib/utils";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
-import { ThreadEnvironmentSummary } from "@/components/promptbox/ThreadEnvironmentSummary";
-import { EmbeddedThreadChat } from "@/components/thread/embedded-chat";
+import type { PromptMentionLinkResolver } from "@bb/client-core";
 import {
-  ThreadTimelinePanelContent,
-  type ThreadTimelineConsumerMessageAction,
-} from "@/components/thread/timeline";
-import { useThreadTimelineNavigation } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
+  ThreadTimelineNavigationProvider,
+  useThreadTimelineNavigation,
+} from "@/components/thread/timeline/ThreadTimelineNavigationContext";
+import { useAppNavigationHost } from "@/lib/app-navigation-host";
+import { useThreadFileLinkOpener } from "@/hooks/useLocalFileLinkOpener";
 import { PluginContext } from "@/components/plugin/plugin-context";
+import { PluginComposerHostScopeProvider } from "@/components/plugin/plugin-composer-host";
+import { ThreadProviderContext } from "@/components/thread/thread-provider-context";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { useEnvironmentCheckoutDisplay } from "@/hooks/queries/git-plugin-queries";
+import { useSystemProviderInfo } from "@/hooks/queries/system-provider-info-query";
 import { useThread } from "@/hooks/queries/thread-queries";
+import { useThreadTimelineSubscription } from "@/hooks/queries/thread-detail-queries";
+import { useMarkThreadRead } from "@/hooks/mutations/thread-state-mutations";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getEnvironmentWorkspaceLabelIconName } from "@/lib/environment-workspace-display";
-import { formatWorkspaceCheckoutDisplay } from "@/lib/workspace-checkout-display";
+import { useThreadReadTracking } from "@/hooks/useThreadReadTracking";
+import { useHosts } from "@/hooks/queries/host-queries";
+import {
+  findEnvironmentDisplayProvider,
+  getEnvironmentSummaryChrome,
+  isHostAmbiguous,
+} from "@/lib/environment-workspace-display";
+import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
+import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
 import { BbHttpError } from "@/lib/sdk";
+import { ThreadChatLoadingBody } from "@/components/thread/timeline/ThreadChatLoading";
 import {
   getProjectComposeRoutePath,
-  getThreadRoutePath,
+  type ThreadRoutePathArgs,
 } from "@/lib/route-paths";
+import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
+import {
+  resolveThreadEnvironmentAccess,
+  useThreadTimelineTitleActions,
+} from "@/views/thread-detail/thread-screen-hosts";
+import { useThreadUnreadDividerState } from "@/views/thread-detail/useThreadUnreadDividerState";
+import { useCreateThreadInEnvironment } from "@/hooks/useCreateThreadInEnvironment";
+import {
+  ThreadScreen,
+  type ThreadScreenPresentation,
+} from "@/views/thread-detail/ThreadScreen";
+import { openThread } from "@/lib/split-layout/openThread";
 
-/**
- * Host implementation of the SDK's `ThreadChat` (plugin design: the one
- * deliberate exception to the §5.5 no-host-components rule). A thin adapter
- * over `EmbeddedThreadChat`: the public contract is just `threadId` +
- * presentation, so everything the engine needs (project, provider,
- * environment, drafts scope) is derived from the thread itself. Renders
- * wherever plugin slots mount — the whole plugin UI tree lives inside the
- * host app's providers (react-query, router, jotai), so no extra context
- * wiring is required here.
- */
+export type PluginThreadChatProps = ThreadChatProps & {
+  messageActions?: readonly RetiredThreadChatMessageAction[];
+};
+
 export function PluginThreadChat({
   threadId,
   variant = "full",
@@ -50,7 +74,8 @@ export function PluginThreadChat({
   className,
   leadingContent,
   messageActions,
-}: ThreadChatProps) {
+  experimental_messageActions,
+}: PluginThreadChatProps) {
   const containerClassName = cn(
     layout === "contained" ? "flex h-full min-h-0 flex-col" : "flex flex-col",
     className,
@@ -65,6 +90,7 @@ export function PluginThreadChat({
         permissionPolicy={permissionPolicy}
         leadingContent={leadingContent}
         messageActions={messageActions}
+        experimentalMessageActions={experimental_messageActions}
       />
     </div>
   );
@@ -77,7 +103,10 @@ interface PluginThreadChatBodyProps {
   focusRequest: number | undefined;
   permissionPolicy: "inherit" | "editable";
   leadingContent: ReactNode;
-  messageActions: readonly ThreadChatMessageAction[] | undefined;
+  messageActions: readonly RetiredThreadChatMessageAction[] | undefined;
+  experimentalMessageActions:
+    | readonly ExperimentalThreadChatMessageAction[]
+    | undefined;
 }
 
 function PluginThreadChatBody({
@@ -88,21 +117,99 @@ function PluginThreadChatBody({
   permissionPolicy,
   leadingContent,
   messageActions,
+  experimentalMessageActions,
 }: PluginThreadChatBodyProps) {
   const threadQuery = useThread(threadId, { enabled: threadId.length > 0 });
   const thread = threadQuery.data;
+  const hasComposer = variant !== "timeline";
+  useThreadTimelineSubscription(threadId, { enabled: threadId.length > 0 });
+  const markThreadRead = useMarkThreadRead();
+  const unreadDividerState = useThreadUnreadDividerState({
+    hasFreshThread:
+      thread !== undefined &&
+      !threadQuery.isPlaceholderData &&
+      !threadQuery.isFetching,
+    routeThreadId: threadId,
+    thread,
+  });
+  useThreadReadTracking({
+    markThreadRead,
+    thread: hasComposer && unreadDividerState.ready ? thread : undefined,
+  });
+  const threadProviderInfo = useSystemProviderInfo(
+    thread?.environmentId
+      ? {
+          enabled: true,
+          environmentId: thread.environmentId,
+          providerId: thread.providerId,
+        }
+      : {
+          enabled: thread !== undefined,
+          providerId: thread?.providerId,
+        },
+  );
+  const threadProviderPluginId = threadProviderInfo?.pluginId ?? null;
+  const threadProviderContextValue = useMemo(
+    () => ({
+      providerId: thread?.providerId ?? null,
+      pluginId: threadProviderPluginId,
+    }),
+    [thread?.providerId, threadProviderPluginId],
+  );
   const navigate = useNavigate();
+  const navigateRoute = useImmediateRouteNavigate();
+  const paneNavigateInPane = useOptionalPaneContext()?.navigateInPane;
+  const navigateToThread = useCallback(
+    (target: ThreadRoutePathArgs) => {
+      if (paneNavigateInPane) {
+        paneNavigateInPane(target);
+        return;
+      }
+      openThread({ navigate: navigateRoute, ...target });
+    },
+    [navigateRoute, paneNavigateInPane],
+  );
   const { isLocalDaemonHost } = useHostDaemon();
   const environmentQuery = useEnvironment(thread?.environmentId ?? null);
   const environment = environmentQuery.data ?? null;
+  const environmentAccess = resolveThreadEnvironmentAccess({
+    thread: thread ?? null,
+    environment,
+    environmentLoadFailed: environmentQuery.isError,
+  });
+  const createThreadInEnvironment = useCreateThreadInEnvironment({
+    projectId: thread?.projectId ?? "",
+    environmentId: thread?.environmentId ?? "",
+    sectionId: thread?.sectionId ?? null,
+    pinned: thread?.pinnedAt != null,
+  });
+  const hostsQuery = useHosts({ enabled: environment !== null });
+  const environmentHost = environment
+    ? (hostsQuery.data?.find((host) => host.id === environment.hostId) ?? null)
+    : null;
+  const hasMultipleMachines = (hostsQuery.data?.length ?? 0) > 1;
+  const { providers: environmentProviders } = useSystemEnvironmentProviders();
+  const { providers: machineProviders } = useSystemMachineProviders();
   const timelineNavigation = useThreadTimelineNavigation();
   const canUseHostFileNavigation =
     thread !== undefined &&
     thread.environmentId === timelineNavigation?.environmentId;
-  const onOpenLink = timelineNavigation?.onOpenLink;
-  const onOpenLocalFileLink = canUseHostFileNavigation
-    ? timelineNavigation.onOpenLocalFileLink
-    : undefined;
+  const navigation = useAppNavigationHost();
+  const onOpenLocalFileLink = useThreadFileLinkOpener({
+    environment,
+    isHostless: thread?.environmentId === null,
+    openFilePreview: navigation.openFilePreview,
+    threadId: thread?.id,
+  }).openLink;
+  const handleTimelineTitleAction = useThreadTimelineTitleActions({
+    threadId,
+    projectId: thread?.projectId ?? "",
+    openThread: navigateToThread,
+    environmentId: thread?.environmentId ?? null,
+    panel: navigation.panel,
+    openFilePreview: navigation.openFilePreview,
+    openLocalFileLink: onOpenLocalFileLink,
+  });
   const resolveHostMentionLink = canUseHostFileNavigation
     ? timelineNavigation.resolveMentionLink
     : undefined;
@@ -111,46 +218,32 @@ function PluginThreadChatBody({
     (canUseHostFileNavigation
       ? timelineNavigation.workspaceRootPath
       : undefined);
-  // Null outside a plugin slot mount (host-internal usages, tests): actions
-  // then render their icon hint instead of the plugin's branding icon.
   const pluginId = useContext(PluginContext);
-  const consumerMessageActions = useMemo<
-    readonly ThreadTimelineConsumerMessageAction[] | undefined
-  >(
+  const instanceMessageActions = useMemo(
     () =>
-      messageActions === undefined || messageActions.length === 0
-        ? undefined
-        : messageActions.map((action) => ({
-            id: action.id,
-            // An explicit icon hint wins over plugin branding so actions like
-            // send-to-main keep their semantic glyph (legacy parity).
-            pluginId: action.icon !== undefined ? null : pluginId,
-            icon: action.icon ?? null,
-            label: action.title,
-            ...(action.roles !== undefined ? { roles: action.roles } : {}),
-            run: action.run,
-          })),
-    [messageActions, pluginId],
+      collectThreadChatMessageActions({
+        pluginId: pluginId ?? CORE_PLUGIN_ID,
+        retiredActions: messageActions,
+        actions: experimentalMessageActions,
+      }),
+    [experimentalMessageActions, messageActions, pluginId],
   );
 
-  // Threads and projects always stay navigable. A hosted thread panel can also
-  // open workspace-file mentions through its owning detail surface; standalone
-  // plugin surfaces and thread-storage mentions have no unambiguous file tab.
   const resolveMentionLink = useCallback<PromptMentionLinkResolver>(
     (resource) => {
       if (resource.kind === "thread") {
         const targetProjectId = resource.projectId ?? thread?.projectId;
         if (targetProjectId === undefined) return null;
         return () =>
-          navigate(
-            getThreadRoutePath({
-              projectId: targetProjectId,
-              threadId: resource.threadId,
-            }),
-          );
+          openThread({
+            navigate: navigateRoute,
+            projectId: targetProjectId,
+            threadId: resource.threadId,
+          });
       }
       if (resource.kind === "project") {
-        return () => navigate(getProjectComposeRoutePath(resource.projectId));
+        return () =>
+          void navigate(getProjectComposeRoutePath(resource.projectId));
       }
       if (
         resource.kind === "path" &&
@@ -161,44 +254,44 @@ function PluginThreadChatBody({
       }
       return null;
     },
-    [navigate, resolveHostMentionLink, thread?.projectId],
+    [navigate, navigateRoute, resolveHostMentionLink, thread?.projectId],
   );
 
-  const environmentSummary = useMemo(() => {
+  const environmentChrome = useMemo(() => {
     if (environment === null) {
-      return (
-        <ThreadEnvironmentSummary
-          environmentLabel="Working locally"
-          environmentCompactLabel="Local"
-        />
-      );
+      return undefined;
     }
     const host: EnvironmentDisplayHostContext = {
       locality: isLocalDaemonHost(environment.hostId) ? "local" : "remote",
       identity: null,
     };
-    const display = formatEnvironmentDisplay({ environment, host });
-    return (
-      <ThreadEnvironmentSummary
-        environmentLabel={display.modeLabel}
-        environmentCompactLabel={display.compactModeLabel}
-        environmentIcon={getEnvironmentWorkspaceLabelIconName(
-          display.workspaceDisplayKind,
-        )}
-        environmentCheckout={
-          environment.branchName
-            ? formatWorkspaceCheckoutDisplay({
-                checkout: {
-                  kind: "branch",
-                  branchName: environment.branchName,
-                  headSha: null,
-                },
-              })
-            : undefined
-        }
-      />
+    const providerLookup = findEnvironmentDisplayProvider(
+      environmentProviders,
+      environment.environmentProviderId,
     );
-  }, [environment, isLocalDaemonHost]);
+    const display = formatEnvironmentDisplay({
+      environment,
+      host,
+      providerLookup,
+    });
+    return getEnvironmentSummaryChrome({
+      display,
+      providerLookup,
+      hasMultipleMachines,
+      host: environmentHost,
+      machineProviders,
+    });
+  }, [
+    environment,
+    environmentHost,
+    environmentProviders,
+    hasMultipleMachines,
+    isLocalDaemonHost,
+    machineProviders,
+  ]);
+  const environmentCheckout = useEnvironmentCheckoutDisplay(
+    hasComposer && environment?.isGitRepo === true ? environment.id : null,
+  );
 
   const isThreadMissing =
     threadQuery.error instanceof BbHttpError &&
@@ -212,75 +305,73 @@ function PluginThreadChatBody({
   }
   if (thread === undefined) {
     return (
-      <div className="space-y-2 px-4 pt-4">
-        <Skeleton className="h-4 w-3/4 rounded-sm" />
-        <Skeleton className="h-4 w-2/3 rounded-sm" />
-        <Skeleton className="h-4 w-1/2 rounded-sm" />
-      </div>
-    );
-  }
-
-  if (variant === "timeline") {
-    const transcript = (
-      <ThreadTimelinePanelContent
+      <ThreadChatLoadingBody
         leadingContent={leadingContent}
-        consumerMessageActions={consumerMessageActions}
-        includePluginMessageActions={false}
-        onOpenLink={onOpenLink}
-        onOpenLocalFileLink={onOpenLocalFileLink}
-        projectId={thread.projectId}
-        resolveMentionLink={resolveMentionLink}
-        surfaceKey={`plugin-thread-chat:${threadId}`}
-        threadId={threadId}
-        workspaceRootPath={workspaceRootPath}
+        variant={variant}
       />
     );
-    return layout === "contained" ? (
-      <div className="min-h-0 flex-1 overflow-y-auto bg-background px-2 pb-3 pt-3">
-        {transcript}
-      </div>
-    ) : (
-      <div className="bg-background px-2 pb-3 pt-3">{transcript}</div>
-    );
   }
 
+  const presentation: ThreadScreenPresentation =
+    variant === "timeline"
+      ? { kind: "transcript", layout }
+      : {
+          kind: "panel",
+          layout,
+          measure: variant === "full" ? "page" : "panel",
+          tone: variant === "compact" ? "sidebar" : "background",
+        };
   return (
-    <EmbeddedThreadChat
-      variant="compact"
-      layout={layout}
-      measure={variant === "full" ? "page" : "panel"}
-      surfaceTone={variant === "compact" ? "sidebar" : "background"}
-      threadId={threadId}
-      projectId={thread.projectId}
-      providerId={thread.providerId}
-      promptContextEnvironmentId={thread.environmentId}
-      resolveMentionLink={resolveMentionLink}
-      leadingContent={leadingContent}
-      consumerMessageActions={consumerMessageActions}
-      includePluginMessageActions={false}
-      onOpenLink={onOpenLink}
-      onOpenLocalFileLink={onOpenLocalFileLink}
-      workspaceRootPath={workspaceRootPath}
-      composer={{
-        draftScope: {
-          kind: "thread",
-          projectId: thread.projectId,
-          threadId,
-        },
-        executionDefaultsThreadId: threadId,
-        executionResetKey: threadId,
-        executionEnvironmentId: thread.environmentId ?? undefined,
-        executionEnvironmentHostId: environment?.hostId,
-        // "inherit" pins sends to the thread's own resolved defaults, never
-        // widened by a plugin surface. "editable" is the opt-in that hands
-        // the picker to the user for this thread alone.
-        permissionPolicy:
-          permissionPolicy === "editable" ? "editable" : "snapshot",
-        environmentSummary,
-        pluginComposerBottomScope: { kind: "thread", threadId },
-        composerIdentity: `plugin-thread-chat:${threadId}`,
-        focusRequestKey: focusRequest,
-      }}
-    />
+    <ThreadProviderContext.Provider value={threadProviderContextValue}>
+      <PluginComposerHostScopeProvider>
+        <ThreadTimelineNavigationProvider
+          environmentId={thread.environmentId}
+          hostId={environment?.hostId ?? null}
+          onOpenLocalFileLink={onOpenLocalFileLink}
+          resolveMentionLink={resolveMentionLink}
+          threadId={thread.id}
+          workspaceRootPath={workspaceRootPath}
+        >
+          <ThreadScreen
+            composer={
+              hasComposer
+                ? {
+                    environmentCheckout,
+                    environmentChrome,
+                    focusRequest: focusRequest ?? null,
+                    contextEnvironmentId: null,
+                    onCreateNewThreadInEnvironment:
+                      environmentAccess.reusesEnvironment
+                        ? createThreadInEnvironment
+                        : null,
+                    onOpenThreadInfo: null,
+                    permissionPolicy:
+                      permissionPolicy === "editable" ? "editable" : "snapshot",
+                  }
+                : null
+            }
+            environment={environment}
+            presentation={presentation}
+            projectId={thread.projectId}
+            resolveMentionLink={resolveMentionLink}
+            thread={thread}
+            timelineEnabled
+            timelineHost={{
+              instanceMessageActions,
+              environmentHostName:
+                environmentHost !== null &&
+                isHostAmbiguous(hasMultipleMachines, environmentHost.type)
+                  ? environmentHost.name
+                  : null,
+              leadingContent: leadingContent ?? null,
+              messageActionSurface: "embedded-chat",
+              onTitleAction: handleTimelineTitleAction,
+              unreadDividerAutoScroll: unreadDividerState.autoScroll,
+              unreadDividerPlacement: unreadDividerState.placement,
+            }}
+          />
+        </ThreadTimelineNavigationProvider>
+      </PluginComposerHostScopeProvider>
+    </ThreadProviderContext.Provider>
   );
 }

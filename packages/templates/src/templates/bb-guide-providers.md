@@ -12,92 +12,128 @@ Providers are agent backends (e.g., codex, claude-code). Each supports different
   bb provider list [--machine <id-or-name> | --environment <id>]
                                           List available providers
   bb provider models [providerId] [--machine <id-or-name> | --environment <id>]
+                     [--project <id>]
+    [--selected-model <model-id>]
                                           List models for a provider
 
 Use these before spawning threads if you are unsure which provider or model to use.
 `--host` is an alias for `--machine`. Machine and environment selectors are
 mutually exclusive because an environment already selects its machine. When no
-selector is supplied, both commands intentionally inspect the primary machine.
-When provider and model are omitted from bb thread spawn, the project's
-remembered defaults apply. If the project has no remembered choice, bb uses
-the explicitly requested provider or Codex, then resolves the model marked
-default by that provider on the target machine (falling back to the first
-catalog model when none is marked).
+selector is supplied, both commands intentionally inspect the server machine,
+except that `bb provider models --project` inspects the machine new threads in
+that project default to.
+`bb guide threads` describes how `bb thread spawn` picks a default provider and
+model.
 
-Provider-native memory can be controlled on the separate Settings → Providers
-→ Codex and Settings → Providers → Claude Code pages. Codex memory controls
-both recall (`memories.use_memories`) and future generation
+Some providers read their models and options from the directory they run in
+(Pi, and opencode's project-level agents, for example). `--environment` lists
+what the provider reports in that environment's directory. `--project` lists
+what it reports in the project's checkout on the chosen machine (without
+`--machine`, the machine new threads in the project default to: the server
+machine when it has a checkout, otherwise a persistent machine that does),
+which is what a new thread in that project is offered; it cannot be combined
+with
+`--environment`. Other providers answer the same for every directory.
+
+When a provider's models declare options (a mode, an on/off switch), `bb provider
+models` lists them under the table with their ids, values and defaults; `--json`
+carries them per model as `sessionOptions`. Choose values at creation with
+`bb thread spawn --option <id>=<value>` and on an existing thread with
+`bb thread options --set <id>=<value>`. A model may accept only some values
+(`fixed: true` on an on/off option, or a shorter `values` list): a spawn
+without `--model` starts on a model that fits the chosen options, and a spawn
+whose `--model` cannot run with them is refused with the name of one that can.
+
+Service tiers are provider-defined ids. `bb provider list --json` reports each
+provider's `serviceTiers` ({id, label, description?}); `default` always means
+the provider's standard tier. A model may narrow that list: `bb provider
+models` shows a Service tiers column, and `--json` reports
+`supportedServiceTiers` per model (absent when the provider does not report
+tiers per model, in which case the model accepts every tier the provider
+lists). Pass a tier id to `--service-tier`; a tier the provider does not list
+is rejected.
+
+Model lists answer from the machine's last stored list. A request for a list
+more than a minute old starts a background refresh, and open model pickers
+update when it changes the list. The first request after a quiet period can
+therefore return a list that is hours old. A provider whose refresh keeps
+failing or timing out keeps answering from its last stored list.
+
+When no list can be served, bb provider models prints the failing provider,
+the failure code, and the underlying host message on stderr, then reports the
+empty catalog on stdout. The model pickers show the same underlying message
+beneath their summary line.
+
+Enabling and disabling providers
+
+Manage agents in Settings → Providers. Install provider plugins in Settings →
+Plugins.
+
+  bb provider disable <id>
+  bb provider enable <id>
+  bb provider list --all
+
+Disable hides one provider from pickers and the ordinary list and rejects new
+sessions and turns. It preserves its CLI, plugin, siblings and thread history;
+in-flight turns can finish. Enable also enables its supplying plugin if needed,
+while preserving other providers' individual opt-outs. list --all shows the global
+catalog including disabled plugins, without machine/environment selectors.
+SDK: providers.catalog() and providers.setEnabled({ providerId, enabled }).
+Enable restores automatic discovery, so installed-only agents again appear only
+where their CLI is installed. Disabling the default clears its selection; new
+threads use the next enabled provider in saved order, including in projects whose
+last-used provider is disabled. Explicit or existing-thread choices never
+silently switch.
+
+Provider-native memory can be controlled on the Settings → Plugins → Codex
+provider and Settings → Plugins → Claude Code provider pages, or with
+`bb plugin config provider-codex set memoryEnabled false` and
+`bb plugin config provider-claude-code set memoryEnabled false`. Codex memory
+controls both recall (`memories.use_memories`) and future generation
 (`memories.generate_memories`). Claude Code memory controls native auto-memory
 reads and writes (`autoMemoryEnabled`). Both preferences default on and apply
 when a provider thread is started, resumed, or forked; they do not interrupt
 an active turn. These settings are separate from bb's optional Memory plugin,
 an official plugin bundled with the app.
 
-Provider-native subagents can also be disabled on those provider pages. For
-Codex, bb turns off the native multi-agent feature and caps V2 sessions at the
-root thread so remote session policy cannot start a child. For Claude Code, bb
-removes the native Task tool. The preferences default off and apply
+Provider-native subagents can also be disabled on those provider pages: Codex
+loses its native multi-agent feature and Claude Code its native Task tool. The preferences default off and apply
 when a provider thread is started, resumed, or forked; they do not modify the
 provider's global configuration.
 
-Subscription limit recovery
-
-The builtin Provider retry plugin is enabled on fresh installations and
-recognizes structured Codex and Claude Code subscription windows. If a provider
-terminally rejects an accepted turn whose execution settings remain available,
-the plugin waits in memory until the reported reset plus a short buffer, then
-starts one agent-only `Please continue.` turn on the existing provider
-conversation. Prior output or tool activity does not block recovery. Threads
-sharing a machine/provider subscription are released one at a time.
-Provider-native retries remain authoritative while the provider reports that
-it will retry on its own.
-
-Automatic waits default to a maximum of six hours. Longer reset windows are not
-scheduled. Set `maximumWait` to `24 hours` or `No limit` under the plugin
-settings, or run:
-
-  bb plugin config provider-retry set maximumWait "24 hours"
-
-  bb provider-retry status [thread-id] [--json]    Inspect in-memory waits
-  bb provider-retry cancel <thread-id> [--json]    Cancel an automatic retry
-  bb provider-retry retry <thread-id> [--json]     Request a manual retry
-
-Timed waits exist only while the current bb server/plugin process remains
-running. Disabling/reloading the plugin or restarting the server clears them;
-the original failed thread remains available for `bb provider-retry retry`.
-Credit and spend-control exhaustion without a reset time is manual-only.
-
 Claude Code's native Workflow tool can be disabled separately on its provider
 page. This preference also defaults off and applies to newly started, resumed,
-or forked provider sessions.
+or forked provider sessions. Claude Code plugin settings (`disable1MContext`,
+`chromeEnabled`, `artifactsEnabled`, `sandboxEnabled`,
+`fullAccessApprovalsEnabled`, `commandDescriptionsEnabled`) are set with
+`bb plugin config provider-claude-code set <key> <value>` and documented in the
+claude-code-provider skill.
 
-Known ACP agents can appear automatically when their CLI is installed on the
-host. For example, opencode, omp, Grok Build's grok CLI, or Hermes' hermes CLI
-on PATH appears as provider acp-opencode, acp-omp, acp-grok, or
-acp-hermes-agent.
+Automatic retries after provider overloads, server or connection errors, and
+subscription-window limits come from the bundled Provider retry plugin
+(`bb provider-retry status`); see `bb guide plugins`. For a manual retry of a
+failed turn, use `bb thread retry`.
+
+Grok Build (provider acp-grok, the grok CLI) is always listed. Other known ACP
+agents appear automatically when their CLI is installed on the host. For
+example, opencode, omp, Hermes' hermes CLI, the Antigravity CLI's agy, or fx on
+PATH appears as provider acp-opencode, acp-omp, acp-hermes-agent,
+acp-antigravity, or acp-fx. The acp-provider skill covers OpenCode launch settings,
+OpenCode Go and Antigravity usage, and per-agent compaction support.
 
 bb indexes the native user and project skill roots for Codex, Claude Code, Pi,
-Cursor, OpenCode, omp, Grok Build, and Hermes Agent. This includes compatibility
+OpenCode, omp, Grok Build, and Hermes Agent. This includes compatibility
 roots such as .agents/skills and .claude/skills when the provider supports them.
 It also includes project ancestor roots for providers that search to the Git
 repository root. Configured Pi, omp, Grok, and Hermes directories are included.
 Enabled provider plugins also contribute skills to the selected provider's `/`
-command menu. `bb skill list` shows native skills for Claude Code, Codex, and
-Cursor.
+command menu. `bb skill list` shows the native skills of every enabled,
+installed provider that declares skill roots. Each skill's providers field names
+every such provider that reads its file; a file that more than one reads (for
+example under ~/.agents/skills) is listed once, as shared.
 
-ACP providers discover models from the agent itself. For acp-opencode, the
-list mirrors the OpenCode catalog, so a custom model from the OpenCode config
-appears automatically. Discover and select one with:
-
-  bb provider models acp-opencode --environment "$BB_ENVIRONMENT_ID"
-  bb thread spawn --provider acp-opencode --model <provider/model>
-
-bb applies the selected model to the ACP session before the first prompt.
-
-An OpenCode model and an OpenCode agent are different selections. An OpenCode
-agent (build, plan, or a custom primary agent such as an orchestrator) is a
-session mode, not a model. bb does not select OpenCode agents; configure the
-default agent in the OpenCode config and the ACP session uses it.
+ACP agents (acp-*), including custom agents set in the ACP providers plugin's
+customAgents setting, are documented in the acp-provider skill.
 
 Top-level customModels in the app data-dir config.json adds extra picker
 entries. Each entry has a providerId (a built-in provider id or any acp-*
@@ -106,30 +142,21 @@ entry with a warning. The entry then appears in bb provider models output and
 in the model picker, but the provider must still accept the id: claude-code
 and codex accept unlisted ids, while an ACP agent can reject an id it does
 not know at session start. OpenCode rejects unlisted ids, so add an OpenCode
-model to the OpenCode config instead. Like customAcpAgents, edit the JSON and
-run bb-app config refresh; there is no set/unset CLI surface. The streamerMode
+model to the OpenCode config instead. Edit the JSON and run bb-app config
+refresh; there is no set/unset CLI surface. The streamerMode
 General setting hides every entry from these lists; see the customization
 chapter.
-
-Custom ACP agents are configured in the app data-dir config.json under
-customAcpAgents. bb derives provider id acp-<id> from each slug id. Edit the JSON
-and run bb-app config refresh; there is no set/unset CLI surface for this list.
-Custom config wins if it uses the same provider id as an installed-only ACP
-plugin provider; for example, override acp-opencode with id opencode. Use modelCli for CLI model
-listing/selection, reasoningCli for launch-time reasoning flags, and
-nativeReasoning for ACP session/set_config_option reasoning. Optional logo
-accepts an SVG, PNG, or WebP path; relative paths resolve from the bb data dir.
-Use nativeSkillRoots to add native skills to the composer. User roots resolve
-from the target host home directory. Project roots resolve from the selected
-workspace. Each root must use a relative path without dot segments. Set
-supportsManualCompaction to true only if the agent accepts an explicit
-compaction request; it defaults to false, and bb hides the /compact command
-for agents that do not declare it.
 
 Use top-level sharedSkillRoots for one provider-neutral skill collection. The
 user and project paths use the same relative-path rules. bb indexes these roots
 as read-only sources. It then injects the selected skills into all providers.
 The bb user and project roots keep higher precedence than matching shared roots.
 
-OpenCode ACP declares support for the built-in /compact command. Cursor ACP does
-not expose compatible manual compaction through ACP.
+`bb provider models` lists both primary and selected-only models reported by
+the provider. Use --selected-model to discover an unprobed model's reasoning
+choices; ACP probes only that model and caches the result.
+Each model reports reasoningDiscovery: unknown means its choices have not been
+discovered yet, and known with an empty supportedReasoningEfforts list means it
+has no selectable reasoning levels. Sending never waits for discovery. When the
+cached catalog lists a model without the thread's reasoning level, BB leaves
+reasoning out of the provider request and the agent keeps its own setting.

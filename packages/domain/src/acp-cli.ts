@@ -1,21 +1,14 @@
 import { z } from "zod";
+import { isRelativeProviderSkillRootPath } from "./provider-skill-roots.js";
 import { reasoningLevelSchema } from "./shared-types.js";
 
 const providerSkillRootPathSchema = z
   .string()
   .min(1)
-  .refine((value) => {
-    const normalized = value.replaceAll("\\", "/");
-    return (
-      !normalized.startsWith("/") &&
-      !/^[a-zA-Z]:\//u.test(normalized) &&
-      normalized
-        .split("/")
-        .every(
-          (segment) => segment !== "" && segment !== "." && segment !== "..",
-        )
-    );
-  }, "Skill roots must be relative paths without dot segments");
+  .refine(
+    isRelativeProviderSkillRootPath,
+    "Skill roots must be relative paths without dot segments",
+  );
 
 const uniqueProviderSkillRootPathsSchema = z
   .array(providerSkillRootPathSchema)
@@ -28,7 +21,6 @@ const uniqueProviderSkillRootPathsSchema = z
     }
   });
 
-/** Provider-native skill roots relative to the target host or workspace. */
 export const providerNativeSkillRootsSchema = z
   .object({
     user: uniqueProviderSkillRootPathsSchema.default([]),
@@ -39,7 +31,7 @@ export type ProviderNativeSkillRoots = z.infer<
   typeof providerNativeSkillRootsSchema
 >;
 
-const acpReasoningCliLevelValueOverridesSchema = z.partialRecord(
+const acpReasoningCliLevelValueOverridesSchema = z.record(
   reasoningLevelSchema,
   z.string().min(1),
 );
@@ -108,15 +100,13 @@ export const acpPermissionCliSchema = z
   .object({
     full: acpPermissionCliArgsSchema.optional(),
     workspaceWrite: acpPermissionCliArgsSchema.optional(),
-    readonly: acpPermissionCliArgsSchema.optional(),
     insertAfterArgs: z.number().int().min(0).optional(),
   })
   .strict()
   .superRefine((permissionCli, context) => {
     if (
       permissionCli.full === undefined &&
-      permissionCli.workspaceWrite === undefined &&
-      permissionCli.readonly === undefined
+      permissionCli.workspaceWrite === undefined
     ) {
       context.addIssue({
         code: "custom",

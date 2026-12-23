@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  areEnvironmentFilePreviewSourcesEqual,
+  FILE_PREVIEW_TEXT_MAX_BYTES,
   buildFilePreview,
-  isCsvFilePreview,
-  isMarkdownFilePreview,
-  normalizeFilePreviewMimeType,
-} from "../src/file-preview.js";
+  buildFilePreviewFromSample,
+} from "../src/file-preview-content.js";
 
 describe("file-preview", () => {
   it("builds text previews from declared text mime types or detected UTF-8 content", () => {
@@ -37,42 +35,6 @@ describe("file-preview", () => {
       path: "result.log",
       url: "/files/result.log",
       content: '{"ok":true}\n',
-    });
-  });
-
-  it("builds image previews for image mime types", () => {
-    const preview = buildFilePreview({
-      contentBytes: Uint8Array.from([137, 80, 78, 71]),
-      mimeType: "image/png",
-      name: "diagram.png",
-      path: "diagram.png",
-      url: "/files/diagram.png",
-    });
-
-    expect(preview).toEqual({
-      kind: "image",
-      mimeType: "image/png",
-      name: "diagram.png",
-      path: "diagram.png",
-      url: "/files/diagram.png",
-    });
-  });
-
-  it("builds video previews for video mime types", () => {
-    const preview = buildFilePreview({
-      contentBytes: Uint8Array.from([0, 0, 0, 24]),
-      mimeType: "video/mp4",
-      name: "demo.mp4",
-      path: "demo.mp4",
-      url: "/files/demo.mp4",
-    });
-
-    expect(preview).toEqual({
-      kind: "video",
-      mimeType: "video/mp4",
-      name: "demo.mp4",
-      path: "demo.mp4",
-      url: "/files/demo.mp4",
     });
   });
 
@@ -114,99 +76,60 @@ describe("file-preview", () => {
       mimeType: "text/plain",
       path: "broken.txt",
       url: "/files/broken.txt",
+      reason: "binary",
+      sizeBytes: 3,
     });
     expect(binaryPreview).toEqual({
       kind: "unsupported",
       mimeType: "application/octet-stream",
       path: "archive.bin",
       url: "/files/archive.bin",
+      reason: "binary",
+      sizeBytes: 4,
     });
   });
 
-  it("normalizes file preview mime types", () => {
-    expect(normalizeFilePreviewMimeType("text/plain; charset=utf-8")).toBe(
-      "text/plain",
-    );
-    expect(normalizeFilePreviewMimeType(null)).toBe("application/octet-stream");
-  });
+  describe("buildFilePreviewFromSample", () => {
+    const target = { path: "qa/sample", url: "/raw/qa/sample" };
 
-  it("compares environment file preview sources structurally", () => {
-    expect(
-      areEnvironmentFilePreviewSourcesEqual(
-        { kind: "working-tree" },
-        { kind: "working-tree" },
-      ),
-    ).toBe(true);
-    expect(
-      areEnvironmentFilePreviewSourcesEqual({ kind: "head" }, { kind: "head" }),
-    ).toBe(true);
-    expect(
-      areEnvironmentFilePreviewSourcesEqual(
-        { kind: "merge-base", ref: "abc1234" },
-        { kind: "merge-base", ref: "abc1234" },
-      ),
-    ).toBe(true);
-    expect(
-      areEnvironmentFilePreviewSourcesEqual(
-        { kind: "merge-base", ref: "abc1234" },
-        { kind: "merge-base", ref: "def5678" },
-      ),
-    ).toBe(false);
-    expect(
-      areEnvironmentFilePreviewSourcesEqual(
-        { kind: "working-tree" },
-        { kind: "head" },
-      ),
-    ).toBe(false);
-  });
-
-  it("detects Markdown text previews by extension and mime type", () => {
-    const markdownByPath = buildFilePreview({
-      contentBytes: new TextEncoder().encode("# Notes\n"),
-      mimeType: "text/plain",
-      path: "docs/notes.md",
-      url: "/files/docs/notes.md",
-    });
-    const markdownByMime = buildFilePreview({
-      contentBytes: new TextEncoder().encode("# Notes\n"),
-      mimeType: "text/markdown",
-      path: "docs/notes",
-      url: "/files/docs/notes",
-    });
-    const plainText = buildFilePreview({
-      contentBytes: new TextEncoder().encode("# Notes\n"),
-      mimeType: "text/plain",
-      path: "docs/notes.txt",
-      url: "/files/docs/notes.txt",
+    it("classifies a binary sample without needing the rest of the file", () => {
+      expect(
+        buildFilePreviewFromSample({
+          ...target,
+          mimeType: "application/zip",
+          sampleBytes: Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]),
+          sizeBytes: 90_000_000,
+        }),
+      ).toEqual({
+        kind: "unsupported",
+        mimeType: "application/zip",
+        ...target,
+        reason: "binary",
+        sizeBytes: 90_000_000,
+      });
     });
 
-    expect(isMarkdownFilePreview(markdownByPath)).toBe(true);
-    expect(isMarkdownFilePreview(markdownByMime)).toBe(true);
-    expect(isMarkdownFilePreview(plainText)).toBe(false);
-  });
-
-  it("detects CSV text previews by extension and mime type", () => {
-    const csvByPath = buildFilePreview({
-      contentBytes: new TextEncoder().encode("name,score\nAda,10\n"),
-      mimeType: "text/plain",
-      path: "reports/scores.csv",
-      url: "/files/reports/scores.csv",
-    });
-    const csvByMime = buildFilePreview({
-      contentBytes: new TextEncoder().encode("name,score\nAda,10\n"),
-      mimeType: "text/csv",
-      path: "reports/scores",
-      url: "/files/reports/scores",
-    });
-    const plainText = buildFilePreview({
-      contentBytes: new TextEncoder().encode("name,score\nAda,10\n"),
-      mimeType: "text/plain",
-      path: "reports/scores.txt",
-      url: "/files/reports/scores.txt",
+    it("treats a UTF-8 sample cut inside a character as text needing full content", () => {
+      const euro = new TextEncoder().encode("price: €");
+      expect(
+        buildFilePreviewFromSample({
+          ...target,
+          mimeType: "application/octet-stream",
+          sampleBytes: euro.subarray(0, euro.length - 1),
+          sizeBytes: 200_000,
+        }),
+      ).toBeNull();
     });
 
-    expect(isCsvFilePreview(csvByPath)).toBe(true);
-    expect(isCsvFilePreview(csvByMime)).toBe(true);
-    expect(isCsvFilePreview(plainText)).toBe(false);
+    it("refuses to fetch text larger than the preview limit", () => {
+      expect(
+        buildFilePreviewFromSample({
+          ...target,
+          mimeType: "text/plain",
+          sampleBytes: new TextEncoder().encode("log line\n"),
+          sizeBytes: FILE_PREVIEW_TEXT_MAX_BYTES + 1,
+        }),
+      ).toMatchObject({ kind: "unsupported", reason: "too-large" });
+    });
   });
 });

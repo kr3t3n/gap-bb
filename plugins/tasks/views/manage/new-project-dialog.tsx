@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  selectBbProjects,
   useFolders,
   useProjects,
   useTasksQuery,
   useTasksRpc,
 } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
+import { PROJECT_PREFIX_PATTERN } from "../../shared/contract.js";
+import { errorMessage } from "../../shared/errors.js";
 import {
   Dialog,
   DialogContent,
@@ -13,7 +16,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@bb/shared-ui/dialog";
+} from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -21,24 +24,19 @@ import {
   SelectSeparator,
   SelectTrigger,
   SelectValue,
-} from "@bb/shared-ui/select";
-import { Button } from "@bb/shared-ui/button";
-import { Input } from "@bb/shared-ui/input";
-import { Icon } from "@bb/shared-ui/icon";
+} from "@/components/ui/select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Icon } from "@/components/ui/icon";
 import {
   ColorSwatchPicker,
   DEFAULT_COLOR,
   describeCreateProjectError,
   derivePrefix,
   Field,
-  PROJECT_PREFIX_PATTERN,
 } from "./shared.js";
-import {
-  BbProjectLinkPicker,
-  emptyBbProjectLinkState,
-  resolveBbProjectLink,
-  type BbProjectLinkState,
-} from "./bb-project-link.js";
+import { BbProjectLinkPicker } from "./bb-project-link.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 const NO_FOLDER = "__none__";
 const NEW_FOLDER = "__new__";
@@ -48,7 +46,10 @@ interface NewProjectDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) {
+export function NewProjectDialog({
+  open,
+  onOpenChange,
+}: NewProjectDialogProps) {
   const rpc = useTasksRpc();
   const navigation = useTasksNavigation();
   const projects = useProjects();
@@ -61,17 +62,13 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
   const [folderId, setFolderId] = useState<string | null>(null);
   const [newFolderMode, setNewFolderMode] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
-  const [linkState, setLinkState] = useState<BbProjectLinkState>(
-    emptyBbProjectLinkState,
+  const [linkedBbProjectId, setLinkedBbProjectId] = useState<string | null>(
+    null,
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // BB workspace projects, including Personal, for the linked-project picker.
-  const bbProjects = useTasksQuery(
-    async (rpc) => (await rpc.call("listBbProjects")).bbProjects,
-    [],
-  );
+  const bbProjects = useTasksQuery("listBbProjects", null, selectBbProjects);
   const bbProjectList = bbProjects.data ?? [];
 
   useEffect(() => {
@@ -83,7 +80,7 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
     setFolderId(null);
     setNewFolderMode(false);
     setNewFolderName("");
-    setLinkState(emptyBbProjectLinkState());
+    setLinkedBbProjectId(null);
     setError(null);
   }, [open]);
 
@@ -97,8 +94,6 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
     );
     return clash ? `Already used by ${clash.name}.` : null;
   }, [prefix, projects.data]);
-
-  const linkedTrimmed = resolveBbProjectLink(linkState);
 
   const canSubmit =
     name.trim().length > 0 &&
@@ -129,11 +124,7 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
       setNewFolderMode(false);
       setNewFolderName("");
     } catch (folderError) {
-      setError(
-        folderError instanceof Error
-          ? folderError.message
-          : String(folderError),
-      );
+      setError(errorMessage(folderError));
     }
   };
 
@@ -147,10 +138,9 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
         prefix,
         color,
         folderId,
-        linkedBbProjectId: linkedTrimmed === "" ? null : linkedTrimmed,
+        linkedBbProjectId,
       });
       onOpenChange(false);
-      // No explicit view: the shell opens the view this client last used.
       navigation.go({ kind: "project", projectId: project.id, view: null });
     } catch (submitError) {
       setError(describeCreateProjectError(submitError));
@@ -164,7 +154,7 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
       <DialogContent
         className="max-w-md"
         onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          if (isNonImeKey(event, "Enter") && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
           }
@@ -254,7 +244,7 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
                   placeholder="Folder name"
                   onChange={(event) => setNewFolderName(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (isNonImeKey(event, "Enter")) {
                       event.preventDefault();
                       void createFolderInline();
                     }
@@ -279,8 +269,8 @@ export function NewProjectDialog({ open, onOpenChange }: NewProjectDialogProps) 
             hint="Optional. Linking a bb project enables dispatching to agents."
           >
             <BbProjectLinkPicker
-              state={linkState}
-              onStateChange={setLinkState}
+              value={linkedBbProjectId}
+              onChange={setLinkedBbProjectId}
               bbProjects={bbProjectList}
             />
           </Field>

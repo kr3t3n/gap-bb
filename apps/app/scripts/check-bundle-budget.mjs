@@ -145,6 +145,61 @@ for (const [pkg, gateModule] of Object.entries(budget.onDemandPackages ?? {})) {
   }
 }
 
+if (
+  budget.splitBoundaries &&
+  stats.chunks.some((chunk) => !Array.isArray(chunk.appModules))
+) {
+  die(
+    "bundle-stats.json is missing appModules; rebuild the app before checking split boundaries.",
+  );
+}
+
+const appModules = [...new Set(stats.chunks.flatMap((chunk) => chunk.appModules))];
+
+function boundaryModules(pattern) {
+  if (!pattern.endsWith("/*")) return [pattern];
+  const directory = pattern.slice(0, -1);
+  const matched = appModules.filter(
+    (module) =>
+      module.startsWith(directory) &&
+      !module.slice(directory.length).includes("/"),
+  );
+  if (matched.length === 0) {
+    failures.push(
+      `${pattern} matches no module in bundle module metadata. It may have been removed or renamed.`,
+    );
+  }
+  return matched;
+}
+
+for (const [module, protectedClosures] of Object.entries(
+  budget.splitBoundaries ?? {},
+).flatMap(([pattern, closures]) =>
+  boundaryModules(pattern).map((match) => [match, closures]),
+)) {
+  const gates = stats.chunks.filter((chunk) =>
+    chunk.appModules.includes(module),
+  );
+  if (gates.length === 0) {
+    failures.push(
+      `${module} is absent from bundle module metadata. It may have been removed or renamed.`,
+    );
+    continue;
+  }
+  for (const name of protectedClosures) {
+    const chunks =
+      name === "boot" ? stats.bootChunks : stats.routeClosures?.[name]?.chunks;
+    if (chunks === undefined) {
+      failures.push(`Unknown protected closure ${name} for ${module}.`);
+      continue;
+    }
+    const files = new Set(chunks.map((chunk) => chunk.fileName));
+    if (gates.some((gate) => files.has(gate.fileName))) {
+      failures.push(`${module} is eager in ${name}; use its split wrapper.`);
+    }
+  }
+}
+
 console.log(
   `boot payload: ${kb(boot.bytes)} raw / ${kb(boot.brotliBytes)} brotli`,
 );

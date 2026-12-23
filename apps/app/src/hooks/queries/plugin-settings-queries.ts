@@ -1,12 +1,16 @@
 import type {
   InstalledPlugin,
-  PluginSettingDescriptor,
-  PluginSettingsResponse,
+  PluginCachePruneResponse,
+  PluginRangeUpgrade,
+  PluginSafeModeUpdateResponse,
 } from "@bb/server-contract";
-import { pluginSettingsUpdateRequestSchema } from "@bb/server-contract";
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
+import { applyFullPluginListToShellSummary } from "../cache-owners/plugin-cache-owner";
+import { beginPluginShellSummaryRead } from "../cache-owners/plugin-shell-summary-order";
 import { createPluginsClient } from "./plugin-client";
-import { pluginListQueryKey, pluginSettingsViewQueryKey } from "./query-keys";
+import { fetchInstalledPlugins } from "./plugin-list-requests";
+import { PLUGIN_LIST_STALE_TIME_MS } from "./plugin-shell-summary-queries";
+import { pluginListQueryKey, pluginSafeModeQueryKey } from "./query-keys";
 
 type FetchLike = typeof fetch;
 
@@ -14,6 +18,7 @@ type PluginProvenance = InstalledPlugin["provenance"];
 
 interface PluginUpdateFailure {
   version: string;
+  label: string;
   at: number | null;
   detail: string;
 }
@@ -22,8 +27,11 @@ export interface PluginUpdateState {
   outcome: InstalledPlugin["updateState"]["outcome"] | null;
   detail: string | null;
   availableVersion: string | null;
+  availableLabel: string | null;
   blockedVersion: string | null;
+  blockedLabel: string | null;
   blockedReasons: string[];
+  rangeUpgrade: PluginRangeUpgrade | null;
   lastCheckAt: number | null;
   lastFailure: PluginUpdateFailure | null;
 }
@@ -51,10 +59,14 @@ export interface PluginListItem {
   provenance: PluginProvenance;
   source: string;
   isOrphanedBuiltin: boolean;
+  offeredBy: InstalledPlugin["offeredBy"];
   catalogEntryId: string | null;
-  /** Publisher badge, or null for a plugin the user installed from a source. */
+  catalogMarketplaceName: string | null;
+  categoryId?: InstalledPlugin["categoryId"];
+  category?: string;
   publisherLabel: string | null;
   sourceDisplay: string;
+  sourceNotice: string | null;
   updateState: PluginUpdateState;
 }
 
@@ -77,8 +89,11 @@ export const EMPTY_PLUGIN_UPDATE_STATE: PluginUpdateState = {
   outcome: null,
   detail: null,
   availableVersion: null,
+  availableLabel: null,
   blockedVersion: null,
+  blockedLabel: null,
   blockedReasons: [],
+  rangeUpgrade: null,
   lastCheckAt: null,
   lastFailure: null,
 };
@@ -108,67 +123,35 @@ export function toPluginListItem(plugin: InstalledPlugin): PluginListItem {
     provenance: plugin.provenance,
     source: plugin.source,
     isOrphanedBuiltin: plugin.isOrphanedBuiltin,
+    offeredBy: plugin.offeredBy,
     catalogEntryId: plugin.catalogEntryId ?? null,
+    catalogMarketplaceName: plugin.catalogMarketplaceName ?? null,
+    categoryId: plugin.categoryId,
+    category: plugin.category,
     publisherLabel: plugin.publisherLabel,
     sourceDisplay: plugin.sourceDisplay,
+    sourceNotice: plugin.sourceNotice,
     updateState: {
       outcome: state.outcome ?? null,
       detail: state.detail ?? null,
       availableVersion: state.availableVersion ?? null,
+      availableLabel: state.availableLabel ?? null,
       blockedVersion: state.blockedVersion ?? null,
+      blockedLabel: state.blockedLabel ?? null,
       blockedReasons: state.blockedReasons ?? [],
+      rangeUpgrade: state.rangeUpgrade ?? null,
       lastCheckAt: toEpochMs(state.lastCheckAt),
       lastFailure:
         state.lastFailure === undefined
           ? null
           : {
               version: state.lastFailure.version,
+              label: state.lastFailure.label,
               at: toEpochMs(state.lastFailure.at),
               detail: state.lastFailure.detail,
             },
     },
   };
-}
-
-export async function fetchPluginList(
-  fetchImpl: FetchLike,
-): Promise<PluginListResult> {
-  const result = await createPluginsClient(fetchImpl).list();
-  return { plugins: result.plugins.map(toPluginListItem) };
-}
-
-export type PluginSettingFieldDescriptor = PluginSettingDescriptor;
-
-export interface PluginSettingsView {
-  schema: Record<string, PluginSettingFieldDescriptor>;
-  values: PluginSettingsResponse["values"];
-}
-
-async function fetchPluginSettingsView(
-  fetchImpl: FetchLike,
-  pluginId: string,
-): Promise<PluginSettingsView | null> {
-  try {
-    const result = await createPluginsClient(fetchImpl).getSettings({
-      pluginId,
-    });
-    return { schema: result.schema, values: result.values };
-  } catch {
-    return null;
-  }
-}
-
-export async function updatePluginSettings(
-  fetchImpl: FetchLike,
-  pluginId: string,
-  values: Record<string, unknown>,
-): Promise<PluginSettingsView> {
-  const request = pluginSettingsUpdateRequestSchema.parse({ values });
-  const result = await createPluginsClient(fetchImpl).updateSettings({
-    pluginId,
-    values: request.values,
-  });
-  return { schema: result.schema, values: result.values };
 }
 
 export async function setPluginEnabled(
@@ -181,37 +164,64 @@ export async function setPluginEnabled(
   else await plugins.disable({ pluginId });
 }
 
-export async function reloadPlugin(
+export async function setPluginSafeMode(
   fetchImpl: FetchLike,
-  pluginId: string,
-): Promise<void> {
-  await createPluginsClient(fetchImpl).reload({ pluginId });
+  enabled: boolean,
+): Promise<PluginSafeModeUpdateResponse> {
+  return createPluginsClient(fetchImpl).experimental_setSafeMode({ enabled });
 }
 
-export async function removePlugin(
+export async function prunePluginCache(
   fetchImpl: FetchLike,
-  pluginId: string,
-): Promise<void> {
-  await createPluginsClient(fetchImpl).remove({ pluginId });
+): Promise<PluginCachePruneResponse> {
+  return createPluginsClient(fetchImpl).experimental_pruneCache();
+}
+
+export function usePluginSafeMode() {
+  return useQuery({
+    queryKey: pluginSafeModeQueryKey(),
+    queryFn: async ({ signal }) =>
+      (await createPluginsClient(fetch).experimental_getSafeMode({ signal }))
+        .enabled,
+    staleTime: 30_000,
+  });
+}
+
+export function pluginListQueryOptions(args: { enabled: boolean }) {
+  return queryOptions({
+    queryKey: pluginListQueryKey(args.enabled),
+    queryFn: async ({ client, signal }) => {
+      const ticket = beginPluginShellSummaryRead(client);
+      const plugins = await fetchInstalledPlugins(fetch, signal);
+      applyFullPluginListToShellSummary({
+        queryClient: client,
+        plugins,
+        ticket,
+      });
+      return plugins;
+    },
+    enabled: args.enabled,
+    staleTime: PLUGIN_LIST_STALE_TIME_MS,
+  });
 }
 
 export function usePluginList(args: { enabled: boolean }) {
   return useQuery({
-    queryKey: pluginListQueryKey(args.enabled),
-    queryFn: () => fetchPluginList(fetch),
-    enabled: args.enabled,
-    staleTime: 30_000,
+    ...pluginListQueryOptions(args),
+    select: (plugins): PluginListResult => ({
+      plugins: plugins.map(toPluginListItem),
+    }),
   });
 }
 
-export function usePluginSettingsView(
-  pluginId: string,
-  options: { enabled: boolean },
-) {
+function toPluginListItems(plugins: InstalledPlugin[]): PluginListItem[] {
+  return plugins.map(toPluginListItem);
+}
+
+export function useCachedPluginList(): PluginListItem[] | undefined {
   return useQuery({
-    queryKey: pluginSettingsViewQueryKey(pluginId),
-    queryFn: () => fetchPluginSettingsView(fetch, pluginId),
-    enabled: options.enabled,
-    staleTime: 30_000,
-  });
+    ...pluginListQueryOptions({ enabled: true }),
+    enabled: false,
+    select: toPluginListItems,
+  }).data;
 }

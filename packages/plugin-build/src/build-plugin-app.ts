@@ -1,164 +1,83 @@
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
-  rename,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { derivePluginId } from "@bb/domain";
 import type { Metafile, Plugin } from "esbuild";
 import {
   PLUGIN_THEME_CSS,
   TW_ANIMATE_CSS,
 } from "./generated/plugin-theme.generated.js";
-import { RUNTIME_EXPORT_MANIFEST } from "./generated/runtime-export-manifest.generated.js";
-import { type PluginBuildToolchain } from "./toolchain.js";
-import { createPluginArtifactMeta } from "./plugin-artifact-meta.js";
-import { isRecord, validatePluginBuildManifest } from "./plugin-manifest.js";
+import { renameIntoPlace } from "./rename-into-place.js";
 import {
+  RUNTIME_EXPORT_MANIFEST,
+  RUNTIME_PACKAGE_VERSIONS,
+} from "./generated/runtime-export-manifest.generated.js";
+import type { PluginBuildToolchain } from "./toolchain.js";
+import { createPluginArtifactMeta } from "./plugin-artifact-meta.js";
+import {
+  isRecord,
+  readPluginPackageJsonFile,
+  resolveManifestEntryFile,
+  validatePluginBuildManifest,
+} from "./plugin-manifest.js";
+import {
+  HOST_LOADED_RUNTIME_SLOTS,
+  LEGACY_PLUGIN_SDK_APP_SPECIFIER,
+  PLUGIN_SDK_APP_SPECIFIER,
+  RUNTIME_SLOT_BY_SPECIFIER,
+  SHARED_UI_ICON_SPECIFIER,
+  SHARED_UI_VOICE_INPUT_TEXTAREA_SPECIFIER,
+  VERSIONED_RUNTIME_SLOT_BY_SPECIFIER,
+} from "./runtime-shims.mjs";
+import { retiredSdkMemberWarnings } from "./retired-sdk-members.js";
+import {
+  findUnnamedPluginRoots,
   pluginScopeRoots,
   scopePluginUtilities,
 } from "./scope-plugin-utilities.js";
+import {
+  ZOD_LOCALE_STUB_NAMESPACE,
+  zodLocaleStubPlugin,
+} from "./zod-locale-stub.mjs";
 
-/**
- * `bb plugin build` — compile a plugin's `bb.app` entry (app.tsx) into a
- * runtime-loadable frontend bundle:
- *
- * - `dist/app.js` — single ESM file, production jsx-runtime forced, minified
- *   unless the caller asks for readable output (`bb plugin dev`). The
- *   shared-runtime modules (react ×5, @get-bb/plugin-sdk/app, the portaling
- *   radix families, sonner, vaul — see RUNTIME_SLOT_BY_SPECIFIER) are never
- *   bundled; an esbuild plugin swaps them for shims that read
- *   `globalThis.__bbPluginRuntime` — the host app provides one React, so a
- *   second copy (and its "Invalid hook call" crashes) is impossible.
- * - `dist/app.css` — a plugin-scoped Tailwind v4 pass over the plugin's own
- *   sources (plus the bundled files of dependencies that opt in) followed by
- *   its imported CSS, run through Tailwind's lightningcss optimizer. Imported
- *   CSS stays unscoped so selectors can target editor decorations rendered
- *   outside the plugin mount.
- * - `dist/app.meta.json` — SDK compatibility plus authoritative plugin,
- *   artifact-format, and build-version metadata.
- */
+export {
+  RUNTIME_SLOT_BY_SPECIFIER,
+  SHIMMED_TYPE_PACKAGES,
+} from "./runtime-shims.mjs";
 
-/**
- * Runtime slot on `globalThis.__bbPluginRuntime` per shimmed specifier.
- * Shim policy (plugin design §5.5), two admission rules:
- *
- * 1. Singleton/global behavior — one React, the portaling radix families
- *    (shared dismissable-layer/focus/scroll-lock/aria-hidden world), sonner
- *    (`toast()` must reach the host toaster), vaul (mutates document.body
- *    styles), @pierre/diffs (its react FileDiff reads the host's
- *    WorkerPoolContextProvider — context identity requires one module copy —
- *    and sharing keeps shiki's grammars out of every plugin bundle) — plus
- *    the SDK surface itself.
- * 2. Host-resident libraries every plugin app would otherwise duplicate —
- *    tailwind-merge + clsx (the `cn()` pair every vendored component pulls
- *    in), class-variance-authority, and the shared-ui `Icon` (its hugeicons
- *    map is ~110 KB raw per copy). These have no singleton semantics; they
- *    are shimmed so a phone does not parse a dozen copies of the same code.
- *    A plugin gets the host's installed version, so its declared range must
- *    stay within the host's major (tailwind-merge ^3, clsx ^2, cva ^0.7).
- *    Rule 2 has a cost on the host side: exposing a namespace on the
- *    runtime object stops the app's bundler from tree-shaking that library
- *    out of the boot chunk, so it only admits libraries whose slot leaves
- *    the boot budget (apps/app/bundle-budget.json) intact. zod does not —
- *    the app uses a fraction of its exports and slotting the namespace
- *    added +193 KB raw / +33 KB brotli to the payload every phone downloads
- *    before first paint — so zod stays bundled per plugin.
- *
- * Everything else (non-portal radix, lucide-react, zod, form/calendar/chart
- * libs, hugeicons imported directly) bundles from the plugin's own
- * node_modules. Adding a slot here requires the matching host slot in
- * apps/app/src/lib/plugin-frontend.ts (installPluginRuntime) and an
- * export-manifest entry (scripts/generate-runtime-export-manifest.mjs).
- */
-/** The SDK app subpath plugin sources import. */
-const PLUGIN_SDK_APP_SPECIFIER = "@get-bb/plugin-sdk/app";
-
-/**
- * Legacy alias for {@link PLUGIN_SDK_APP_SPECIFIER}, kept so pre-rename plugin
- * sources still build. It resolves to the same runtime slot and the same
- * export list; a later change removes it.
- */
-const LEGACY_PLUGIN_SDK_APP_SPECIFIER = "@bb/plugin-sdk/app";
-
-/**
- * The shared-ui icon module. Builtin plugins import it by package specifier;
- * shared-ui's own components import it relatively (`./icon`), and
- * {@link runtimeShimPlugin} routes both to the same host slot so no plugin
- * bundle carries a second hugeicons map.
- */
-const SHARED_UI_ICON_SPECIFIER = "@bb/shared-ui/icon";
-
-export const RUNTIME_SLOT_BY_SPECIFIER: Record<string, string> = {
-  react: "react",
-  "react-dom": "reactDom",
-  "react-dom/client": "reactDomClient",
-  "react/jsx-runtime": "jsxRuntime",
-  "react/jsx-dev-runtime": "jsxDevRuntime",
-  [PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
-  [LEGACY_PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
-  "@pierre/diffs": "pierreDiffs",
-  "@pierre/diffs/react": "pierreDiffsReact",
-  "@radix-ui/react-alert-dialog": "radixAlertDialog",
-  "@radix-ui/react-context-menu": "radixContextMenu",
-  "@radix-ui/react-dialog": "radixDialog",
-  "@radix-ui/react-dropdown-menu": "radixDropdownMenu",
-  "@radix-ui/react-hover-card": "radixHoverCard",
-  "@radix-ui/react-menubar": "radixMenubar",
-  "@radix-ui/react-navigation-menu": "radixNavigationMenu",
-  "@radix-ui/react-popover": "radixPopover",
-  "@radix-ui/react-select": "radixSelect",
-  "@radix-ui/react-tooltip": "radixTooltip",
-  sonner: "sonner",
-  vaul: "vaul",
-  clsx: "clsx",
-  "tailwind-merge": "tailwindMerge",
-  "class-variance-authority": "classVarianceAuthority",
-  [SHARED_UI_ICON_SPECIFIER]: "sharedUiIcon",
-};
-
-/**
- * Real-path suffix of shared-ui's icon module (extension stripped). esbuild
- * resolves workspace symlinks, so an importer under
- * `node_modules/@bb/shared-ui/...` reports its `packages/shared-ui/src/...`
- * path; a plugin's own vendored `icon.tsx` (a registry copy, possibly
- * extended with the plugin's icons) never matches and bundles as before.
- */
-const SHARED_UI_ICON_MODULE_SUFFIX = "/shared-ui/src/components/ui/icon";
 const SHARED_UI_SOURCE_IMPORTER = /[\\/]shared-ui[\\/]src[\\/]/;
+const SHARED_UI_RUNTIME_MODULES: ReadonlyMap<string, string> = new Map([
+  ["/shared-ui/src/components/ui/icon", SHARED_UI_ICON_SPECIFIER],
+  [
+    "/shared-ui/src/components/ui/voice-input-textarea",
+    SHARED_UI_VOICE_INPUT_TEXTAREA_SPECIFIER,
+  ],
+]);
 
-/**
- * Whether a relative import from inside shared-ui's source tree names the
- * icon module. Extension-agnostic: shared-ui imports `./icon`, and a `.js`
- * or `.tsx` suffix must resolve the same way.
- */
-export function isSharedUiIconRelativeImport(
+export function sharedUiRuntimeModuleFor(
   importPath: string,
   importer: string,
-): boolean {
-  if (!SHARED_UI_SOURCE_IMPORTER.test(importer)) return false;
+): string | null {
+  if (!SHARED_UI_SOURCE_IMPORTER.test(importer)) return null;
   const resolved = resolve(dirname(importer), importPath)
     .replace(/\\/g, "/")
     .replace(/\.(?:tsx?|jsx?)$/, "");
-  return resolved.endsWith(SHARED_UI_ICON_MODULE_SUFFIX);
+  for (const [suffix, specifier] of SHARED_UI_RUNTIME_MODULES) {
+    if (resolved.endsWith(suffix)) return specifier;
+  }
+  return null;
 }
 
-/**
- * Named exports of `@get-bb/plugin-sdk/app` are read from a fresh facade module on
- * every app build. The dev server stays alive while the SDK source changes, so
- * retaining the first module namespace here would make newly-added exports
- * unavailable to every subsequent plugin rebuild until the server restarted.
- * Packaged bundles cannot resolve the facade as a package, so they use the
- * export manifest generated directly from SDK source at bundle time. Other
- * shared-runtime lists in that manifest are introspected from the host app's
- * installed packages by scripts/generate-runtime-export-manifest.mjs.
- */
 let freshFacadeImportSequence = 0;
 
 async function freshModuleExports(moduleUrl: string): Promise<string[]> {
@@ -171,36 +90,42 @@ async function freshModuleExports(moduleUrl: string): Promise<string[]> {
   return Object.keys(moduleNamespace).sort();
 }
 
+async function pluginSdkAppExports(
+  pluginSdkAppModuleUrl: string | undefined,
+): Promise<readonly string[]> {
+  if (pluginSdkAppModuleUrl !== undefined) {
+    return freshModuleExports(pluginSdkAppModuleUrl);
+  }
+  let resolvedModuleUrl: string;
+  try {
+    resolvedModuleUrl = import.meta.resolve(PLUGIN_SDK_APP_SPECIFIER);
+  } catch {
+    const names = RUNTIME_EXPORT_MANIFEST[PLUGIN_SDK_APP_SPECIFIER];
+    if (!names) {
+      throw new Error(
+        `no runtime export manifest entry for "${PLUGIN_SDK_APP_SPECIFIER}"`,
+      );
+    }
+    return names;
+  }
+  return freshModuleExports(resolvedModuleUrl);
+}
+
 async function shimExportsOf(
   requestedSpecifier: string,
   pluginSdkAppModuleUrl: string | undefined,
 ): Promise<readonly string[]> {
-  // The legacy SDK alias shares the new specifier's exports and manifest entry.
   const specifier =
     requestedSpecifier === LEGACY_PLUGIN_SDK_APP_SPECIFIER
       ? PLUGIN_SDK_APP_SPECIFIER
       : requestedSpecifier;
   if (specifier === PLUGIN_SDK_APP_SPECIFIER) {
-    if (pluginSdkAppModuleUrl !== undefined) {
-      return freshModuleExports(pluginSdkAppModuleUrl);
-    }
-    let resolvedModuleUrl: string;
-    try {
-      resolvedModuleUrl = import.meta.resolve(PLUGIN_SDK_APP_SPECIFIER);
-    } catch {
-      // The built CLI bundles @bb/plugin-build but does not install
-      // plugin-build's dependency as a directly resolvable package. Do not
-      // derive this from a bundled namespace: esbuild can tree-shake that
-      // namespace to the exports referenced elsewhere in the outer bundle.
-      // The generated manifest is derived statically from SDK source before
-      // CLI/packaged-daemon builds and cannot lose otherwise-unused exports.
-      const names = RUNTIME_EXPORT_MANIFEST[specifier];
-      if (!names) {
-        throw new Error(`no runtime export manifest entry for "${specifier}"`);
-      }
-      return names;
-    }
-    return freshModuleExports(resolvedModuleUrl);
+    return [
+      ...new Set([
+        ...(await pluginSdkAppExports(pluginSdkAppModuleUrl)),
+        ...Object.keys(RETIRED_PLUGIN_SDK_APP_EXPORTS),
+      ]),
+    ];
   }
   const names = RUNTIME_EXPORT_MANIFEST[specifier];
   if (!names) {
@@ -209,14 +134,6 @@ async function shimExportsOf(
   return names;
 }
 
-/**
- * ESM shim re-exporting a `globalThis.__bbPluginRuntime` slot. Each slot
- * holds the host's `import * as` namespace, so a module with a real default
- * export (clsx's function, React's CJS `module.exports`) carries
- * it under `default`; the shim forwards that so `import clsx from "clsx"`
- * receives the callable, not the namespace. Modules without one (radix,
- * sonner, vaul, tailwind-merge) fall back to the namespace as before.
- */
 async function shimModuleSource(
   specifier: string,
   slot: string,
@@ -225,6 +142,13 @@ async function shimModuleSource(
   const names = await shimExportsOf(specifier, pluginSdkAppModuleUrl);
   return [
     `const runtime = globalThis.__bbPluginRuntime;`,
+    ...(HOST_LOADED_RUNTIME_SLOTS.includes(slot)
+      ? [
+          `if (runtime != null && runtime.${slot} == null && typeof runtime.loadRuntimeSlot === "function") {`,
+          `  await runtime.loadRuntimeSlot(${JSON.stringify(slot)});`,
+          `}`,
+        ]
+      : []),
     `if (runtime == null || runtime.${slot} == null) {`,
     `  throw new Error(${JSON.stringify(
       `Cannot load "${specifier}": this bundle must be loaded by the BB app, which provides the shared plugin runtime (globalThis.__bbPluginRuntime).`,
@@ -240,42 +164,229 @@ async function shimModuleSource(
 }
 
 const SHIM_NAMESPACE = "bb-plugin-runtime-shim";
-// Derived from the slot map so the two can never drift; everything not
-// matched here bundles normally from the plugin's node_modules.
-const SHIM_FILTER = new RegExp(
-  `^(${Object.keys(RUNTIME_SLOT_BY_SPECIFIER)
-    .map((specifier) => specifier.replace(/[/@.-]/g, "\\$&"))
-    .join("|")})$`,
-);
 
-/** Internal export for focused build tests; not re-exported by the package. */
-export function runtimeShimPlugin(pluginSdkAppModuleUrl?: string): Plugin {
+export const PLUGIN_APP_ENTRY_FILE = "app.js";
+export const PLUGIN_APP_CHUNK_DIRECTORY = "chunks";
+
+const RETIRED_PLUGIN_SDK_APP_EXPORTS: Readonly<Record<string, string>> = {
+  experimental_useSidebarThreadPullRequest:
+    'Render <experimental_ThreadRowMetadata thread={thread} /> in the row to draw bb\'s pull request badge, or read pull requests from the GitHub PR Status plugin: experimental_useRpcKeyedQuery({ pluginId: "bb--github-pr-status", contract, method: "pullRequests", keys: [thread.environment.id] }). See "Migrating from experimental_useSidebarThreadPullRequest" in the bb-plugin-authoring skill.',
+  experimental_useThreadContextKind:
+    "To keep a context segment out of the context row where the thread context card shows the same thing, register it with app.slots.experimental_threadContextItem({ id, title, group, banner: { summary, action, details, useVisible }, card: { row } }) instead of checking the kind in useVisible: bb then leaves the banner part out of panes that show the card. See frontend-thread-context-card.md in the bb-plugin-authoring skill.",
+};
+
+const NAMED_IMPORT_PATTERN =
+  /import\s+(type\s+)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/gu;
+
+async function retiredPluginSdkAppImports(
+  importer: string,
+  specifier: string,
+): Promise<string[]> {
+  const source = await readFile(importer, "utf8");
+  const retired: string[] = [];
+  for (const match of source.matchAll(NAMED_IMPORT_PATTERN)) {
+    if (match[1] !== undefined || match[3] !== specifier) continue;
+    for (const entry of (match[2] ?? "").split(",")) {
+      const [name] = entry.trim().split(/\s+as\s+/u);
+      if (
+        name !== undefined &&
+        !name.startsWith("type ") &&
+        RETIRED_PLUGIN_SDK_APP_EXPORTS[name] !== undefined
+      ) {
+        retired.push(name);
+      }
+    }
+  }
+  return retired;
+}
+function exactSpecifierFilter(specifiers: readonly string[]): RegExp {
+  return new RegExp(
+    `^(${specifiers
+      .map((specifier) => specifier.replace(/[/@.-]/g, "\\$&"))
+      .join("|")})$`,
+  );
+}
+
+const SHIM_FILTER = exactSpecifierFilter(
+  Object.keys(RUNTIME_SLOT_BY_SPECIFIER),
+);
+const VERSIONED_SHIM_FILTER = exactSpecifierFilter(
+  Object.keys(VERSIONED_RUNTIME_SLOT_BY_SPECIFIER),
+);
+const VERSIONED_RESOLVE_MARK = "bb-plugin-versioned-runtime-resolve";
+
+function runtimeSlotOf(specifier: string): string | undefined {
+  return (
+    RUNTIME_SLOT_BY_SPECIFIER[specifier] ??
+    VERSIONED_RUNTIME_SLOT_BY_SPECIFIER[specifier]
+  );
+}
+
+function parseRelease(version: string): [number, number, number] | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(version);
+  if (match === null) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function hostProvidesPackageVersion(
+  hostVersion: string,
+  pluginVersion: string,
+): boolean {
+  const host = parseRelease(hostVersion);
+  const plugin = parseRelease(pluginVersion);
+  if (host === null || plugin === null) return hostVersion === pluginVersion;
+  const [hostMajor, hostMinor, hostPatch] = host;
+  const [pluginMajor, pluginMinor, pluginPatch] = plugin;
+  if (pluginMajor !== hostMajor) return false;
+  if (pluginMinor !== hostMinor) return pluginMinor < hostMinor;
+  return pluginPatch <= hostPatch;
+}
+
+async function installedPackageVersion(
+  resolvedPath: string,
+  packageName: string,
+): Promise<string | null> {
+  for (
+    let dir = dirname(resolvedPath);
+    dir !== dirname(dir);
+    dir = dirname(dir)
+  ) {
+    const manifest = join(dir, "package.json");
+    if (!existsSync(manifest)) continue;
+    const parsed: unknown = JSON.parse(await readFile(manifest, "utf8"));
+    if (
+      isRecord(parsed) &&
+      parsed.name === packageName &&
+      typeof parsed.version === "string"
+    ) {
+      return parsed.version;
+    }
+  }
+  return null;
+}
+
+export function runtimeShimPlugin(
+  pluginSdkAppModuleUrl?: string,
+  { hostProvidedZod }: { hostProvidedZod: boolean } = {
+    hostProvidedZod: false,
+  },
+): Plugin {
   return {
     name: "bb-plugin-runtime-shims",
     setup(build) {
-      build.onResolve({ filter: SHIM_FILTER }, (args) => ({
-        path: args.path,
-        namespace: SHIM_NAMESPACE,
-      }));
-      // shared-ui components reach the icon module relatively; without this
-      // arm a bundled `empty-state`/`resource-pagination` would drag the
-      // whole hugeicons map in beside the shimmed package specifier.
-      build.onResolve({ filter: /(^|\/)icon(\.[jt]sx?)?$/ }, (args) => {
+      build.onLoad(
+        { filter: /\.[cm]?[jt]sx?$/, namespace: "file" },
+        async (args) => {
+          if (
+            args.path.includes("/node_modules/") ||
+            args.path.includes("\\node_modules\\")
+          )
+            return undefined;
+          const source = await readFile(args.path, "utf8");
+          const warnings = [];
+          const migration =
+            "See bb-plugin-authoring, frontend-registration.md#tab-api-migration.";
+          if (/\.\s*threadPanelAction\s*\(/u.test(source)) {
+            warnings.push({
+              text: `threadPanelAction is retired from SDK typings. Use app.slots.experimental_tab({ context: { kind: "thread" }, availability: "action", id, title, icon, component, run }). Existing bundles remain supported. ${migration}`,
+            });
+          }
+          if (
+            /\bfixedTabs\s*:/u.test(source) &&
+            /\.\s*navPanel\s*\(/u.test(source)
+          ) {
+            warnings.push({
+              text: `navPanel.fixedTabs is retired from SDK typings. Register each tab with app.slots.experimental_tab({ context: { kind: "nav-panel", panelId }, availability: "fixed", id, title, icon, component }). Existing bundles remain supported. ${migration}`,
+            });
+          }
+          if (/\.\s*experimental_threadHeaderAction\b/u.test(source)) {
+            warnings.push({
+              text: `experimental_threadHeaderAction is retired from SDK typings. Register a thread action with placement "header" instead: app.slots.experimental_threadAction({ id, title, icon, group, placement: "header", item }). Existing plugins remain supported. See bb-plugin-authoring, frontend-registration.md#a-button-in-the-thread-header.`,
+            });
+          }
+          for (const text of retiredSdkMemberWarnings(source)) {
+            warnings.push({ text });
+          }
+          if (warnings.length === 0) return undefined;
+          return {
+            contents: source,
+            loader: args.path.endsWith("tsx")
+              ? "tsx"
+              : args.path.endsWith("ts")
+                ? "ts"
+                : args.path.endsWith("jsx")
+                  ? "jsx"
+                  : "js",
+            warnings,
+          };
+        },
+      );
+      const versions = new Map<string, Promise<string | null>>();
+      build.onResolve({ filter: VERSIONED_SHIM_FILTER }, async (args) => {
+        if (!hostProvidedZod || args.pluginData === VERSIONED_RESOLVE_MARK) {
+          return undefined;
+        }
+        const hostVersion = RUNTIME_PACKAGE_VERSIONS[args.path];
+        if (hostVersion === undefined) return undefined;
+        const resolved = await build.resolve(args.path, {
+          importer: args.importer,
+          kind: args.kind,
+          resolveDir: args.resolveDir,
+          pluginData: VERSIONED_RESOLVE_MARK,
+        });
+        if (resolved.errors.length > 0 || resolved.path === "") {
+          return undefined;
+        }
+        let version = versions.get(resolved.path);
+        if (version === undefined) {
+          version = installedPackageVersion(resolved.path, args.path);
+          versions.set(resolved.path, version);
+        }
+        const pluginVersion = await version;
         if (
-          args.namespace !== "file" ||
-          !args.path.startsWith(".") ||
-          !isSharedUiIconRelativeImport(args.path, args.importer)
+          pluginVersion === null ||
+          !hostProvidesPackageVersion(hostVersion, pluginVersion)
         ) {
           return undefined;
         }
-        return { path: SHARED_UI_ICON_SPECIFIER, namespace: SHIM_NAMESPACE };
+        return { path: args.path, namespace: SHIM_NAMESPACE };
       });
+      build.onResolve({ filter: SHIM_FILTER }, async (args) => {
+        const retired =
+          (args.path === PLUGIN_SDK_APP_SPECIFIER ||
+            args.path === LEGACY_PLUGIN_SDK_APP_SPECIFIER) &&
+          args.namespace === "file" &&
+          args.importer !== ""
+            ? await retiredPluginSdkAppImports(args.importer, args.path)
+            : [];
+        return {
+          path: args.path,
+          namespace: SHIM_NAMESPACE,
+          warnings: retired.map((name) => ({
+            text: `${name} is retired from ${args.path}. Existing plugins remain supported. ${RETIRED_PLUGIN_SDK_APP_EXPORTS[name]}`,
+          })),
+        };
+      });
+      build.onResolve(
+        {
+          filter: /(^|\/)(icon|voice-input-textarea)(\.[jt]sx?)?$/,
+        },
+        (args) => {
+          if (args.namespace !== "file" || !args.path.startsWith(".")) {
+            return undefined;
+          }
+          const specifier = sharedUiRuntimeModuleFor(args.path, args.importer);
+          return specifier === null
+            ? undefined
+            : { path: specifier, namespace: SHIM_NAMESPACE };
+        },
+      );
       build.onLoad(
         { filter: /.*/, namespace: SHIM_NAMESPACE },
         async (args) => ({
           contents: await shimModuleSource(
             args.path,
-            RUNTIME_SLOT_BY_SPECIFIER[args.path] ?? args.path,
+            runtimeSlotOf(args.path) ?? args.path,
             pluginSdkAppModuleUrl,
           ),
           loader: "js",
@@ -286,7 +397,6 @@ export function runtimeShimPlugin(pluginSdkAppModuleUrl?: string): Plugin {
 }
 
 interface PluginAppConfig {
-  /** Absolute path of the `bb.app` entry file. */
   appEntry: string;
   packageName: string;
   pluginVersion: string;
@@ -313,18 +423,7 @@ function readDependencyNames(pkg: Record<string, unknown>): string[] {
 async function readPackageJson(
   filePath: string,
 ): Promise<Record<string, unknown>> {
-  let raw: string;
-  try {
-    raw = await readFile(filePath, "utf8");
-  } catch {
-    throw new Error(`no readable package.json at ${filePath}`);
-  }
-  let json: unknown;
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    throw new Error(`package.json is not valid JSON at ${filePath}`);
-  }
+  const json = await readPluginPackageJsonFile(filePath);
   if (!isRecord(json)) {
     throw new Error(`package.json must contain an object at ${filePath}`);
   }
@@ -386,9 +485,6 @@ async function readDependencyTailwindSources(
     const packageJson = await readPackageJson(packageJsonPath);
     const patterns = readTailwindContentPatterns(packageJson, packageJsonPath);
     if (patterns.length === 0) continue;
-    // esbuild reports bundled files by real path (workspace links resolve to
-    // the package's checkout), so the scan base must be the real directory
-    // too or the two never intersect.
     const base = await realpath(dirname(packageJsonPath));
     for (const rawPattern of patterns) {
       const negated = rawPattern.startsWith("!");
@@ -400,7 +496,6 @@ async function readDependencyTailwindSources(
   return sources;
 }
 
-/** Read `<rootDir>/package.json` and resolve its `bb.app` entry, or throw. */
 async function readPluginAppConfig(rootDir: string): Promise<PluginAppConfig> {
   const packageJsonPath = join(rootDir, "package.json");
   const pkg = await readPackageJson(packageJsonPath);
@@ -415,18 +510,7 @@ async function readPluginAppConfig(rootDir: string): Promise<PluginAppConfig> {
       `no frontend entry: ${packageJsonPath} has no "bb": { "app": "./app.tsx" } field (only plugins with an app entry can be built)`,
     );
   }
-  if (isAbsolute(app)) {
-    throw new Error(`manifest bb.app must be relative, got "${app}"`);
-  }
-  const appEntry = resolve(rootDir, app);
-  if (appEntry !== rootDir && !appEntry.startsWith(rootDir + "/")) {
-    throw new Error(`manifest bb.app escapes the plugin directory: "${app}"`);
-  }
-  try {
-    await stat(appEntry);
-  } catch {
-    throw new Error(`manifest bb.app points at a missing file: ${app}`);
-  }
+  const appEntry = await resolveManifestEntryFile(rootDir, app, "bb.app");
   return {
     appEntry,
     packageName: manifest.name,
@@ -434,65 +518,13 @@ async function readPluginAppConfig(rootDir: string): Promise<PluginAppConfig> {
   };
 }
 
-/**
- * Tailwind v4 pass over the plugin's sources. Theme + utilities layers only;
- * the compiled classes resolve against the host's live CSS variables at
- * runtime. Tailwind itself comes from the CLI's own installation (plugins do
- * not need tailwindcss installed), via `customCssResolver`.
- *
- * Direct dependencies can opt their sources into the scan with
- * `bb.pluginTailwindContent` globs in their package.json. Builtin plugins use
- * this for workspace UI packages that ship raw TS/TSX source: esbuild bundles
- * the package fine, but Tailwind must also see its class strings or it will
- * purge their utilities from app.css. Only the matching files esbuild actually
- * bundled (`bundledInputs`, from its metafile) are scanned: scanning the whole
- * glob made every plugin carry the utilities of every shared component,
- * imported or not — ~110 KB / ~1200 rules per plugin sheet.
- *
- * The input embeds two generated constants (plugin-theme.generated.ts) so
- * plugin utilities compile against the same tokens the host uses:
- * - the host's `@theme` blocks — without the semantic-token bridge,
- *   `bg-background`/`text-muted-foreground`/`rounded-lg` don't compile at all
- *   (the default Tailwind theme has no such keys);
- * - the vendored tw-animate-css source — the host ships it, component idiom
- *   depends on it (`animate-in`/`fade-in-0`), and its style-only npm exports
- *   can't be require.resolve'd from the packaged CLI.
- *
- * The utilities are confined to THIS plugin's own mounts — the
- * `[data-bb-plugin="<id>"]` attribute every plugin mount root
- * (PluginSlotMount) and plugin-rendered portal (portal-scope) carries — so
- * plugin utility rules can never touch host elements OR another plugin's
- * pane. Without any scope, a plugin's plain `.flex-col` (same `utilities`
- * layer, later stylesheet) overrides the host's `sm:flex-row` everywhere: a
- * media query adds no specificity, so the later plain rule wins and host
- * layouts silently collapse. A generic `[data-bb-plugin-root]` scope shared
- * by all plugins has the same failure between plugins: every sheet matches
- * every pane and whichever plugin's sheet loads last overrides earlier
- * plugins' container-variant rules with its own base utilities (e.g. a later
- * `.grid` beating an earlier `@md:flex`).
- *
- * The confinement is a zero-specificity `:where()` selector rewrite
- * (scopePluginUtilities), NOT the `@scope` at-rule this used to emit: `@scope`
- * costs Safari ~300ms per style recalculation for a single plugin's utilities
- * layer. See scope-plugin-utilities.ts for the measurements and the exact
- * rewrite. Cascade order WITHIN the plugin's sheet is unchanged either way.
- * Theme variables and `@property` registrations stay top-level and unscoped:
- * `:root` vars must land on the document root and `@property` is invalid when
- * nested. The `:root` block carries only the non-inline tokens (Tailwind
- * defaults such as `--container-3xl`, the host's typography scale) that the
- * plugin's utilities reference by `var()` and the host emits only for the
- * ones it uses itself; the semantic bridge is `inline reference`
- * (plugin-theme.generated.ts) and emits nothing.
- */
 async function buildTailwindCss(
   rootDir: string,
   pluginId: string,
   toolchain: PluginBuildToolchain,
+  dependencySources: ScannerSource[],
   bundledInputs: ReadonlySet<string>,
 ): Promise<string> {
-  // A dynamic specifier is opaque to TS, so restate the module types here.
-  // The packages stay devDependencies: they are resolved at runtime from the
-  // caller's toolchain, and are needed only for these types.
   const [{ compile }, { Scanner }] = await Promise.all([
     import(toolchain.tailwindNode) as Promise<
       typeof import("@tailwindcss/node")
@@ -504,8 +536,6 @@ async function buildTailwindCss(
   const input = [
     `@layer theme, utilities;`,
     `@import "tailwindcss/theme.css" layer(theme);`,
-    // Same order as the host's theme.css: tw-animate first, then the host
-    // @theme blocks (so host tokens win any overlapping keys).
     TW_ANIMATE_CSS,
     PLUGIN_THEME_CSS,
     `@layer utilities {`,
@@ -516,9 +546,6 @@ async function buildTailwindCss(
   const compiler = await compile(input, {
     base: rootDir,
     onDependency: () => {},
-    // Resolved against the toolchain rather than this module: a shipped
-    // server bundles @bb/plugin-build but installs no tailwindcss, so
-    // resolving relative to import.meta.url finds nothing there.
     customCssResolver: async (id) => {
       if (id !== "tailwindcss" && !id.startsWith("tailwindcss/")) {
         return undefined;
@@ -538,12 +565,7 @@ async function buildTailwindCss(
   });
   const candidates = new Set(ownScanner.scan());
 
-  const dependencySources = await readDependencyTailwindSources(rootDir);
   if (dependencySources.length > 0) {
-    // `files` resolves the globs without reading anything; only the bundled
-    // subset is read and scanned. Compare by filesystem identity: a workspace
-    // package can itself expose source through a symlink, in which case the
-    // scanner reports the link while esbuild reports its target.
     const dependencyFileIdentities = await Promise.all(
       new Scanner({ sources: dependencySources }).files.map((file) =>
         realpath(file),
@@ -570,10 +592,6 @@ async function buildTailwindCss(
   );
 }
 
-/**
- * Absolute paths of every file esbuild bundled into app.js, from its
- * metafile. Runtime shims and disabled modules are virtual and skipped.
- */
 async function bundledInputPaths(
   metafile: Metafile,
   absWorkingDir: string,
@@ -581,72 +599,238 @@ async function bundledInputPaths(
   const paths = new Set<string>();
   await Promise.all(
     Object.keys(metafile.inputs).map(async (input) => {
-      if (input.startsWith(`${SHIM_NAMESPACE}:`) || input.startsWith("(")) {
+      if (
+        input.startsWith(`${SHIM_NAMESPACE}:`) ||
+        input.startsWith(`${ZOD_LOCALE_STUB_NAMESPACE}:`) ||
+        input.startsWith("(")
+      ) {
         return;
       }
-      // The Tailwind scanner resolves dependency roots through realpath.
-      // Normalize esbuild's inputs the same way so OS path aliases (macOS
-      // exposes /tmp through /private/tmp) and symlinked plugin roots cannot
-      // make a bundled dependency look absent from the metafile.
       paths.add(await realpath(resolve(absWorkingDir, input)));
     }),
   );
   return paths;
 }
 
+function outputRuntimeSlots(inputs: Record<string, unknown>): string[] {
+  const prefix = `${SHIM_NAMESPACE}:`;
+  const slots: string[] = [];
+  for (const input of Object.keys(inputs)) {
+    if (!input.startsWith(prefix)) continue;
+    const slot = runtimeSlotOf(input.slice(prefix.length));
+    if (slot !== undefined) slots.push(slot);
+  }
+  return slots;
+}
+
+interface DynamicChunkImport {
+  file: string;
+  specifier: string;
+  slots: string[];
+}
+
+interface PluginAppOutputGraph {
+  chunks: string[];
+  entryChunks: string[];
+  runtimeSlots: string[];
+  chunkRuntimeSlots: string[];
+  chunkCss: string[];
+  dynamicChunkImports: DynamicChunkImport[];
+}
+
+function pluginAppOutputGraph(
+  metafile: Metafile,
+  absWorkingDir: string,
+  stageDir: string,
+): PluginAppOutputGraph {
+  const stagePath = (output: string) =>
+    relative(stageDir, resolve(absWorkingDir, output)).split(sep).join("/");
+  const outputs = new Map(
+    Object.entries(metafile.outputs).map(([output, info]) => [
+      stagePath(output),
+      info,
+    ]),
+  );
+  const staticClosure = (start: string): Set<string> => {
+    const closure = new Set<string>();
+    const pending = [start];
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      if (closure.has(next)) continue;
+      closure.add(next);
+      for (const imported of outputs.get(next)?.imports ?? []) {
+        if (imported.kind !== "import-statement" || imported.external) continue;
+        pending.push(stagePath(imported.path));
+      }
+    }
+    return closure;
+  };
+  const entryClosure = staticClosure(PLUGIN_APP_ENTRY_FILE);
+  const chunks = [...outputs.keys()]
+    .filter(
+      (file) =>
+        file.startsWith(`${PLUGIN_APP_CHUNK_DIRECTORY}/`) &&
+        file.endsWith(".js"),
+    )
+    .sort();
+  const runtimeSlots = new Set<string>();
+  const chunkSlots = new Set<string>();
+  for (const [file, info] of outputs) {
+    if (!file.endsWith(".js")) continue;
+    const target = entryClosure.has(file) ? runtimeSlots : chunkSlots;
+    for (const slot of outputRuntimeSlots(info.inputs)) target.add(slot);
+  }
+  const dynamicChunkImports: DynamicChunkImport[] = [];
+  for (const [file, info] of outputs) {
+    if (!file.endsWith(".js")) continue;
+    for (const imported of info.imports) {
+      if (imported.kind !== "dynamic-import" || imported.external) continue;
+      const target = stagePath(imported.path);
+      const slots = new Set<string>();
+      for (const loaded of staticClosure(target)) {
+        for (const slot of outputRuntimeSlots(
+          outputs.get(loaded)?.inputs ?? {},
+        )) {
+          if (
+            HOST_LOADED_RUNTIME_SLOTS.includes(slot) &&
+            !runtimeSlots.has(slot)
+          )
+            slots.add(slot);
+        }
+      }
+      if (slots.size === 0) continue;
+      const fromImporter = relative(dirname(file), target).split(sep).join("/");
+      dynamicChunkImports.push({
+        file,
+        specifier: fromImporter.startsWith(".")
+          ? fromImporter
+          : `./${fromImporter}`,
+        slots: [...slots].sort(),
+      });
+    }
+  }
+  return {
+    chunks,
+    entryChunks: chunks.filter((file) => entryClosure.has(file)),
+    runtimeSlots: [...runtimeSlots].sort(),
+    chunkRuntimeSlots: [...chunkSlots]
+      .filter((slot) => !runtimeSlots.has(slot))
+      .sort(),
+    chunkCss: [...outputs.keys()]
+      .filter(
+        (file) =>
+          file.startsWith(`${PLUGIN_APP_CHUNK_DIRECTORY}/`) &&
+          file.endsWith(".css"),
+      )
+      .sort(),
+    dynamicChunkImports,
+  };
+}
+
+async function startChunkSlotsWithImports(
+  stageDir: string,
+  imports: readonly DynamicChunkImport[],
+): Promise<void> {
+  const byFile = new Map<string, DynamicChunkImport[]>();
+  for (const entry of imports) {
+    byFile.set(entry.file, [...(byFile.get(entry.file) ?? []), entry]);
+  }
+  for (const [file, entries] of byFile) {
+    const path = join(stageDir, file);
+    let source = await readFile(path, "utf8");
+    for (const { specifier, slots } of entries) {
+      const call = `import(${JSON.stringify(specifier)})`;
+      if (!source.includes(call)) {
+        throw new Error(
+          `${file} has no ${call} to start the host runtime slots ${slots.join(", ")} with`,
+        );
+      }
+      const starts = slots.map(
+        (slot) =>
+          `globalThis.__bbPluginRuntime?.loadRuntimeSlot?.(${JSON.stringify(slot)}).catch(() => {})`,
+      );
+      source = source.replaceAll(call, `(${starts.join(", ")}, ${call})`);
+    }
+    await writeFile(path, source);
+  }
+}
+
+async function removeChunksExcept(
+  chunkDir: string,
+  keep: ReadonlySet<string>,
+): Promise<void> {
+  let present: string[];
+  try {
+    present = await readdir(chunkDir);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return;
+    throw error;
+  }
+  await Promise.all(
+    present
+      .filter((file) => !keep.has(file))
+      .map((file) =>
+        rm(join(chunkDir, file), { recursive: true, force: true }),
+      ),
+  );
+  if (keep.size > 0) return;
+  await rmdir(chunkDir).catch((error: unknown) => {
+    if (
+      isRecord(error) &&
+      (error.code === "ENOENT" || error.code === "ENOTEMPTY")
+    )
+      return;
+    throw error;
+  });
+}
+
 interface PluginAppBuildResult {
   jsPath: string;
   cssPath: string;
   metaPath: string;
+  chunkPaths: string[];
+  migrationWarnings: string[];
 }
 
 interface PluginAppBuildOptions {
-  /**
-   * Minify app.js and app.css. On by default: the artifacts are what every
-   * browser downloads and parses, so bytes are the product. `bb plugin dev`
-   * turns it off so stack traces and the emitted CSS stay readable while
-   * iterating; the plugin behaves the same either way.
-   */
   minify: boolean;
+  hostProvidedZod: boolean;
 }
 
-/**
- * Build `<rootDir>`'s frontend bundle into `<rootDir>/dist/`. Throws with a
- * human-readable message on any problem (missing bb.app, compile errors).
- */
 export async function buildPluginApp(
   rootDir: string,
   bbVersion: string,
   toolchain: PluginBuildToolchain,
-  options: PluginAppBuildOptions = { minify: true },
+  options: PluginAppBuildOptions = { minify: true, hostProvidedZod: false },
 ): Promise<PluginAppBuildResult> {
   const { appEntry, packageName, pluginVersion } =
     await readPluginAppConfig(rootDir);
   const pluginId = derivePluginId(packageName);
+  const dependencySources = await readDependencyTailwindSources(rootDir);
   const distDir = join(rootDir, "dist");
   await mkdir(distDir, { recursive: true });
   const jsPath = join(distDir, "app.js");
   const cssPath = join(distDir, "app.css");
   const metaPath = join(distDir, "app.meta.json");
 
-  // Build all three artifacts into a staging directory and only rename them
-  // into place once every step has succeeded — a Tailwind or meta failure
-  // after esbuild must not leave dist/ with a fresh app.js beside stale
-  // css/meta (the server serves dist under the recorded hash with immutable
-  // caching). The staging dir lives under dist/ so the Tailwind scanner's
-  // negated dist/** source keeps it out of the CSS candidate scan.
+  const chunkDir = join(distDir, PLUGIN_APP_CHUNK_DIRECTORY);
+
+  let migrationWarnings: string[] = [];
+  let chunkPaths: string[] = [];
   const stageDir = await mkdtemp(join(distDir, ".stage-"));
   try {
-    const stagedJsPath = join(stageDir, "app.js");
+    const stagedJsPath = join(stageDir, PLUGIN_APP_ENTRY_FILE);
     const stagedCssPath = join(stageDir, "app.css");
     const stagedMetaPath = join(stageDir, "app.meta.json");
+    const stagedChunkDir = join(stageDir, PLUGIN_APP_CHUNK_DIRECTORY);
 
     const esbuild = (await import(
       toolchain.esbuild
     )) as typeof import("esbuild");
     const bundle = await esbuild.build({
-      entryPoints: [appEntry],
-      outfile: stagedJsPath,
+      entryPoints: { app: appEntry },
+      outdir: stageDir,
+      chunkNames: `${PLUGIN_APP_CHUNK_DIRECTORY}/chunk-[hash]`,
+      splitting: true,
       absWorkingDir: rootDir,
       bundle: true,
       metafile: true,
@@ -655,48 +839,70 @@ export async function buildPluginApp(
       target: "es2022",
       minify: options.minify,
       legalComments: "none",
-      // Production jsx-runtime, always — the host only guarantees the dev
-      // runtime for `bb plugin dev`, and dev-transformed output in a
-      // production page is how subtle double-React bugs start. Deliberately
-      // a single mode: `bb plugin dev` builds through here too, so the
-      // reserved jsxDevRuntime shim slot is unreachable from our own output.
-      // Enabling dev JSX would take a dev-mode build flag that flips jsxDev
-      // and relies on that reserved slot.
       jsx: "automatic",
       jsxDev: false,
       define: {
         "process.env.NODE_ENV": '"production"',
-        // Consumed by shared-ui's vendored portal-scope so plugin-rendered
-        // portals (dialog, select, …) carry this plugin's own scope id and
-        // match the per-plugin arm of app.css's scope selector.
         __BB_PLUGIN_ID__: JSON.stringify(pluginId),
       },
       logLevel: "error",
-      plugins: [runtimeShimPlugin()],
+      plugins: [
+        zodLocaleStubPlugin(),
+        runtimeShimPlugin(undefined, {
+          hostProvidedZod: options.hostProvidedZod,
+        }),
+      ],
     });
+    const graph = pluginAppOutputGraph(bundle.metafile, rootDir, stageDir);
+    await startChunkSlotsWithImports(stageDir, graph.dynamicChunkImports);
 
-    // Esbuild writes imported styles beside app.js. Preserve them unscoped:
-    // authored selectors may target ProseMirror decorations in the host
-    // editor, outside PluginSlotMount. Tailwind utilities remain scoped by
-    // buildTailwindCss so their generic class names cannot leak into the host.
-    let authoredCss = "";
-    try {
-      authoredCss = await readFile(stagedCssPath, "utf8");
-    } catch (error) {
-      if (!isRecord(error) || error.code !== "ENOENT") throw error;
+    migrationWarnings = bundle.warnings
+      .filter((warning) => warning.pluginName === "bb-plugin-runtime-shims")
+      .map((warning) =>
+        warning.location === null
+          ? warning.text
+          : `${warning.location.file}:${warning.location.line}: ${warning.text}`,
+      );
+    const builtJs = (
+      await Promise.all(
+        [PLUGIN_APP_ENTRY_FILE, ...graph.chunks].map((file) =>
+          readFile(join(stageDir, file), "utf8"),
+        ),
+      )
+    ).join("\n");
+    const unnamedRoots = findUnnamedPluginRoots(builtJs);
+    const [first] = unnamedRoots;
+    if (first !== undefined) {
+      migrationWarnings.push(
+        `app.js sets data-bb-plugin-root without data-bb-plugin ${unnamedRoots.length} time(s), so bb serves this plugin's utilities with the slower legacy scope. Refresh lib/portal-scope with "npx shadcn add @bb/portal-scope", or set data-bb-plugin="${pluginId}" next to data-bb-plugin-root. First match: ${builtJs.slice(Math.max(0, first - 40), first + 60)}`,
+      );
     }
+
+    const authoredCssParts: string[] = [];
+    for (const file of ["app.css", ...graph.chunkCss]) {
+      try {
+        authoredCssParts.push(await readFile(join(stageDir, file), "utf8"));
+      } catch (error) {
+        if (!isRecord(error) || error.code !== "ENOENT") throw error;
+      }
+    }
+    await Promise.all(
+      graph.chunkCss.map((file) => rm(join(stageDir, file), { force: true })),
+    );
+    const authoredCss = authoredCssParts.join("\n");
+    const bundledInputs: ReadonlySet<string> =
+      dependencySources.length > 0
+        ? await bundledInputPaths(bundle.metafile, rootDir)
+        : new Set();
     const tailwindCss = (
       await buildTailwindCss(
         rootDir,
         pluginId,
         toolchain,
-        await bundledInputPaths(bundle.metafile, rootDir),
+        dependencySources,
+        bundledInputs,
       )
     ).trimEnd();
-    // Tailwind's own optimizer (lightningcss, the same pass the host's Vite
-    // build runs): merges and minifies rules, and lowers syntax for the same
-    // browser targets in both modes so dev and production sheets differ only
-    // in whitespace.
     const { optimize } = (await import(
       toolchain.tailwindNode
     )) as typeof import("@tailwindcss/node");
@@ -707,18 +913,42 @@ export async function buildPluginApp(
     await writeFile(
       stagedMetaPath,
       JSON.stringify(
-        createPluginArtifactMeta({ packageName, pluginVersion, bbVersion }),
+        {
+          ...createPluginArtifactMeta({
+            packageName,
+            pluginVersion,
+            bbVersion,
+          }),
+          runtimeSlots: graph.runtimeSlots,
+          ...(graph.chunks.length > 0
+            ? {
+                artifactFormatVersion: 2,
+                chunks: graph.chunks,
+                entryChunks: graph.entryChunks,
+                chunkRuntimeSlots: graph.chunkRuntimeSlots,
+              }
+            : {}),
+        },
         null,
         2,
       ) + "\n",
     );
 
-    // Same filesystem as dist/, so each rename is atomic.
-    await rename(stagedJsPath, jsPath);
-    await rename(stagedCssPath, cssPath);
-    await rename(stagedMetaPath, metaPath);
+    const chunkFiles = await readdir(stagedChunkDir).catch((error: unknown) => {
+      if (isRecord(error) && error.code === "ENOENT") return [];
+      throw error;
+    });
+    if (chunkFiles.length > 0) await mkdir(chunkDir, { recursive: true });
+    for (const file of chunkFiles) {
+      await renameIntoPlace(join(stagedChunkDir, file), join(chunkDir, file));
+    }
+    await renameIntoPlace(stagedJsPath, jsPath);
+    await renameIntoPlace(stagedCssPath, cssPath);
+    await renameIntoPlace(stagedMetaPath, metaPath);
+    await removeChunksExcept(chunkDir, new Set(chunkFiles));
+    chunkPaths = graph.chunks.map((file) => join(distDir, file));
   } finally {
     await rm(stageDir, { recursive: true, force: true });
   }
-  return { jsPath, cssPath, metaPath };
+  return { jsPath, cssPath, metaPath, chunkPaths, migrationWarnings };
 }

@@ -1,15 +1,15 @@
+import { registerCodexAiService } from "./src/ai-service.js";
+import { registerAsyncQuestions } from "./src/async-questions.js";
+import { registerUsageSource } from "./src/usage-source.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { codexExtensionKinds } from "./src/extension-kinds.js";
+import { CODEX_NATIVE_ROOTS_DECLARATION } from "./src/native-roots.js";
 
-/**
- * First-party Codex provider plugin. The declaration is the only source of
- * this provider: disabling this plugin removes the provider.
- *
- * Codex's own knobs (native memories, native multi-agent tools) are this
- * plugin's settings and reach the bridge through the opaque `providerOptions`
- * bag derived below — core carries none of them.
- */
 export default function plugin(bb: BbPluginApi) {
+  registerUsageSource(bb);
+  registerCodexAiService(bb);
+  registerAsyncQuestions(bb);
+
   bb.settings.define({
     memoryEnabled: {
       type: "boolean",
@@ -31,16 +31,16 @@ export default function plugin(bb: BbPluginApi) {
     id: "codex",
     displayName: "Codex",
     icon: "./icons/codex.svg",
-    experimental_strings: {
+    strings: {
       signInHint: "Run `codex` on the machine to sign in.",
       expiredHint: "Your Codex session expired. Run `codex`, then reload.",
       installUrl: "https://developers.openai.com/codex/cli",
       brandPrefix: "GPT-",
     },
+    models: { scope: "host" },
+    ...CODEX_NATIVE_ROOTS_DECLARATION,
+    maintenance: { health: true, usage: true, installation: true },
     capabilities: {
-      experimental_providerHealth: true,
-      experimental_providerUsage: true,
-      experimental_providerInstallation: true,
       supportsServiceTier: true,
       supportsNativeUserQuestion: false,
       fork: "checkpoint",
@@ -48,9 +48,18 @@ export default function plugin(bb: BbPluginApi) {
       supportsThreadArchive: true,
       supportsThreadRename: true,
       permissionModes: ["accept-edits", "auto", "full"],
-      reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      reasoningLevels: [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+      ],
     },
-    experimental_reasoningLevels: [
+    reasoningLevels: [
+      { id: "none", label: "None" },
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },
       { id: "high", label: "High" },
@@ -61,21 +70,30 @@ export default function plugin(bb: BbPluginApi) {
         label: "Ultra",
         description: "Max effort plus automatic task delegation.",
       },
+      {
+        id: "persistent",
+        label: "Persistent",
+        experimental_icon: "Infinity",
+        description: "Keep working on long-running tasks",
+      },
     ],
-    experimental_serviceTiers: [
+    serviceTiers: [
       { id: "default", label: "Default" },
       { id: "fast", label: "Fast" },
+      {
+        id: "ultrafast",
+        label: "Ultrafast",
+        experimental_icon: "provider-codex/ultrafast",
+      },
     ],
     composerActions: ["plan", "goal"],
-    experimental_deriveProviderOptions(context) {
+    internal_DO_NOT_USE_guidedSignIn: true,
+    deriveProviderOptions(context) {
       return {
         memoryEnabled: context.settings.memoryEnabled !== false,
         providerSubagentsEnabled: context.settings.subagentsDisabled !== true,
       };
     },
-    // Codex goals (thread state) and the macOS permission profile (an item
-    // beside an approval) are codex's own vocabulary, validated at ingest
-    // against these schemas.
-    experimental_extensionKinds: codexExtensionKinds,
+    extensionKinds: codexExtensionKinds,
   });
 }

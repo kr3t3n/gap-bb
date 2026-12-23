@@ -1,9 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { createMemoryStorage } from "@bb/test-helpers";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { threadTabsSchema } from "@bb/server-contract";
 import {
   EMPTY_FIXED_PANEL_TABS_STATE,
   areFixedPanelTabsEquivalent,
   buildFixedPanelTabId,
+  createAttachmentFilePreviewFixedPanelTab,
   createBrowserFixedPanelTab,
   createEmptyFixedPanelTabsState,
   createHostFilePreviewFixedPanelTab,
@@ -15,9 +17,11 @@ import {
   createThreadStorageFilePreviewFixedPanelTab,
   createWorkspaceFilePreviewFixedPanelTab,
   ensureOpenFixedPanelHasActiveTab,
+  FIXED_PANEL_TABS_IDLE_EXPIRY_MS,
   getFixedPanelTabsStateStorageKey,
   isFixedPanelTabsStateStorageKey,
   parseFixedPanelTabsState,
+  pruneFixedPanelTabsStorage,
   serializeFixedPanelTabsState,
   FIXED_PANEL_TABS_STATE_STORAGE_VERSION,
   type FixedPanelTabsState,
@@ -39,6 +43,119 @@ function makeInitialState(): FixedPanelTabsState {
 }
 
 describe("fixed-panel-tabs-state", () => {
+  it("moves a saved core Diff tab to the Git plugin without changing its order or selection", () => {
+    const terminal = createTerminalFixedPanelTab({ terminalId: "saved" });
+    const restored = parseFixedPanelTabsState({
+      initialValue: makeInitialState(),
+      now: NOW,
+      storedValue: JSON.stringify({
+        version: FIXED_PANEL_TABS_STATE_STORAGE_VERSION,
+        lastUsedAt: NOW,
+        secondary: {
+          isOpen: true,
+          activeTabId: "plugin-fixed:core:diff",
+          tabs: [
+            {
+              id: "plugin-fixed:core:diff",
+              kind: "plugin-fixed",
+              pluginId: "core",
+              tabId: "diff",
+            },
+            terminal,
+          ],
+        },
+      }),
+    });
+    expect(restored.secondary).toEqual({
+      isOpen: true,
+      activeTabId: "plugin-fixed:bb--git:diff",
+      tabs: [
+        {
+          id: "plugin-fixed:bb--git:diff",
+          kind: "plugin-fixed",
+          pluginId: "bb--git",
+          tabId: "diff",
+        },
+        terminal,
+      ],
+    });
+  });
+
+  it.each(["git-diff:git-diff:none", "old-diff-id"])(
+    "converts a saved Diff entry %s without changing its order or selection",
+    (legacyId) => {
+      const terminal = createTerminalFixedPanelTab({ terminalId: "saved" });
+      const restored = parseFixedPanelTabsState({
+        initialValue: makeInitialState(),
+        now: NOW,
+        storedValue: JSON.stringify({
+          version: FIXED_PANEL_TABS_STATE_STORAGE_VERSION,
+          lastUsedAt: NOW,
+          secondary: {
+            isOpen: true,
+            activeTabId: legacyId,
+            tabs: [
+              terminal,
+              { id: legacyId, kind: "git-diff" },
+              { id: "thread-info:thread-info:none", kind: "thread-info" },
+            ],
+          },
+        }),
+      });
+      expect(restored.secondary).toEqual({
+        isOpen: true,
+        activeTabId: "plugin-fixed:bb--git:diff",
+        tabs: [
+          terminal,
+          {
+            id: "plugin-fixed:bb--git:diff",
+            kind: "plugin-fixed",
+            pluginId: "bb--git",
+            tabId: "diff",
+          },
+          {
+            id: "plugin-fixed:bb--core:info",
+            kind: "plugin-fixed",
+            pluginId: "bb--core",
+            tabId: "info",
+          },
+        ],
+      });
+    },
+  );
+
+  it("preserves native browser identities and detects a reconnected desktop generation", () => {
+    const tab = {
+      ...createBrowserFixedPanelTab({
+        environmentId: null,
+        url: "https://example.com",
+      }),
+      id: "browser:native-generated-id:none",
+      desktopTarget: {
+        hostId: "host-1",
+        instanceId: "instance-1",
+        generation: "generation-1",
+      },
+    };
+    const state = createEmptyFixedPanelTabsState({
+      lastUsedAt: NOW,
+      secondary: { activeTabId: tab.id, isOpen: true, tabs: [tab] },
+    });
+    const parsed = parseFixedPanelTabsState({
+      initialValue: makeInitialState(),
+      now: NOW,
+      storedValue: JSON.stringify(state),
+    });
+    expect(parsed.secondary.tabs).toEqual([tab]);
+    expect(parsed.secondary.activeTabId).toBe(tab.id);
+    expect(
+      areFixedPanelTabsEquivalent(tab, {
+        ...tab,
+        desktopTarget: { ...tab.desktopTarget, generation: "generation-2" },
+      }),
+    ).toBe(false);
+  });
+
   it("parses current secondary tab state", () => {
     const now = 1_000;
     const workspaceTab = createWorkspaceFilePreviewFixedPanelTab({
@@ -262,6 +379,28 @@ describe("workspace file preview fixed panel tabs", () => {
 
     expect(parsed.secondary.activeTabId).toBe(projectTab.id);
     expect(parsed.secondary.tabs).toEqual([projectTab]);
+  });
+
+  it("round-trips an attachment preview through storage and the thread-tabs contract", () => {
+    const tab = createAttachmentFilePreviewFixedPanelTab({
+      name: "Pasted text.txt",
+      path: "Pasted-text-1791431248908-krajcq.txt",
+      projectId: "proj_app",
+    });
+    const state = createEmptyFixedPanelTabsState({
+      secondary: { activeTabId: tab.id, isOpen: true, tabs: [tab] },
+      lastUsedAt: NOW,
+    });
+
+    const parsed = parseFixedPanelTabsState({
+      initialValue: EMPTY_FIXED_PANEL_TABS_STATE,
+      now: NOW,
+      storedValue: serializeFixedPanelTabsState({ state }),
+    });
+
+    expect(parsed.secondary.activeTabId).toBe(tab.id);
+    expect(parsed.secondary.tabs).toEqual([tab]);
+    expect(threadTabsSchema.parse([tab])).toEqual([tab]);
   });
 
   it("does not collide project-source preview tabs for the same path in different projects", () => {
@@ -497,11 +636,6 @@ describe("plugin file opener owner state", () => {
 });
 
 describe("terminal tab target", () => {
-  /**
-   * Nav-panel right panels persist the target a terminal was opened against.
-   * The thread-tabs contract parses every branch strictly, so a target it does
-   * not model fails the whole sync, not just that tab.
-   */
   it("keeps the target through a storage round trip and the thread-tabs contract", () => {
     const target = {
       kind: "host_path" as const,
@@ -564,8 +698,6 @@ describe("legacy side-chat tabs", () => {
     }
   });
 
-  // The native side chat is gone, but its tabs can still sit in stored panel
-  // state. They must not fail the parse — they simply disappear.
   it("drops tabs persisted before the native side chat was removed", () => {
     const browserTab = createBrowserFixedPanelTab({
       environmentId: null,
@@ -598,5 +730,55 @@ describe("legacy side-chat tabs", () => {
     });
 
     expect(parsed.secondary.tabs).toEqual([browserTab]);
+  });
+});
+
+describe("pruneFixedPanelTabsStorage", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("prunes expired and malformed blobs and keeps fresh ones", () => {
+    const localStorage = createMemoryStorage();
+    vi.stubGlobal("window", { localStorage });
+    const now = Date.now();
+    const freshKey = getFixedPanelTabsStateStorageKey({ threadId: "fresh" });
+    const expiredKey = getFixedPanelTabsStateStorageKey({
+      threadId: "expired",
+    });
+    const garbageKey = getFixedPanelTabsStateStorageKey({
+      threadId: "garbage",
+    });
+    const staleShapeKey = getFixedPanelTabsStateStorageKey({
+      threadId: "stale-shape",
+    });
+    localStorage.setItem(
+      freshKey,
+      serializeFixedPanelTabsState({
+        state: createEmptyFixedPanelTabsState({ lastUsedAt: now }),
+      }),
+    );
+    localStorage.setItem(
+      expiredKey,
+      serializeFixedPanelTabsState({
+        state: createEmptyFixedPanelTabsState({
+          lastUsedAt: now - FIXED_PANEL_TABS_IDLE_EXPIRY_MS - 1,
+        }),
+      }),
+    );
+    localStorage.setItem(garbageKey, "{not json");
+    localStorage.setItem(
+      staleShapeKey,
+      JSON.stringify({ lastUsedAt: now, secondary: "nope" }),
+    );
+    localStorage.setItem("unrelated", "keep");
+
+    pruneFixedPanelTabsStorage({ now });
+
+    expect(localStorage.getItem(freshKey)).not.toBeNull();
+    expect(localStorage.getItem(expiredKey)).toBeNull();
+    expect(localStorage.getItem(garbageKey)).toBeNull();
+    expect(localStorage.getItem(staleShapeKey)).toBeNull();
+    expect(localStorage.getItem("unrelated")).toBe("keep");
   });
 });

@@ -1,33 +1,45 @@
 import pRetry, { AbortError } from "p-retry";
+import { z } from "zod";
 import {
   HOST_DAEMON_PROTOCOL_VERSION,
+  SERVER_MOVED_ERROR_CODE,
+  serverMovedErrorDetailsSchema,
   hostDaemonEventBatchResponseSchema,
   hostDaemonInteractiveInterruptResponseSchema,
   hostDaemonInteractiveRequestResponseSchema,
-  hostDaemonRuntimePolicySchema,
+  hostDaemonInteractiveWithdrawResponseSchema,
   hostDaemonSessionOpenResponseSchema,
-  hostDaemonSkillTreeSchema,
+  hostDaemonSkillTreeManifestSchema,
   hostDaemonToolCallResponseSchema,
   type HostDaemonInteractiveInterruptResponse,
+  type HostDaemonInteractiveRequestKey,
   type HostDaemonInteractiveRequestResponse,
+  type HostDaemonInteractiveWithdrawRequest,
+  type HostDaemonInteractiveWithdrawResponse,
   type HostDaemonActiveThread,
+  type HostDaemonOpenThreadWork,
   type HostDaemonEventBatchRequest,
   type HostDaemonEventEnvelope,
   groupHostDaemonEvents,
   type HostDaemonInteractiveInterruptRequest,
   type HostDaemonInteractiveRequest,
   type HostDaemonLoadedEnvironment,
-  type HostDaemonRuntimePolicy,
   type HostDaemonProjectAttachmentContentQuery,
   type HostDaemonSessionOpenRequest,
   type HostDaemonSessionOpenResponse,
   type HostDaemonToolCallRequest,
   type HostDaemonToolCallResponse,
-  type HostDaemonSkillTree,
+  type HostDaemonSkillTreeContentRequest,
+  type HostDaemonSkillTreeManifest,
 } from "@bb/host-daemon-contract";
 import { HOST_ARTIFACT_MAX_BYTES } from "@bb/host-daemon-contract/protocol";
-import type { PendingInteractionCreate, ToolCallRequest } from "@bb/domain";
+import type {
+  HostMachineFacts,
+  PendingInteractionCreate,
+  ToolCallRequest,
+} from "@bb/domain";
 import type { HostDaemonLogger } from "./logger.js";
+import type { ServerRouteTarget } from "./server-routes.js";
 import type { EventPostResult } from "./event-sink.js";
 import { runtimeErrorLogFields } from "./error-utils.js";
 import { resolveHostPlatform } from "./host-platform.js";
@@ -40,11 +52,23 @@ interface JsonRecord {
   readonly [key: string]: unknown;
 }
 
+const serverMovedResponseDetailsSchema = z.object({
+  serverUrl: serverMovedErrorDetailsSchema.shape.serverUrl,
+  toHostName: serverMovedErrorDetailsSchema.shape.toHostName,
+  movedAt: serverMovedErrorDetailsSchema.shape.movedAt,
+  headers: z.record(z.string(), z.string()).optional(),
+});
+
+export type ServerMovedResponseDetails = z.infer<
+  typeof serverMovedResponseDetailsSchema
+>;
+
 interface ApiErrorResponseBody {
   code: string;
   message: string;
   protocolUpdateRetryRequested: boolean;
   retryable?: boolean;
+  serverMoved: ServerMovedResponseDetails | null;
 }
 
 interface ServerResponseErrorArgs {
@@ -53,6 +77,7 @@ interface ServerResponseErrorArgs {
   code: string | null;
   protocolUpdateRetryRequested?: boolean;
   retryable: boolean;
+  serverMoved?: ServerMovedResponseDetails | null;
   status: number;
   statusText: string;
 }
@@ -63,6 +88,7 @@ export class ServerResponseError extends Error {
   readonly code: string | null;
   readonly protocolUpdateRetryRequested: boolean;
   readonly retryable: boolean;
+  readonly serverMoved: ServerMovedResponseDetails | null;
   readonly status: number;
   readonly statusText: string;
 
@@ -78,6 +104,7 @@ export class ServerResponseError extends Error {
     this.protocolUpdateRetryRequested =
       args.protocolUpdateRetryRequested ?? false;
     this.retryable = args.retryable;
+    this.serverMoved = args.serverMoved ?? null;
     this.status = args.status;
     this.statusText = args.statusText;
   }
@@ -114,6 +141,10 @@ function parseApiErrorResponseBody(text: string): ApiErrorResponseBody | null {
 
   const details = toJsonRecord(record.details);
   const protocolUpdateRetryRequested = details?.retryUpdate === true;
+  const serverMoved =
+    record.code === SERVER_MOVED_ERROR_CODE
+      ? (serverMovedResponseDetailsSchema.safeParse(details).data ?? null)
+      : null;
 
   if (typeof record.retryable === "boolean") {
     return {
@@ -121,6 +152,7 @@ function parseApiErrorResponseBody(text: string): ApiErrorResponseBody | null {
       message: record.message,
       protocolUpdateRetryRequested,
       retryable: record.retryable,
+      serverMoved,
     };
   }
 
@@ -128,6 +160,7 @@ function parseApiErrorResponseBody(text: string): ApiErrorResponseBody | null {
     code: record.code,
     message: record.message,
     protocolUpdateRetryRequested,
+    serverMoved,
   };
 }
 
@@ -149,52 +182,59 @@ function toRetryControlError(error: ServerResponseError): Error {
   return error.retryable ? error : new AbortError(error);
 }
 
-// The client only ever calls fetchFn(url, init); it never uses fetch.preconnect.
-// Typing the dependency as fetch's call signature (not `typeof fetch`) keeps it
-// precise and lets plain function / vi.fn mocks satisfy it.
 export type FetchFn = (
   ...args: Parameters<typeof fetch>
 ) => ReturnType<typeof fetch>;
 
 interface CreateServerClientOptions {
-  serverUrl: string;
+  target: () => ServerRouteTarget;
+  guardedDownloadTarget: () => ServerRouteTarget | null;
+  hasMachineCredential: () => boolean;
+  machineFacts: () => Promise<HostMachineFacts | null>;
   hostKey: string;
   logger: HostDaemonLogger;
-  machineCredential?: string;
   getSessionId: () => string;
-  /** Runs before each POST attempt so retryable ordering preconditions can be repaired. */
   beforeInteractiveRequestRegistrationAttempt?: () => Promise<void>;
   fetchFn?: FetchFn;
 }
 
 interface OpenSessionArgs {
-  connectMachineId?: string;
   hostId: string;
   hostName: string;
-  hostType: HostDaemonSessionOpenRequest["hostType"];
   dataDir: string;
   instanceId: string;
   localApiPort: number | null;
+  turnCommandThreadIds: string[];
   activeThreads: HostDaemonActiveThread[] | Promise<HostDaemonActiveThread[]>;
+  openThreadWork: HostDaemonOpenThreadWork[];
+  undeliveredEventThreadIds: string[];
   loadedEnvironments:
     | HostDaemonLoadedEnvironment[]
     | Promise<HostDaemonLoadedEnvironment[]>;
 }
 
 export interface ServerClient {
-  getRuntimePolicy(): Promise<HostDaemonRuntimePolicy>;
   openSession(args: OpenSessionArgs): Promise<HostDaemonSessionOpenResponse>;
   fetchProjectAttachment(
     args: FetchProjectAttachmentArgs,
   ): Promise<FetchedProjectAttachment>;
-  fetchSkillTree(treeHash: string): Promise<HostDaemonSkillTree>;
+  fetchSkillTreeManifest(
+    treeHash: string,
+  ): Promise<HostDaemonSkillTreeManifest>;
+  fetchSkillTreeContent(
+    treeHash: string,
+    paths: readonly string[],
+  ): Promise<AsyncIterable<Uint8Array>>;
   fetchPluginHostArtifact(args: {
     pluginId: string;
     digest: string;
     expectedByteLength: number;
-  }): Promise<Uint8Array>;
+  }): Promise<AsyncIterable<Uint8Array>>;
   postEvents(events: HostDaemonEventEnvelope[]): Promise<EventPostResult>;
-  callTool(request: ToolCallRequest): Promise<HostDaemonToolCallResponse>;
+  callTool(
+    request: ToolCallRequest,
+    signal?: AbortSignal,
+  ): Promise<HostDaemonToolCallResponse>;
   registerInteractiveRequest(
     request: PendingInteractionCreate,
   ): Promise<HostDaemonInteractiveRequestResponse>;
@@ -203,6 +243,10 @@ export interface ServerClient {
     reason: string;
     threadIds: readonly string[];
   }): Promise<HostDaemonInteractiveInterruptResponse>;
+  withdrawInteractiveRequest(args: {
+    reason: string;
+    request: HostDaemonInteractiveRequestKey;
+  }): Promise<HostDaemonInteractiveWithdrawResponse>;
 }
 
 const INTERACTIVE_REQUEST_REGISTRATION_RETRIES = 5;
@@ -236,88 +280,31 @@ function parseContentLength(value: string | null): number | null {
   return parsed;
 }
 
-function validateProjectAttachmentPartialByteLength(
+function validateProjectAttachmentContentLength(
   args: FetchProjectAttachmentArgs,
-  byteLength: number,
+  contentLength: number,
 ): void {
   if (
     args.expectedSizeBytes !== undefined &&
-    byteLength > args.expectedSizeBytes
+    contentLength !== args.expectedSizeBytes
   ) {
     throw new Error(
-      `Project attachment size mismatch: expected ${args.expectedSizeBytes} bytes, received more than ${args.expectedSizeBytes}`,
+      `Project attachment size mismatch: expected ${args.expectedSizeBytes} bytes, received ${contentLength}`,
     );
   }
-  if (byteLength > args.maxBytes) {
+  if (contentLength > args.maxBytes) {
     throw new Error(
-      `Project attachment exceeds ${args.maxBytes} byte limit: received ${byteLength}`,
+      `Project attachment exceeds ${args.maxBytes} byte limit: received ${contentLength}`,
     );
   }
 }
 
-function validateProjectAttachmentFinalByteLength(
-  args: FetchProjectAttachmentArgs,
-  byteLength: number,
-): void {
-  if (
-    args.expectedSizeBytes !== undefined &&
-    byteLength !== args.expectedSizeBytes
-  ) {
-    throw new Error(
-      `Project attachment size mismatch: expected ${args.expectedSizeBytes} bytes, received ${byteLength}`,
-    );
-  }
-  validateProjectAttachmentPartialByteLength(args, byteLength);
-}
-
-async function readProjectAttachmentBytes(
+export async function* responseContent(
   response: Response,
-  args: FetchProjectAttachmentArgs,
-): Promise<Uint8Array> {
-  if (!response.body) {
-    validateProjectAttachmentFinalByteLength(args, 0);
-    return new Uint8Array();
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  while (true) {
-    const result = await reader.read();
-    if (result.done) {
-      break;
-    }
-    totalBytes += result.value.byteLength;
-    validateProjectAttachmentPartialByteLength(args, totalBytes);
-    chunks.push(result.value);
-  }
-
-  validateProjectAttachmentFinalByteLength(args, totalBytes);
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
+): AsyncGenerator<Uint8Array> {
+  if (response.body) yield* response.body;
 }
 
-function validateHostArtifactPartialByteLength(
-  expectedByteLength: number,
-  byteLength: number,
-  maxBytes: number,
-): void {
-  if (byteLength > maxBytes) {
-    throw new Error(`Host artifact exceeds the ${maxBytes} byte limit`);
-  }
-  if (byteLength > expectedByteLength) {
-    throw new Error(
-      `Host artifact length mismatch: expected ${expectedByteLength}, received more than ${expectedByteLength}`,
-    );
-  }
-}
-
-/** A declared content-length that disagrees is refused before a byte is read. */
 function assertHostArtifactContentLength(
   response: Response,
   expectedByteLength: number,
@@ -340,60 +327,6 @@ function assertHostArtifactContentLength(
   }
 }
 
-/**
- * Read an executable artifact response — a plugin host bundle or a provider
- * bridge bundle — enforcing the declared length and the absolute ceiling as
- * the stream arrives, so a server that lies about either is cut off mid-body
- * instead of after the daemon has allocated it.
- *
- * `maxBytes` is an internal seam for exercising the limit without allocating
- * the production cap.
- */
-export async function readHostArtifactBytes(
-  response: Response,
-  expectedByteLength: number,
-  maxBytes = HOST_ARTIFACT_MAX_BYTES,
-): Promise<Uint8Array> {
-  if (!response.body) {
-    throw new Error(
-      `Host artifact length mismatch: expected ${expectedByteLength}, received 0`,
-    );
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const result = await reader.read();
-      if (result.done) break;
-      totalBytes += result.value.byteLength;
-      validateHostArtifactPartialByteLength(
-        expectedByteLength,
-        totalBytes,
-        maxBytes,
-      );
-      chunks.push(result.value);
-    }
-  } catch (error) {
-    await reader.cancel(error).catch(() => undefined);
-    throw error;
-  }
-
-  if (totalBytes !== expectedByteLength) {
-    throw new Error(
-      `Host artifact length mismatch: expected ${expectedByteLength}, received ${totalBytes}`,
-    );
-  }
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
-
 export function createServerClient(
   options: CreateServerClientOptions,
 ): ServerClient {
@@ -407,21 +340,20 @@ export function createServerClient(
     return sessionId;
   }
 
-  function headers(): HeadersInit {
+  function headers(target: ServerRouteTarget): HeadersInit {
     return {
       authorization: `Bearer ${options.hostKey}`,
       "content-type": "application/json",
-      ...(options.machineCredential !== undefined
-        ? { "x-bb-connect-machine": options.machineCredential }
-        : {}),
+      ...target.headers,
     };
   }
 
   function buildInternalUrl(
+    target: ServerRouteTarget,
     pathname: string,
     query?: Record<string, string | undefined>,
   ): string {
-    const url = new URL(`/internal${pathname}`, options.serverUrl);
+    const url = new URL(`/internal${pathname}`, target.url);
     if (query) {
       for (const [key, value] of Object.entries(query)) {
         if (value !== undefined) {
@@ -430,6 +362,14 @@ export function createServerClient(
       }
     }
     return url.toString();
+  }
+
+  function fetchActive(pathname: string, init: RequestInit): Promise<Response> {
+    const target = options.target();
+    return fetchFn(buildInternalUrl(target, pathname), {
+      ...init,
+      headers: headers(target),
+    });
   }
 
   async function createResponseError(
@@ -443,49 +383,42 @@ export function createServerClient(
       code: body?.code ?? null,
       protocolUpdateRetryRequested: body?.protocolUpdateRetryRequested ?? false,
       retryable: body?.retryable ?? defaultRetryableForStatus(response.status),
+      serverMoved: body?.serverMoved ?? null,
       status: response.status,
       statusText: response.statusText,
     });
   }
 
   return {
-    async getRuntimePolicy(): Promise<HostDaemonRuntimePolicy> {
-      const response = await fetchFn(buildInternalUrl("/runtime-policy"), {
-        method: "GET",
-        headers: headers(),
-      });
-      if (!response.ok) {
-        throw await createResponseError("get runtime policy", response);
-      }
-      return hostDaemonRuntimePolicySchema.parse(await response.json());
-    },
-
     async openSession(
       args: OpenSessionArgs,
     ): Promise<HostDaemonSessionOpenResponse> {
+      const target = options.target();
       const payload: HostDaemonSessionOpenRequest = {
         hostId: args.hostId,
         instanceId: args.instanceId,
         hostName: args.hostName,
-        hostType: args.hostType,
-        ...(args.connectMachineId !== undefined
-          ? { connectMachineId: args.connectMachineId }
-          : {}),
-        hasMachineCredential:
-          options.machineCredential !== undefined &&
-          options.machineCredential.trim().length > 0,
+        hasMachineCredential: options.hasMachineCredential(),
         platform: resolveHostPlatform(),
+        machine: await options.machineFacts(),
         dataDir: args.dataDir,
         localApiPort: args.localApiPort,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+        turnCommandThreadIds: args.turnCommandThreadIds,
         activeThreads: await args.activeThreads,
+        openThreadWork: args.openThreadWork,
+        undeliveredEventThreadIds: args.undeliveredEventThreadIds,
         loadedEnvironments: await args.loadedEnvironments,
+        route: target.route,
       };
-      const response = await fetchFn(buildInternalUrl("/session/open"), {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify(payload),
-      });
+      const response = await fetchFn(
+        buildInternalUrl(target, "/session/open"),
+        {
+          method: "POST",
+          headers: headers(target),
+          body: JSON.stringify(payload),
+        },
+      );
 
       if (response.status !== 201) {
         throw await createResponseError("open session", response);
@@ -497,9 +430,10 @@ export function createServerClient(
     async fetchProjectAttachment(
       args: FetchProjectAttachmentArgs,
     ): Promise<FetchedProjectAttachment> {
-      if (!usesSecureInternalFetchTransport(options.serverUrl)) {
+      const target = options.guardedDownloadTarget();
+      if (target === null) {
         throw new AbortError(
-          `Refusing to fetch project attachment over insecure server URL: ${options.serverUrl}`,
+          `Refusing to fetch project attachment over insecure server URL: ${options.target().url}`,
         );
       }
 
@@ -510,10 +444,10 @@ export function createServerClient(
         path: args.path,
       };
       const response = await fetchFn(
-        buildInternalUrl("/session/project-attachment-content", query),
+        buildInternalUrl(target, "/session/project-attachment-content", query),
         {
           method: "GET",
-          headers: headers(),
+          headers: headers(target),
         },
       );
 
@@ -525,47 +459,72 @@ export function createServerClient(
         response.headers.get("content-length"),
       );
       if (contentLength !== null) {
-        validateProjectAttachmentFinalByteLength(args, contentLength);
+        try {
+          validateProjectAttachmentContentLength(args, contentLength);
+        } catch (error) {
+          await response.body?.cancel().catch(() => undefined);
+          throw error;
+        }
       }
 
-      const bytes = await readProjectAttachmentBytes(response, args);
+      const encoding = response.headers.get("content-encoding")?.toLowerCase();
       return {
-        bytes,
+        content: responseContent(response),
+        sizeBytes:
+          encoding === undefined || encoding === "identity"
+            ? contentLength
+            : null,
       };
     },
 
-    async fetchSkillTree(treeHash: string): Promise<HostDaemonSkillTree> {
-      // Skill trees ride the same authenticated transport as the rest of the
-      // daemon protocol and are hash-verified after download. For a trusted-LAN
-      // setup, that declared network is the boundary even when it uses HTTP.
-      // Attachments and self-update intentionally retain stricter guards.
-      const response = await fetchFn(
-        buildInternalUrl(`/skills/tree/${encodeURIComponent(treeHash)}`),
-        { method: "GET", headers: headers() },
+    async fetchSkillTreeManifest(
+      treeHash: string,
+    ): Promise<HostDaemonSkillTreeManifest> {
+      const response = await fetchActive(
+        `/skills/tree/${encodeURIComponent(treeHash)}`,
+        { method: "GET" },
       );
       if (!response.ok) {
-        throw await createResponseError("fetch skill tree", response);
+        throw await createResponseError("fetch skill tree manifest", response);
       }
-      return hostDaemonSkillTreeSchema.parse(await response.json());
+      return hostDaemonSkillTreeManifestSchema.parse(await response.json());
     },
 
-    async fetchPluginHostArtifact(args): Promise<Uint8Array> {
+    async fetchSkillTreeContent(
+      treeHash: string,
+      paths: readonly string[],
+    ): Promise<AsyncIterable<Uint8Array>> {
+      const payload: HostDaemonSkillTreeContentRequest = { paths: [...paths] };
+      const response = await fetchActive(
+        `/skills/tree/${encodeURIComponent(treeHash)}/content`,
+        { method: "POST", body: JSON.stringify(payload) },
+      );
+      if (!response.ok) {
+        throw await createResponseError("fetch skill tree content", response);
+      }
+      return responseContent(response);
+    },
+
+    async fetchPluginHostArtifact(args): Promise<AsyncIterable<Uint8Array>> {
       if (args.expectedByteLength > HOST_ARTIFACT_MAX_BYTES) {
         throw new Error(
           `Host artifact exceeds the ${HOST_ARTIFACT_MAX_BYTES} byte limit`,
         );
       }
-      const response = await fetchFn(
-        buildInternalUrl(
-          `/plugins/${encodeURIComponent(args.pluginId)}/host/${encodeURIComponent(args.digest)}`,
-        ),
-        { method: "GET", headers: headers() },
+      const response = await fetchActive(
+        `/plugins/${encodeURIComponent(args.pluginId)}/host/${encodeURIComponent(args.digest)}`,
+        { method: "GET" },
       );
       if (!response.ok) {
         throw await createResponseError("fetch plugin host artifact", response);
       }
-      assertHostArtifactContentLength(response, args.expectedByteLength);
-      return readHostArtifactBytes(response, args.expectedByteLength);
+      try {
+        assertHostArtifactContentLength(response, args.expectedByteLength);
+      } catch (error) {
+        await response.body?.cancel().catch(() => undefined);
+        throw error;
+      }
+      return responseContent(response);
     },
 
     async postEvents(
@@ -575,9 +534,8 @@ export function createServerClient(
         sessionId: requireSessionId(),
         eventGroups: groupHostDaemonEvents(events),
       };
-      const response = await fetchFn(buildInternalUrl("/session/events"), {
+      const response = await fetchActive("/session/events", {
         method: "POST",
-        headers: headers(),
         body: JSON.stringify(payload),
       });
 
@@ -595,6 +553,7 @@ export function createServerClient(
 
     async callTool(
       request: ToolCallRequest,
+      signal?: AbortSignal,
     ): Promise<HostDaemonToolCallResponse> {
       const payload: HostDaemonToolCallRequest = {
         threadId: request.threadId,
@@ -607,9 +566,9 @@ export function createServerClient(
           : {}),
         sessionId: requireSessionId(),
       };
-      const response = await fetchFn(buildInternalUrl("/session/tool-call"), {
+      const response = await fetchActive("/session/tool-call", {
+        signal,
         method: "POST",
-        headers: headers(),
         body: JSON.stringify(payload),
       });
 
@@ -630,14 +589,10 @@ export function createServerClient(
             sessionId: requireSessionId(),
             interaction: request,
           };
-          const response = await fetchFn(
-            buildInternalUrl("/session/interactive-request"),
-            {
-              method: "POST",
-              headers: headers(),
-              body: JSON.stringify(payload),
-            },
-          );
+          const response = await fetchActive("/session/interactive-request", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
 
           if (!response.ok) {
             throw toRetryControlError(
@@ -662,7 +617,7 @@ export function createServerClient(
               {
                 attempt: context.attemptNumber,
                 retriesLeft: context.retriesLeft,
-                ...runtimeErrorLogFields(context),
+                ...runtimeErrorLogFields(context.error),
               },
               "interactive request registration failed, retrying",
             );
@@ -680,11 +635,10 @@ export function createServerClient(
         threadIds: [...args.threadIds],
         reason: args.reason,
       };
-      const response = await fetchFn(
-        buildInternalUrl("/session/interactive-request/interrupt"),
+      const response = await fetchActive(
+        "/session/interactive-request/interrupt",
         {
           method: "POST",
-          headers: headers(),
           body: JSON.stringify(payload),
         },
       );
@@ -697,6 +651,34 @@ export function createServerClient(
       }
 
       return hostDaemonInteractiveInterruptResponseSchema.parse(
+        await response.json(),
+      );
+    },
+
+    async withdrawInteractiveRequest(
+      args,
+    ): Promise<HostDaemonInteractiveWithdrawResponse> {
+      const payload: HostDaemonInteractiveWithdrawRequest = {
+        sessionId: requireSessionId(),
+        request: args.request,
+        reason: args.reason,
+      };
+      const response = await fetchActive(
+        "/session/interactive-request/withdraw",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+
+      if (!response.ok) {
+        throw await createResponseError(
+          "withdraw interactive request",
+          response,
+        );
+      }
+
+      return hostDaemonInteractiveWithdrawResponseSchema.parse(
         await response.json(),
       );
     },

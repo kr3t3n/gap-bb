@@ -1,12 +1,3 @@
-/**
- * Catppuccin palette (https://catppuccin.com). Light = Latte, dark = Mocha,
- * accent = Mauve. Overrides only the two anchors (--canvas/--ink), the accent,
- * the secondary text tiers, the semantic colors, and the ANSI palette — every
- * neutral surface (cards, borders, sidebar, hover, selection, ring) derives
- * from the anchors and accent in theme.css, so it follows automatically.
- * Unlike Nord, Latte and Mocha have *different* terminal colors, so the
- * --ansi-* (and --ansi-bg-fg-*) blocks live in BOTH selectors, not just light.
- */
 export const catppuccinThemeCss = `
 :root, .light {
   /* Anchors: Base / Text */
@@ -32,6 +23,7 @@ export const catppuccinThemeCss = `
   --warning-text: #b8730a;
   --attention: #fe640b;
   --success: #40a02b;
+  --success-foreground: #157e00;
   --diff-added: #40a02b;
   --diff-removed: #d20f39;
   --pr-merged: #8839ef;
@@ -78,6 +70,7 @@ export const catppuccinThemeCss = `
   --warning-text: #f9e2af;
   --attention: #fab387;
   --success: #a6e3a1;
+  --success-foreground: #a6e3a1;
   --diff-added: #a6e3a1;
   --diff-removed: #f38ba8;
   --pr-merged: #cba6f7;

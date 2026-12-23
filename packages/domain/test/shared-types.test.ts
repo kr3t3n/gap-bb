@@ -4,11 +4,8 @@ import {
   permissionModeInputSchema,
   permissionModeSchema,
   promptInputHasCommandMention,
-  promptMentionCommandTriggerSchema,
-  promptMentionCommandTriggerValues,
   promptMentionResourceSchema,
   removeCommandMentionsFromPromptInput,
-  runtimePermissionPolicySchema,
 } from "../src/shared-types.js";
 
 describe("permission modes", () => {
@@ -30,67 +27,9 @@ describe("permission modes", () => {
     );
     expect(permissionModeInputSchema.safeParse("readonly").success).toBe(false);
   });
-
-  it("keeps runtime sandbox scope and reviewer behavior explicit", () => {
-    expect(
-      runtimePermissionPolicySchema.parse({
-        permissionMode: "accept-edits",
-        permissionScope: "workspace",
-        approvalReviewer: "user",
-        permissionEscalation: "ask",
-      }),
-    ).toEqual({
-      permissionMode: "accept-edits",
-      permissionScope: "workspace",
-      approvalReviewer: "user",
-      permissionEscalation: "ask",
-    });
-    expect(
-      runtimePermissionPolicySchema.parse({
-        permissionMode: "auto",
-        permissionScope: "workspace",
-        approvalReviewer: "automatic",
-        permissionEscalation: "deny",
-      }),
-    ).toEqual({
-      permissionMode: "auto",
-      permissionScope: "workspace",
-      approvalReviewer: "automatic",
-      permissionEscalation: "deny",
-    });
-    expect(
-      runtimePermissionPolicySchema.parse({
-        permissionMode: "full",
-        permissionScope: "full",
-        approvalReviewer: null,
-        permissionEscalation: null,
-      }),
-    ).toEqual({
-      permissionMode: "full",
-      permissionScope: "full",
-      approvalReviewer: null,
-      permissionEscalation: null,
-    });
-    expect(
-      runtimePermissionPolicySchema.safeParse({
-        permissionMode: "auto",
-        permissionScope: "full",
-        approvalReviewer: "automatic",
-        permissionEscalation: "ask",
-      }).success,
-    ).toBe(false);
-  });
 });
 
 describe("prompt mention command triggers", () => {
-  it("accepts slash as the only command trigger", () => {
-    expect(promptMentionCommandTriggerValues).toEqual(["/"]);
-    expect(promptMentionCommandTriggerSchema.safeParse("/").success).toBe(true);
-    expect(promptMentionCommandTriggerSchema.safeParse("$").success).toBe(
-      false,
-    );
-  });
-
   it("accepts built-in command mention resources", () => {
     expect(
       promptMentionResourceSchema.safeParse({
@@ -138,20 +77,6 @@ describe("prompt mention command triggers", () => {
       sectionId: "sec_release_qa",
       label: "Release QA",
     });
-  });
-
-  it("rejects legacy dollar command mention resources", () => {
-    expect(
-      promptMentionResourceSchema.safeParse({
-        kind: "command",
-        trigger: "$",
-        name: "review",
-        source: "skill",
-        origin: "user",
-        label: "review",
-        argumentHint: null,
-      }).success,
-    ).toBe(false);
   });
 });
 
@@ -231,8 +156,6 @@ describe("prompt command input helpers", () => {
     ).toEqual(input);
   });
 
-  // The CLI/SDK plan input must round-trip through the same selector the
-  // server keys plan mode on, and strip back to the bare request.
   it("builds plan command input the plan selector recognizes and strips", () => {
     const input = [createBuiltinPlanCommandTextInput("review the diff")];
 

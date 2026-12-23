@@ -1,11 +1,10 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { installedPlugins, pluginArtifacts } from "../schema.js";
 
 export type PluginProvenance =
   | { kind: "builtin" }
   | { kind: "direct" }
-  /** Installed from a marketplace listing; `marketplace` names the catalog. */
   | { kind: "catalog"; marketplace: string; entryId: string };
 
 export type PluginSourceIntent =
@@ -25,18 +24,11 @@ export type PluginSourceIntent =
       selector: PluginGitSelector;
     };
 
-/**
- * What a git plugin tracks. A "ref" install follows one branch, tag, or
- * commit. A "range" install follows a semver range over `[tagPrefix]vX.Y.Z`
- * release tags and records the tag it resolved to, so a tag that later moves
- * is detectable.
- */
 export type PluginGitSelector =
   | { kind: "ref"; ref: string; refKind: "branch" | "tag" | "commit" }
   | {
       kind: "range";
       range: string;
-      /** "" for repository-wide `vX.Y.Z` tags. */
       tagPrefix: string;
       resolvedTag: string;
     };
@@ -88,12 +80,12 @@ export interface InstalledPluginRow {
   lastFailureVersion: string | null;
   lastFailureAt: number | null;
   lastFailureDetail: string | null;
+  lastFailureLabel: string | null;
   activeArtifactId: string | null;
   normalizationVersion: number;
   rootDir: string;
   version: string;
   enabled: boolean;
-  removedAt: number | null;
   installedAt: number;
   updatedAt: number;
 }
@@ -125,7 +117,6 @@ type NormalizeLegacyPluginSourceIntent =
       kind: "git";
       url: string;
       subdirectory: string | null;
-      /** An offline backfill cannot safely guess whether a ref is a tag. */
       selector: {
         kind: "ref";
         ref: string;
@@ -141,7 +132,6 @@ export type NormalizeLegacyInstalledPluginInput = Omit<
   exactResolution: LegacyPluginExactResolution;
 };
 
-/** The five git selector columns, of which exactly one group is non-null. */
 function gitSelectorColumns(
   selector:
     | PluginGitSelector
@@ -231,6 +221,7 @@ function normalizedColumns(
     lastFailureVersion: null,
     lastFailureAt: null,
     lastFailureDetail: null,
+    lastFailureLabel: null,
     activeArtifactId: plugin.activeArtifactId,
     normalizationVersion: 1,
   } as const;
@@ -244,7 +235,6 @@ export function listInstalledPlugins(db: DbConnection): InstalledPluginRow[] {
       pluginArtifacts,
       eq(installedPlugins.activeArtifactId, pluginArtifacts.id),
     )
-    .where(isNull(installedPlugins.removedAt))
     .all()
     .map(({ plugin, artifactPath }) => ({
       ...plugin,
@@ -266,7 +256,7 @@ export function getInstalledPlugin(
       pluginArtifacts,
       eq(installedPlugins.activeArtifactId, pluginArtifacts.id),
     )
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
+    .where(eq(installedPlugins.id, id))
     .get();
   if (result === undefined) return undefined;
   return {
@@ -276,13 +266,6 @@ export function getInstalledPlugin(
         ? result.artifactPath
         : result.plugin.rootDir,
   };
-}
-
-export function getInstalledPluginRegistration(
-  db: DbConnection,
-  id: string,
-): InstalledPluginRow | undefined {
-  return db.select().from(installedPlugins).where(eq(installedPlugins.id, id)).get();
 }
 
 export function listUnnormalizedPluginRegistrations(
@@ -332,7 +315,6 @@ export function upsertInstalledPlugin(
       version: plugin.version,
       enabled: plugin.enabled,
       ...normalized,
-      removedAt: null,
       installedAt: now,
       updatedAt: now,
     })
@@ -344,7 +326,6 @@ export function upsertInstalledPlugin(
         version: plugin.version,
         enabled: plugin.enabled,
         ...normalized,
-        removedAt: null,
         updatedAt: now,
       },
     })
@@ -354,7 +335,6 @@ export function upsertInstalledPlugin(
   return row;
 }
 
-/** Live installs a marketplace listed, used when that marketplace is removed. */
 export function listInstalledPluginsFromMarketplace(
   db: DbQueryConnection,
   marketplaceName: string,
@@ -366,17 +346,11 @@ export function listInstalledPluginsFromMarketplace(
       and(
         eq(installedPlugins.provenance, "catalog"),
         eq(installedPlugins.catalogMarketplaceName, marketplaceName),
-        isNull(installedPlugins.removedAt),
       ),
     )
     .all();
 }
 
-/**
- * Convert a catalog install into a direct one, keeping its source intent and
- * exact resolution. Removing a marketplace drops the discovery layer only: the
- * plugin keeps running and keeps checking for updates from its recorded source.
- */
 export function setInstalledPluginDirectProvenance(
   db: DbQueryConnection,
   id: string,
@@ -389,7 +363,7 @@ export function setInstalledPluginDirectProvenance(
       catalogMarketplaceName: null,
       updatedAt: Date.now(),
     })
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
+    .where(eq(installedPlugins.id, id))
     .run();
   return result.changes > 0;
 }
@@ -421,7 +395,7 @@ export function setInstalledPluginUpdateState(
       updateStatusDetail: state.statusDetail,
       updatedAt: Date.now(),
     })
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
+    .where(eq(installedPlugins.id, id))
     .run();
   return result.changes > 0;
 }
@@ -431,6 +405,7 @@ export function setInstalledPluginLastFailure(
   id: string,
   failure: {
     version: string;
+    label: string | null;
     detail: string;
     at: number;
   },
@@ -441,9 +416,10 @@ export function setInstalledPluginLastFailure(
       lastFailureVersion: failure.version,
       lastFailureAt: failure.at,
       lastFailureDetail: failure.detail,
+      lastFailureLabel: failure.label,
       updatedAt: failure.at,
     })
-    .where(and(eq(installedPlugins.id, id), isNull(installedPlugins.removedAt)))
+    .where(eq(installedPlugins.id, id))
     .run();
   return result.changes > 0;
 }
@@ -466,7 +442,6 @@ export function setInstalledPluginSourceClassification(
       and(
         eq(installedPlugins.id, id),
         eq(installedPlugins.sourceKind, classification.kind),
-        isNull(installedPlugins.removedAt),
       ),
     )
     .run();
@@ -476,19 +451,6 @@ export function setInstalledPluginSourceClassification(
 export function deleteInstalledPlugin(db: DbConnection, id: string): boolean {
   const result = db
     .delete(installedPlugins)
-    .where(eq(installedPlugins.id, id))
-    .run();
-  return result.changes > 0;
-}
-
-export function markInstalledPluginRemoved(
-  db: DbConnection,
-  id: string,
-): boolean {
-  const now = Date.now();
-  const result = db
-    .update(installedPlugins)
-    .set({ enabled: false, removedAt: now, updatedAt: now })
     .where(eq(installedPlugins.id, id))
     .run();
   return result.changes > 0;

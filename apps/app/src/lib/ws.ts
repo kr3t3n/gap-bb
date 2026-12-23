@@ -1,11 +1,16 @@
 import ReconnectingWebSocket from "partysocket/ws";
 import {
+  realtimeSubscriptionTargetSchema,
+  type ThreadTimelineSubscriptionTarget,
+} from "@bb/domain";
+import {
   changedMessageLenientSchema,
   pluginSignalLenientSchema,
   pongMessageLenientSchema,
   realtimeSubscriptionTargetKey,
   threadOpenSignalLenientSchema,
   threadPaneActionSignalLenientSchema,
+  threadTimelineSignalLenientSchema,
 } from "@bb/server-contract";
 import type {
   ClientMessage,
@@ -15,8 +20,9 @@ import type {
   ThreadOpenFile,
   ThreadOpenSignal,
   ThreadPaneActionSignal,
+  ReceivedThreadTimelineSignal,
 } from "@bb/server-contract";
-import { buildDevWebSocketUrl } from "./dev-websocket-url";
+import { buildBrowserWebSocketUrl } from "./dev-websocket-url";
 import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
@@ -26,88 +32,128 @@ type ChangeCallback = (message: ChangedMessage) => void;
 type ThreadOpenCallback = (signal: ThreadOpenSignal) => void;
 type ThreadPaneActionCallback = (signal: ThreadPaneActionSignal) => void;
 type PluginSignalCallback = (signal: PluginSignal) => void;
+type ThreadTimelineCallback = (signal: ReceivedThreadTimelineSignal) => void;
 export type WebSocketConnectedEvent =
   | { reconnected: false }
   | {
       reconnected: true;
-      /**
-       * Watermark for reconnect catch-up: the last moment the previous socket
-       * was known to be healthy. Data fetched after it may still be current;
-       * data fetched before it may have missed change events.
-       */
       disconnectedAt: number;
     };
 type ConnectedCallback = (event: WebSocketConnectedEvent) => void;
 type ConnectionStateCallback = () => void;
+type SocketLostCallback = () => void;
+export interface WebSocketResumedEvent {
+  releasedTargets: readonly RealtimeSubscriptionTarget[];
+  wakeEpisode: number;
+}
+type ResumedCallback = (event: WebSocketResumedEvent) => void;
 export type WebSocketConnectionState =
   | "connecting"
   | "connected"
   | "reconnecting";
 
-/**
- * Browser-visible liveness for the realtime socket. Browsers expose no
- * WebSocket-level ping, and a half-open socket (Wi-Fi to LTE switch, iOS
- * background suspend, tunnel hiccup) stays `OPEN` forever while delivering
- * nothing — the app would sit on stale data with a green connection badge.
- * While the document is visible the manager sends an app-level `ping` on an
- * interval and treats any inbound frame as proof of life; a probe with no
- * answer within the timeout forces a reconnect. Hidden documents send nothing
- * (iOS suspends timers anyway) and probe once on the next visible/online.
- */
 export const REALTIME_PING_INTERVAL_MS = 25_000;
 export const REALTIME_PONG_TIMEOUT_MS = 5_000;
+export const REALTIME_RESUME_PONG_TIMEOUT_MS = 1_500;
+export const REALTIME_RESUME_HIDDEN_THRESHOLD_MS = 5_000;
+export const REALTIME_MIN_RECONNECTION_DELAY_MS = 250;
+export const REALTIME_RECONNECTION_DELAY_JITTER_MS = 250;
 
 export interface WebSocketManagerBrowserEvents {
-  /** Fires on visibilitychange, pageshow and window focus. */
   subscribeToVisibility: (listener: () => void) => () => void;
   isDocumentVisible: () => boolean;
   subscribeToOnline: (listener: () => void) => () => void;
+  subscribeToOffline: (listener: () => void) => () => void;
+}
+
+function subscribeToWindowEvent(
+  type: "online" | "offline",
+  listener: () => void,
+): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  window.addEventListener(type, listener);
+  return () => {
+    window.removeEventListener(type, listener);
+  };
 }
 
 function createDefaultBrowserEvents(): WebSocketManagerBrowserEvents {
   return {
     subscribeToVisibility: subscribeToDocumentVisibility,
     isDocumentVisible,
-    subscribeToOnline: (listener) => {
-      if (typeof window === "undefined") {
-        return () => {};
-      }
-      window.addEventListener("online", listener);
-      return () => {
-        window.removeEventListener("online", listener);
-      };
-    },
+    subscribeToOnline: (listener) => subscribeToWindowEvent("online", listener),
+    subscribeToOffline: (listener) =>
+      subscribeToWindowEvent("offline", listener),
   };
 }
+
+type HeldThreadTimelineTagSource = (
+  target: ThreadTimelineSubscriptionTarget,
+) => string | null;
 
 interface ActiveSubscription {
   count: number;
   target: RealtimeSubscriptionTarget;
 }
 
+function parseRealtimeMessage(parsed: unknown) {
+  if (typeof parsed !== "object" || parsed === null || !("type" in parsed)) {
+    return null;
+  }
+  switch (parsed.type) {
+    case "pong":
+      return pongMessageLenientSchema.safeParse(parsed);
+    case "thread-timeline":
+      return threadTimelineSignalLenientSchema.safeParse(parsed);
+    case "thread-open":
+      return threadOpenSignalLenientSchema.safeParse(parsed);
+    case "thread-pane-action":
+      return threadPaneActionSignalLenientSchema.safeParse(parsed);
+    case "plugin-signal":
+      return pluginSignalLenientSchema.safeParse(parsed);
+    case "changed":
+      return changedMessageLenientSchema.safeParse(parsed);
+    default:
+      return null;
+  }
+}
+
 export class WebSocketManager {
   private socket: ReconnectingWebSocket | null = null;
   private subscriptions = new Map<string, ActiveSubscription>();
+  private readonly timelineTags = new Map<string, string>();
+  private heldThreadTimelineTag: HeldThreadTimelineTagSource = () => null;
   private callbacks = new Set<ChangeCallback>();
   private threadOpenCallbacks = new Set<ThreadOpenCallback>();
   private threadPaneActionCallbacks = new Set<ThreadPaneActionCallback>();
   private pluginSignalCallbacks = new Set<PluginSignalCallback>();
-  // Ephemeral "open this file in the secondary panel" intents, keyed by thread.
-  // Held in memory only (cleared on reload) so a thread that is not currently
-  // viewed opens the file when it is next viewed. Last write wins per thread.
+  private threadTimelineCallbacks = new Set<ThreadTimelineCallback>();
   private pendingOpenFileByThreadId = new Map<string, ThreadOpenFile>();
   private connectedCallbacks = new Set<ConnectedCallback>();
   private connectionStateCallbacks = new Set<ConnectionStateCallback>();
+  private socketLostCallbacks = new Set<SocketLostCallback>();
+  private resumedCallbacks = new Set<ResumedCallback>();
   private hasConnected = false;
   private connectionState: WebSocketConnectionState = "connecting";
   private readonly browserEvents: WebSocketManagerBrowserEvents;
   private unsubscribeBrowserEvents: (() => void) | null = null;
-  /** Last moment the current socket proved it was alive (open or any frame). */
   private lastServerActivityAt = 0;
-  /** Set when a connected socket is lost; consumed by the next onopen. */
   private disconnectedAt: number | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private pongDeadline = 0;
+  private pingInFlight = false;
+  private probeQueued = false;
+  private hiddenAt: number | null = null;
+  private releaseTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchesReleased = false;
+  private wakeEpisodeCount = 0;
+  private wakeEpisode: number | null = null;
+  private readonly minReconnectionDelay =
+    REALTIME_MIN_RECONNECTION_DELAY_MS +
+    Math.random() * REALTIME_RECONNECTION_DELAY_JITTER_MS;
 
   constructor(browserEvents?: WebSocketManagerBrowserEvents) {
     this.browserEvents = browserEvents ?? createDefaultBrowserEvents();
@@ -116,17 +162,12 @@ export class WebSocketManager {
   connect(): void {
     if (this.socket) return;
 
-    // In dev mode, connect directly to the server to bypass Vite's WS proxy
-    // which does not handle reconnection after backend restarts.
-    // In production, use the same origin (server serves the app).
-    const url =
-      buildDevWebSocketUrl({ path: "/ws" }) ??
-      `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`;
+    const url = buildBrowserWebSocketUrl("/ws");
 
     const socket = new ReconnectingWebSocket(url, undefined, {
-      minReconnectionDelay: 1000,
+      minReconnectionDelay: this.minReconnectionDelay,
       maxReconnectionDelay: 30000,
-      reconnectionDelayGrowFactor: 1.5,
+      reconnectionDelayGrowFactor: 2,
       connectionTimeout: 10000,
       maxRetries: Infinity,
     });
@@ -136,14 +177,20 @@ export class WebSocketManager {
       const disconnectedAt = this.disconnectedAt;
       this.disconnectedAt = null;
       this.lastServerActivityAt = Date.now();
+      this.pingInFlight = false;
       const reconnected = this.hasConnected;
       this.hasConnected = true;
       this.setConnectionState("connected");
       this.startPingLoop();
-      // Re-subscribe to all active subscriptions
-      for (const subscription of this.subscriptions.values()) {
-        this.sendMessage({ type: "subscribe", target: subscription.target });
-      }
+      if (this.watchesReleased)
+        this.sendMessage({ type: "visibility", visible: false });
+      const targets = this.activeSubscriptionTargets();
+      if (targets.length > 0)
+        this.sendMessage({
+          type: "subscribe",
+          targets,
+          ...this.timelineTagsFor(targets),
+        });
       const event: WebSocketConnectedEvent = reconnected
         ? { reconnected, disconnectedAt: disconnectedAt ?? Date.now() }
         : { reconnected };
@@ -160,11 +207,6 @@ export class WebSocketManager {
 
     socket.onclose = () => {
       if (this.pongTimer !== null) {
-        // The close confirms what the unanswered probe suspected: the socket
-        // was already dead when the ping went out (iOS resume typically
-        // delivers visibilitychange first and the close a moment later).
-        // Reconnect right away instead of waiting out partysocket's first
-        // backoff, and watermark from the last inbound frame.
         this.replaceSocket(this.lastServerActivityAt);
         return;
       }
@@ -174,19 +216,11 @@ export class WebSocketManager {
     this.installBrowserEvents();
   }
 
-  /**
-   * Drop the current socket and connect again right away, skipping
-   * partysocket's backoff. Used when the browser tells us the network is back
-   * or the tab is visible again, and when a liveness probe gets no answer.
-   */
   reconnectNow(): void {
     const socket = this.socket;
     if (!socket) {
       return;
     }
-    // A live-looking socket that failed its probe: use the watermark from the
-    // last inbound frame, not "now" — anything fetched after it may have raced
-    // a dead connection. A closed socket was already watermarked by its close.
     this.replaceSocket(
       socket.readyState === WebSocket.OPEN
         ? this.lastServerActivityAt
@@ -200,8 +234,6 @@ export class WebSocketManager {
       return;
     }
     this.markSocketLost(disconnectedAt);
-    // partysocket ignores reconnect() while a backoff wait holds its connect
-    // lock, so replace the instance instead of asking it to retry.
     socket.onopen = null;
     socket.onmessage = null;
     socket.onclose = null;
@@ -214,42 +246,119 @@ export class WebSocketManager {
     if (this.unsubscribeBrowserEvents) {
       return;
     }
+    if (!this.browserEvents.isDocumentVisible()) {
+      this.hiddenAt ??= Date.now();
+      this.scheduleWatchRelease();
+    }
     const unsubscribeVisibility = this.browserEvents.subscribeToVisibility(
       () => {
         this.handleVisibilityChange();
       },
     );
     const unsubscribeOnline = this.browserEvents.subscribeToOnline(() => {
-      this.probeOrReconnect();
+      this.handleOnline();
+    });
+    const unsubscribeOffline = this.browserEvents.subscribeToOffline(() => {
+      this.wakeEpisode = null;
     });
     this.unsubscribeBrowserEvents = () => {
       unsubscribeVisibility();
       unsubscribeOnline();
+      unsubscribeOffline();
     };
   }
 
   private handleVisibilityChange(): void {
     if (!this.browserEvents.isDocumentVisible()) {
+      this.hiddenAt ??= Date.now();
+      this.wakeEpisode = null;
       this.stopPingLoop();
+      this.scheduleWatchRelease();
       return;
+    }
+    const hiddenAt = this.hiddenAt;
+    this.hiddenAt = null;
+    const releasedTargets = this.resumeWatching();
+    if (
+      hiddenAt !== null &&
+      Date.now() - hiddenAt >= REALTIME_RESUME_HIDDEN_THRESHOLD_MS
+    ) {
+      this.notifyResumed(releasedTargets);
     }
     this.probeOrReconnect();
     this.startPingLoop();
   }
 
-  /**
-   * The browser signalled a change that often kills sockets silently. A
-   * closed socket (waiting out partysocket's backoff) reconnects immediately;
-   * an OPEN one is probed and reconnects only if the probe times out; an
-   * attempt already in flight is left alone.
-   */
+  private handleOnline(): void {
+    if (!this.browserEvents.isDocumentVisible()) {
+      return;
+    }
+    this.notifyResumed([]);
+    this.probeOrReconnect();
+  }
+
+  private scheduleWatchRelease(): void {
+    if (this.releaseTimer !== null || this.watchesReleased) {
+      return;
+    }
+    this.releaseTimer = setTimeout(() => {
+      this.releaseTimer = null;
+      if (this.browserEvents.isDocumentVisible()) {
+        return;
+      }
+      this.watchesReleased = true;
+      this.sendMessage({ type: "visibility", visible: false });
+    }, REALTIME_RESUME_HIDDEN_THRESHOLD_MS);
+  }
+
+  private resumeWatching(): RealtimeSubscriptionTarget[] {
+    if (this.releaseTimer !== null) {
+      clearTimeout(this.releaseTimer);
+      this.releaseTimer = null;
+    }
+    if (!this.watchesReleased) {
+      return [];
+    }
+    this.watchesReleased = false;
+    this.sendMessage({ type: "visibility", visible: true });
+    return this.activeSubscriptionTargets();
+  }
+
+  private activeSubscriptionTargets(): RealtimeSubscriptionTarget[] {
+    return [...this.subscriptions.values()]
+      .filter((subscription) => subscription.count > 0)
+      .map((subscription) => subscription.target);
+  }
+
+  private notifyResumed(
+    releasedTargets: readonly RealtimeSubscriptionTarget[],
+  ): void {
+    if (!this.socket) {
+      return;
+    }
+    if (this.wakeEpisode === null) {
+      this.wakeEpisodeCount += 1;
+      this.wakeEpisode = this.wakeEpisodeCount;
+    }
+    const event: WebSocketResumedEvent = {
+      releasedTargets,
+      wakeEpisode: this.wakeEpisode,
+    };
+    for (const callback of this.resumedCallbacks) {
+      callback(event);
+    }
+  }
+
   private probeOrReconnect(): void {
     if (!this.socket || !this.browserEvents.isDocumentVisible()) {
       return;
     }
     switch (this.socket.readyState) {
       case WebSocket.OPEN:
-        this.sendPing();
+        this.sendPing({
+          ignoreRecentActivity: true,
+          timeoutMs: REALTIME_RESUME_PONG_TIMEOUT_MS,
+        });
         return;
       case WebSocket.CONNECTING:
         return;
@@ -266,7 +375,10 @@ export class WebSocketManager {
       return;
     }
     this.pingTimer = setInterval(() => {
-      this.sendPing();
+      this.sendPing({
+        ignoreRecentActivity: false,
+        timeoutMs: REALTIME_PONG_TIMEOUT_MS,
+      });
     }, REALTIME_PING_INTERVAL_MS);
   }
 
@@ -278,37 +390,57 @@ export class WebSocketManager {
     this.clearPongTimer();
   }
 
-  private sendPing(): void {
+  private sendPing({
+    ignoreRecentActivity,
+    timeoutMs,
+  }: {
+    ignoreRecentActivity: boolean;
+    timeoutMs: number;
+  }): void {
     if (this.socket?.readyState !== WebSocket.OPEN) {
       return;
     }
-    // A frame that just arrived is proof enough; do not add traffic to a
-    // socket that is visibly alive (a streaming turn delivers many per second).
-    if (Date.now() - this.lastServerActivityAt < REALTIME_PONG_TIMEOUT_MS) {
+    const now = Date.now();
+    if (
+      !ignoreRecentActivity &&
+      now - this.lastServerActivityAt < REALTIME_PONG_TIMEOUT_MS
+    ) {
       return;
     }
-    this.sendMessage({ type: "ping" });
-    if (this.pongTimer !== null) {
-      // A probe is already outstanding; its timer decides.
+    const deadline = now + timeoutMs;
+    if (this.pongTimer === null) {
+      if (this.pingInFlight) {
+        this.probeQueued = true;
+      } else {
+        this.sendProbe();
+      }
+    } else if (this.pongDeadline <= deadline) {
       return;
+    } else {
+      clearTimeout(this.pongTimer);
     }
+    this.pongDeadline = deadline;
     this.pongTimer = setTimeout(() => {
       this.pongTimer = null;
       this.reconnectNow();
-    }, REALTIME_PONG_TIMEOUT_MS);
+    }, timeoutMs);
+  }
+
+  private sendProbe(): void {
+    this.sendMessage({ type: "ping" });
+    this.pingInFlight = true;
   }
 
   private clearPongTimer(): void {
+    this.probeQueued = false;
     if (this.pongTimer !== null) {
       clearTimeout(this.pongTimer);
       this.pongTimer = null;
     }
   }
 
-  /** Any inbound frame proves the socket is alive, not only a pong. */
   private noteServerActivity(): void {
     this.lastServerActivityAt = Date.now();
-    this.clearPongTimer();
   }
 
   private markSocketLost(at: number): void {
@@ -317,72 +449,72 @@ export class WebSocketManager {
       this.disconnectedAt = at;
     }
     this.setConnectionState(this.hasConnected ? "reconnecting" : "connecting");
+    for (const callback of this.socketLostCallbacks) {
+      callback();
+    }
   }
 
-  /**
-   * Parse and dispatch one raw server message. Public only so tests can
-   * exercise the routing without a live socket.
-   */
   handleIncomingMessage(data: string): void {
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
     } catch {
-      // Ignore malformed messages
       return;
     }
 
-    // Answer to our liveness probe; receipt already cleared the pong timer.
-    if (pongMessageLenientSchema.safeParse(parsed).success) {
+    const result = parseRealtimeMessage(parsed);
+    if (result === null) {
+      console.error("Ignored invalid realtime message", parsed);
       return;
     }
-
-    // Ephemeral thread-open broadcast. Notify layout listeners immediately;
-    // when it includes a file, buffer that file per thread until the target
-    // pane's secondary panel is ready to consume it.
-    const threadOpen = threadOpenSignalLenientSchema.safeParse(parsed);
-    if (threadOpen.success) {
-      if (threadOpen.data.file !== null) {
-        this.pendingOpenFileByThreadId.set(
-          threadOpen.data.threadId,
-          threadOpen.data.file,
-        );
-      }
-      for (const cb of this.threadOpenCallbacks) {
-        cb(threadOpen.data);
-      }
+    if (!result.success) {
+      console.error("Ignored invalid realtime message", result.error);
       return;
     }
-
-    const threadPaneAction =
-      threadPaneActionSignalLenientSchema.safeParse(parsed);
-    if (threadPaneAction.success) {
-      for (const cb of this.threadPaneActionCallbacks) {
-        cb(threadPaneAction.data);
+    const message = result.data;
+    switch (message.type) {
+      case "pong":
+        this.pingInFlight = false;
+        if (this.probeQueued) {
+          this.probeQueued = false;
+          this.sendProbe();
+          return;
+        }
+        this.clearPongTimer();
+        return;
+      case "thread-timeline": {
+        const { target, timeline } = message;
+        const key = realtimeSubscriptionTargetKey(target);
+        if (timeline !== null && this.subscriptions.has(key)) {
+          this.timelineTags.set(key, timeline.tag);
+        }
+        for (const cb of this.threadTimelineCallbacks) {
+          cb(message);
+        }
+        return;
       }
-      return;
-    }
-
-    // Ephemeral plugin realtime signal (bb.realtime.publish). Not buffered:
-    // only live useRealtime subscribers care, and V1 has no replay.
-    const pluginSignal = pluginSignalLenientSchema.safeParse(parsed);
-    if (pluginSignal.success) {
-      for (const cb of this.pluginSignalCallbacks) {
-        cb(pluginSignal.data);
-      }
-      return;
-    }
-
-    // Lenient parse: tolerate a newer server (unknown fields stripped,
-    // unknown change kinds filtered) instead of dropping whole messages
-    // on additive contract changes.
-    const msg = changedMessageLenientSchema.safeParse(parsed);
-    if (msg.success) {
-      for (const cb of this.callbacks) {
-        cb(msg.data);
-      }
-    } else {
-      console.error("Ignored invalid realtime message", msg.error);
+      case "thread-open":
+        if (message.file !== null) {
+          this.pendingOpenFileByThreadId.set(message.threadId, message.file);
+        }
+        for (const cb of this.threadOpenCallbacks) {
+          cb(message);
+        }
+        return;
+      case "thread-pane-action":
+        for (const cb of this.threadPaneActionCallbacks) {
+          cb(message);
+        }
+        return;
+      case "plugin-signal":
+        for (const cb of this.pluginSignalCallbacks) {
+          cb(message);
+        }
+        return;
+      case "changed":
+        for (const cb of this.callbacks) {
+          cb(message);
+        }
     }
   }
 
@@ -395,6 +527,13 @@ export class WebSocketManager {
       this.unsubscribeBrowserEvents();
       this.unsubscribeBrowserEvents = null;
     }
+    this.hiddenAt = null;
+    this.wakeEpisode = null;
+    if (this.releaseTimer !== null) {
+      clearTimeout(this.releaseTimer);
+      this.releaseTimer = null;
+    }
+    this.watchesReleased = false;
     if (this.socket) {
       this.socket.close();
       this.socket = null;
@@ -409,34 +548,118 @@ export class WebSocketManager {
       existing.count += 1;
       return;
     }
+    if (!realtimeSubscriptionTargetSchema.safeParse(target).success) {
+      console.error(
+        "Skipped invalid realtime subscription target",
+        target.kind,
+      );
+      return;
+    }
 
     this.subscriptions.set(key, { count: 1, target });
     if (this.socket?.readyState === WebSocket.OPEN) {
-      this.sendMessage({ type: "subscribe", target });
+      this.sendMessage({
+        type: "subscribe",
+        target,
+        ...this.timelineTagsFor([target]),
+      });
     }
+  }
+
+  syncThreadTimelineTag(
+    target: ThreadTimelineSubscriptionTarget,
+    tag: string,
+  ): void {
+    const key = realtimeSubscriptionTargetKey(target);
+    if (this.timelineTags.get(key) === tag) {
+      return;
+    }
+    this.timelineTags.set(key, tag);
+    const subscription = this.subscriptions.get(key);
+    if (
+      subscription !== undefined &&
+      subscription.count > 0 &&
+      this.socket?.readyState === WebSocket.OPEN
+    ) {
+      this.sendMessage({
+        type: "subscribe",
+        target,
+        timelineTags: { [key]: tag },
+      });
+    }
+  }
+
+  setHeldThreadTimelineTagSource(
+    source: HeldThreadTimelineTagSource,
+  ): () => void {
+    this.heldThreadTimelineTag = source;
+    return () => {
+      if (this.heldThreadTimelineTag === source) {
+        this.heldThreadTimelineTag = () => null;
+      }
+    };
+  }
+
+  private timelineTagsFor(targets: readonly RealtimeSubscriptionTarget[]): {
+    timelineTags?: Record<string, string | null>;
+  } {
+    const timelineTargets = targets.filter(
+      (target): target is ThreadTimelineSubscriptionTarget =>
+        target.kind === "thread-timeline",
+    );
+    if (timelineTargets.length === 0) {
+      return {};
+    }
+    return {
+      timelineTags: Object.fromEntries(
+        timelineTargets.map((target) => {
+          const key = realtimeSubscriptionTargetKey(target);
+          const tag =
+            this.heldThreadTimelineTag(target) ??
+            this.timelineTags.get(key) ??
+            null;
+          if (tag !== null) {
+            this.timelineTags.set(key, tag);
+          }
+          return [key, tag];
+        }),
+      ),
+    };
   }
 
   unsubscribe(target: RealtimeSubscriptionTarget): void {
     const key = realtimeSubscriptionTargetKey(target);
     const existing = this.subscriptions.get(key);
-    if (!existing) {
+    if (!existing || existing.count === 0) {
       return;
     }
-    if (existing.count > 1) {
-      existing.count -= 1;
+    existing.count -= 1;
+    if (existing.count > 0) {
       return;
     }
-
-    this.subscriptions.delete(key);
-    if (this.socket?.readyState === WebSocket.OPEN) {
-      this.sendMessage({ type: "unsubscribe", target });
-    }
+    queueMicrotask(() => {
+      if (this.subscriptions.get(key) !== existing || existing.count > 0) {
+        return;
+      }
+      this.subscriptions.delete(key);
+      this.timelineTags.delete(key);
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        this.sendMessage({ type: "unsubscribe", target });
+      }
+    });
   }
 
   onChanged(callback: ChangeCallback): () => void {
     this.callbacks.add(callback);
     return () => {
       this.callbacks.delete(callback);
+    };
+  }
+
+  onThreadTimeline(callback: ThreadTimelineCallback): () => void {
+    this.threadTimelineCallbacks.add(callback);
+    return () => {
+      this.threadTimelineCallbacks.delete(callback);
     };
   }
 
@@ -461,11 +684,6 @@ export class WebSocketManager {
     };
   }
 
-  /**
-   * Return and clear the buffered "open file" intent for a thread, if any. The
-   * secondary panel calls this when the thread becomes visible so the file
-   * opens exactly once and is not re-opened on a later visit.
-   */
   consumePendingOpenFile(threadId: string): ThreadOpenFile | null {
     const pending = this.pendingOpenFileByThreadId.get(threadId);
     if (!pending) {
@@ -482,10 +700,24 @@ export class WebSocketManager {
     };
   }
 
+  onResumed(callback: ResumedCallback): () => void {
+    this.resumedCallbacks.add(callback);
+    return () => {
+      this.resumedCallbacks.delete(callback);
+    };
+  }
+
   onConnectionStateChange(callback: ConnectionStateCallback): () => void {
     this.connectionStateCallbacks.add(callback);
     return () => {
       this.connectionStateCallbacks.delete(callback);
+    };
+  }
+
+  onSocketLost(callback: SocketLostCallback): () => void {
+    this.socketLostCallbacks.add(callback);
+    return () => {
+      this.socketLostCallbacks.delete(callback);
     };
   }
 
@@ -510,8 +742,6 @@ export class WebSocketManager {
   }
 }
 
-// Singleton instance — preserved across Vite HMR so the WebSocket connection
-// and its state survive module re-evaluation during dev rebuilds.
 function createOrReuse(): WebSocketManager {
   if (import.meta.hot?.data) {
     const existing = import.meta.hot.data.wsManager as

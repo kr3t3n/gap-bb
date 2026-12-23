@@ -18,7 +18,7 @@ import {
   type SelectionAnchorSide,
 } from "@/components/thread/timeline/SelectableMessageProse.js";
 import { TimelineSelectionMenu } from "@/components/thread/timeline/TimelineSelectionMenu.js";
-import { getDiffShadowRoots } from "./git-diff-patch-text";
+import { getDiffShadowRoots } from "@bb/shared-ui/git-diff/patch-text";
 
 const LINE_SELECTION_MENU_INLINE_OFFSET_PX = 72;
 
@@ -88,9 +88,6 @@ function isGutterUtilityPointerEvent(
   return isGutterUtilityPath(event.nativeEvent.composedPath());
 }
 
-// `Event.composedPath()` is `EventTarget[]` under lib.dom but `[EventTarget?]`
-// once `@types/node`'s web-globals are in scope; accept both (each element is
-// re-narrowed with `instanceof Element` below).
 function isGutterUtilityPath(
   path: readonly (EventTarget | undefined)[],
 ): boolean {
@@ -151,11 +148,18 @@ function anchorPointFromSelectedLine(
 function resolveSelectedLineAnchorPoint({
   anchorSide,
   containerElement,
+  selectionSide,
 }: {
   anchorSide: SelectionAnchorSide;
   containerElement: HTMLElement | null;
+  selectionSide: SelectedLineRange["side"];
 }): SelectionAnchorPoint | null {
-  for (const root of getDiffShadowRoots(containerElement)) {
+  const selectionRoots = getDiffShadowRoots(containerElement).map((root) =>
+    selectionSide === undefined
+      ? root
+      : (root.querySelector(`[data-${selectionSide}]`) ?? root),
+  );
+  for (const root of selectionRoots) {
     const selectedLine = getBoundarySelectedLine(
       Array.from(
         root.querySelectorAll<HTMLElement>("[data-selected-line][data-line]"),
@@ -167,7 +171,7 @@ function resolveSelectedLineAnchorPoint({
     }
   }
 
-  for (const root of getDiffShadowRoots(containerElement)) {
+  for (const root of selectionRoots) {
     const selectedNumber = getBoundarySelectedLine(
       Array.from(
         root.querySelectorAll<HTMLElement>(
@@ -287,34 +291,8 @@ export function usePierreLineSelectionActions({
   const currentLineRangeRef = useRef<SelectedLineRange | null>(null);
   const suppressedSelectionEndRangeRef = useRef<SelectedLineRange | null>(null);
 
-  const handlePointerDownCapture = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (!enabled) {
-        return;
-      }
-      const point = anchorPointFromMouseEvent(event);
-      if (isGutterUtilityPointerEvent(event)) {
-        lastUtilityAnchorRef.current =
-          point === null
-            ? null
-            : {
-                point,
-                side: lastLineSelectionAnchorRef.current?.side ?? "top",
-              };
-        return;
-      }
-      documentPointerReleaseAnchor = null;
-      pointerStartPointRef.current = point;
-      documentPointerStartPoint = point;
-    },
-    [enabled],
-  );
-
-  const handlePointerMoveCapture = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (!enabled || !isGutterUtilityPointerEvent(event)) {
-        return;
-      }
+  const recordUtilityAnchor = useCallback(
+    (event: Pick<MouseEvent, "clientX" | "clientY">) => {
       const point = anchorPointFromMouseEvent(event);
       lastUtilityAnchorRef.current =
         point === null
@@ -324,25 +302,21 @@ export function usePierreLineSelectionActions({
               side: lastLineSelectionAnchorRef.current?.side ?? "top",
             };
     },
-    [enabled],
+    [],
   );
 
-  const handlePointerUpCapture = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      if (!enabled) {
-        return;
-      }
-      if (isGutterUtilityPointerEvent(event)) {
-        const point = anchorPointFromMouseEvent(event);
-        lastUtilityAnchorRef.current =
-          point === null
-            ? null
-            : {
-                point,
-                side: lastLineSelectionAnchorRef.current?.side ?? "top",
-              };
-        return;
-      }
+  const recordPointerStart = useCallback(
+    (event: Pick<MouseEvent, "clientX" | "clientY">) => {
+      const point = anchorPointFromMouseEvent(event);
+      documentPointerReleaseAnchor = null;
+      pointerStartPointRef.current = point;
+      documentPointerStartPoint = point;
+    },
+    [],
+  );
+
+  const recordPointerRelease = useCallback(
+    (event: Pick<PointerEvent, "clientX" | "clientY" | "pointerType">) => {
       const pointerStartPoint =
         pointerStartPointRef.current ?? documentPointerStartPoint;
       pointerStartPointRef.current = null;
@@ -363,7 +337,45 @@ export function usePierreLineSelectionActions({
         lastLineSelectionAnchorRef.current = anchor;
       }
     },
-    [enabled],
+    [],
+  );
+
+  const handlePointerDownCapture = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      if (!enabled) {
+        return;
+      }
+      if (isGutterUtilityPointerEvent(event)) {
+        recordUtilityAnchor(event);
+        return;
+      }
+      recordPointerStart(event);
+    },
+    [enabled, recordPointerStart, recordUtilityAnchor],
+  );
+
+  const handlePointerMoveCapture = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      if (!enabled || !isGutterUtilityPointerEvent(event)) {
+        return;
+      }
+      recordUtilityAnchor(event);
+    },
+    [enabled, recordUtilityAnchor],
+  );
+
+  const handlePointerUpCapture = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      if (!enabled) {
+        return;
+      }
+      if (isGutterUtilityPointerEvent(event)) {
+        recordUtilityAnchor(event);
+        return;
+      }
+      recordPointerRelease(event);
+    },
+    [enabled, recordPointerRelease, recordUtilityAnchor],
   );
 
   useEffect(() => {
@@ -372,38 +384,16 @@ export function usePierreLineSelectionActions({
     }
 
     const handleDocumentPointerDown = (event: PointerEvent) => {
-      const path = event.composedPath();
-      if (isGutterUtilityPath(path)) {
+      if (isGutterUtilityPath(event.composedPath())) {
         return;
       }
-      const point = anchorPointFromMouseEvent(event);
-      documentPointerReleaseAnchor = null;
-      pointerStartPointRef.current = point;
-      documentPointerStartPoint = point;
+      recordPointerStart(event);
     };
     const handleDocumentPointerUp = (event: PointerEvent) => {
       if (isGutterUtilityPath(event.composedPath())) {
         return;
       }
-      const pointerStartPoint =
-        pointerStartPointRef.current ?? documentPointerStartPoint;
-      pointerStartPointRef.current = null;
-      documentPointerStartPoint = null;
-      if (pointerStartPoint === null) {
-        return;
-      }
-      const anchor = selectionAnchorFromPointerRelease(
-        pointerStartPoint,
-        event,
-      );
-      if (anchor === null) {
-        return;
-      }
-      lastPointerReleaseAnchorRef.current = anchor;
-      documentPointerReleaseAnchor = anchor;
-      if (currentLineRangeRef.current !== null) {
-        lastLineSelectionAnchorRef.current = anchor;
-      }
+      recordPointerRelease(event);
     };
     const handleDocumentPointerCancel = () => {
       pointerStartPointRef.current = null;
@@ -430,7 +420,7 @@ export function usePierreLineSelectionActions({
         true,
       );
     };
-  }, [enabled]);
+  }, [enabled, recordPointerRelease, recordPointerStart]);
 
   const dismissSelection = useCallback(() => {
     setActiveRange(null);
@@ -478,6 +468,7 @@ export function usePierreLineSelectionActions({
         resolveSelectedLineAnchorPoint({
           anchorSide,
           containerElement,
+          selectionSide: range.endSide ?? range.side,
         }) ??
         resolveUtilityButtonAnchorPoint({
           anchorSide,

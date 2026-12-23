@@ -1,25 +1,30 @@
-// Providers and models the demo offers in its pickers. Typed against
-// @bb/domain, the same types the real server fills at its boundary.
-//
-// The three built-in providers and a short Codex model list are enough for
-// the composer and the settings screens to render; nothing here runs.
-
 import type { AvailableModel, ProviderInfo } from "@bb/domain";
 import type { SystemExecutionOptionsResponse } from "@bb/server-contract";
 
 function provider(
   info: Pick<
     ProviderInfo,
-    "id" | "displayName" | "capabilities" | "composerActions"
+    | "id"
+    | "displayName"
+    | "capabilities"
+    | "composerActions"
+    | "completedTurnDisplay"
   >,
 ): ProviderInfo {
   return {
     ...info,
+    pluginId: `provider-${info.id}`,
     available: true,
     logoUrl: `/api/v1/system/providers/${info.id}/logo`,
-    experimental_providerHealth: false,
-    experimental_providerUsage: false,
-    experimental_providerInstallation: false,
+    maintenance: { health: false, usage: false, installation: false },
+    ...(info.capabilities.supportsServiceTier
+      ? {
+          serviceTiers: [
+            { id: "default", label: "Default" },
+            { id: "fast", label: "Fast" },
+          ],
+        }
+      : {}),
   };
 }
 
@@ -41,6 +46,7 @@ export const PROVIDERS: readonly ProviderInfo[] = [
       permissionModes: ["accept-edits", "auto", "full"],
       supportsFork: true,
       supportsSessionRewind: true,
+      modelCatalogScope: "workspace",
     },
     composerActions: [
       SKILLS_ACTION,
@@ -50,6 +56,7 @@ export const PROVIDERS: readonly ProviderInfo[] = [
         command: { trigger: "/", name: "goal", trailingText: " " },
       },
     ],
+    completedTurnDisplay: "collapse",
   }),
   provider({
     id: "claude-code",
@@ -62,8 +69,10 @@ export const PROVIDERS: readonly ProviderInfo[] = [
       permissionModes: ["accept-edits", "auto", "full"],
       supportsFork: true,
       supportsSessionRewind: true,
+      modelCatalogScope: "workspace",
     },
     composerActions: [SKILLS_ACTION, PLAN_ACTION],
+    completedTurnDisplay: "flat",
   }),
   provider({
     id: "pi",
@@ -76,8 +85,10 @@ export const PROVIDERS: readonly ProviderInfo[] = [
       permissionModes: ["full"],
       supportsFork: true,
       supportsSessionRewind: true,
+      modelCatalogScope: "workspace",
     },
     composerActions: [SKILLS_ACTION],
+    completedTurnDisplay: "collapse",
   }),
 ];
 
@@ -108,6 +119,7 @@ const MODELS: readonly AvailableModel[] = [
     model: DEFAULT_MODEL,
     displayName: "GPT-5.6-Sol",
     description: "Latest frontier agentic coding model.",
+    reasoningDiscovery: "known",
     supportedReasoningEfforts: [...REASONING_EFFORTS],
     defaultReasoningEffort: "high",
     isDefault: true,
@@ -117,6 +129,7 @@ const MODELS: readonly AvailableModel[] = [
     model: "gpt-5.6-luna",
     displayName: "GPT-5.6-Luna",
     description: "Fast and affordable agentic coding model.",
+    reasoningDiscovery: "known",
     supportedReasoningEfforts: [...REASONING_EFFORTS],
     defaultReasoningEffort: "medium",
     isDefault: false,

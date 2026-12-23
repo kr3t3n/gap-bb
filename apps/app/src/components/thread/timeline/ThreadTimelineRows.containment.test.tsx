@@ -12,12 +12,10 @@ import {
 import { ThreadTimelineRows } from "./ThreadTimelineRows";
 import {
   estimateTimelineRowIntrinsicBlockSizePx,
-  TOP_LEVEL_TIMELINE_ROW_CLASS_NAME,
+  TOP_LEVEL_TIMELINE_ROW_CONTAINMENT_CLASS_NAME,
   TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME,
 } from "./timeline-row-containment";
 
-// jsdom has no `CSS.supports`; the arming hook reads scroll-anchoring support
-// from it, so each test declares which engine it models.
 function stubScrollAnchoring(supported: boolean): void {
   vi.stubGlobal("CSS", {
     supports: (property: string, value: string) =>
@@ -51,7 +49,7 @@ function nextAnimationFrame(): Promise<void> {
 }
 
 describe("ThreadTimelineRows row containment", () => {
-  it("applies content-visibility containment to top-level row wrappers only, after their first layout", async () => {
+  it("contains top-level row wrappers from their first render and arms content-visibility after their first layout, except the live last row until a row follows it", async () => {
     const rows = [
       conversationRow({
         id: "user_1",
@@ -86,77 +84,92 @@ describe("ThreadTimelineRows row containment", () => {
             threadId="thr_main"
             timelineRows={rows}
             threadRuntimeDisplayStatus="idle"
-            workspaceRootPath={undefined}
             initialExpanded={new Set(["turn_1"])}
           />
         </QueryClientProvider>
       </MemoryRouter>,
     );
 
-    // Freshly mounted rows carry only the intrinsic-size declaration so the
-    // first layout runs unskipped and records the row's real height.
-    for (const rowId of ["user_1", "turn_1", "assistant_1"]) {
-      expect(rowWrapper(view.container, rowId).className).toBe(
-        TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME,
-      );
+    const firstRenderClassNames = [
+      TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME,
+      TOP_LEVEL_TIMELINE_ROW_CONTAINMENT_CLASS_NAME,
+    ];
+    const liveClassNames = [TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME];
+    for (const rowId of ["user_1", "turn_1"]) {
+      expect(
+        Array.from(rowWrapper(view.container, rowId).classList).sort(),
+      ).toEqual([...firstRenderClassNames].sort());
     }
-    expect(TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME).not.toContain(
-      "content-visibility",
-    );
+    expect(
+      Array.from(rowWrapper(view.container, "assistant_1").classList),
+    ).toEqual(liveClassNames);
 
-    // One frame later the row is still unarmed (that frame's layout is the
-    // one that lays it out); the frame after that opts in.
     await act(nextAnimationFrame);
-    expect(rowWrapper(view.container, "assistant_1").className).toBe(
-      TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME,
-    );
+    expect(
+      Array.from(rowWrapper(view.container, "turn_1").classList).sort(),
+    ).toEqual([...firstRenderClassNames].sort());
     await act(nextAnimationFrame);
-    const armedClassNames = TOP_LEVEL_TIMELINE_ROW_CLASS_NAME.split(" ");
-    expect(armedClassNames).toContain("max-md:[content-visibility:auto]");
-    expect(armedClassNames).toContain(
-      TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME,
-    );
-    for (const rowId of ["user_1", "turn_1", "assistant_1"]) {
+    const armedClassNames = [
+      "max-md:[content-visibility:auto]",
+      ...firstRenderClassNames,
+    ];
+    for (const rowId of ["user_1", "turn_1"]) {
       expect(
         Array.from(rowWrapper(view.container, rowId).classList).sort(),
       ).toEqual([...armedClassNames].sort());
     }
+    expect(
+      Array.from(rowWrapper(view.container, "assistant_1").classList),
+    ).toEqual(liveClassNames);
 
-    // Arming goes through classList, not a React re-render, so classes other
-    // code adds imperatively (the search-match flash) survive later renders.
-    rowWrapper(view.container, "assistant_1").classList.add("bb-search-flash");
+    rowWrapper(view.container, "turn_1").classList.add("bb-search-flash");
+    const followed = [
+      ...rows,
+      conversationRow({
+        id: "user_2",
+        role: "user",
+        text: "Thanks.",
+        seq: 5,
+      }),
+    ];
     view.rerender(
       <MemoryRouter>
         <QueryClientProvider client={new QueryClient()}>
           <ThreadTimelineRows
             threadId="thr_main"
-            timelineRows={rows}
+            timelineRows={followed}
             threadRuntimeDisplayStatus="active"
-            workspaceRootPath={undefined}
             initialExpanded={new Set(["turn_1"])}
           />
         </QueryClientProvider>
       </MemoryRouter>,
     );
     expect(
-      rowWrapper(view.container, "assistant_1").classList.contains(
+      rowWrapper(view.container, "turn_1").classList.contains(
         "bb-search-flash",
       ),
     ).toBe(true);
     expect(
-      rowWrapper(view.container, "assistant_1").classList.contains(
+      rowWrapper(view.container, "turn_1").classList.contains(
         "max-md:[content-visibility:auto]",
       ),
     ).toBe(true);
+    expect(
+      Array.from(rowWrapper(view.container, "assistant_1").classList).sort(),
+    ).toEqual([...firstRenderClassNames].sort());
+    expect(Array.from(rowWrapper(view.container, "user_2").classList)).toEqual(
+      liveClassNames,
+    );
+    await act(nextAnimationFrame);
+    await act(nextAnimationFrame);
+    expect(
+      Array.from(rowWrapper(view.container, "assistant_1").classList).sort(),
+    ).toEqual([...armedClassNames].sort());
 
-    // Nested lists (turn / bundle bodies) keep plain wrappers: their parent
-    // body animates its own height.
     expect(rowWrapper(view.container, "cmd_nested").className).toBe("");
     expect(rowWrapper(view.container, "assistant_nested").className).toBe("");
     expect(rowWrapper(view.container, "assistant_nested").style.length).toBe(0);
 
-    // Conversation rows carry a per-row intrinsic size estimate; work rows use
-    // the class default (one text line).
     expect(rowWrapper(view.container, "turn_1").style.length).toBe(0);
     expect(
       rowWrapper(view.container, "assistant_1").style.containIntrinsicBlockSize,
@@ -189,7 +202,6 @@ describe("ThreadTimelineRows row containment", () => {
             threadId="thr_main"
             timelineRows={rows}
             threadRuntimeDisplayStatus="idle"
-            workspaceRootPath={undefined}
             initialExpanded={new Set()}
           />
         </QueryClientProvider>
@@ -200,12 +212,13 @@ describe("ThreadTimelineRows row containment", () => {
     await act(nextAnimationFrame);
     for (const rowId of ["user_1", "assistant_1"]) {
       const classes = Array.from(rowWrapper(view.container, rowId).classList);
-      // The intrinsic-size estimate is inert without content-visibility; only
-      // the arming class must stay away on engines that cannot anchor scroll.
       expect(classes).toContain(
         TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME,
       );
       expect(classes).not.toContain("max-md:[content-visibility:auto]");
+      expect(classes).not.toContain(
+        TOP_LEVEL_TIMELINE_ROW_CONTAINMENT_CLASS_NAME,
+      );
     }
   });
 });

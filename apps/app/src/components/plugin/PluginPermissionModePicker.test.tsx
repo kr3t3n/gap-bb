@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { PermissionMode, ProviderInfo } from "@bb/domain";
+import { makeProviderInfo } from "@bb/test-helpers/domain-fixtures";
 import type { SystemExecutionOptionsResponse } from "@bb/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
@@ -44,20 +45,15 @@ function provider(
   id: string,
   permissionModes: ProviderInfo["capabilities"]["permissionModes"],
 ): ProviderInfo {
-  return {
+  return makeProviderInfo({
     id,
-    displayName: id,
     logoUrl: null,
-    available: true,
-    experimental_providerHealth: true,
-    experimental_providerUsage: true,
-    experimental_providerInstallation: false,
+    maintenance: { health: true, usage: true, installation: false },
     strings: {
       signInHint: "Sign in",
       expiredHint: "Sign in again",
       installUrl: "https://example.com/install",
     },
-    composerActions: [],
     capabilities: {
       supportsThreadArchive: true,
       supportsThreadRename: true,
@@ -66,8 +62,9 @@ function provider(
       supportsFork: true,
       supportsSessionRewind: true,
       permissionModes,
+      modelCatalogScope: "host",
     },
-  };
+  });
 }
 
 const providers = [

@@ -1,49 +1,81 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ServerLogger } from "../../types.js";
+import { pluginDirectory } from "./plugin-directory.js";
 
-/**
- * Per-plugin log file (design §3 observability): every `bb.log` line is
- * appended as JSONL to <dataDir>/plugins/<id>/logs/plugin.log in addition to
- * the prefixed server log. Simple size rotation: past 5MB the file is renamed
- * to plugin.log.1 (one rotated file kept, replacing the previous one).
- */
 const PLUGIN_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const PLUGIN_LOG_FILE = "plugin.log";
 const PLUGIN_LOG_ROTATED_FILE = "plugin.log.1";
 
 type PluginLogLevel = "debug" | "info" | "warn" | "error";
 
-function pluginLogsDir(dataDir: string, pluginId: string): string {
-  return join(dataDir, "plugins", pluginId, "logs");
-}
+export type PluginEventLog = Record<
+  PluginLogLevel,
+  (pluginId: string, message: string, error?: unknown) => void
+>;
 
-/**
- * Append one log line synchronously (bb.log is a sync API; lines are tiny).
- * Never throws — a full disk or permission problem must not break the plugin
- * call site; the prefixed server log still carries the message.
- */
-export function appendPluginLogLine(
+function appendPluginLogLine(
   dataDir: string,
   pluginId: string,
   level: PluginLogLevel,
   message: string,
+  stack: string | null,
 ): void {
   try {
-    const dir = pluginLogsDir(dataDir, pluginId);
+    const dir = pluginDirectory(dataDir, pluginId, "logs");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, PLUGIN_LOG_FILE);
     try {
       if (statSync(file).size > PLUGIN_LOG_MAX_BYTES) {
         renameSync(file, join(dir, PLUGIN_LOG_ROTATED_FILE));
       }
-    } catch {
-      // Missing file: nothing to rotate.
-    }
-    const line = JSON.stringify({ ts: Date.now(), level, message });
+    } catch {}
+    const line = JSON.stringify({
+      ts: Date.now(),
+      level,
+      message,
+      ...(stack === null ? {} : { stack }),
+    });
     appendFileSync(file, `${line}\n`, "utf8");
-  } catch {
-    // Best effort only.
+  } catch {}
+}
+
+export function createPluginEventLog(args: {
+  dataDir: string;
+  logger: ServerLogger;
+}): PluginEventLog {
+  function emit(level: PluginLogLevel) {
+    return (pluginId: string, message: string, error?: unknown): void => {
+      const line = `[plugin:${pluginId}] ${message}`;
+      if (error === undefined) args.logger[level](line);
+      else args.logger[level]({ err: error }, line);
+      appendPluginLogLine(
+        args.dataDir,
+        pluginId,
+        level,
+        message,
+        error instanceof Error && typeof error.stack === "string"
+          ? error.stack
+          : null,
+      );
+    };
+  }
+  return {
+    debug: emit("debug"),
+    info: emit("info"),
+    warn: emit("warn"),
+    error: emit("error"),
+  };
+}
+
+export function logPluginBuildWarnings(args: {
+  pluginLog: PluginEventLog;
+  pluginId: string;
+  warnings: readonly string[];
+}): void {
+  for (const warning of args.warnings) {
+    args.pluginLog.warn(args.pluginId, warning);
   }
 }
 
@@ -51,23 +83,17 @@ function splitLines(content: string): string[] {
   return content.split("\n").filter((line) => line.length > 0);
 }
 
-/**
- * Last `tail` log lines across the rotated file plus the current one, oldest
- * first. Missing files read as empty.
- */
 export async function readPluginLogTail(
   dataDir: string,
   pluginId: string,
   tail: number,
 ): Promise<string[]> {
-  const dir = pluginLogsDir(dataDir, pluginId);
+  const dir = pluginDirectory(dataDir, pluginId, "logs");
   const lines: string[] = [];
   for (const name of [PLUGIN_LOG_ROTATED_FILE, PLUGIN_LOG_FILE]) {
     try {
       lines.push(...splitLines(await readFile(join(dir, name), "utf8")));
-    } catch {
-      // Missing file: nothing logged there yet.
-    }
+    } catch {}
   }
   return tail <= 0 ? [] : lines.slice(-tail);
 }

@@ -169,8 +169,51 @@ describe("TerminalWebSocketTransport", () => {
     ).toEqual([0, 2]);
     expect(gaps).toHaveBeenCalledWith(1, 2);
     expect(harness.urls).toEqual([
-      "ws://example.test/ws/terminals/term-1?sinceSeq=0",
-      "ws://example.test/ws/terminals/term-1?sinceSeq=1",
+      "ws://example.test/ws/terminals/term-1?sinceSeq=0&outputAcks=1",
+      "ws://example.test/ws/terminals/term-1?sinceSeq=1&outputAcks=1",
+    ]);
+    harness.transport.dispose();
+  });
+
+  it("sends one acknowledgement for the furthest output parsed in a task", async () => {
+    const harness = createHarness();
+    harness.transport.start();
+    harness.sockets[0]?.open();
+
+    harness.transport.acknowledgeOutput(1);
+    harness.transport.acknowledgeOutput(3);
+    harness.transport.acknowledgeOutput(2);
+    await Promise.resolve();
+
+    expect(
+      harness.sockets[0]?.sent.map((payload) => JSON.parse(payload)),
+    ).toEqual([{ type: "ack", nextSeq: 3 }]);
+    harness.transport.dispose();
+  });
+
+  it("reports a hidden document again after reconnecting", () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    harness.transport.setVisible(false);
+    harness.transport.start();
+    harness.sockets[0]?.open();
+    harness.sockets[0]?.close();
+    vi.advanceTimersByTime(100);
+    harness.sockets[1]?.open();
+    harness.transport.setVisible(true);
+
+    expect(
+      harness.sockets.map((socket) =>
+        socket.sent
+          .map((payload) => JSON.parse(payload))
+          .filter((message) => message.type === "visibility"),
+      ),
+    ).toEqual([
+      [{ type: "visibility", visible: false }],
+      [
+        { type: "visibility", visible: false },
+        { type: "visibility", visible: true },
+      ],
     ]);
     harness.transport.dispose();
   });
@@ -206,6 +249,36 @@ describe("TerminalWebSocketTransport", () => {
     harness.transport.dispose();
   });
 
+  it("stays reconnecting with growing backoff when sockets open but never attach", () => {
+    vi.useFakeTimers();
+    const harness = createHarness({ reconnectDelaysMs: [100, 250, 500] });
+
+    harness.transport.start();
+    harness.sockets[0]?.open();
+    harness.sockets[0]?.close();
+    vi.advanceTimersByTime(100);
+    harness.sockets[1]?.open();
+    harness.sockets[1]?.close();
+    vi.advanceTimersByTime(249);
+    expect(harness.sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(harness.sockets).toHaveLength(3);
+    expect(harness.states).not.toContain("attached");
+
+    harness.sockets[2]?.open();
+    harness.sockets[2]?.receive({
+      type: "attached",
+      session: terminalSession(),
+      replayStartSeq: 0,
+      nextSeq: 0,
+    });
+    expect(harness.states.at(-1)).toBe("attached");
+    harness.sockets[2]?.close();
+    vi.advanceTimersByTime(100);
+    expect(harness.sockets).toHaveLength(4);
+    harness.transport.dispose();
+  });
+
   it("holds input above the socket high-water mark and flushes after drain", () => {
     vi.useFakeTimers();
     const harness = createHarness({
@@ -238,7 +311,6 @@ describe("TerminalWebSocketTransport", () => {
 
     harness.transport.start();
     const socket = harness.sockets[0]!;
-    // React Native's WebSocket has no bufferedAmount property at all.
     socket.bufferedAmount = undefined;
     expect(harness.transport.sendInput(queuedInput)).toBe(true);
     socket.open();
@@ -294,75 +366,6 @@ describe("TerminalWebSocketTransport", () => {
       code: 4000,
       reason: "heartbeat-timeout",
     });
-    harness.transport.dispose();
-  });
-  it("suspends without reconnecting and resumes from the last seen chunk", () => {
-    vi.useFakeTimers();
-    const harness = createHarness();
-    const output = (seq: number): TerminalServerMessage => ({
-      type: "output",
-      chunk: {
-        seq,
-        dataBase64: Buffer.from(String(seq)).toString("base64"),
-      },
-    });
-
-    harness.transport.start();
-    const first = harness.sockets[0]!;
-    first.open();
-    first.receive(output(0));
-    first.receive(output(1));
-
-    harness.transport.suspend();
-    expect(first.closeCalls).toEqual([{ code: 1000, reason: "suspended" }]);
-    expect(harness.states.at(-1)).toBe("closed");
-    // No reconnect while suspended, even past every backoff delay.
-    vi.advanceTimersByTime(10_000);
-    expect(harness.sockets).toHaveLength(1);
-    // Input typed while suspended waits for the next socket.
-    const queued = Buffer.from("ls\n").toString("base64");
-    expect(harness.transport.sendInput(queued)).toBe(true);
-
-    harness.transport.resume();
-    expect(harness.sockets).toHaveLength(2);
-    expect(harness.urls[1]).toBe(
-      "ws://example.test/ws/terminals/term-1?sinceSeq=2",
-    );
-    harness.sockets[1]!.open();
-    expect(inputMessages(harness.sockets[1]!)).toEqual([queued]);
-    expect(harness.states.at(-1)).toBe("open");
-
-    // Resume is idempotent and suspend before start never opens a socket.
-    harness.transport.resume();
-    expect(harness.sockets).toHaveLength(2);
-    harness.transport.dispose();
-  });
-
-  it("does not open a socket on resume when the transport was never started", () => {
-    const harness = createHarness();
-    harness.transport.suspend();
-    harness.transport.resume();
-    expect(harness.sockets).toHaveLength(0);
-    harness.transport.start();
-    expect(harness.sockets).toHaveLength(1);
-    harness.transport.dispose();
-  });
-
-  it("defers a start while suspended until resume", () => {
-    const harness = createHarness();
-    harness.transport.suspend();
-    harness.transport.start();
-    expect(harness.sockets).toHaveLength(0);
-    expect(harness.states).not.toContain("connecting");
-
-    harness.transport.resume();
-    expect(harness.sockets).toHaveLength(1);
-    expect(harness.urls[0]).toBe(
-      "ws://example.test/ws/terminals/term-1?sinceSeq=0",
-    );
-    expect(harness.states.at(-1)).toBe("reconnecting");
-    harness.sockets[0]!.open();
-    expect(harness.states.at(-1)).toBe("open");
     harness.transport.dispose();
   });
 });

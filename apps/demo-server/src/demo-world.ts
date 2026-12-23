@@ -1,17 +1,14 @@
-// The demo world: every route the mobile app touches, answered from typed
-// fixtures plus the messages this client has sent.
-//
-// This module is pure so `demo-world.test.ts` can drive it with plain
-// Request/Response objects and a fake clock. `demo-state.ts` wraps one world
-// per client in a Durable Object and fans its change notices out to that
-// client's WebSockets.
-
 import {
   defaultAppSettings,
   defaultAppTheme,
   defaultExperiments,
   defaultFeatureFlags,
+  getUiPreferenceDefault,
+  isUiPreferenceKey,
+  parseUiPreferenceValue,
+  type UiPreferenceEntries,
   type PromptInput,
+  type UiPreferenceKey,
   type ThreadChangedMessage,
   type ThreadQueuedMessage,
 } from "@bb/domain";
@@ -22,12 +19,17 @@ import {
   sendQueuedMessageRequestSchema,
   systemConfigResponseSchema,
   updateThreadTabsRequestSchema,
+  updateUiPreferenceRequestSchema,
   type SendQueuedMessageResponse,
   type SystemConfigResponse,
   type ThreadChildSummaryResponse,
   type ThreadPendingInteractionsResponse,
   type ThreadQueuedMessageListResponse,
   type ThreadTabsResponse,
+  type SystemAppUpdateStatus,
+  type SystemCliCommandStatus,
+  type ServerMoveStatusResponse,
+  type UiPreferencesResponse,
   type ThreadTimelineResponse,
 } from "@bb/server-contract";
 import { z } from "zod";
@@ -55,30 +57,52 @@ import {
   threadResponse,
   type DemoThreadView,
 } from "./fixtures/world.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
-// The keybinding tables are captured JSON (their defaults live in the server,
-// which a worker cannot import), so they enter through the contract's own
-// parser: a stale fixture fails module load (and the test) loudly instead of
-// reaching the app as a shape it cannot render. Fields with a domain default
-// take the default, so they cannot drift at all.
 const SYSTEM_CONFIG = systemConfigResponseSchema.parse({
   ...configFixture,
+  performanceDiagnosticsAvailable: false,
   generalSettings: defaultAppSettings,
-  // The mobile experiment gates the app's own settings surfaces.
-  experiments: { ...defaultExperiments, mobileApp: true },
+  experiments: { ...defaultExperiments },
+  requireSignIn: false,
   appearance: defaultAppTheme,
   featureFlags: defaultFeatureFlags,
-  // Replaced per request with the origin the app reached us on.
   serverUrl: "https://demo.invalid",
+  serverId: "srv_demo",
+  routes: [
+    {
+      providerId: "direct",
+      kind: "custom",
+      displayName: "Manual",
+      url: "https://demo.invalid",
+    },
+  ],
+  serverAccess: {
+    effectiveUrl: "https://demo.invalid",
+    urlSource: "setting",
+    localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
+    providers: [
+      {
+        id: "direct",
+        displayName: "Manual",
+        description: "Use your own domain or network address.",
+        pluginId: null,
+        routeKind: "custom",
+        enabled: true,
+        availability: {
+          status: "available",
+          serverUrl: "https://demo.invalid",
+        },
+        urls: ["https://demo.invalid"],
+      },
+    ],
+  },
 });
 
-/** How long a thread shows "Working…" before the scripted reply lands. */
 export const REPLY_DELAY_MS = 1_800;
 
-/** Sent text beyond this is cut. The demo echoes input back to the sender only, but it should not echo megabytes. */
 export const MAX_MESSAGE_CHARS = 4_000;
 
-/** Sent turns kept per thread. Older ones fall off so a session cannot grow without bound. */
 export const MAX_TURNS_PER_THREAD = 20;
 
 const THREAD_PATH =
@@ -96,7 +120,6 @@ interface ThreadState {
 
 interface DemoWorldOptions {
   now?: () => number;
-  /** Runs `fn` after `ms`; swapped for a manual scheduler in tests. */
   schedule?: (fn: () => void, ms: number) => void;
 }
 
@@ -106,11 +129,6 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
 }
 
-/**
- * Everything outside the demo path. A reviewer who wanders into an
- * unimplemented corner should read "not part of the demo", not see an empty
- * screen that looks like a bug.
- */
 function notImplemented(method: string, path: string): Response {
   return json(
     {
@@ -145,15 +163,76 @@ async function readJson(request: Request): Promise<unknown> {
   }
 }
 
-/** The text of a prompt, as the composer sends it: text parts joined, attachments dropped. */
 function promptText(input: readonly PromptInput[]): string {
-  return input
-    .flatMap((part) => (part.type === "text" ? [part.text] : []))
-    .join("\n")
-    .slice(0, MAX_MESSAGE_CHARS);
+  return sliceUtf16Head(
+    input
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("\n"),
+    MAX_MESSAGE_CHARS,
+  );
+}
+
+function uiPreferenceEntry<Key extends UiPreferenceKey>(key: Key) {
+  return { revision: 0, value: getUiPreferenceDefault(key) };
+}
+
+function createUiPreferences(): UiPreferenceEntries {
+  return {
+    "sidebar.organizationMode": uiPreferenceEntry("sidebar.organizationMode"),
+    "sidebar.threadGrouping.environment": uiPreferenceEntry(
+      "sidebar.threadGrouping.environment",
+    ),
+    "sidebar.chronologicalSort": uiPreferenceEntry("sidebar.chronologicalSort"),
+    "sidebar.sortDirection": uiPreferenceEntry("sidebar.sortDirection"),
+    "sidebar.sectionOrder": uiPreferenceEntry("sidebar.sectionOrder"),
+    "sidebar.manualSectionOrder": uiPreferenceEntry(
+      "sidebar.manualSectionOrder",
+    ),
+    "sidebar.machineSectionOrder": uiPreferenceEntry(
+      "sidebar.machineSectionOrder",
+    ),
+    "sidebar.hiddenGroups": uiPreferenceEntry("sidebar.hiddenGroups"),
+    "sidebar.footerOrder": uiPreferenceEntry("sidebar.footerOrder"),
+    "sidebar.hiddenFooterItems": uiPreferenceEntry("sidebar.hiddenFooterItems"),
+    "sidebar.pluginPanelOrder": uiPreferenceEntry("sidebar.pluginPanelOrder"),
+    "sidebar.visiblePluginPanels": uiPreferenceEntry(
+      "sidebar.visiblePluginPanels",
+    ),
+    "sidebar.navigationProvider": uiPreferenceEntry(
+      "sidebar.navigationProvider",
+    ),
+    "sidebar.threadListProvider": uiPreferenceEntry(
+      "sidebar.threadListProvider",
+    ),
+    "sidebar.updates.providerCli": uiPreferenceEntry(
+      "sidebar.updates.providerCli",
+    ),
+    "sidebar.updates.skipped": uiPreferenceEntry("sidebar.updates.skipped"),
+    "composer.provider": uiPreferenceEntry("composer.provider"),
+    "diff.provider": uiPreferenceEntry("diff.provider"),
+    "sourceCode.provider": uiPreferenceEntry("sourceCode.provider"),
+    "threadHeader.titleProvider": uiPreferenceEntry(
+      "threadHeader.titleProvider",
+    ),
+    "threadRail.outlineProvider": uiPreferenceEntry(
+      "threadRail.outlineProvider",
+    ),
+    "fileOpener.byExtension": uiPreferenceEntry("fileOpener.byExtension"),
+    "fileOpener.byFilename": uiPreferenceEntry("fileOpener.byFilename"),
+    "codeFence.byLanguage": uiPreferenceEntry("codeFence.byLanguage"),
+    "messageDirective.byName": uiPreferenceEntry("messageDirective.byName"),
+    "infoPanel.collapsedSections": uiPreferenceEntry(
+      "infoPanel.collapsedSections",
+    ),
+    "threadContextCard.pinned": uiPreferenceEntry("threadContextCard.pinned"),
+    "threadContextCard.collapsedSections": uiPreferenceEntry(
+      "threadContextCard.collapsedSections",
+    ),
+  };
 }
 
 export class DemoWorld {
+  private uiPreferences = createUiPreferences();
   private readonly now: () => number;
   private readonly schedule: (fn: () => void, ms: number) => void;
   private readonly threads = new Map<string, ThreadState>(
@@ -170,15 +249,10 @@ export class DemoWorld {
     this.schedule = options.schedule ?? ((fn, ms) => setTimeout(fn, ms));
   }
 
-  /** Receives every realtime notice the world would push to its client. */
-  onChanged(listener: (message: ThreadChangedMessage) => void): () => void {
+  onChanged(listener: (message: ThreadChangedMessage) => void): void {
     this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
   }
 
-  /** Answers a WebSocket frame from the app: pong for ping, nothing otherwise. */
   socketReply(raw: string): string | null {
     let parsed: unknown;
     try {
@@ -186,8 +260,6 @@ export class DemoWorld {
     } catch {
       return null;
     }
-    // Subscriptions are ignored on purpose: this world belongs to one client,
-    // so it already sees everything.
     return pingMessageSchema.safeParse(parsed).success
       ? JSON.stringify({ type: "pong" })
       : null;
@@ -215,6 +287,44 @@ export class DemoWorld {
       switch (api) {
         case "/system/config":
           return json(this.systemConfig(origin));
+        case "/preferences/ui":
+          return json({
+            preferences: this.uiPreferences,
+          } satisfies UiPreferencesResponse);
+        case "/plugins/safe-mode":
+          return json({ enabled: false });
+        case "/server/move":
+          return json({
+            move: null,
+            lastMove: null,
+          } satisfies ServerMoveStatusResponse);
+        case "/system/app-update":
+          return json({
+            activity: { phase: "idle" },
+            autoUpdate: false,
+            available: null,
+            availableSkipped: false,
+            blocked: null,
+            current: { commit: null, version: SYSTEM_VERSION.currentVersion },
+            lastResult: null,
+            runningThreadCount: 0,
+            scheduled: null,
+            support: { kind: "unsupported", reason: "unmanaged" },
+          } satisfies SystemAppUpdateStatus);
+        case "/system/cli-command":
+          return json({
+            installedPath: null,
+            onPath: false,
+            shadowedBy: null,
+            supported: false,
+          } satisfies SystemCliCommandStatus);
+        case "/system/cli-command":
+          return json({
+            installedPath: null,
+            onPath: false,
+            shadowedBy: null,
+            supported: false,
+          } satisfies SystemCliCommandStatus);
         case "/system/version":
           return json(SYSTEM_VERSION);
         case "/system/execution-options":
@@ -236,6 +346,21 @@ export class DemoWorld {
       }
     }
 
+    const preference = /^\/preferences\/ui\/([^/]+)$/u.exec(api);
+    if (preference && request.method === "PUT") {
+      const key = preference[1];
+      if (!isUiPreferenceKey(key)) return notImplemented(request.method, api);
+      return this.updateUiPreference(request, key);
+    }
+
+    if (
+      request.method === "POST" &&
+      api === "/plugins/thread-list/rpc/listPreferences"
+    ) {
+      await request.arrayBuffer();
+      return json({ ok: true, result: { preferences: {} } });
+    }
+
     const match = THREAD_PATH.exec(api);
     if (!match) return null;
     const [, threadId, sub = ""] = match;
@@ -248,6 +373,39 @@ export class DemoWorld {
     if (request.method === "PUT" && sub === "tabs")
       return this.handleUpdateTabs(request);
     return null;
+  }
+
+  private async updateUiPreference<Key extends UiPreferenceKey>(
+    request: Request,
+    key: Key,
+  ): Promise<Response> {
+    const body = updateUiPreferenceRequestSchema.safeParse(
+      await readJson(request),
+    );
+    if (!body.success) return badRequest(body.error);
+    const value = parseUiPreferenceValue(key, body.data.value);
+    if (!value.success) {
+      return json(
+        { error: { code: "invalid_request", message: value.message } },
+        400,
+      );
+    }
+    const current = this.uiPreferences[key];
+    if (current.revision !== body.data.expectedRevision) {
+      return json(
+        {
+          error: {
+            code: "ui_preference_conflict",
+            message: "UI preference changed on another client",
+            details: { currentRevision: current.revision },
+          },
+        },
+        409,
+      );
+    }
+    const entry = { revision: current.revision + 1, value: value.value };
+    this.uiPreferences = { ...this.uiPreferences, [key]: entry };
+    return json({ key, ...entry });
   }
 
   private handleThreadGet(
@@ -276,6 +434,7 @@ export class DemoWorld {
       case "child-summary":
         return json({
           nonDeletedChildCount: 0,
+          unarchivedDescendantCount: 0,
         } satisfies ThreadChildSummaryResponse);
       default:
         return null;
@@ -299,8 +458,6 @@ export class DemoWorld {
       return json(threadResponse(this.view(state, now), now));
     }
     if (sub === "stop") {
-      // Stop lands the pending reply now rather than dropping it: the demo
-      // has nothing to interrupt, and an empty turn would look broken.
       const pending = state.turns.find((turn) => this.replyPending(turn, now));
       if (pending) {
         pending.sentAt = now - REPLY_DELAY_MS;
@@ -315,6 +472,7 @@ export class DemoWorld {
       if (!body.success) return badRequest(body.error);
       const message = queuedMessage({
         id: `qm_demo${this.nextQueuedId++}`,
+        threadId,
         content: body.data.input,
         now,
       });
@@ -345,18 +503,12 @@ export class DemoWorld {
       this.appendTurn(state, promptText(message.content), now);
       return json({
         ok: true,
-        queuedMessage: message,
+        delivery: "sent",
       } satisfies SendQueuedMessageResponse);
     }
     return null;
   }
 
-  /**
-   * The thread screen persists its panel tabs on open. A 501 here is not
-   * harmless: the app retries and stacks "Couldn't sync tabs" toasts over the
-   * timeline, which is what a reviewer would see and report as broken. The
-   * demo accepts the write and echoes it back without storing it.
-   */
   private async handleUpdateTabs(request: Request): Promise<Response> {
     const body = updateThreadTabsRequestSchema.safeParse(
       await readJson(request),
@@ -369,11 +521,6 @@ export class DemoWorld {
     return json(response);
   }
 
-  /**
-   * The probe that adds a server compares `serverUrl` with the URL the user
-   * typed and flags a mismatch, so the config reports whatever origin the
-   * request came in on.
-   */
   private systemConfig(origin: string): SystemConfigResponse {
     return { ...SYSTEM_CONFIG, serverUrl: origin };
   }
@@ -436,13 +583,19 @@ export class DemoWorld {
     }
     return {
       rows,
+      contextBoundarySeq: null,
+      completedTurnDisplay: "flat",
       maxSeq: seq,
+      tag: `demo:${threadId}:${seq}`,
       activePromptMode: null,
       activeThinking: null,
       activeWorkflows: [],
       activeBackgroundCommands: [],
+      pendingSteers: [],
       pendingTodos: null,
-      goal: null,
+      extensionStates: {},
+      providerCommands: null,
+      sessionOptions: null,
       modelFallback: null,
       contextWindowUsage: {
         estimated: false,
@@ -450,22 +603,14 @@ export class DemoWorld {
         usedTokens: 12_400,
       },
       timelinePage: {
-        kind: "latest",
-        segmentLimit: 20,
         returnedSegmentCount: 1,
-        hasOlderRows: false,
         olderCursor: null,
+        historySnapshot: "demo",
+        olderRowsSourceSeqEnd: null,
       },
     };
   }
 
-  /**
-   * Records a sent message. The user row appears at once and the thread turns
-   * busy; the scripted reply lands after REPLY_DELAY_MS. Both moments are
-   * announced over the socket so the app refetches, exactly as it would for a
-   * real turn. The reply is a function of time, not of the timer firing, so a
-   * lost timer only delays the second notice.
-   */
   private appendTurn(state: ThreadState, text: string, now: number): void {
     state.turns.push({ text, sentAt: now });
     if (state.turns.length > MAX_TURNS_PER_THREAD) {

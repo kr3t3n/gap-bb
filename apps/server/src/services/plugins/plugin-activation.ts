@@ -1,3 +1,4 @@
+import { reportPluginUpdatePhase } from "./plugin-update-progress.js";
 import { PLUGIN_SDK_VERSION } from "@bb/domain";
 import {
   getInstalledPlugin,
@@ -23,11 +24,10 @@ import {
 import {
   garbageCollectPluginArtifacts,
   pluginArtifactStorageRoot,
+  removePluginStateSnapshot,
 } from "./plugin-artifact-gc.js";
-import type {
-  PluginRuntimeStatus,
-  PluginServiceDeps,
-} from "./plugin-service-internal.js";
+import type { PluginRuntimeStatus } from "@bb/server-contract";
+import type { PluginServiceDeps } from "./plugin-service-internal.js";
 import type { PluginManifest } from "./manifest.js";
 
 export class PluginActivationRolledBackError extends Error {
@@ -55,7 +55,6 @@ interface PluginActivationContext {
   withArtifactLock: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
   withLifecycleLock: <T>(id: string, fn: () => Promise<T>) => Promise<T>;
   disposeOne: (id: string) => Promise<void>;
-  /** Resolves the load problem, or null once the row's sources are loaded. */
   loadOne: (row: InstalledPluginRow) => Promise<string | null>;
   restoreRegistration: (row: InstalledPluginRow) => void;
   provenanceForRow: (row: InstalledPluginRow) => PluginProvenance;
@@ -70,6 +69,7 @@ interface PluginActivationContext {
     readonly statusDetail: null;
   };
   sourceFingerprint: (row: InstalledPluginRow) => string;
+  installedUpdateVersion: (row: InstalledPluginRow) => { label: string };
   syncCliSkill: () => Promise<void>;
   notifyPluginsChanged: () => void;
 }
@@ -93,10 +93,12 @@ export function createPluginActivation(context: PluginActivationContext) {
     registrationMatchesForActivation,
     emptyPluginUpdateState,
     sourceFingerprint,
+    installedUpdateVersion,
     syncCliSkill,
     notifyPluginsChanged,
   } = context;
   const logger = deps.logger;
+  const startedAt = now();
 
   function requireRollbackMetadata(snapshot: PluginStateSnapshotRow) {
     if (
@@ -112,6 +114,7 @@ export function createPluginActivation(context: PluginActivationContext) {
     }
     return {
       candidateVersion: snapshot.rollbackCandidateVersion,
+      candidateLabel: snapshot.rollbackCandidateLabel,
       sourceFingerprint: snapshot.rollbackSourceFingerprint,
       bbVersion: snapshot.rollbackBbVersion,
       sdkVersion: snapshot.rollbackSdkVersion,
@@ -137,8 +140,6 @@ export function createPluginActivation(context: PluginActivationContext) {
       );
     }
     await disposeOne(snapshot.pluginId);
-    // Rollback is intentionally limited to bb-owned state. Effects the
-    // candidate already caused in external systems cannot be reversed.
     await restorePluginStateSnapshot({
       db: deps.db,
       dataDir: deps.dataDir,
@@ -153,6 +154,7 @@ export function createPluginActivation(context: PluginActivationContext) {
     if (
       !setInstalledPluginLastFailure(deps.db, snapshot.pluginId, {
         version: rollback.candidateVersion,
+        label: rollback.candidateLabel,
         detail: rollback.detail,
         at: now(),
       })
@@ -169,8 +171,6 @@ export function createPluginActivation(context: PluginActivationContext) {
         `plugin "${snapshot.pluginId}" failed to reload during rollback: ${runtime.detail ?? "unknown error"}`,
       );
     }
-    // Loading synchronizes schedule registrations; replay the captured host
-    // rows once more so rollback restores their exact run state.
     await restorePluginHostStateSnapshot({ db: deps.db, snapshotId });
     if (!setPluginStateSnapshotStatus(deps.db, snapshotId, "restored", now())) {
       throw new Error(`plugin rollback snapshot disappeared: ${snapshotId}`);
@@ -238,7 +238,9 @@ export function createPluginActivation(context: PluginActivationContext) {
         throw error;
       }
       let pointerWritten = false;
+      let candidateLabel = candidateVersion;
       try {
+        reportPluginUpdatePhase("activating");
         await args.beforePersist?.();
         const beforeWrite = getInstalledPlugin(deps.db, args.row.id);
         if (
@@ -263,6 +265,7 @@ export function createPluginActivation(context: PluginActivationContext) {
         });
         pointerWritten = true;
         const current = getInstalledPlugin(deps.db, args.row.id);
+        if (current) candidateLabel = installedUpdateVersion(current).label;
         stabilizingPluginIds.add(args.row.id);
         if (current) await loadOne(current);
         const immediate = statuses.get(args.row.id);
@@ -270,6 +273,7 @@ export function createPluginActivation(context: PluginActivationContext) {
           throw new Error(immediate.detail ?? "plugin failed to load");
         }
         if (stabilizationWindowMs > 0) {
+          reportPluginUpdatePhase("checking");
           const failure = await new Promise<string | null>((resolveFailure) => {
             let cancelWindow = () => {};
             const listener = (
@@ -316,6 +320,7 @@ export function createPluginActivation(context: PluginActivationContext) {
         if (
           !setPluginStateSnapshotRollbackPending(deps.db, snapshot.id, {
             candidateVersion,
+            candidateLabel,
             sourceFingerprint: sourceFingerprint(args.row),
             bbVersion: deps.appVersion,
             sdkVersion: PLUGIN_SDK_VERSION,
@@ -327,12 +332,20 @@ export function createPluginActivation(context: PluginActivationContext) {
             `plugin rollback snapshot ${snapshot.id} could not be marked pending`,
           );
         }
+        reportPluginUpdatePhase("rolling-back");
         await recoverRollbackWithinLifecycle(snapshot.id);
         throw new PluginActivationRolledBackError(
           `activation of ${args.manifest.version} failed and was rolled back: ${detail}; run apply update again to retry explicitly`,
         );
       } finally {
         stabilizingPluginIds.delete(args.row.id);
+      }
+      try {
+        await removePluginStateSnapshot(deps.db, snapshot);
+      } catch (error) {
+        logger.warn(
+          `plugin snapshot cleanup failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     });
     await syncCliSkill();
@@ -345,6 +358,7 @@ export function createPluginActivation(context: PluginActivationContext) {
       dataDir: deps.dataDir,
       now: now(),
       retentionMs: artifactRetentionMs,
+      snapshotsCreatedBefore: startedAt,
       warn: (message) => logger.warn(message),
     });
   }

@@ -1,26 +1,33 @@
+import { MobileAppSection } from "@/components/settings/MobileAppSection";
+import { DevicesSettingsSection } from "@/components/settings/DevicesSettingsSection";
+import { CliCommandSettingsSectionContent } from "@/components/settings/CliCommandSettingsSection";
+import { CliSkillsSettingsSectionContent } from "@/components/settings/CliSkillsSettingsSection";
 import { useEffect, useRef, useState } from "react";
 import { Route, Routes, useNavigate } from "react-router-dom";
 import {
   defaultAppTheme,
   defaultExperiments,
+  earlyAdopterExperiments,
   type AppTheme,
-  type Experiments,
-  type Host,
+  type ExperimentUpdates,
   defaultAppSettings,
   type AppSettings,
+  type PluginThemeMeta,
 } from "@bb/domain";
 import type {
-  ProviderUsage,
   WorkspaceOpenTarget,
   WorkspaceOpenTargetId,
 } from "@bb/host-daemon-contract";
-import { UsageLimitsSettingsSectionContent } from "@/components/settings/UsageLimitsSettingsSection";
 import { VoiceInputSettingsSectionContent } from "@/components/settings/VoiceInputSettingsSection";
+import { AiServicesSettingsSection } from "@/components/settings/AiServicesSettingsSection";
 import { ArchivedThreadsSettingsSection } from "@/components/settings/ArchivedThreadsSettingsSection";
 import { CommunitySettingsSection } from "@/components/settings/CommunitySettingsSection";
+import { FileOpenerChoicesSection } from "@/components/settings/PluginChoiceSettings";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { MarketplacesSettingsSection } from "@/components/settings/MarketplacesSettingsSection";
+import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
 import { MachinesSettingsSection } from "@/components/settings/MachinesSettingsSection";
+import { ProjectsSettingsSection } from "@/components/settings/ProjectsSettingsSection";
 import {
   SettingsStoryChrome,
   type SettingsStoryRoute,
@@ -32,17 +39,21 @@ import {
 } from "../../.ladle/settings-story-fixtures";
 import type { ThemePreference } from "@/hooks/useTheme";
 import type { AudioInputDeviceOption } from "@/hooks/useAudioInputDevices";
-import type { PreferredAudioInputDeviceId } from "@/lib/audio-input-device-preference";
-import { SETTINGS_MACHINE_ROUTE_PATH } from "@/lib/route-paths";
+import { useAudioInputDevicePreferenceValue } from "@/lib/audio-input-device-preference";
+import {
+  SETTINGS_MACHINE_ROUTE_PATH,
+  SETTINGS_PROJECT_ROUTE_PATH,
+} from "@/lib/route-paths";
 import {
   AppearanceSettingsSection,
-  DebugSettingsSection,
+  PrivacySettingsSection,
   ExperimentsSettingsSection,
   GeneralSettingsSection,
   LocalOpenTargetSettingsSection,
   type LocalOpenTargetSettingsSectionProps,
 } from "./SettingsView";
 import { MachineSettingsView } from "./MachineSettingsView";
+import { ProjectDetailSettingsView } from "./ProjectDetailSettingsView";
 import { ProvidersSettingsSection } from "@/components/settings/ProvidersSettingsSection";
 
 export default {
@@ -103,93 +114,15 @@ const connectedTargets: WorkspaceOpenTarget[] = [
   defaultAppTarget,
 ];
 
-function futureIso(minutesFromNow: number): string {
-  return new Date(Date.now() + minutesFromNow * 60_000).toISOString();
-}
-
-const usageFixture: {
-  codex: ProviderUsage;
-  "claude-code": ProviderUsage;
-  "acp-cursor": ProviderUsage;
-} = {
-  codex: {
-    status: "ok",
-    accountEmail: "sawyer@example.com",
-    planLabel: "Pro",
-    windows: [
-      {
-        label: "Current session",
-        resetsAt: futureIso(136),
-        usedPercent: 35,
-      },
-      {
-        label: "Weekly limit",
-        resetsAt: futureIso(48),
-        usedPercent: 74,
-      },
-    ],
-  },
-  "claude-code": {
-    status: "ok",
-    accountEmail: "sawyer@example.com",
-    planLabel: "Max (20x)",
-    windows: [
-      {
-        label: "Current session",
-        resetsAt: futureIso(179),
-        usedPercent: 3,
-      },
-      {
-        label: "Weekly limit",
-        resetsAt: futureIso(4 * 24 * 60),
-        usedPercent: 26,
-      },
-    ],
-  },
-  "acp-cursor": {
-    status: "ok",
-    accountEmail: "sawyer@example.com",
-    planLabel: "Pro",
-    windows: [
-      {
-        label: "Plan usage",
-        resetsAt: futureIso(14 * 24 * 60),
-        usedPercent: 72,
-      },
-      {
-        label: "On-demand spend",
-        resetsAt: futureIso(14 * 24 * 60),
-        usedPercent: 25,
-        cost: { usedUsdCents: 1_250, limitUsdCents: 5_000 },
-      },
-    ],
-  },
-};
-
-const usageHosts: Host[] = [
-  {
-    id: "host-macbook",
-    name: "MacBook Pro",
-    type: "persistent",
-    status: "connected",
-    lastSeenAt: Date.now(),
-    maxPermissionMode: "full",
-    lastRejectedProtocolVersion: null,
-    createdAt: 1,
-    updatedAt: 1,
-  },
-  {
-    id: "host-studio",
-    name: "Mac Studio",
-    type: "persistent",
-    status: "connected",
-    lastSeenAt: Date.now(),
-    maxPermissionMode: "full",
-    lastRejectedProtocolVersion: null,
-    createdAt: 1,
-    updatedAt: 1,
-  },
-];
+const themePackPalettes: PluginThemeMeta[] = Array.from(
+  { length: 180 },
+  (_, index) => ({
+    id: `plugin:theme-pack:palette-${index + 1}`,
+    pluginId: "theme-pack",
+    name: `Palette ${index + 1}`,
+    description: null,
+  }),
+);
 
 function useSettingsStoryState() {
   const [themePreference, setThemePreference] =
@@ -202,53 +135,62 @@ function useSettingsStoryState() {
     useState(false);
   const [openLinksInAppBrowser, setOpenLinksInAppBrowser] = useState(false);
   const [rewriteLocalhostLinks, setRewriteLocalhostLinks] = useState(true);
-  const [richTextEditing, setRichTextEditing] = useState(false);
   const [steerActiveThreadOnEnter, setSteerActiveThreadOnEnter] =
     useState(false);
-  const [streamerMode, setStreamerMode] = useState(false);
-  const [showUnhandledProviderEvents, setShowUnhandledProviderEvents] =
+  const [confirmThreadArchive, setConfirmThreadArchive] = useState(true);
+  const [confirmDesktopQuit, setConfirmDesktopQuit] = useState(true);
+  const [keepHistoryAfterContextClear, setKeepHistoryAfterContextClear] =
     useState(false);
-  const [preferredAudioInputDeviceId, setPreferredAudioInputDeviceId] =
-    useState<PreferredAudioInputDeviceId>("studio-mic");
+  const [summarizeShellCommands, setSummarizeShellCommands] = useState(true);
+  const [streamerMode, setStreamerMode] = useState(false);
+  const [telemetryEnabled, setTelemetryEnabled] = useState(true);
+  const [managedBranchPrefix, setManagedBranchPrefix] = useState(
+    defaultAppSettings.managedBranchPrefix,
+  );
+  const [showDiagnosticEvents, setShowDiagnosticEvents] = useState(false);
   const [directoryTargetId, setDirectoryTargetId] =
     useState<StoredTargetId>("finder");
   const [fileTargetId, setFileTargetId] =
     useState<StoredTargetId>("default-app");
-  const [experiments, setExperiments] =
-    useState<Experiments>(defaultExperiments);
 
   return {
     appearance,
     directoryTargetId,
-    experiments,
     fileTargetId,
+    managedBranchPrefix,
     navigateToThreadAfterCreate,
     openLinksInAppBrowser,
-    preferredAudioInputDeviceId,
     rewriteLocalhostLinks,
-    richTextEditing,
     steerActiveThreadOnEnter,
+    confirmThreadArchive,
+    setConfirmThreadArchive,
+    confirmDesktopQuit,
+    setConfirmDesktopQuit,
+    keepHistoryAfterContextClear,
+    setKeepHistoryAfterContextClear,
+    summarizeShellCommands,
+    setSummarizeShellCommands,
     streamerMode,
-    showUnhandledProviderEvents,
+    telemetryEnabled,
+    setTelemetryEnabled,
+    showDiagnosticEvents,
     setAppearance,
     setDirectoryTargetId,
-    setExperiments,
     setFileTargetId,
+    setManagedBranchPrefix,
     setNavigateToThreadAfterCreate,
     setOpenLinksInAppBrowser,
-    setPreferredAudioInputDeviceId,
     setRewriteLocalhostLinks,
-    setRichTextEditing,
     setSteerActiveThreadOnEnter,
     setStreamerMode,
-    setShowUnhandledProviderEvents,
+    setShowDiagnosticEvents,
     setThemePreference,
     themePreference,
   };
 }
 
 function VoiceInputStory() {
-  const state = useSettingsStoryState();
+  const preferredDeviceId = useAudioInputDevicePreferenceValue();
 
   return (
     <VoiceInputSettingsSectionContent
@@ -256,9 +198,8 @@ function VoiceInputStory() {
       errorMessage={null}
       isLoading={false}
       isSupported={true}
-      onDeviceChange={state.setPreferredAudioInputDeviceId}
       onRefresh={() => undefined}
-      preferredDeviceId={state.preferredAudioInputDeviceId}
+      preferredDeviceId={preferredDeviceId}
     />
   );
 }
@@ -269,32 +210,68 @@ function GeneralSettingsStory({
   desktopBrowserAvailable?: boolean;
 }) {
   const state = useSettingsStoryState();
+  const [resumeThreadsAfterRestart, setResumeThreadsAfterRestart] =
+    useState(false);
+  const [terminalCopyOnSelect, setTerminalCopyOnSelect] = useState(true);
 
   return (
     <>
       <GeneralSettingsSection
+        resumeThreadsAfterRestart={resumeThreadsAfterRestart}
+        onResumeThreadsAfterRestartChange={setResumeThreadsAfterRestart}
+        confirmDesktopQuit={state.confirmDesktopQuit}
+        desktopQuitConfirmationAvailable={desktopBrowserAvailable}
+        onConfirmDesktopQuitChange={state.setConfirmDesktopQuit}
+        confirmThreadArchive={state.confirmThreadArchive}
+        onConfirmThreadArchiveChange={state.setConfirmThreadArchive}
+        keepHistoryAfterContextClear={state.keepHistoryAfterContextClear}
+        onKeepHistoryAfterContextClearChange={
+          state.setKeepHistoryAfterContextClear
+        }
+        summarizeShellCommands={state.summarizeShellCommands}
+        onSummarizeShellCommandsChange={state.setSummarizeShellCommands}
         desktopBrowserAvailable={desktopBrowserAvailable}
+        generalSettingsDisabled={false}
+        terminalCopyOnSelect={terminalCopyOnSelect}
+        onTerminalCopyOnSelectChange={setTerminalCopyOnSelect}
+        managedBranchPrefix={state.managedBranchPrefix}
+        onManagedBranchPrefixChange={state.setManagedBranchPrefix}
         navigateToThreadAfterCreate={state.navigateToThreadAfterCreate}
         onNavigateToThreadAfterCreateChange={
           state.setNavigateToThreadAfterCreate
         }
         onOpenLinksInAppBrowserChange={state.setOpenLinksInAppBrowser}
         onRewriteLocalhostLinksChange={state.setRewriteLocalhostLinks}
-        onRichTextEditingChange={state.setRichTextEditing}
         onSteerActiveThreadOnEnterChange={state.setSteerActiveThreadOnEnter}
-        onStreamerModeChange={state.setStreamerMode}
         openLinksInAppBrowser={state.openLinksInAppBrowser}
         rewriteLocalhostLinks={state.rewriteLocalhostLinks}
-        richTextEditing={state.richTextEditing}
         steerActiveThreadOnEnter={state.steerActiveThreadOnEnter}
-        steerActiveThreadOnEnterDisabled={false}
-        streamerMode={state.streamerMode}
-        streamerModeDisabled={false}
       />
-      <DebugSettingsSection
+      <CliCommandSettingsSectionContent
+        onChange={() => {}}
+        pending={false}
+        status={{
+          installedPath: null,
+          onPath: false,
+          shadowedBy: null,
+          supported: true,
+        }}
+      />
+      <CliSkillsSettingsSectionContent
+        hasConnectedMachine={false}
+        onOpenPicker={() => {}}
+        pending={false}
+        statusBadge={null}
+      />
+      <VoiceInputStory />
+      <PrivacySettingsSection
+        onStreamerModeChange={state.setStreamerMode}
+        telemetryEnabled={state.telemetryEnabled}
+        onTelemetryEnabledChange={state.setTelemetryEnabled}
+        streamerMode={state.streamerMode}
         disabled={false}
-        enabled={state.showUnhandledProviderEvents}
-        onEnabledChange={state.setShowUnhandledProviderEvents}
+        enabled={state.showDiagnosticEvents}
+        onEnabledChange={state.setShowDiagnosticEvents}
       />
     </>
   );
@@ -308,11 +285,13 @@ function AppearanceSettingsStory() {
       appearance={state.appearance}
       appearanceDisabled={false}
       customThemes={["Monochrome Lab", "Low Contrast"]}
-      pluginThemes={[]}
+      pluginThemes={themePackPalettes}
       faviconColor={state.appearance.faviconColor}
       onAppearanceThemeChange={(themeId) =>
         state.setAppearance((current) => ({ ...current, themeId }))
       }
+      onAppearanceThemePrefetch={() => undefined}
+      onAppearanceThemePreview={() => undefined}
       onCreatePalette={() => undefined}
       onFaviconColorChange={(faviconColor) =>
         state.setAppearance((current) => ({ ...current, faviconColor }))
@@ -335,81 +314,39 @@ function FilePreferencesStory() {
   }
 
   return (
-    <LocalOpenTargetSettingsSection
-      accessState="available"
-      directoryTargetId={state.directoryTargetId}
-      fileTargetId={state.fileTargetId}
-      hasDaemon={true}
-      onDirectoryTargetChange={handleDirectoryTargetChange}
-      onFileTargetChange={handleFileTargetChange}
-      onRequestAccess={async () => true}
-      targets={connectedTargets}
-    />
+    <>
+      <LocalOpenTargetSettingsSection
+        accessState="available"
+        directoryTargetId={state.directoryTargetId}
+        fileTargetId={state.fileTargetId}
+        hasDaemon={true}
+        onDirectoryTargetChange={handleDirectoryTargetChange}
+        onFileTargetChange={handleFileTargetChange}
+        onRequestAccess={async () => true}
+        targets={connectedTargets}
+      />
+      <FileOpenerChoicesSection />
+    </>
   );
 }
 
 function ExperimentsStory() {
-  const state = useSettingsStoryState();
+  const [earlyAdopter, setEarlyAdopter] = useState(false);
+  const [overrides, setOverrides] = useState<ExperimentUpdates>({});
 
   return (
     <ExperimentsSettingsSection
-      changelogPreviewEnabled={state.experiments.changelogPreview}
       disabled={false}
-      editMessagesEnabled={state.experiments.editMessages}
-      mobileAppEnabled={state.experiments.mobileApp}
-      providerSessionReapingEnabled={state.experiments.providerSessionReaping}
-      timelineWindowingEnabled={state.experiments.timelineWindowing}
-      onChangelogPreviewEnabledChange={(enabled) =>
-        state.setExperiments((current) => ({
-          ...current,
-          changelogPreview: enabled,
-        }))
-      }
-      onEditMessagesEnabledChange={(enabled) =>
-        state.setExperiments((current) => ({
-          ...current,
-          editMessages: enabled,
-        }))
-      }
-      onMobileAppEnabledChange={(enabled) =>
-        state.setExperiments((current) => ({
-          ...current,
-          mobileApp: enabled,
-        }))
-      }
-      onProviderSessionReapingEnabledChange={(enabled) =>
-        state.setExperiments((current) => ({
-          ...current,
-          providerSessionReaping: enabled,
-        }))
-      }
-      onTimelineWindowingEnabledChange={(enabled) =>
-        state.setExperiments((current) => ({
-          ...current,
-          timelineWindowing: enabled,
-        }))
-      }
-    />
-  );
-}
-
-function UsageLimitsStory() {
-  const [isFetching, setIsFetching] = useState(false);
-  const [selectedHostId, setSelectedHostId] = useState("host-macbook");
-
-  return (
-    <UsageLimitsSettingsSectionContent
-      usage={usageFixture}
-      isLoading={false}
-      isError={false}
-      isFetching={isFetching}
-      onRefresh={() => {
-        setIsFetching(true);
-        window.setTimeout(() => setIsFetching(false), 500);
+      earlyAdopter={earlyAdopter}
+      onEarlyAdopterChange={setEarlyAdopter}
+      experiments={{
+        ...(earlyAdopter ? earlyAdopterExperiments : defaultExperiments),
+        ...overrides,
       }}
-      hosts={usageHosts}
-      selectedHostId={selectedHostId}
-      onSelectHost={setSelectedHostId}
+      performanceDiagnosticsAvailable={true}
+      onExperimentChange={(key, enabled) =>
+        setOverrides((current) => ({ ...current, [key]: enabled }))
+      }
     />
   );
 }
@@ -421,7 +358,9 @@ function ProvidersSettingsStory() {
     <ProvidersSettingsSection
       disabled={false}
       generalSettings={generalSettings}
-      onGeneralSettingsChange={setGeneralSettings}
+      onGeneralSettingsChange={(patch) =>
+        setGeneralSettings((current) => ({ ...current, ...patch }))
+      }
     />
   );
 }
@@ -437,41 +376,62 @@ function SettingsStoryContent({ route }: { route: SettingsStoryRoute }) {
       </Routes>
     );
   }
+  if (route.kind === "project") {
+    return (
+      <Routes>
+        <Route
+          path={SETTINGS_PROJECT_ROUTE_PATH}
+          element={<ProjectDetailSettingsView />}
+        />
+      </Routes>
+    );
+  }
 
   switch (route.id) {
     case "providers":
       return <ProvidersSettingsStory />;
+    case "ai-services":
+      return <AiServicesSettingsSection />;
     case "appearance":
       return <AppearanceSettingsStory />;
     case "keyboard":
       return <KeyboardSettingsSection />;
-    case "usage":
-      return <UsageLimitsStory />;
     case "files":
       return <FilePreferencesStory />;
+    case "projects":
+      return <ProjectsSettingsSection />;
     case "machines":
       return <MachinesSettingsSection />;
+    case "environment-variables":
+      return <MachineEnvironmentSettings />;
     case "updates":
       return <SettingsUpdatesStory />;
+    case "mobile":
+      return <MobileAppSection />;
+    case "devices":
+      return <DevicesSettingsSection />;
     case "experiments":
       return <ExperimentsStory />;
     case "marketplaces":
       return <MarketplacesSettingsSection />;
     case "community":
-      return <CommunitySettingsSection />;
+      return (
+        <CommunitySettingsSection
+          setupGuideDisabled={false}
+          onReplaySetupGuide={() => undefined}
+        />
+      );
     case "archived":
       return <ArchivedThreadsSettingsSection />;
     case "general":
       return (
         <>
           <GeneralSettingsStory desktopBrowserAvailable />
-          <VoiceInputStory />
         </>
       );
   }
 }
 
-/** One chrome-wrapped story with real navigation between Settings subpages. */
 export function FullPage() {
   const navigate = useNavigate();
   const route = useSettingsStoryRoute();
@@ -483,13 +443,13 @@ export function FullPage() {
       new URLSearchParams(window.location.hash.slice(1)).get("settingsPath") ??
       new URLSearchParams(window.location.search).get("settingsPath");
     if (storyPath?.startsWith("/settings") === true) {
-      navigate(storyPath, { replace: true });
+      void navigate(storyPath, { replace: true });
     }
   }, [navigate]);
 
   return (
     <SettingsStoryFixtures>
-      <SettingsStoryChrome contentOwnsPageShell={route.kind === "machine"}>
+      <SettingsStoryChrome contentOwnsPageShell={route.kind !== "section"}>
         <SettingsStoryContent route={route} />
       </SettingsStoryChrome>
     </SettingsStoryFixtures>

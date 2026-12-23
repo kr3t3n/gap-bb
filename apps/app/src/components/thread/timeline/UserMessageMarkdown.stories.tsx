@@ -1,6 +1,7 @@
 import type { PromptMentionResource, PromptTextMention } from "@bb/domain";
+import { useStoryMessageActions } from "@/components/thread/timeline/story-message-actions";
+import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
 import type { TimelineConversationTurnRequest } from "@bb/server-contract";
-import type { TimelineTitleLink } from "@bb/thread-view";
 import type { ReactNode } from "react";
 import { ConversationMessageContent } from "@/components/thread/timeline/ConversationMessageContent";
 import {
@@ -13,8 +14,6 @@ export default {
   title: "thread/timeline/User Message Markdown",
 };
 
-// ThreadTimelinePane caps content at 760px; match it so the bubble reflects
-// production width.
 function TimelineStage({
   children,
   revealMessageActions = false,
@@ -33,14 +32,6 @@ function TimelineStage({
   );
 }
 
-function resolveThreadLink(link: TimelineTitleLink): string | null {
-  return link.kind === "thread"
-    ? `/projects/proj_demo/threads/${link.threadId}`
-    : null;
-}
-
-// File/command pills render interactive when a click action resolves; a no-op
-// keeps the story self-contained while still showing the interactive style.
 const resolveMentionLink = () => () => {};
 
 const acceptedMessage: TimelineConversationTurnRequest = {
@@ -49,7 +40,6 @@ const acceptedMessage: TimelineConversationTurnRequest = {
   status: "accepted",
 };
 
-// Builds a mention spanning the first occurrence of `token` in `text`.
 function mentionAt(
   text: string,
   token: string,
@@ -62,29 +52,33 @@ function mentionAt(
 function UserMessage({
   text,
   mentions = [],
-  onAddToChat,
+  composerHost,
   revealMessageActions = false,
 }: {
   text: string;
   mentions?: readonly PromptTextMention[];
-  onAddToChat?: (text: string) => void;
+  composerHost?: PluginComposerHost;
   revealMessageActions?: boolean;
 }) {
+  const actions = useStoryMessageActions({
+    role: "user",
+    text,
+    ...(composerHost === undefined ? {} : { composerHost }),
+  });
   return (
     <TimelineStage revealMessageActions={revealMessageActions}>
       <ConversationMessageContent
         role="user"
         initiator="user"
-        originKind={null}
         senderThreadId={null}
         senderThreadTitle={null}
         senderIsPluginSideChat={false}
-        resolveSegmentLinkHref={resolveThreadLink}
         resolveMentionLink={resolveMentionLink}
-        onAddToChat={onAddToChat}
+        actions={actions}
         systemMessageKind="unlabeled"
         systemMessageSubject={null}
         text={text}
+        timestamp={0}
         attachments={null}
         mentions={mentions}
         projectId="proj_demo"
@@ -143,7 +137,6 @@ const QUOTE_BODY = [
   "Which phase is safe to deploy on a Friday?",
 ].join("\n");
 
-// Long enough to overflow the collapsed clamp and reveal "Show more".
 const LONG_BODY = [
   "# Migration rollout",
   "",
@@ -156,7 +149,6 @@ const LONG_BODY = [
 
 export function Overview() {
   const promptDraft = useStoryPromptDraft();
-  const handleAddToChat = promptDraft.addQuote;
 
   return (
     <StoryCard>
@@ -164,7 +156,10 @@ export function Overview() {
         label="formatting (hover)"
         hint="production behavior — hover or focus the message to reveal actions"
       >
-        <UserMessage text={FORMATTING_BODY} onAddToChat={handleAddToChat} />
+        <UserMessage
+          text={FORMATTING_BODY}
+          composerHost={promptDraft.composerHost}
+        />
       </StoryRow>
       <StoryRow
         label="mentions"
@@ -173,7 +168,7 @@ export function Overview() {
         <UserMessage
           text={MENTIONS_BODY}
           mentions={MENTIONS}
-          onAddToChat={handleAddToChat}
+          composerHost={promptDraft.composerHost}
           revealMessageActions
         />
       </StoryRow>
@@ -183,7 +178,7 @@ export function Overview() {
       >
         <UserMessage
           text={QUOTE_BODY}
-          onAddToChat={handleAddToChat}
+          composerHost={promptDraft.composerHost}
           revealMessageActions
         />
       </StoryRow>
@@ -193,7 +188,7 @@ export function Overview() {
       >
         <UserMessage
           text={LONG_BODY}
-          onAddToChat={handleAddToChat}
+          composerHost={promptDraft.composerHost}
           revealMessageActions
         />
       </StoryRow>
@@ -203,6 +198,100 @@ export function Overview() {
       >
         <StoryDraftPromptBox draft={promptDraft} />
       </StoryRow>
+    </StoryCard>
+  );
+}
+
+const MARKER_WIDTH_CASES = [
+  {
+    label: "1–9",
+    text: Array.from(
+      { length: 9 },
+      (_, index) => `${index + 1}. Item ${index + 1}`,
+    ).join("\n"),
+  },
+  { label: "10–12", text: "10. Item ten\n11. Item eleven\n12. Item twelve" },
+  {
+    label: "98–101",
+    text: "98. Item ninety-eight\n99. Item ninety-nine\n100. Item one hundred\n101. Item one hundred one",
+  },
+  {
+    label: "Nested 7–11",
+    text: "1. Outer item\n\n   7. Nested seven\n   8. Nested eight\n   9. Nested nine\n   10. Nested ten\n   11. Nested eleven\n\n2. Another outer item",
+  },
+];
+
+export function OrderedListMarkers() {
+  return (
+    <StoryCard>
+      {(["user", "assistant"] as const).map((role) => (
+        <StoryRow
+          key={role}
+          label={role}
+          hint="single, double, triple digits and nested lists"
+        >
+          <div data-marker-width-role={role} className="w-full space-y-4">
+            {MARKER_WIDTH_CASES.map(({ label, text }) => (
+              <div key={label}>
+                <div className="mb-2 text-sm text-muted-foreground">
+                  {label}
+                </div>
+                {role === "user" ? (
+                  <UserMessage text={text} />
+                ) : (
+                  <TimelineStage>
+                    <ConversationMessageContent
+                      role="assistant"
+                      id="msg_marker_widths"
+                      threadId="thr_demo"
+                      turnId="turn_demo"
+                      text={text}
+                      timestamp={0}
+                      attachments={null}
+                      showActions={false}
+                      mobileActionDisplay="inline"
+                      streaming={false}
+                    />
+                  </TimelineStage>
+                )}
+              </div>
+            ))}
+          </div>
+        </StoryRow>
+      ))}
+    </StoryCard>
+  );
+}
+
+const OVERFLOW_CASES = [
+  {
+    label: "quoted table",
+    text: "> | No image attachments | app only | — |\n> | --- | --- | --- |\n\nWhat does this mean?",
+  },
+  {
+    label: "wide code",
+    text:
+      "```text\n" +
+      "unbroken_output_".repeat(80) +
+      "\n```\nWhat does this mean?",
+  },
+  {
+    label: "long word",
+    text: "unbroken".repeat(40),
+  },
+  { label: "tall message", text: LONG_BODY },
+];
+
+export function Overflow() {
+  return (
+    <StoryCard>
+      {OVERFLOW_CASES.map(({ label, text }) => (
+        <StoryRow key={label} label={label}>
+          <div className="w-full" data-overflow-case={label}>
+            <UserMessage text={text} />
+          </div>
+        </StoryRow>
+      ))}
     </StoryCard>
   );
 }

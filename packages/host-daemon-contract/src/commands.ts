@@ -1,7 +1,14 @@
 import {
-  acpPermissionCliSchema,
-  acpNativeReasoningSchema,
-  acpReasoningCliSchema,
+  desktopBrowserBrokerChallengeSchema,
+  desktopBrowserBrokerProofSchema,
+  desktopBrowserCommandSchemas,
+  desktopBrowserResultSchemas,
+} from "./desktop-browser.js";
+import {
+  serverMoveCommandSchemas,
+  serverMoveResultSchemas,
+} from "./server-move.js";
+import {
   availableModelSchema,
   discoveredWorkspacePropertiesSchema,
   dynamicToolSchema,
@@ -9,25 +16,24 @@ import {
   pendingInteractionResolutionSchema,
   permissionModeSchema,
   promptInputSchema,
-  projectSourceCheckoutSchema,
   providerForkSchema,
-  threadGitDiffResponseSchema,
-  workspaceProvisionTypeSchema,
   runtimeThreadExecutionOptionsSchema,
-  provisioningTranscriptEntrySchema,
-  rawDiffFileStatSchema,
-  workspaceDiffTargetSchema,
-  workspaceStatusSchema,
-  gitHostPullRequestSchema,
   clientTurnRequestIdSchema,
-  gitBranchNameSchema,
   jsonObjectSchema,
   jsonValueSchema,
-  providerNativeSkillRootsSchema,
-  BRANCH_LIST_LIMIT_MAX,
-  BRANCH_LIST_QUERY_MAX_LENGTH,
+  providerNativeRootsSchema,
+  FILE_LIST_EXCLUDE_NAME_MAX_LENGTH,
+  FILE_LIST_EXCLUDE_NAMES_MAX,
   FILE_LIST_LIMIT_MAX,
   FILE_LIST_QUERY_MAX_LENGTH,
+  PATH_LIST_ROOT_PATHS_MAX,
+  flattenPromptInputGroups,
+  BRANCH_LIST_LIMIT_MAX,
+  BRANCH_LIST_QUERY_MAX_LENGTH,
+  gitBranchNameSchema,
+  gitBranchOptionsSchema,
+  gitCheckoutRefSchema,
+  gitSourceInspectionSchema,
 } from "@bb/domain";
 import { z } from "zod";
 import {
@@ -37,32 +43,29 @@ import {
   providerCliInstallEventSchema,
   providerCliInstallActionKindSchema,
 } from "./local.js";
-import { workspaceResolutionFailureSchema } from "./workspace.js";
 import { HOST_ARTIFACT_MAX_BYTES } from "./protocol.js";
 import {
-  experimental_providerHealthSchema,
-  experimental_providerHealthResultSchema,
-  experimental_providerInstallationStatusSchema,
-  experimental_providerUsageResultSchema,
-  experimental_providerUsageSchema,
-  experimental_providerUsageWindowSchema,
+  commandListResultSchema as providerCommandListResultSchema,
+  providerHealthResultSchema,
+  providerInstallationStatusSchema,
+  providerUsageResultSchema,
+  providerUsageSchema,
+  providerUsageWindowSchema,
 } from "@bb/provider-bridge-protocol";
 
 export {
-  DAEMON_BUNDLED_PROVIDER_BRIDGE_IDS,
   HOST_ARTIFACT_MAX_BYTES,
+  HOST_DAEMON_COMPATIBLE_PROTOCOL_VERSIONS,
+  HOST_DAEMON_DESKTOP_BROKER_PROOF_PROTOCOL_VERSION,
+  HOST_DAEMON_ENVIRONMENT_CLEANUP_INSPECTION_PROTOCOL_VERSION,
   HOST_DAEMON_PROTOCOL_VERSION,
+  hostDaemonSupportsDesktopBrokerProof,
+  hostDaemonSupportsEnvironmentCleanupInspection,
+  isCompatibleHostDaemonProtocolVersion,
 } from "./protocol.js";
-export {
-  workspaceResolutionFailureCodeSchema,
-  workspaceResolutionFailureSchema,
-  type WorkspaceResolutionFailure,
-  type WorkspaceResolutionFailureCode,
-} from "./workspace.js";
 
 export {
-  BRANCH_LIST_LIMIT_MAX,
-  BRANCH_LIST_QUERY_MAX_LENGTH,
+  FILE_LIST_EXCLUDE_NAMES_MAX,
   FILE_LIST_LIMIT_MAX,
   FILE_LIST_QUERY_MAX_LENGTH,
 } from "@bb/domain";
@@ -71,7 +74,6 @@ const INJECTED_SKILL_NAME_PATTERN =
 
 export const workspaceContextSchema = z.object({
   workspacePath: z.string().min(1),
-  workspaceProvisionType: workspaceProvisionTypeSchema,
 });
 export type WorkspaceContext = z.infer<typeof workspaceContextSchema>;
 
@@ -91,7 +93,6 @@ function isConnectBaseDomain(value: string): boolean {
   }
 }
 
-/** Gate identity derived and assigned by the enrolled host daemon. */
 export const hostDaemonConnectTunnelIdentitySchema = z
   .object({
     label: z
@@ -154,115 +155,19 @@ export type HostDaemonInjectedSkillSource = z.infer<
   typeof hostDaemonInjectedSkillSourceSchema
 >;
 
-export const hostDaemonAcpLaunchSpecSchema = z
-  .object({
-    displayName: z.string().min(1),
-    command: z.string().min(1),
-    args: z.array(z.string()),
-    env: z.record(z.string().min(1), z.string()),
-    cwd: z.string().min(1).optional(),
-    modelCli: z
-      .object({
-        listArgs: z.array(z.string()),
-        selectFlag: z.string().min(1).optional(),
-        primaryModels: z.array(z.string()),
-      })
-      .strict()
-      .transform((modelCli) =>
-        modelCli.listArgs.length > 0 ? modelCli : undefined,
-      )
-      .optional(),
-    reasoningCli: acpReasoningCliSchema.optional(),
-    nativeReasoning: acpNativeReasoningSchema.optional(),
-    nativeSkillRoots: providerNativeSkillRootsSchema.optional(),
-    permissionCli: acpPermissionCliSchema.optional(),
-  })
-  .strict();
-export type HostDaemonAcpLaunchSpec = z.infer<
-  typeof hostDaemonAcpLaunchSpecSchema
->;
-
-export function normalizeHostDaemonAcpLaunchSpec(
-  spec: HostDaemonAcpLaunchSpec,
-): HostDaemonAcpLaunchSpec {
-  const {
-    displayName,
-    command,
-    args,
-    env,
-    cwd,
-    modelCli,
-    reasoningCli,
-    nativeReasoning,
-    nativeSkillRoots,
-    permissionCli,
-  } = spec;
-  const permissionCliHasMode =
-    permissionCli?.full !== undefined ||
-    permissionCli?.workspaceWrite !== undefined ||
-    permissionCli?.readonly !== undefined;
-  return {
-    displayName,
-    command,
-    args,
-    env,
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(modelCli !== undefined && modelCli.listArgs.length > 0
-      ? { modelCli }
-      : {}),
-    ...(reasoningCli !== undefined ? { reasoningCli } : {}),
-    ...(nativeReasoning !== undefined ? { nativeReasoning } : {}),
-    ...(nativeSkillRoots !== undefined ? { nativeSkillRoots } : {}),
-    ...(permissionCli !== undefined && permissionCliHasMode
-      ? { permissionCli }
-      : {}),
-  };
-}
-
-/**
- * How the daemon obtains the provider bridge for a provider. Every provider is
- * plugin-declared, so every command that reaches a bridge carries one of these
- * — the source says which of the two delivery paths to take rather than
- * leaving the daemon to infer it from an absent field:
- *
- * - `"artifact"`: download the plugin's content-addressed host artifact from
- *   the server by digest, verify the bytes, cache it under the daemon data dir,
- *   and run it with the daemon's node through the bridge bootstrap.
- * - `"daemon-bundled"`: run the named bridge from the daemon's own bundle. Pi
- *   is the only one, because its agent tree cannot be inlined into a
- *   relocatable artifact ({@link DAEMON_BUNDLED_PROVIDER_BRIDGE_IDS}).
- */
 const hostDaemonBridgeLaunchSchema = z
   .object({
-    // The plugin that ships this bridge. It names the artifact to fetch, and
-    // it scopes the bridge process's own directories on the host — a bridge is
-    // a `bb.host` artifact like any other, so it gets the same plugin-scoped
-    // data directory a host worker does.
     pluginId: z.string().min(1),
-    source: z.discriminatedUnion("kind", [
-      z
-        .object({
-          kind: z.literal("artifact"),
-          digest: z.string().regex(/^[a-f0-9]{64}$/u),
-          byteLength: z.number().int().positive().max(HOST_ARTIFACT_MAX_BYTES),
-        })
-        .strict(),
-      z
-        .object({
-          kind: z.literal("daemon-bundled"),
-          id: z.string().min(1),
-        })
-        .strict(),
-    ]),
-    // The provider's server-validated capabilities, exactly the facts the
-    // runtime enforces before a command reaches the bridge: which execution
-    // options it accepts (permission modes, service tier) and which thread
-    // operations it offers (archive, rename, fork). The daemon has no
-    // registry, so without these it would have to guess a baseline and reject
-    // work the server already accepted.
+    source: z
+      .object({
+        kind: z.literal("artifact"),
+        digest: z.string().regex(/^[a-f0-9]{64}$/u),
+        byteLength: z.number().int().positive().max(HOST_ARTIFACT_MAX_BYTES),
+      })
+      .strict(),
     capabilities: z
       .object({
-        experimental_providerInstallation: z.boolean(),
+        providerInstallation: z.boolean(),
         supportsServiceTier: z.boolean(),
         permissionModes: z.array(permissionModeSchema).min(1),
         supportsThreadArchive: z.boolean(),
@@ -271,12 +176,6 @@ const hostDaemonBridgeLaunchSchema = z
       })
       .strict(),
     providerOptions: jsonObjectSchema,
-    /**
-     * Daemon environment variable names the bridge may read (the provider's
-     * declared `experimental_env.passthrough`). The daemon strips every
-     * inherited `BB_*` variable from provider processes and forwards exactly
-     * these. Always present; empty when the provider declared none.
-     */
     envPassthrough: z.array(z.string().min(1)),
   })
   .strict();
@@ -284,18 +183,60 @@ export type HostDaemonBridgeLaunch = z.infer<
   typeof hostDaemonBridgeLaunchSchema
 >;
 
+export const hostDaemonContributedEnvEntrySchema = z
+  .object({
+    name: z.string().regex(/^[A-Z_][A-Z0-9_]*$/u),
+    value: z.union([
+      z.string(),
+      z.object({ serverPath: z.string().startsWith("/") }).strict(),
+    ]),
+    source: z.union([
+      z.object({ plugin: z.string().min(1) }).strict(),
+      z
+        .object({
+          core: z.enum([
+            "machine-git",
+            "machine-environment",
+            "project-environment",
+            "thread-token",
+          ]),
+        })
+        .strict(),
+    ]),
+    reason: z.string(),
+    recordValue: z.boolean(),
+  })
+  .strict();
+export type HostDaemonContributedEnvEntry = z.infer<
+  typeof hostDaemonContributedEnvEntrySchema
+>;
+
+export const hostDaemonMcpServerSchema = z
+  .object({
+    name: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/u),
+    url: z.union([
+      z.url({ protocol: /^https?$/u }),
+      z.object({ serverPath: z.string().startsWith("/") }).strict(),
+    ]),
+    headers: z.record(z.string().min(1), z.string()),
+    source: z.object({ plugin: z.string().min(1) }).strict(),
+  })
+  .strict();
+export type HostDaemonMcpServer = z.infer<typeof hostDaemonMcpServerSchema>;
+
 const hostDaemonThreadRuntimeContextSchema = z
   .object({
     workspaceContext: workspaceContextSchema,
     projectId: z.string().min(1),
     providerId: z.string().min(1),
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
     options: runtimeThreadExecutionOptionsSchema,
     instructions: z.string().min(1),
+    additionalWorkspaceFolders: z.array(z.string().min(1)),
     dynamicTools: z.array(dynamicToolSchema),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema).default([]),
+    mcpServers: z.array(hostDaemonMcpServerSchema),
     injectedSkillSources: z.array(hostDaemonInjectedSkillSourceSchema),
-    disallowedTools: z.array(z.string()).optional(),
     instructionMode: instructionModeSchema,
   })
   .strict();
@@ -305,9 +246,12 @@ const hostDaemonExistingThreadRuntimeContextSchema =
     providerThreadId: z.string().min(1),
   });
 
-const turnResumeContextSchema =
-  hostDaemonExistingThreadRuntimeContextSchema.omit({
+const turnResumeContextSchema = hostDaemonExistingThreadRuntimeContextSchema
+  .omit({
     options: true,
+  })
+  .extend({
+    providerThreadPrompted: z.boolean(),
   });
 
 const hostDaemonEnvironmentTargetSchema = z
@@ -331,16 +275,6 @@ type HostDaemonPromptInput = z.infer<typeof promptInputSchema>;
 interface GroupedPromptInputCommand {
   input: HostDaemonPromptInput[];
   inputGroups?: HostDaemonPromptInput[][];
-}
-
-function flattenPromptInputGroups(
-  inputGroups: readonly HostDaemonPromptInput[][],
-): HostDaemonPromptInput[] {
-  return inputGroups.flatMap((inputGroup, index) =>
-    index === 0
-      ? inputGroup
-      : [{ type: "text" as const, text: "\n\n", mentions: [] }, ...inputGroup],
-  );
 }
 
 function refineGroupedInputMatchesFlatInput(
@@ -367,17 +301,9 @@ const threadStartCommandSchema = hostDaemonThreadTargetSchema
   .extend({
     type: z.literal("thread.start"),
     requestId: clientTurnRequestIdSchema,
-    // A fork start establishes the cloned provider session with an empty
-    // timeline (the runtime's no-input-no-turn guard leaves it idle), so it
-    // carries no input. A non-fork start always runs a first turn and requires
-    // at least one input, enforced by the refinement below.
     input: z.array(promptInputSchema),
     inputGroups: z.array(z.array(promptInputSchema).min(1)).min(1).optional(),
     threadStoragePath: z.string().min(1).optional(),
-    /** Present means fork the new thread from this source provider session
-     *  instead of starting fresh; absent means a normal start. The clone
-     *  retains the source history through `sourceProviderCheckpointId`; an
-     *  absent checkpoint clones the session tip. */
     fork: z
       .object({
         sourceProviderThreadId: z.string().min(1),
@@ -401,7 +327,6 @@ const threadRewindPrepareCommandSchema = hostDaemonThreadTargetSchema
   .merge(hostDaemonThreadRuntimeContextSchema)
   .extend({
     type: z.literal("thread.rewind.prepare"),
-    /** Server-minted per-attempt staging id; each lease owns one staged fork. */
     leaseId: z.string().min(1),
     sourceProviderThreadId: z.string().min(1),
     retainThroughProviderCheckpoint: z.string().min(1),
@@ -422,22 +347,16 @@ const turnSubmitTargetSchema = z.discriminatedUnion("mode", [
   z.object({
     mode: z.literal("auto"),
     expectedTurnId: z.string().min(1).nullable(),
+    interrupt: z.boolean(),
   }),
   z.object({
     mode: z.literal("steer"),
     expectedTurnId: z.string().min(1).nullable(),
+    interrupt: z.boolean(),
   }),
 ]);
 export type TurnSubmitTarget = z.infer<typeof turnSubmitTargetSchema>;
 
-/**
- * Submit input for an existing provider thread. The daemon chooses whether
- * auto-targeted input steers the live active turn or starts a new turn. The
- * nullable expected id is the server's snapshot; the daemon rechecks its
- * runtime so input sent while turn/started is still in flight is not mistaken
- * for a competing turn, and rejects instead of starting another turn if the
- * pending start does not produce an id within its bounded wait.
- */
 const turnSubmitCommandSchema = hostDaemonThreadTargetSchema
   .extend({
     type: z.literal("turn.submit"),
@@ -445,7 +364,6 @@ const turnSubmitCommandSchema = hostDaemonThreadTargetSchema
     input: z.array(promptInputSchema).min(1),
     inputGroups: z.array(z.array(promptInputSchema).min(1)).min(1).optional(),
     options: runtimeThreadExecutionOptionsSchema,
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
     resumeContext: turnResumeContextSchema,
     target: turnSubmitTargetSchema,
@@ -453,28 +371,35 @@ const turnSubmitCommandSchema = hostDaemonThreadTargetSchema
   .strict()
   .superRefine(refineGroupedInputMatchesFlatInput);
 
-/**
- * `interrupt` stops a live turn: the daemon waits for the runtime to learn the
- * active turn so the provider stop carries the right turn id. `release` only
- * unloads a runtime the server already knows is idle, so the daemon skips that
- * wait and the server leaves thread lifecycle state alone.
- */
 const threadStopIntentSchema = z.enum(["interrupt", "release"]);
 
 export type ThreadStopIntent = z.infer<typeof threadStopIntentSchema>;
+
+const threadStopAimSchema = z
+  .object({
+    turnId: z.string().min(1).nullable(),
+    requestIds: z.array(clientTurnRequestIdSchema),
+  })
+  .strict();
+
+export type ThreadStopAim = z.infer<typeof threadStopAimSchema>;
 
 export const threadStopCommandSchema = hostDaemonThreadTargetSchema
   .extend({
     type: z.literal("thread.stop"),
     intent: threadStopIntentSchema,
+    aimedAt: threadStopAimSchema.nullable(),
   })
   .strict();
+
+const threadStorageDeleteCommandSchema = hostDaemonThreadTargetSchema.extend({
+  type: z.literal("thread.storage.delete"),
+});
 
 const threadGoalClearCommandSchema = hostDaemonThreadTargetSchema
   .extend({
     type: z.literal("thread.goal.clear"),
     options: runtimeThreadExecutionOptionsSchema,
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
     resumeContext: turnResumeContextSchema,
   })
@@ -484,6 +409,13 @@ const threadPlanCancelCommandSchema = hostDaemonThreadTargetSchema
   .extend({
     type: z.literal("thread.plan.cancel"),
     expectedTurnId: z.string().min(1),
+  })
+  .strict();
+
+const threadBackgroundTaskStopCommandSchema = hostDaemonThreadTargetSchema
+  .extend({
+    type: z.literal("thread.background_task.stop"),
+    itemId: z.string().min(1),
   })
   .strict();
 
@@ -503,10 +435,6 @@ const threadArchiveCommandSchema = hostDaemonThreadWorkspaceTargetSchema
   })
   .strict();
 
-// Carries environmentId (not just threadId) so the host daemon can serialize
-// it in the same per-environment write lane as thread.archive; otherwise a
-// slower archive can land after a later unarchive and leave the provider
-// session archived against the user's intent.
 const threadUnarchiveCommandSchema = hostDaemonThreadTargetSchema
   .extend({
     type: z.literal("thread.unarchive"),
@@ -527,50 +455,39 @@ const interactiveResolveCommandSchema = hostDaemonThreadTargetSchema
   })
   .strict();
 
-const codexInferenceCompleteCommandSchema = z
-  .object({
-    type: z.literal("codex.inference.complete"),
-    model: z.string().min(1),
-    reasoningEffort: z.literal("none"),
-    prompt: z.string().min(1),
-    outputSchema: jsonObjectSchema,
-    timeoutMs: z.number().int().positive(),
-  })
-  .strict();
+const hostReadFileIfNoneMatchSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("any") }).strict(),
+  z
+    .object({
+      kind: z.literal("sha256"),
+      values: z.array(z.string().regex(/^[a-f0-9]{64}$/u)).min(1),
+    })
+    .strict(),
+]);
+export type HostReadFileIfNoneMatch = z.infer<
+  typeof hostReadFileIfNoneMatchSchema
+>;
 
-const codexVoiceTranscribeCommandSchema = z
-  .object({
-    type: z.literal("codex.voice.transcribe"),
-    model: z.string().min(1),
-    audioBase64: z.string().min(1),
-    mimeType: z.string().min(1),
-    filename: z.string().min(1),
-    prompt: z.string().nullable(),
-    timeoutMs: z.number().int().positive(),
-  })
-  .strict();
-
-/**
- * Read a file from an absolute host path. When `rootPath` is provided, the
- * daemon enforces that the resolved file stays under that declared absolute
- * root. When `rootPath` is omitted, the daemon reads the explicit absolute
- * disk path without containment-root checks.
- *
- * When `ref` is set, the file is read from git history at that ref instead of
- * from disk. `rootPath` is then interpreted as the repo root, the path becomes
- * a `<repo>/<rel>` join, and the daemon shells `git -C <rootPath> cat-file`.
- * Same caps, same encoding detection, same `file_too_large` behavior — the
- * only difference is the source of bytes. A missing object at `ref` (e.g.
- * the file did not exist at that ref) returns empty content, not an error.
- */
 const hostReadFileCommandSchema = z
   .object({
     type: z.literal("host.read_file"),
     path: z.string().min(1),
     rootPath: z.string().min(1).optional(),
+    followRootSymlink: z.boolean(),
     ref: z.string().min(1).optional(),
+    ifNoneMatch: hostReadFileIfNoneMatchSchema.optional(),
   })
   .superRefine((command, context) => {
+    if (
+      command.followRootSymlink &&
+      (command.rootPath === undefined || command.ref !== undefined)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["followRootSymlink"],
+        message: "followRootSymlink requires rootPath and no ref",
+      });
+    }
     if (command.ref !== undefined && command.rootPath === undefined) {
       context.addIssue({
         code: "custom",
@@ -580,47 +497,36 @@ const hostReadFileCommandSchema = z
     }
   });
 
-const hostReadFileRelativeDotfilePolicySchema = z.enum(["allow", "deny"]);
-export type HostReadFileRelativeDotfilePolicy = z.infer<
-  typeof hostReadFileRelativeDotfilePolicySchema
->;
+export const HOST_FILE_CHUNK_MAX_BYTES = 64 * 1024;
 
-/**
- * Read a file beneath an absolute root by POSIX-style relative path. The daemon
- * resolves the root and target with realpath, rejects symlink escapes, and can
- * make dot-prefixed path segments indistinguishable from missing files.
- */
-const hostReadFileRelativeCommandSchema = z
+const hostFileRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+
+const hostReadFileChunkCommandSchema = z
   .object({
-    type: z.literal("host.read_file_relative"),
+    type: z.literal("host.read_file_chunk"),
+    path: z.string().min(1),
     rootPath: z.string().min(1),
-    path: z.string().min(1),
-    dotfiles: hostReadFileRelativeDotfilePolicySchema,
+    offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    length: z.number().int().nonnegative().max(HOST_FILE_CHUNK_MAX_BYTES),
+    revision: hostFileRevisionSchema.nullable(),
+    knownRevisions: z.array(hostFileRevisionSchema).max(16),
   })
   .strict();
 
-const hostFileMetadataCommandSchema = z
+const hostReadFileChunkResultSchema = z
   .object({
-    type: z.literal("host.file_metadata"),
     path: z.string().min(1),
-    rootPath: z.string().min(1).optional(),
+    sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    modifiedAtMs: z.number().finite(),
+    mimeType: z.string().nullable(),
+    revision: hostFileRevisionSchema,
+    offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    content: z
+      .instanceof(Uint8Array)
+      .refine((content) => content.byteLength <= HOST_FILE_CHUNK_MAX_BYTES),
   })
   .strict();
 
-/**
- * Write a file at an absolute host path. Mirrors `host.read_file`'s
- * containment contract: when `rootPath` is provided, the daemon enforces that
- * the resolved target stays under that declared absolute root (following
- * symlinks on the nearest existing ancestor).
- *
- * `expectedSha256` is the optimistic-concurrency guard for read-modify-write
- * callers (editors saving over files agents may also touch):
- * - omitted → unconditional write
- * - a hash  → write only when the current content hashes to it
- * - null    → write only when the file does not exist yet (create)
- * A failed guard is the `conflict` result, not an error, so the caller gets
- * the current hash to re-read against.
- */
 const hostWriteFileCommandSchema = z
   .object({
     type: z.literal("host.write_file"),
@@ -634,11 +540,19 @@ const hostWriteFileCommandSchema = z
   })
   .strict();
 
+const fileListExcludeNamesSchema = z
+  .array(z.string().min(1).max(FILE_LIST_EXCLUDE_NAME_MAX_LENGTH))
+  .max(FILE_LIST_EXCLUDE_NAMES_MAX);
+
 const hostListFilesCommandSchema = z.object({
   type: z.literal("host.list_files"),
+  followRootSymlink: z.boolean(),
   path: z.string().min(1),
   query: z.string().max(FILE_LIST_QUERY_MAX_LENGTH).optional(),
   limit: z.number().int().positive().max(FILE_LIST_LIMIT_MAX),
+  includeHidden: z.boolean(),
+  respectGitIgnore: z.boolean(),
+  excludeNames: fileListExcludeNamesSchema,
 });
 
 const hostPathEntryKindSchema = z.enum(["file", "directory"]);
@@ -650,17 +564,22 @@ const hostPathEntrySchema = z.object({
   name: z.string(),
   score: z.number(),
   positions: z.array(z.number().int().nonnegative()),
+  rootPath: z.string(),
 });
 export type HostPathEntry = z.infer<typeof hostPathEntrySchema>;
 
 const hostListPathsCommandSchema = z
   .object({
     type: z.literal("host.list_paths"),
-    path: z.string().min(1),
+    rootPaths: z.array(z.string().min(1)).min(1).max(PATH_LIST_ROOT_PATHS_MAX),
+    followRootSymlink: z.boolean(),
     query: z.string().max(FILE_LIST_QUERY_MAX_LENGTH).optional(),
     limit: z.number().int().positive().max(FILE_LIST_LIMIT_MAX),
     includeFiles: z.boolean(),
     includeDirectories: z.boolean(),
+    includeHidden: z.boolean(),
+    respectGitIgnore: z.boolean(),
+    excludeNames: fileListExcludeNamesSchema,
   })
   .refine((command) => command.includeFiles || command.includeDirectories, {
     message: "At least one path kind must be included",
@@ -693,14 +612,8 @@ const hostRemovePathCommandSchema = z
   })
   .strict();
 
-// Single-level directory listing for the interactive path browser. Unlike
-// `host.list_paths` (a recursive fuzzy-search walk over relative paths), this
-// reads exactly one directory and returns absolute child paths so the UI can
-// navigate step by step.
 const hostBrowseDirectoryCommandSchema = z.object({
   type: z.literal("host.browse_directory"),
-  // Absolute directory to list. Omitted means the host's home directory, which
-  // the daemon resolves — a remote caller has no way to know the host's home.
   path: z.string().min(1).optional(),
 });
 
@@ -708,6 +621,43 @@ const hostPathsExistCommandSchema = pathsExistRequestSchema
   .extend({
     type: z.literal("host.paths_exist"),
   })
+  .strict();
+
+export const HOST_FIND_GIT_REPOS_MAX_FOLDERS = 64;
+export const HOST_FIND_GIT_REPOS_MAX_DEPTH = 4;
+export const HOST_FIND_GIT_REPOS_MAX_REPOS = 256;
+
+const hostFindGitReposCommandSchema = z
+  .object({
+    type: z.literal("host.find_git_repos"),
+    folderPaths: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(HOST_FIND_GIT_REPOS_MAX_FOLDERS),
+    maxDepth: z.number().int().min(1).max(HOST_FIND_GIT_REPOS_MAX_DEPTH),
+    maxRepos: z.number().int().min(1).max(HOST_FIND_GIT_REPOS_MAX_REPOS),
+  })
+  .strict();
+
+const hostFoundGitRepoSchema = z
+  .object({
+    path: z.string().min(1),
+    gitRoot: z.string().min(1),
+  })
+  .strict();
+
+const hostFindGitReposFolderSchema = z
+  .object({
+    path: z.string().min(1),
+    exists: z.boolean(),
+    gitRoot: z.string().min(1).nullable(),
+    repos: z.array(hostFoundGitRepoSchema),
+    truncated: z.boolean(),
+  })
+  .strict();
+
+const hostFindGitReposResultSchema = z
+  .object({ folders: z.array(hostFindGitReposFolderSchema) })
   .strict();
 
 const projectInspectCommandSchema = z
@@ -727,6 +677,8 @@ const projectCloneDefaultPathCommandSchema = z
 const projectCloneCommandSchema = z
   .object({
     type: z.literal("project.clone"),
+    operationId: z.string().min(1),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema).default([]),
     remoteUrl: z.string().min(1),
     projectSlug: z.string().min(1),
     targetPath: z.string().min(1).optional(),
@@ -748,9 +700,29 @@ const pluginHostArtifactSchema = z
 
 const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
 
+const environmentHookRunCommandSchema = z
+  .object({
+    type: z.literal("environment.hook.run"),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema).default([]),
+    resumeOnly: z.boolean().default(false),
+    operationId: z.string().min(1),
+    path: z.string().min(1),
+    kind: z.enum(["setup", "teardown"]),
+    timeoutMs: z.number().int().positive().max(MAX_NODE_TIMER_DELAY_MS),
+  })
+  .strict();
+
+const environmentHookCancelCommandSchema = z
+  .object({
+    type: z.literal("environment.hook.cancel"),
+    operationId: z.string().min(1),
+  })
+  .strict();
+
 const pluginHostCallCommandSchema = z
   .object({
     type: z.literal("plugin.host.call"),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema).default([]),
     pluginId: z.string().min(1),
     generation: z.string().min(1),
     artifact: pluginHostArtifactSchema,
@@ -792,11 +764,10 @@ const directoryEntrySchema = z.object({
 export type DirectoryEntry = z.infer<typeof directoryEntrySchema>;
 
 const directoryListingSchema = z.object({
-  // Resolved absolute directory that was listed (symlinks already followed).
   directory: z.string(),
-  // Absolute parent directory, or null at the filesystem root.
   parent: z.string().nullable(),
   entries: z.array(directoryEntrySchema),
+  roots: z.array(z.string()),
 });
 
 const hostCommandSourceSchema = z.enum(["skill", "command"]);
@@ -805,13 +776,6 @@ export type HostCommandSource = z.infer<typeof hostCommandSourceSchema>;
 const hostCommandOriginSchema = z.enum(["project", "user"]);
 export type HostCommandOrigin = z.infer<typeof hostCommandOriginSchema>;
 
-/**
- * A discovered provider skill or legacy slash command. The daemon returns the
- * raw parsed records; server policy (merge/de-dup/sort) is applied on
- * top. Mirrors `@bb/server-contract`'s `ProviderCommand` shape (the contract
- * packages intentionally define matching record shapes independently, like
- * `hostPathEntrySchema` / `workspacePathEntrySchema`).
- */
 const hostProviderCommandSchema = z.object({
   name: z.string(),
   source: hostCommandSourceSchema,
@@ -821,29 +785,47 @@ const hostProviderCommandSchema = z.object({
 });
 export type HostProviderCommand = z.infer<typeof hostProviderCommandSchema>;
 
-/**
- * List the provider's discoverable skills / legacy slash commands. The daemon
- * resolves provider-native user-home roots itself and scans provider-native
- * project roots under `cwd` when provided; `cwd: null` skips project roots.
- * bb-managed skills are resolved by the server's canonical skill catalog and
- * never cross this discovery boundary.
- */
-const hostListCommandsCommandSchema = z
+const hostNativeRootsResolverSchema = z
   .object({
-    type: z.literal("host.list_commands"),
-    providerId: z.string().min(1),
-    cwd: z.string().min(1).nullable(),
-    nativeSkillRoots: providerNativeSkillRootsSchema.optional(),
+    pluginId: z.string().min(1),
+    generation: z.string().min(1),
+    artifact: pluginHostArtifactSchema,
   })
   .strict();
 
-/**
- * Which scan root a discovered skill came from, as raw root identity — not a
- * product scope. The server maps `(providerId, rootKind)` to the user-facing
- * scope (e.g. `provider-user` under `claude-code` → `claude-user`, under
- * `codex` → `codex`) and decides `manageable`. Kept here, not derived on the
- * daemon, because only the server knows which provider it queried.
- */
+const hostNativeRootScanSchema = z
+  .object({
+    providerId: z.string().min(1),
+    declaredRoots: z
+      .object({
+        skills: providerNativeRootsSchema,
+        commands: providerNativeRootsSchema,
+      })
+      .strict(),
+    resolver: hostNativeRootsResolverSchema.nullable(),
+  })
+  .strict();
+export type HostNativeRootScan = z.infer<typeof hostNativeRootScanSchema>;
+
+const hostNativeRootResolutionSchema = z
+  .object({
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema),
+    timeoutMs: z.number().int().positive().max(MAX_NODE_TIMER_DELAY_MS),
+  })
+  .strict();
+export type HostNativeRootResolution = z.infer<
+  typeof hostNativeRootResolutionSchema
+>;
+
+const hostListCommandsCommandSchema = z
+  .object({
+    type: z.literal("host.list_commands"),
+    cwd: z.string().min(1).nullable(),
+    provider: hostNativeRootScanSchema,
+    resolution: hostNativeRootResolutionSchema,
+  })
+  .strict();
+
 const skillRootKindSchema = z.enum([
   "bb-project",
   "bb-data-dir",
@@ -856,54 +838,79 @@ const skillRootKindSchema = z.enum([
 ]);
 export type SkillRootKind = z.infer<typeof skillRootKindSchema>;
 
-/**
- * A discovered skill for the Skills management page. Unlike
- * `hostProviderCommandSchema` (typeahead) this carries the absolute `filePath`
- * (backs View / Delete) and the originating `rootKind`. Skill-only — legacy
- * `command`-source entries are not surfaced here.
- */
 const discoveredSkillSchema = z.object({
   id: z.string().regex(/^skill_[a-f0-9]{64}$/u),
   name: z.string(),
   description: z.string().nullable(),
   filePath: z.string(),
+  realPath: z.string(),
+  contentSha256: z.string().regex(/^[a-f0-9]{64}$/u),
   rootKind: skillRootKindSchema,
-  /** True when discovery followed either the skill directory or SKILL.md symlink. */
   linked: z.boolean(),
 });
 export type DiscoveredSkill = z.infer<typeof discoveredSkillSchema>;
 
-/**
- * List discoverable skills (not legacy commands) for a provider, classified by
- * originating root. Same root-resolution rules as `host.list_commands`:
- * `cwd: null` skips the project roots and returns only user-home/bb scopes.
- */
 const hostListSkillsCommandSchema = z
   .object({
     type: z.literal("host.list_skills"),
-    providerId: z.string().min(1),
     cwd: z.string().min(1).nullable(),
-    nativeSkillRoots: providerNativeSkillRootsSchema.optional(),
+    providers: z.array(hostNativeRootScanSchema),
+    sharedRoots: providerNativeRootsSchema,
+    resolution: hostNativeRootResolutionSchema,
   })
   .strict();
 
-/** User-owned local skill scopes that can be deleted after path confinement. */
+const hostReadWorkspaceAgentContextCommandSchema = z
+  .object({
+    type: z.literal("host.read_workspace_agent_context"),
+    includeAgentInstructions: z.boolean(),
+    folderPaths: z.array(z.string().min(1)),
+    projectSkillRead: z
+      .object({
+        limit: z.number().int().positive(),
+        maxFileBytes: z.number().int().positive(),
+        maxFrontmatterBytes: z.number().int().positive(),
+        excludeNames: z.array(z.string()),
+      })
+      .strict(),
+    rootPath: z.string().min(1),
+    sharedSkillRoots: providerNativeRootsSchema,
+  })
+  .strict();
+
+const workspaceProjectSkillFileSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("budget-exceeded"),
+      directoryName: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("file"),
+      directoryName: z.string().min(1),
+      frontmatter: z.string(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("oversized"),
+      directoryName: z.string().min(1),
+      sizeBytes: z.number().int().nonnegative(),
+    })
+    .strict(),
+]);
+export type WorkspaceProjectSkillFile = z.infer<
+  typeof workspaceProjectSkillFileSchema
+>;
+
 export const deletableSkillScopeSchema = z.enum([
   "bb-user",
   "bb-project",
-  // The daemon only distinguishes bb roots (derived locally) from provider
-  // roots (an explicit `rootPath` from server-side discovery), so naming the
-  // provider here bought nothing and closed the vocabulary to plugins.
   "provider-user",
   "provider-project",
 ]);
 
-/**
- * Delete a local user-owned skill directory. bb roots are derived from scope;
- * provider roots are resolved from authoritative discovery by the server and
- * supplied explicitly. The daemon realpath-confines the target to the named
- * direct child of that root and refuses symlink escapes.
- */
 const hostDeleteSkillCommandSchema = z
   .object({
     type: z.literal("host.delete_skill"),
@@ -939,13 +946,6 @@ const hostDeleteSkillCommandSchema = z
     }
   });
 
-/**
- * Overwrite an existing bb skill's SKILL.md. Same confinement as delete: the
- * path is built host-side from `(scope, name, cwd)` (never a client path), the
- * name must be a single safe segment, and the resolved target must be exactly
- * `<bb-root>/<name>/SKILL.md` of an already-existing skill. Edits only — it
- * never creates new skills (creation is via prompt).
- */
 const writableBbSkillScopeSchema = z.enum(["bb-user", "bb-project"]);
 
 const hostWriteSkillCommandSchema = z
@@ -968,12 +968,6 @@ const hostWriteSkillCommandSchema = z
     }
   });
 
-/**
- * Copy server-owned skill trees into the host's global agent skill roots
- * (`~/.agents/skills` and `~/.claude/skills`) so agents running outside bb can
- * load them. The server picks which skills to publish and supplies their tree
- * hashes; the daemon pulls each tree and owns the home-relative destinations.
- */
 const hostInstallGlobalSkillSchema = z
   .object({
     name: z.string().max(64).regex(INJECTED_SKILL_NAME_PATTERN),
@@ -992,12 +986,6 @@ const hostInstallGlobalSkillsCommandSchema = z
   })
   .strict();
 
-/**
- * Read what is currently installed in this host's global agent skill roots.
- * The daemon returns the raw content hash of each installed copy (hashed like a
- * skill tree, so it is comparable to a tree hash); the server decides whether
- * that means installed, out of date, or missing.
- */
 const hostGlobalSkillsStatusCommandSchema = z
   .object({
     type: z.literal("host.global_skills_status"),
@@ -1008,23 +996,25 @@ const hostGlobalSkillsStatusCommandSchema = z
   })
   .strict();
 
-/**
- * List a bounded page of git branches at an absolute host path. Path-only
- * sibling of `host.list_files`. Does not require an environment row, does not
- * provision anything, and does not create daemon-side workspace state.
- */
-const hostListBranchesCommandSchema = z.object({
-  type: z.literal("host.list_branches"),
-  path: z.string().min(1),
-  query: z.string().max(BRANCH_LIST_QUERY_MAX_LENGTH).optional(),
-  selectedBranch: gitBranchNameSchema.optional(),
-  limit: z.number().int().positive().max(BRANCH_LIST_LIMIT_MAX),
+const hostInspectGitSourceCommandSchema = z
+  .object({
+    type: z.literal("host.inspect_git_source"),
+    path: z.string().min(1),
+    remoteRefresh: z.enum(["background", "blocking"]),
+  })
+  .strict();
+
+const hostInspectGitCheckoutCommandSchema = z
+  .object({
+    type: z.literal("host.inspect_git_checkout"),
+    path: z.string().min(1),
+  })
+  .strict();
+
+const gitCheckoutInspectionSchema = z.object({
+  checkout: gitCheckoutRefSchema,
 });
 
-/**
- * List cached branch options without coupling picker latency to a remote
- * refresh or to the checkout metadata needed by project/worktree flows.
- */
 const hostListBranchOptionsCommandSchema = z
   .object({
     type: z.literal("host.list_branch_options"),
@@ -1032,33 +1022,36 @@ const hostListBranchOptionsCommandSchema = z
     query: z.string().max(BRANCH_LIST_QUERY_MAX_LENGTH).optional(),
     selectedBranch: gitBranchNameSchema.optional(),
     limit: z.number().int().positive().max(BRANCH_LIST_LIMIT_MAX),
-    remoteRefresh: z.enum(["background", "none"]),
+    remoteRefresh: z.enum(["background", "blocking"]),
   })
   .strict();
-
-const hostBranchOptionsResultSchema = projectSourceCheckoutSchema.pick({
-  branches: true,
-  branchesTruncated: true,
-  remoteBranches: true,
-  remoteBranchesTruncated: true,
-  selectedBranch: true,
-});
 
 const providerListModelsCommandSchema = z.object({
   type: z.literal("provider.list_models"),
   providerId: z.string().min(1),
-  acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
   bridgeLaunch: hostDaemonBridgeLaunchSchema,
+  selectedModel: z.string().min(1).optional(),
   cwd: z.string().min(1).optional(),
+  contributedEnv: z.array(hostDaemonContributedEnvEntrySchema),
 });
+
+const providerListCommandsCommandSchema = z
+  .object({
+    type: z.literal("provider.list_commands"),
+    providerId: z.string().min(1),
+    bridgeLaunch: hostDaemonBridgeLaunchSchema,
+    cwd: z.string().min(1).nullable(),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema),
+  })
+  .strict();
 
 const providerHealthCommandSchema = z
   .object({
     type: z.literal("provider.health"),
     providerId: z.string().min(1),
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
     cwd: z.string().min(1).optional(),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema),
   })
   .strict();
 
@@ -1066,10 +1059,8 @@ const providerInstallationStatusCommandSchema = z
   .object({
     type: z.literal("provider.installation.status"),
     providerId: z.string().min(1),
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
-    cwd: z.string().min(1).optional(),
-    requirement: z.literal("thread_rewind").optional(),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema),
   })
   .strict();
 
@@ -1078,124 +1069,38 @@ const providerInstallationRunCommandSchema = z
     type: z.literal("provider.installation.run"),
     providerId: z.string().min(1),
     action: providerCliInstallActionKindSchema,
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
-    cwd: z.string().min(1).optional(),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema),
   })
   .strict();
 
-/** Host-local readiness returned by a provider bridge. */
-export const providerHealthSchema = experimental_providerHealthSchema;
-export type ProviderHealth = z.infer<typeof providerHealthSchema>;
-export type ProviderHealthResult = z.infer<
-  typeof experimental_providerHealthResultSchema
->;
+export type {
+  ProviderHealth,
+  ProviderHealthResult,
+} from "@bb/provider-bridge-protocol";
 
 const provisionInitiatorSchema = z
   .object({
-    /** Thread that initiated provisioning. Used to stream progress events. */
     threadId: z.string().min(1),
-    /** Stable provisioning lifecycle rendered by streamed progress events. */
     provisioningId: z.string().min(1),
   })
   .strict();
 
 const environmentProvisionCommandBaseSchema =
   hostDaemonEnvironmentTargetSchema.extend({
-    type: z.literal("environment.provision"),
-    /** Initiating thread for live progress streaming. Null when no thread is associated (e.g., project source provisioning). */
+    type: z.literal("environment.attach"),
     initiator: provisionInitiatorSchema.nullable(),
   });
-
-/**
- * Pre-provision checkout for unmanaged workspaces. The server resolves the
- * branch name (including server-minted names for the `new` case) and base
- * branch before sending — daemon just runs the corresponding git checkout.
- */
-const unmanagedCheckoutSchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("existing"),
-      name: gitBranchNameSchema,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("new"),
-      name: gitBranchNameSchema,
-      baseBranch: gitBranchNameSchema,
-    })
-    .strict(),
-]);
 
 const unmanagedEnvironmentProvisionCommandSchema =
   environmentProvisionCommandBaseSchema
     .extend({
-      workspaceProvisionType: z.literal("unmanaged"),
-      /** Path to validate */
       path: z.string().min(1),
-      /** When set, the daemon checks out this branch before opening the workspace. */
-      checkout: unmanagedCheckoutSchema.optional(),
     })
     .strict();
 
-const managedEnvironmentProvisionFieldsSchema = z.object({
-  /** Source repo path */
-  sourcePath: z.string().min(1),
-  /** Target path for worktree/clone creation */
-  targetPath: z.string().min(1),
-  /** Name of the new branch the daemon should create for this environment. */
-  branchName: gitBranchNameSchema,
-  /**
-   * Branch on the source repo that the new branch should be based on. Pass
-   * `null` to use the source's default branch (resolved by the daemon).
-   */
-  baseBranch: gitBranchNameSchema.nullable(),
-  /** Maximum time in ms to wait for the setup script */
-  setupTimeoutMs: z.number().int().positive(),
-});
-
-const managedWorktreeEnvironmentProvisionCommandSchema =
-  environmentProvisionCommandBaseSchema
-    .merge(managedEnvironmentProvisionFieldsSchema)
-    .extend({ workspaceProvisionType: z.literal("managed-worktree") })
-    .strict();
-
-const personalEnvironmentProvisionCommandSchema =
-  environmentProvisionCommandBaseSchema
-    .extend({
-      workspaceProvisionType: z.literal("personal"),
-      /** Target directory under the host data dir for the personal workspace. */
-      targetPath: z.string().min(1),
-    })
-    .strict();
-
-/**
- * Provision a workspace for an environment.
- *
- * Discriminated by `workspaceProvisionType`:
- * - `unmanaged`: validates `path`, discovers git properties (isGitRepo,
- *   isWorktree, branchName). Does NOT create anything.
- * - `managed-worktree`: creates a git worktree at `targetPath` from
- *   `sourcePath`, runs setup script if present.
- * - `personal`: creates or opens a scratch directory at `targetPath`.
- *
- * Idempotent — if path already exists and is valid, reports success.
- * Rolls back partial state on failure.
- *
- * Result: `{ path, isGitRepo, isWorktree, branchName, transcript }`.
- *
- * Lane-serialized per environmentId. Git worktree metadata mutations are
- * protected by the workspace implementation.
- */
-const environmentProvisionCommandSchema = z.discriminatedUnion(
-  "workspaceProvisionType",
-  [
-    unmanagedEnvironmentProvisionCommandSchema,
-    managedWorktreeEnvironmentProvisionCommandSchema,
-    personalEnvironmentProvisionCommandSchema,
-  ],
-);
+const environmentProvisionCommandSchema =
+  unmanagedEnvironmentProvisionCommandSchema;
 export type EnvironmentProvisionCommand = z.infer<
   typeof environmentProvisionCommandSchema
 >;
@@ -1203,96 +1108,14 @@ export type EnvironmentProvisionCommand = z.infer<
 const environmentProvisionCancelCommandSchema =
   hostDaemonEnvironmentTargetSchema
     .extend({
-      type: z.literal("environment.provision.cancel"),
+      type: z.literal("environment.attach.cancel"),
     })
     .strict();
-
-const environmentDestroyCommandSchema = hostDaemonWorkspaceTargetSchema
-  .extend({
-    type: z.literal("environment.destroy"),
-  })
-  .strict();
-
-const workspaceStatusCommandSchema = hostDaemonWorkspaceTargetSchema.extend({
-  type: z.literal("workspace.status"),
-  mergeBaseBranch: gitBranchNameSchema.optional(),
-  maxUntrackedLineStatFiles: z.number().int().positive(),
-  maxUntrackedLineStatBytes: z.number().int().positive(),
-});
-
-const workspaceDiffCommandSchema = hostDaemonWorkspaceTargetSchema.extend({
-  type: z.literal("workspace.diff"),
-  target: workspaceDiffTargetSchema,
-  maxDiffBytes: z.number().int().positive(),
-  maxFileListBytes: z.number().int().positive(),
-  maxUntrackedFiles: z.number().int().positive(),
-});
-
-const workspaceDiffFilesCommandSchema = hostDaemonWorkspaceTargetSchema.extend({
-  type: z.literal("workspace.diffFiles"),
-  target: workspaceDiffTargetSchema,
-  maxFiles: z.number().int().positive(),
-});
-
-const workspaceDiffPatchCommandSchema = hostDaemonWorkspaceTargetSchema.extend({
-  type: z.literal("workspace.diffPatch"),
-  target: workspaceDiffTargetSchema,
-  paths: z.array(z.string()),
-  maxBytesPerFile: z.number().int().positive(),
-});
-
-// The daemon derives the branch from the workspace HEAD, so the command needs
-// no fields beyond the workspace target.
-const workspacePullRequestCommandSchema =
-  hostDaemonWorkspaceTargetSchema.extend({
-    type: z.literal("workspace.pull_request"),
-  });
-
-const pullRequestMergeMethodSchema = z.enum(["merge", "squash", "rebase"]);
-
-const workspacePullRequestReadyCommandSchema = hostDaemonWorkspaceTargetSchema
-  .extend({
-    type: z.literal("workspace.pull_request_action"),
-    operation: z.literal("ready"),
-  })
-  .strict();
-
-const workspacePullRequestDraftCommandSchema = hostDaemonWorkspaceTargetSchema
-  .extend({
-    type: z.literal("workspace.pull_request_action"),
-    operation: z.literal("draft"),
-  })
-  .strict();
-
-const workspacePullRequestMergeCommandSchema = hostDaemonWorkspaceTargetSchema
-  .extend({
-    type: z.literal("workspace.pull_request_action"),
-    operation: z.literal("merge"),
-    method: pullRequestMergeMethodSchema,
-  })
-  .strict();
-
-const workspacePullRequestActionCommandSchema = z.discriminatedUnion(
-  "operation",
-  [
-    workspacePullRequestReadyCommandSchema,
-    workspacePullRequestDraftCommandSchema,
-    workspacePullRequestMergeCommandSchema,
-  ],
-);
 
 const workspaceCommitCommandSchema = hostDaemonWorkspaceTargetSchema
   .extend({
     type: z.literal("workspace.commit"),
     message: z.string().min(1),
-  })
-  .strict();
-
-const workspaceSquashMergeCommandSchema = hostDaemonWorkspaceTargetSchema
-  .extend({
-    type: z.literal("workspace.squash_merge"),
-    targetBranch: gitBranchNameSchema,
-    commitMessage: z.string().min(1),
   })
   .strict();
 
@@ -1303,10 +1126,17 @@ const fileReadResultSchema = z.object({
   mimeType: z.string().optional(),
   sizeBytes: z.number().int().nonnegative(),
   modifiedAtMs: z.number().nonnegative().optional(),
-  // Hash of the returned bytes, so editors can do compare-and-swap saves via
-  // `host.write_file`'s `expectedSha256`.
   sha256: z.string(),
 });
+
+const fileReadNotModifiedResultSchema = fileReadResultSchema
+  .omit({ content: true })
+  .extend({ notModified: z.literal(true) });
+
+const hostReadFileResultSchema = z.union([
+  fileReadResultSchema,
+  fileReadNotModifiedResultSchema,
+]);
 
 const fileWriteResultSchema = z.discriminatedUnion("outcome", [
   z
@@ -1319,106 +1149,7 @@ const fileWriteResultSchema = z.discriminatedUnion("outcome", [
   z
     .object({
       outcome: z.literal("conflict"),
-      // Hash of the content currently on disk; null when the file does not
-      // exist (the caller expected it to).
       currentSha256: z.string().nullable(),
-    })
-    .strict(),
-]);
-
-const fileMetadataResultSchema = z.object({
-  path: z.string(),
-  modifiedAtMs: z.number().nonnegative(),
-  sizeBytes: z.number().int().nonnegative(),
-});
-
-const workspaceStatusResultSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("available"),
-      workspaceStatus: workspaceStatusSchema,
-    })
-    .strict(),
-  z
-    .object({
-      outcome: z.literal("unavailable"),
-      failure: workspaceResolutionFailureSchema,
-    })
-    .strict(),
-]);
-
-const workspaceDiffResultSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("available"),
-      diff: threadGitDiffResponseSchema,
-    })
-    .strict(),
-  z
-    .object({
-      outcome: z.literal("unavailable"),
-      failure: workspaceResolutionFailureSchema,
-    })
-    .strict(),
-]);
-
-const workspaceDiffFilesResultSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("available"),
-      files: z.array(rawDiffFileStatSchema),
-      shortstat: z.string(),
-      mergeBaseRef: z.string().nullable(),
-      truncated: z.boolean(),
-    })
-    .strict(),
-  z
-    .object({
-      outcome: z.literal("unavailable"),
-      failure: workspaceResolutionFailureSchema,
-    })
-    .strict(),
-]);
-
-const workspaceDiffPatchResultSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("available"),
-      patches: z.array(
-        z
-          .object({
-            path: z.string(),
-            patch: z.string(),
-            truncated: z.boolean(),
-          })
-          .strict(),
-      ),
-    })
-    .strict(),
-  z
-    .object({
-      outcome: z.literal("unavailable"),
-      failure: workspaceResolutionFailureSchema,
-    })
-    .strict(),
-]);
-
-// "absent" is a real answer (gh ran and reported no PR for the branch, or a
-// detached HEAD has no branch); "unavailable" means the lookup itself failed
-// (gh missing / not authed / timeout / malformed output / unresolvable
-// workspace) and must not be treated as "no PR exists".
-const workspacePullRequestResultSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("available"),
-      pullRequest: gitHostPullRequestSchema,
-    })
-    .strict(),
-  z.object({ outcome: z.literal("absent") }).strict(),
-  z
-    .object({
-      outcome: z.literal("unavailable"),
-      message: z.string().min(1),
     })
     .strict(),
 ]);
@@ -1447,17 +1178,38 @@ const pluginHostDisposeResultSchema = z
   .object({ disposed: z.boolean() })
   .strict();
 
-// No `truncated` here, unlike `pathListResultSchema`: the daemon returns the
-// full raw set across all roots and the server owns de-dup/sort/limit.
 const commandListResultSchema = z.object({
   commands: z.array(hostProviderCommandSchema),
 });
 
-// Like `commandListResultSchema`: the daemon returns the full raw set across
-// all roots; the server owns scope-mapping, de-dup, and sort.
 const skillListResultSchema = z.object({
-  skills: z.array(discoveredSkillSchema),
+  workspaceSkills: z.array(discoveredSkillSchema),
+  sharedSkills: z.array(discoveredSkillSchema),
+  providers: z.array(
+    z.object({
+      providerId: z.string().min(1),
+      skills: z.array(discoveredSkillSchema),
+    }),
+  ),
 });
+
+const hostReadWorkspaceAgentContextResultSchema = z
+  .object({
+    agentInstructions: z.string().nullable(),
+    projectSkills: z.array(workspaceProjectSkillFileSchema),
+    projectSkillsTruncated: z.boolean(),
+    sharedSkills: z.array(discoveredSkillSchema),
+    folders: z.array(
+      z
+        .object({
+          path: z.string(),
+          exists: z.boolean(),
+          isGitRepo: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
 
 const deleteSkillResultSchema = z.object({
   deletedPath: z.string(),
@@ -1478,13 +1230,11 @@ const installGlobalSkillsResultSchema = z
 
 const globalSkillsStatusResultSchema = z
   .object({
-    /** One entry per (skill name, global skill root) pair on this host. */
     entries: z.array(
       z
         .object({
           name: z.string(),
           path: z.string(),
-          /** Tree hash of the installed copy, or null when nothing is there. */
           treeHash: z
             .string()
             .regex(/^[a-f0-9]{64}$/u)
@@ -1521,32 +1271,50 @@ const providerListModelsResultSchema = z.object({
 const threadStartResultSchema = z.object({
   providerThreadId: z.string().min(1),
 });
-const turnSubmitResultSchema = z.object({
-  appliedAs: z.enum(["new-turn", "steer"]),
-});
+export const COMPETING_TURN_ERROR_CODE = "competing_turn" as const;
+export const STALE_TURN_ERROR_CODE = "stale_turn" as const;
+export const STEER_UNCONFIRMED_ERROR_CODE = "steer_unconfirmed" as const;
+export const TURN_START_UNCONFIRMED_ERROR_CODE =
+  "turn_start_unconfirmed" as const;
+
 const threadStopResultSchema = z
   .object({
     providerCheckpointId: z.string().min(1).nullable(),
+    activeTurnRetained: z.boolean().optional(),
   })
   .strict();
 const emptyCommandResultSchema = z.object({});
+const turnSubmitTraceSpanNameSchema = z.enum([
+  "lanes.entered",
+  "skills.staged",
+  "runtime.ready",
+  "input.staged",
+  "bridge.turnStarted",
+  "events.flushed",
+]);
+export type TurnSubmitTraceSpanName = z.infer<
+  typeof turnSubmitTraceSpanNameSchema
+>;
+const turnSubmitTraceSchema = z
+  .object({
+    spans: z.array(
+      z
+        .object({
+          name: turnSubmitTraceSpanNameSchema,
+          atMs: z.number().nonnegative(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type TurnSubmitTrace = z.infer<typeof turnSubmitTraceSchema>;
+const turnSubmitResultSchema = z.object({ trace: turnSubmitTraceSchema });
 const projectPathResultSchema = z.object({ path: z.string().min(1) }).strict();
 const projectInspectResultSchema = projectPathResultSchema
   .extend({ gitRemoteUrl: z.string().min(1).nullable() })
   .strict();
 const projectCloneResultSchema = projectInspectResultSchema;
-const codexInferenceCompleteResultSchema = z.object({
-  model: z.string().min(1),
-  value: jsonObjectSchema,
-});
-const codexVoiceTranscribeResultSchema = z.object({
-  model: z.string().min(1),
-  text: z.string(),
-});
-const environmentProvisionResultSchema =
-  discoveredWorkspacePropertiesSchema.extend({
-    transcript: z.array(provisioningTranscriptEntrySchema),
-  });
+const environmentProvisionResultSchema = discoveredWorkspacePropertiesSchema;
 const environmentProvisionCancelResultSchema = z.object({
   aborted: z.boolean(),
 });
@@ -1554,45 +1322,14 @@ const workspaceCommitResultSchema = z.object({
   commitSha: z.string().min(1),
   commitSubject: z.string().min(1),
 });
-const workspaceSquashMergeResultSchema = workspaceCommitResultSchema.extend({
-  merged: z.boolean(),
-});
-const workspacePullRequestActionResultSchema = z.object({}).strict();
-// ---------------------------------------------------------------------------
-// Provider usage limits (live read from the host's provider credentials)
-// ---------------------------------------------------------------------------
 
-/**
- * One usage window for a provider subscription, e.g. the rolling 5h session
- * limit or the weekly limit. `usedPercent` is normalized to 0-100,
- * `resetsAt` is an ISO-8601 timestamp (or null when the provider omits it),
- * and `cost` carries optional Cursor on-demand spend in USD cents.
- */
-export const providerUsageWindowSchema = experimental_providerUsageWindowSchema;
-export type ProviderUsageWindow = z.infer<typeof providerUsageWindowSchema>;
+export { providerUsageWindowSchema };
 
-/**
- * Live usage snapshot for a single provider. Discriminated on `status` so the
- * UI can render the windows, prompt the user to sign in, or surface an error
- * without inventing placeholder numbers.
- *
- * - `ok` — usage was read; `accountEmail` is null when the provider's local
- *   auth state does not expose it, and `windows` may be empty if the plan
- *   exposes none.
- * - `not_installed` — the provider CLI is not installed on this host.
- * - `unauthenticated` — no local credentials (the CLI is not logged in).
- * - `expired` — credentials exist but the token expired; the CLI must refresh
- *   it (we never refresh another tool's tokens here).
- * - `error` — network/HTTP/parse failure; `message` is user-facing. Carries
- *   `planLabel`/`accountEmail` when they were known locally before the call.
- */
-const providerUsageSchema = experimental_providerUsageSchema;
-export type ProviderUsage = z.infer<typeof providerUsageSchema>;
-export type ProviderUsageResult = z.infer<
-  typeof experimental_providerUsageResultSchema
->;
+export type {
+  ProviderUsage,
+  ProviderUsageResult,
+} from "@bb/provider-bridge-protocol";
 
-/** Provider-id keyed usage returned by the public server aggregation route. */
 export const providerUsageResponseSchema = z.record(
   z.string().min(1),
   providerUsageSchema,
@@ -1603,15 +1340,41 @@ const providerUsageCommandSchema = z
   .object({
     type: z.literal("provider.usage"),
     providerId: z.string().min(1),
-    acpLaunchSpec: hostDaemonAcpLaunchSpecSchema.optional(),
     bridgeLaunch: hostDaemonBridgeLaunchSchema,
-    cwd: z.string().min(1).optional(),
   })
   .strict();
 
 const providerCliInstallResultSchema = z
   .object({
     events: z.array(providerCliInstallEventSchema),
+  })
+  .strict();
+
+export const discoveredRepoSchema = z
+  .object({
+    path: z.string().min(1),
+    name: z.string().min(1),
+    lastActivityAt: z.string().datetime(),
+    originUrl: z.string().min(1).nullable(),
+  })
+  .strict();
+export type DiscoveredRepo = z.infer<typeof discoveredRepoSchema>;
+
+export const discoverReposResultSchema = z
+  .object({
+    repos: z.array(discoveredRepoSchema),
+    truncated: z.boolean(),
+    unreadableCount: z.number().int().nonnegative(),
+  })
+  .strict();
+export type DiscoverReposResult = z.infer<typeof discoverReposResultSchema>;
+
+const discoverReposCommandSchema = z
+  .object({
+    type: z.literal("host.discover_repos"),
+    maxDepth: z.number().int().min(1).max(8),
+    sinceDays: z.number().int().min(1).max(3650),
+    limit: z.number().int().min(1).max(200),
   })
   .strict();
 
@@ -1660,6 +1423,123 @@ function defineHostDaemonCommandDescriptor<
 }
 
 export const hostDaemonCommandRegistry = {
+  "desktop.broker.prove": defineHostDaemonCommandDescriptor({
+    type: "desktop.broker.prove",
+    schema: z
+      .object({
+        type: z.literal("desktop.broker.prove"),
+        challenge: desktopBrowserBrokerChallengeSchema,
+      })
+      .strict(),
+    resultSchema: desktopBrowserBrokerProofSchema,
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.list_instances": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.list_instances",
+    schema: desktopBrowserCommandSchemas["desktop.browser.list_instances"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.list_instances"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.list_tabs": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.list_tabs",
+    schema: desktopBrowserCommandSchemas["desktop.browser.list_tabs"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.list_tabs"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.create_tab": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.create_tab",
+    schema: desktopBrowserCommandSchemas["desktop.browser.create_tab"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.create_tab"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.reveal_tab": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.reveal_tab",
+    schema: desktopBrowserCommandSchemas["desktop.browser.reveal_tab"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.reveal_tab"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.close_tab": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.close_tab",
+    schema: desktopBrowserCommandSchemas["desktop.browser.close_tab"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.close_tab"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.capture_tab": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.capture_tab",
+    schema: desktopBrowserCommandSchemas["desktop.browser.capture_tab"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.capture_tab"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.acquire_control": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.acquire_control",
+    schema: desktopBrowserCommandSchemas["desktop.browser.acquire_control"],
+    resultSchema:
+      desktopBrowserResultSchemas["desktop.browser.acquire_control"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.open_connection": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.open_connection",
+    schema: desktopBrowserCommandSchemas["desktop.browser.open_connection"],
+    resultSchema:
+      desktopBrowserResultSchemas["desktop.browser.open_connection"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.release_control": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.release_control",
+    schema: desktopBrowserCommandSchemas["desktop.browser.release_control"],
+    resultSchema:
+      desktopBrowserResultSchemas["desktop.browser.release_control"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.list_import_sources": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.list_import_sources",
+    schema: desktopBrowserCommandSchemas["desktop.browser.list_import_sources"],
+    resultSchema:
+      desktopBrowserResultSchemas["desktop.browser.list_import_sources"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "desktop.browser.import_cookies": defineHostDaemonCommandDescriptor({
+    type: "desktop.browser.import_cookies",
+    schema: desktopBrowserCommandSchemas["desktop.browser.import_cookies"],
+    resultSchema: desktopBrowserResultSchemas["desktop.browser.import_cookies"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
   "thread.rewind.discard": defineHostDaemonCommandDescriptor({
     type: "thread.rewind.discard",
     schema: threadRewindDiscardCommandSchema,
@@ -1705,6 +1585,15 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: true,
     envLane: null,
   }),
+  "thread.storage.delete": defineHostDaemonCommandDescriptor({
+    type: "thread.storage.delete",
+    schema: threadStorageDeleteCommandSchema,
+    resultSchema: threadStopResultSchema,
+    transport: "settled",
+    retryable: false,
+    flushEventsBeforeResult: true,
+    envLane: null,
+  }),
   "thread.goal.clear": defineHostDaemonCommandDescriptor({
     type: "thread.goal.clear",
     schema: threadGoalClearCommandSchema,
@@ -1718,6 +1607,15 @@ export const hostDaemonCommandRegistry = {
     type: "thread.plan.cancel",
     schema: threadPlanCancelCommandSchema,
     resultSchema: z.object({ cancelled: z.boolean() }).strict(),
+    transport: "settled",
+    retryable: false,
+    flushEventsBeforeResult: true,
+    envLane: null,
+  }),
+  "thread.background_task.stop": defineHostDaemonCommandDescriptor({
+    type: "thread.background_task.stop",
+    schema: threadBackgroundTaskStopCommandSchema,
+    resultSchema: z.object({ stopped: z.boolean() }).strict(),
     transport: "settled",
     retryable: false,
     flushEventsBeforeResult: true,
@@ -1759,26 +1657,8 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: true,
     envLane: null,
   }),
-  "codex.inference.complete": defineHostDaemonCommandDescriptor({
-    type: "codex.inference.complete",
-    schema: codexInferenceCompleteCommandSchema,
-    resultSchema: codexInferenceCompleteResultSchema,
-    transport: "settled",
-    retryable: false,
-    flushEventsBeforeResult: false,
-    envLane: null,
-  }),
-  "codex.voice.transcribe": defineHostDaemonCommandDescriptor({
-    type: "codex.voice.transcribe",
-    schema: codexVoiceTranscribeCommandSchema,
-    resultSchema: codexVoiceTranscribeResultSchema,
-    transport: "settled",
-    retryable: false,
-    flushEventsBeforeResult: false,
-    envLane: null,
-  }),
-  "environment.provision": defineHostDaemonCommandDescriptor({
-    type: "environment.provision",
+  "environment.attach": defineHostDaemonCommandDescriptor({
+    type: "environment.attach",
     schema: environmentProvisionCommandSchema,
     resultSchema: environmentProvisionResultSchema,
     transport: "settled",
@@ -1795,8 +1675,8 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  "environment.provision.cancel": defineHostDaemonCommandDescriptor({
-    type: "environment.provision.cancel",
+  "environment.attach.cancel": defineHostDaemonCommandDescriptor({
+    type: "environment.attach.cancel",
     schema: environmentProvisionCancelCommandSchema,
     resultSchema: environmentProvisionCancelResultSchema,
     transport: "settled",
@@ -1804,37 +1684,10 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: true,
     envLane: null,
   }),
-  "environment.destroy": defineHostDaemonCommandDescriptor({
-    type: "environment.destroy",
-    schema: environmentDestroyCommandSchema,
-    resultSchema: emptyCommandResultSchema,
-    transport: "settled",
-    retryable: false,
-    flushEventsBeforeResult: false,
-    envLane: "write",
-  }),
   "workspace.commit": defineHostDaemonCommandDescriptor({
     type: "workspace.commit",
     schema: workspaceCommitCommandSchema,
     resultSchema: workspaceCommitResultSchema,
-    transport: "settled",
-    retryable: false,
-    flushEventsBeforeResult: false,
-    envLane: "write",
-  }),
-  "workspace.squash_merge": defineHostDaemonCommandDescriptor({
-    type: "workspace.squash_merge",
-    schema: workspaceSquashMergeCommandSchema,
-    resultSchema: workspaceSquashMergeResultSchema,
-    transport: "settled",
-    retryable: false,
-    flushEventsBeforeResult: false,
-    envLane: "write",
-  }),
-  "workspace.pull_request_action": defineHostDaemonCommandDescriptor({
-    type: "workspace.pull_request_action",
-    schema: workspacePullRequestActionCommandSchema,
-    resultSchema: workspacePullRequestActionResultSchema,
     transport: "settled",
     retryable: false,
     flushEventsBeforeResult: false,
@@ -1903,6 +1756,15 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
+  "host.find_git_repos": defineHostDaemonCommandDescriptor({
+    type: "host.find_git_repos",
+    schema: hostFindGitReposCommandSchema,
+    resultSchema: hostFindGitReposResultSchema,
+    transport: "onlineRpc",
+    retryable: true,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
   "project.inspect": defineHostDaemonCommandDescriptor({
     type: "project.inspect",
     schema: projectInspectCommandSchema,
@@ -1927,6 +1789,48 @@ export const hostDaemonCommandRegistry = {
     resultSchema: pickFolderResponseSchema,
     transport: "onlineRpc",
     retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "environment.hook.run": defineHostDaemonCommandDescriptor({
+    type: "environment.hook.run",
+    schema: environmentHookRunCommandSchema,
+    resultSchema: emptyCommandResultSchema,
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "environment.inspect_cleanup": defineHostDaemonCommandDescriptor({
+    type: "environment.inspect_cleanup",
+    schema: z
+      .object({
+        type: z.literal("environment.inspect_cleanup"),
+        environmentId: z.string().min(1),
+        path: z.string().min(1),
+      })
+      .strict(),
+    resultSchema: z
+      .object({
+        supported: z.boolean(),
+        active: z.boolean(),
+        pids: z.array(z.number().int().positive()),
+        unreadablePids: z.array(z.number().int().positive()),
+      })
+      .strict(),
+    transport: "onlineRpc",
+    retryable: true,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "environment.hook.cancel": defineHostDaemonCommandDescriptor({
+    type: "environment.hook.cancel",
+    schema: environmentHookCancelCommandSchema,
+    resultSchema: z
+      .object({ status: z.enum(["unknown", "terminated"]) })
+      .strict(),
+    transport: "onlineRpc",
+    retryable: true,
     flushEventsBeforeResult: false,
     envLane: null,
   }),
@@ -1984,9 +1888,15 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  // Destructive host-local FS write (the second after `host.run_script`). Not
-  // env-scoped, so `envLane: null`; non-retryable so a transient failure never
-  // silently re-issues a delete.
+  "host.read_workspace_agent_context": defineHostDaemonCommandDescriptor({
+    type: "host.read_workspace_agent_context",
+    schema: hostReadWorkspaceAgentContextCommandSchema,
+    resultSchema: hostReadWorkspaceAgentContextResultSchema,
+    transport: "onlineRpc",
+    retryable: true,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
   "host.delete_skill": defineHostDaemonCommandDescriptor({
     type: "host.delete_skill",
     schema: hostDeleteSkillCommandSchema,
@@ -1996,8 +1906,6 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  // Host-local FS write (edit an existing bb skill's SKILL.md). Not env-scoped;
-  // non-retryable so a transient failure never silently re-issues the write.
   "host.write_skill": defineHostDaemonCommandDescriptor({
     type: "host.write_skill",
     schema: hostWriteSkillCommandSchema,
@@ -2007,9 +1915,6 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  // Host-local FS write into the user's global agent skill roots. Replacing an
-  // installed copy is idempotent, but it is still a destructive overwrite, so
-  // it never silently retries.
   "host.install_global_skills": defineHostDaemonCommandDescriptor({
     type: "host.install_global_skills",
     schema: hostInstallGlobalSkillsCommandSchema,
@@ -2019,7 +1924,6 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  // Read-only inspection of the global skill roots; safe to retry.
   "host.global_skills_status": defineHostDaemonCommandDescriptor({
     type: "host.global_skills_status",
     schema: hostGlobalSkillsStatusCommandSchema,
@@ -2029,10 +1933,19 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  "host.list_branches": defineHostDaemonCommandDescriptor({
-    type: "host.list_branches",
-    schema: hostListBranchesCommandSchema,
-    resultSchema: projectSourceCheckoutSchema,
+  "host.inspect_git_source": defineHostDaemonCommandDescriptor({
+    type: "host.inspect_git_source",
+    schema: hostInspectGitSourceCommandSchema,
+    resultSchema: gitSourceInspectionSchema,
+    transport: "onlineRpc",
+    retryable: true,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "host.inspect_git_checkout": defineHostDaemonCommandDescriptor({
+    type: "host.inspect_git_checkout",
+    schema: hostInspectGitCheckoutCommandSchema,
+    resultSchema: gitCheckoutInspectionSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
@@ -2041,16 +1954,7 @@ export const hostDaemonCommandRegistry = {
   "host.list_branch_options": defineHostDaemonCommandDescriptor({
     type: "host.list_branch_options",
     schema: hostListBranchOptionsCommandSchema,
-    resultSchema: hostBranchOptionsResultSchema,
-    transport: "onlineRpc",
-    retryable: true,
-    flushEventsBeforeResult: false,
-    envLane: null,
-  }),
-  "host.file_metadata": defineHostDaemonCommandDescriptor({
-    type: "host.file_metadata",
-    schema: hostFileMetadataCommandSchema,
-    resultSchema: fileMetadataResultSchema,
+    resultSchema: gitBranchOptionsSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
@@ -2059,16 +1963,16 @@ export const hostDaemonCommandRegistry = {
   "host.read_file": defineHostDaemonCommandDescriptor({
     type: "host.read_file",
     schema: hostReadFileCommandSchema,
-    resultSchema: fileReadResultSchema,
+    resultSchema: hostReadFileResultSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  "host.read_file_relative": defineHostDaemonCommandDescriptor({
-    type: "host.read_file_relative",
-    schema: hostReadFileRelativeCommandSchema,
-    resultSchema: fileReadResultSchema,
+  "host.read_file_chunk": defineHostDaemonCommandDescriptor({
+    type: "host.read_file_chunk",
+    schema: hostReadFileChunkCommandSchema,
+    resultSchema: hostReadFileChunkResultSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
@@ -2092,10 +1996,19 @@ export const hostDaemonCommandRegistry = {
     flushEventsBeforeResult: false,
     envLane: null,
   }),
+  "provider.list_commands": defineHostDaemonCommandDescriptor({
+    type: "provider.list_commands",
+    schema: providerListCommandsCommandSchema,
+    resultSchema: providerCommandListResultSchema,
+    transport: "onlineRpc",
+    retryable: true,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
   "provider.health": defineHostDaemonCommandDescriptor({
     type: "provider.health",
     schema: providerHealthCommandSchema,
-    resultSchema: experimental_providerHealthResultSchema,
+    resultSchema: providerHealthResultSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
@@ -2104,7 +2017,7 @@ export const hostDaemonCommandRegistry = {
   "provider.installation.status": defineHostDaemonCommandDescriptor({
     type: "provider.installation.status",
     schema: providerInstallationStatusCommandSchema,
-    resultSchema: experimental_providerInstallationStatusSchema,
+    resultSchema: providerInstallationStatusSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
@@ -2122,54 +2035,72 @@ export const hostDaemonCommandRegistry = {
   "provider.usage": defineHostDaemonCommandDescriptor({
     type: "provider.usage",
     schema: providerUsageCommandSchema,
-    resultSchema: experimental_providerUsageResultSchema,
+    resultSchema: providerUsageResultSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
     envLane: null,
   }),
-  "workspace.status": defineHostDaemonCommandDescriptor({
-    type: "workspace.status",
-    schema: workspaceStatusCommandSchema,
-    resultSchema: workspaceStatusResultSchema,
+  "host.discover_repos": defineHostDaemonCommandDescriptor({
+    type: "host.discover_repos",
+    schema: discoverReposCommandSchema,
+    resultSchema: discoverReposResultSchema,
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
-    envLane: "read",
+    envLane: null,
   }),
-  "workspace.diff": defineHostDaemonCommandDescriptor({
-    type: "workspace.diff",
-    schema: workspaceDiffCommandSchema,
-    resultSchema: workspaceDiffResultSchema,
+  "server_move.inspect": defineHostDaemonCommandDescriptor({
+    type: "server_move.inspect",
+    schema: serverMoveCommandSchemas["server_move.inspect"],
+    resultSchema: serverMoveResultSchemas["server_move.inspect"],
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
-    envLane: "read",
+    envLane: null,
   }),
-  "workspace.diffFiles": defineHostDaemonCommandDescriptor({
-    type: "workspace.diffFiles",
-    schema: workspaceDiffFilesCommandSchema,
-    resultSchema: workspaceDiffFilesResultSchema,
+  "server_move.probe": defineHostDaemonCommandDescriptor({
+    type: "server_move.probe",
+    schema: serverMoveCommandSchemas["server_move.probe"],
+    resultSchema: serverMoveResultSchemas["server_move.probe"],
     transport: "onlineRpc",
     retryable: true,
     flushEventsBeforeResult: false,
-    envLane: "read",
+    envLane: null,
   }),
-  "workspace.diffPatch": defineHostDaemonCommandDescriptor({
-    type: "workspace.diffPatch",
-    schema: workspaceDiffPatchCommandSchema,
-    resultSchema: workspaceDiffPatchResultSchema,
+  "server_move.prepare": defineHostDaemonCommandDescriptor({
+    type: "server_move.prepare",
+    schema: serverMoveCommandSchemas["server_move.prepare"],
+    resultSchema: serverMoveResultSchemas["server_move.prepare"],
     transport: "onlineRpc",
-    retryable: true,
+    retryable: false,
     flushEventsBeforeResult: false,
-    envLane: "read",
+    envLane: null,
   }),
-  "workspace.pull_request": defineHostDaemonCommandDescriptor({
-    type: "workspace.pull_request",
-    schema: workspacePullRequestCommandSchema,
-    resultSchema: workspacePullRequestResultSchema,
+  "server_move.activate": defineHostDaemonCommandDescriptor({
+    type: "server_move.activate",
+    schema: serverMoveCommandSchemas["server_move.activate"],
+    resultSchema: serverMoveResultSchemas["server_move.activate"],
     transport: "onlineRpc",
-    retryable: true,
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "server_move.abort": defineHostDaemonCommandDescriptor({
+    type: "server_move.abort",
+    schema: serverMoveCommandSchemas["server_move.abort"],
+    resultSchema: serverMoveResultSchemas["server_move.abort"],
+    transport: "onlineRpc",
+    retryable: false,
+    flushEventsBeforeResult: false,
+    envLane: null,
+  }),
+  "server_move.delete_old_copy": defineHostDaemonCommandDescriptor({
+    type: "server_move.delete_old_copy",
+    schema: serverMoveCommandSchemas["server_move.delete_old_copy"],
+    resultSchema: serverMoveResultSchemas["server_move.delete_old_copy"],
+    transport: "onlineRpc",
+    retryable: false,
     flushEventsBeforeResult: false,
     envLane: null,
   }),
@@ -2197,7 +2128,9 @@ type HostDaemonRetryableOnlineRpcCommandSchema =
 type HostDaemonResultSchemaMapForTransport<
   Transport extends HostDaemonCommandTransport,
 > = {
-  [Descriptor in HostDaemonCommandDescriptorForTransport<Transport> as Descriptor["type"]]: Descriptor["resultSchema"];
+  [
+    Descriptor in HostDaemonCommandDescriptorForTransport<Transport> as Descriptor["type"]
+  ]: Descriptor["resultSchema"];
 };
 
 type HostDaemonCommandResultSchemaMap =
@@ -2319,10 +2252,18 @@ export const hostDaemonCommandSchema =
   hostDaemonCommandSchemaForTransport("settled");
 export const hostDaemonOnlineRpcCommandSchema =
   hostDaemonCommandSchemaForTransport("onlineRpc");
-export const hostDaemonRpcCommandSchema = z.union([
-  hostDaemonOnlineRpcCommandSchema,
-  hostDaemonCommandSchema,
-]);
+
+const [firstRpcCommandSchema, ...remainingRpcCommandSchemas] = Object.values(
+  hostDaemonCommandRegistry,
+).map(({ schema }) => schema);
+if (!firstRpcCommandSchema)
+  throw new Error("Host RPC command registry is empty");
+
+export const hostDaemonRpcCommandSchema: z.ZodType<HostDaemonRpcCommand> =
+  z.discriminatedUnion("type", [
+    firstRpcCommandSchema,
+    ...remainingRpcCommandSchemas,
+  ]);
 export const hostDaemonRpcCommandTypeSchema = z.union([
   hostDaemonOnlineRpcCommandTypeSchema,
   hostDaemonSettledCommandTypeSchema,

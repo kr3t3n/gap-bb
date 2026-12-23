@@ -1,17 +1,23 @@
+import {
+  outputJson,
+  printJsonResult,
+  reportOperation,
+} from "../command-result.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { Command } from "commander";
+import type { ProjectSourceFolder } from "@bb/domain";
 import type {
   CreateProjectSourceRequest,
+  HostDiscoveredRepo,
   ProjectResponse,
   UpdateProjectSourceRequest,
 } from "@bb/server-contract";
-import mimeTypes from "mime-types";
 import { action } from "../action.js";
 import { createCliBbSdk } from "../client.js";
 import { resolveLocalHostId } from "../daemon.js";
-import { renderBorderlessTable } from "../table.js";
-import { confirmDestructiveAction, outputJson } from "./helpers.js";
+import { columnWidths, printBorderlessTable } from "../table.js";
+import { confirmDestructiveAction } from "./helpers.js";
 import {
   resolveMachineEnvironmentRouting,
   resolveMachineHostId,
@@ -21,6 +27,12 @@ import {
 interface ProjectListCommandOptions {
   includePersonal?: boolean;
   json?: boolean;
+}
+
+interface ProjectDiscoverCommandOptions {
+  host?: string;
+  json?: boolean;
+  machine?: string;
 }
 
 interface ProjectCreateCommandOptions {
@@ -62,7 +74,7 @@ function addProjectWorkspaceRoutingOptions(command: Command): Command {
     .option("--host <id-or-name>", "Alias for --machine")
     .option(
       "--environment <id>",
-      "Environment workspace (mutually exclusive with machine)",
+      "Environment folder (mutually exclusive with machine)",
     );
 }
 
@@ -108,6 +120,12 @@ interface ProjectSourceUpdateCommandOptions {
 interface ProjectSourceDeleteCommandOptions {
   yes?: boolean;
   json?: boolean;
+}
+
+interface ProjectFolderCommandOptions {
+  host?: string;
+  json?: boolean;
+  machine?: string;
 }
 
 interface ProjectSourceInputOptions {
@@ -205,10 +223,46 @@ function buildProjectSourceUpdateRequest(
   };
 }
 
-function buildDefaultProjectSourceUpdateRequest(
-  _source: ProjectSource,
-): UpdateProjectSourceRequest {
-  return { isDefault: true, type: "local_path" };
+async function resolveProjectFolderSource(
+  sdk: ReturnType<typeof createCliBbSdk>,
+  args: {
+    opts: ProjectFolderCommandOptions;
+    projectId: string;
+    serverUrl: string;
+  },
+): Promise<ProjectSource> {
+  const hostId = await resolveProjectSourceHostId(args.opts, args.serverUrl);
+  const project = await sdk.projects.get({ projectId: args.projectId });
+  const source = project.sources.find(
+    (candidate) => candidate.hostId === hostId,
+  );
+  if (!source) {
+    throw new Error(
+      `Project ${project.id} has no checkout on machine ${hostId}. Add one with \`bb project source add\` first.`,
+    );
+  }
+  return source;
+}
+
+async function resolveProjectFolder(
+  sdk: ReturnType<typeof createCliBbSdk>,
+  args: { pathOrId: string; projectId: string; sourceId: string },
+): Promise<ProjectSourceFolder> {
+  const folders = await sdk.projects.sources.experimental_folders.list({
+    projectId: args.projectId,
+    sourceId: args.sourceId,
+  });
+  const target = folders.find(
+    (entry) =>
+      entry.id === args.pathOrId ||
+      entry.path === args.pathOrId.replace(/(?<=.)[\\/]+$/u, ""),
+  );
+  if (!target) {
+    throw new Error(
+      `Folder ${args.pathOrId} is not one of project ${args.projectId}'s folders on that machine.`,
+    );
+  }
+  return target;
 }
 
 function getProjectDisplaySource(
@@ -224,11 +278,11 @@ function printProjectSource(source: ProjectSource): void {
   console.log(`${source.id}  ${source.type}  ${source.path}${defaultMarker}`);
 }
 
-function attachmentMimeType(
+async function attachmentMimeType(
   clientPath: string,
   filename: string,
   explicitMimeType: string | undefined,
-): string {
+): Promise<string> {
   if (explicitMimeType !== undefined) {
     const normalized = explicitMimeType.trim();
     if (normalized.length === 0) {
@@ -236,6 +290,7 @@ function attachmentMimeType(
     }
     return normalized;
   }
+  const { default: mimeTypes } = await import("mime-types");
   const inferred = mimeTypes.lookup(filename) || mimeTypes.lookup(clientPath);
   return typeof inferred === "string" ? inferred : "application/octet-stream";
 }
@@ -250,6 +305,11 @@ export function registerProjectCommands(
   const source = project
     .command("source")
     .description("Manage project sources");
+  const folder = project
+    .command("folder")
+    .description(
+      "Manage extra folders every thread of a project can read and write on a machine",
+    );
   const attachment = project
     .command("attachment")
     .description("Upload and download server-managed project attachments");
@@ -280,7 +340,7 @@ export function registerProjectCommands(
           ).projects.attachments.upload({
             clientFile: bytes,
             filename,
-            mimeType: attachmentMimeType(
+            mimeType: await attachmentMimeType(
               opts.clientFile,
               filename,
               opts.mimeType,
@@ -348,6 +408,30 @@ export function registerProjectCommands(
     );
 
   project
+    .command("discover")
+    .description("Find git repositories used recently on a machine")
+    .option("--machine <id-or-name>", "Machine to scan")
+    .option("--host <id-or-name>", "Alias for --machine")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: ProjectDiscoverCommandOptions) => {
+        const serverUrl = getUrl();
+        const sdk = createCliBbSdk(serverUrl);
+        const hostId = await resolveProjectSourceHostId(opts, serverUrl);
+        const result = await sdk.hosts.experimental_discoverRepos({ hostId });
+        if (outputJson(opts, result)) return;
+        if (result.repos.length === 0) {
+          console.log("No recently used git repositories found");
+        } else {
+          printDiscoveredRepoTable(result.repos);
+        }
+        if (result.truncated) {
+          console.log("The scan ran out of time, so the list may be partial.");
+        }
+      }),
+    );
+
+  project
     .command("history <id>")
     .description("List a project's prompt history")
     .option("--limit <count>", "Maximum history entries")
@@ -361,8 +445,7 @@ export function registerProjectCommands(
           projectId: id,
           ...(opts.limit ? { limit: opts.limit } : {}),
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
 
@@ -399,13 +482,12 @@ export function registerProjectCommands(
           ...(opts.query ? { query: opts.query } : {}),
           ...(opts.limit ? { limit: opts.limit } : {}),
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
 
   addProjectWorkspaceRoutingOptions(project.command("paths <id>"))
-    .description("Search project workspace files and directories")
+    .description("Search files and directories in a project folder")
     .option("--query <query>", "Fuzzy path query")
     .option("--limit <count>", "Maximum paths")
     .option("--json", "Print machine-readable JSON output")
@@ -420,8 +502,7 @@ export function registerProjectCommands(
           ...(opts.query ? { query: opts.query } : {}),
           ...(opts.limit ? { limit: opts.limit } : {}),
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
 
@@ -437,13 +518,12 @@ export function registerProjectCommands(
           provider: opts.provider ?? "",
           ...(await resolveMachineEnvironmentRouting(opts, serverUrl)),
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
 
   addProjectWorkspaceRoutingOptions(project.command("files <id>"))
-    .description("List files in a project workspace")
+    .description("List files in a project folder")
     .option("--query <query>", "Fuzzy file query")
     .option("--limit <count>", "Maximum files")
     .option("--json", "Print machine-readable JSON output")
@@ -456,13 +536,12 @@ export function registerProjectCommands(
           ...(opts.query ? { query: opts.query } : {}),
           ...(opts.limit ? { limit: opts.limit } : {}),
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
 
   addProjectWorkspaceRoutingOptions(project.command("content <id> <path>"))
-    .description("Read project workspace file content")
+    .description("Read file content from a project folder")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
@@ -564,9 +643,15 @@ export function registerProjectCommands(
           }
         }
         const sdk = createCliBbSdk(getUrl());
-        await sdk.projects.delete({ projectId: id });
-        if (outputJson(opts, { ok: true, id })) return;
-        console.log(`Project ${id} deleted`);
+        const result = await sdk.projects.delete({ projectId: id });
+        reportOperation(
+          opts,
+          { ...result, id },
+          {
+            complete: `Project ${id} deleted`,
+            inProgress: `Project ${id} deleted; its environments are still being cleaned up`,
+          },
+        );
       }),
     );
 
@@ -604,7 +689,8 @@ export function registerProjectCommands(
             ? await sdk.projects.sources.update({
                 projectId,
                 sourceId: created.id,
-                ...buildDefaultProjectSourceUpdateRequest(created),
+                isDefault: true,
+                type: "local_path",
               })
             : created;
 
@@ -672,9 +758,170 @@ export function registerProjectCommands(
 
           const sdk = createCliBbSdk(getUrl());
           await sdk.projects.sources.delete({ projectId, sourceId });
-          const result = { ok: true, projectId, sourceId };
+          const result = { ok: true as const, projectId, sourceId };
           if (outputJson(opts, result)) return;
           console.log(`Project source ${sourceId} deleted`);
+        },
+      ),
+    );
+
+  folder
+    .command("list <projectId>")
+    .description(
+      "List a project's folders on a machine: the main folder first, then the extra folders (--json lists the extra folders only)",
+    )
+    .option(
+      "--machine <id-or-name>",
+      "Machine whose checkout to read (default: this machine)",
+    )
+    .option("--host <id-or-name>", "Alias for --machine")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (projectId: string, opts: ProjectFolderCommandOptions) => {
+        const serverUrl = getUrl();
+        const sdk = createCliBbSdk(serverUrl);
+        const projectSource = await resolveProjectFolderSource(sdk, {
+          opts,
+          projectId,
+          serverUrl,
+        });
+        const folders = await sdk.projects.sources.experimental_folders.list({
+          projectId,
+          sourceId: projectSource.id,
+        });
+        if (outputJson(opts, folders)) return;
+        const labelWidth = Math.max(
+          "main".length,
+          ...folders.map((entry) => entry.id.length),
+        );
+        console.log(`${"main".padEnd(labelWidth)}  ${projectSource.path}`);
+        for (const entry of folders) {
+          console.log(`${entry.id.padEnd(labelWidth)}  ${entry.path}`);
+        }
+      }),
+    );
+
+  folder
+    .command("add <projectId> <path>")
+    .description(
+      "Add an existing folder that every thread of the project can read and write",
+    )
+    .option(
+      "--machine <id-or-name>",
+      "Machine whose checkout gets the folder (default: this machine)",
+    )
+    .option("--host <id-or-name>", "Alias for --machine")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(
+        async (
+          projectId: string,
+          path: string,
+          opts: ProjectFolderCommandOptions,
+        ) => {
+          const serverUrl = getUrl();
+          const sdk = createCliBbSdk(serverUrl);
+          const projectSource = await resolveProjectFolderSource(sdk, {
+            opts,
+            projectId,
+            serverUrl,
+          });
+          const added = await sdk.projects.sources.experimental_folders.add({
+            projectId,
+            sourceId: projectSource.id,
+            path,
+          });
+          if (outputJson(opts, added)) return;
+          console.log(`Project folder added: ${added.id}  ${added.path}`);
+        },
+      ),
+    );
+
+  folder
+    .command("update <projectId> <pathOrId> <newPath>")
+    .description("Point one of a project's extra folders at another path")
+    .option(
+      "--machine <id-or-name>",
+      "Machine whose checkout has the folder (default: this machine)",
+    )
+    .option("--host <id-or-name>", "Alias for --machine")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(
+        async (
+          projectId: string,
+          pathOrId: string,
+          newPath: string,
+          opts: ProjectFolderCommandOptions,
+        ) => {
+          const serverUrl = getUrl();
+          const sdk = createCliBbSdk(serverUrl);
+          const projectSource = await resolveProjectFolderSource(sdk, {
+            opts,
+            projectId,
+            serverUrl,
+          });
+          const target = await resolveProjectFolder(sdk, {
+            pathOrId,
+            projectId,
+            sourceId: projectSource.id,
+          });
+          const updated =
+            await sdk.projects.sources.experimental_folders.update({
+              projectId,
+              sourceId: projectSource.id,
+              folderId: target.id,
+              path: newPath,
+            });
+          if (outputJson(opts, updated)) return;
+          console.log(
+            `Project folder updated: ${updated.id}  ${target.path} -> ${updated.path}`,
+          );
+        },
+      ),
+    );
+
+  folder
+    .command("remove <projectId> <pathOrId>")
+    .description("Remove an extra folder from a project")
+    .option(
+      "--machine <id-or-name>",
+      "Machine whose checkout loses the folder (default: this machine)",
+    )
+    .option("--host <id-or-name>", "Alias for --machine")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(
+        async (
+          projectId: string,
+          pathOrId: string,
+          opts: ProjectFolderCommandOptions,
+        ) => {
+          const serverUrl = getUrl();
+          const sdk = createCliBbSdk(serverUrl);
+          const projectSource = await resolveProjectFolderSource(sdk, {
+            opts,
+            projectId,
+            serverUrl,
+          });
+          const target = await resolveProjectFolder(sdk, {
+            pathOrId,
+            projectId,
+            sourceId: projectSource.id,
+          });
+          await sdk.projects.sources.experimental_folders.remove({
+            projectId,
+            sourceId: projectSource.id,
+            folderId: target.id,
+          });
+          const result = {
+            ok: true as const,
+            projectId,
+            folderId: target.id,
+            path: target.path,
+          };
+          if (outputJson(opts, result)) return;
+          console.log(`Project folder removed: ${target.path}`);
         },
       ),
     );
@@ -696,24 +943,37 @@ function printProject(project: ProjectResponse): void {
   console.log("");
 }
 
+function printDiscoveredRepoTable(repos: HostDiscoveredRepo[]): void {
+  const rows = repos.map((repo) => [
+    repo.name,
+    repo.path,
+    repo.lastActivityAt.slice(0, 10),
+    repo.projectId ?? "-",
+  ]);
+  printBorderlessTable(
+    {
+      head: ["NAME", "PATH", "LAST ACTIVE", "PROJECT"],
+      colWidths: columnWidths(
+        [["NAME", "PATH", "LAST ACTIVE", "PROJECT"], ...rows],
+        [4, 4, 4, 4],
+      ),
+      trimTrailingWhitespace: true,
+    },
+    rows,
+  );
+}
+
 function printProjectTable(projects: ProjectResponse[]): void {
   const rows = projects.map((project) => {
     const source = getProjectDisplaySource(project);
     return [project.id, project.name, source?.path ?? "-"];
   });
-  const idWidth = Math.max(4, ...rows.map((row) => row[0].length));
-  const nameWidth = Math.max(4, ...rows.map((row) => row[1].length));
-  const pathWidth = Math.max(4, ...rows.map((row) => row[2].length));
-  const table = renderBorderlessTable(
+  printBorderlessTable(
     {
       head: ["ID", "Name", "Path"],
-      colWidths: [idWidth, nameWidth, pathWidth],
+      colWidths: columnWidths(rows, [4, 4, 4]),
       trimTrailingWhitespace: true,
     },
     rows,
   );
-
-  console.log("");
-  console.log(table);
-  console.log("");
 }

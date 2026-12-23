@@ -1,4 +1,8 @@
-<!-- Keep the four sections. Delete this comment. See docs/filing-issues.md for the issue side. -->
+<!-- Keep the below sections. Delete this comment. See docs/filing-issues.md for the issue side. -->
+
+## Human comments
+
+<!-- Agents: Do not fill in this section. This is for human users to fill in. -->
 
 ## What was wrong
 
@@ -12,6 +16,7 @@
 
 <!-- Tests added (they fail before, pass after), commands run (turbo typecheck/test filters), manual checks. -->
 
+<!-- Required for contributors outside the bb team: the open issue this closes. The PR gate closes pull requests without one. -->
 Fixes #
 
 <!-- Agents: end with the line below. -->

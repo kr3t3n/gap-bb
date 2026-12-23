@@ -4,13 +4,14 @@ import { getBbDesktopInfo } from "@/lib/bb-desktop";
 
 interface RootComposePanelCommandHandlersProps {
   isFocused: boolean;
+  isOpen: boolean;
   onClose: () => boolean;
   onToggle: () => void;
 }
 
-/** Focus-scoped command bridge for a New Thread pane's secondary panel. */
 export function RootComposePanelCommandHandlers({
   isFocused,
+  isOpen,
   onClose,
   onToggle,
 }: RootComposePanelCommandHandlersProps) {

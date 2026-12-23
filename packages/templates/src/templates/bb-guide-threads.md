@@ -1,37 +1,79 @@
 ---
 kind: instruction
 title: bb Guide — Threads
-summary: Command reference for thread spawning, inspecting, messaging, and lifecycle.
-intent: Provide complete thread command documentation for agents.
+summary: Command reference for spawning, handing off, forking, and editing threads.
+intent: Document how agents create threads and edit sent messages.
 editingNotes: Keep flags accurate against the CLI implementation. Run the json-flag-enforcement and command-output tests after changes.
 ---
 Thread commands
 
-Every command supports --json for machine-readable output.
+Every command supports --json for machine-readable output. Read-only commands
+take a thread ID or --self where supported; mutating lifecycle and messaging
+commands require an explicit ID or --self.
+
+Thread commands are split across four chapters:
+
+  threads            Spawning, handing off, forking, and editing sent messages
+  thread-inspection  Listing, sections, inspecting, waiting, opening in the app,
+                     and panel tabs
+  thread-messaging   Messages, plan mode, metadata and ownership, interactions,
+                     and queued messages
+  thread-lifecycle   Stop, compact, clear, retry, archive, and delete
 
 Spawning:
 
   bb thread spawn --project <id> --prompt "..." [options]
+  bb thread spawn --project <id> --prompt-file <path> [options]
 
-    --prompt <prompt>              Initial prompt (required)
+    --prompt <prompt>              Initial prompt (one of --prompt or --prompt-file is required)
+    --prompt-file <path>           Read the prompt from a file; `-` reads stdin. Use this for
+                                   multi-line or Markdown prompts: inside double quotes the shell
+                                   runs `backticks` and $(...) before bb sees them
     --title <title>                Thread title
-    --project <id>                 Project (required)
+    --project <id>                 Project (required; when omitted the error prints this thread's project ID to add)
     --parent-thread <id>           Parent thread (may be in another project)
     --parent-self                  Parent to the current thread (BB_THREAD_ID)
+    --lifecycle-owner-thread <id>  Archive/delete with this owner
     --provider <id>                Provider override
     --model <model>                Model override
-    --reasoning-level <level>      Reasoning level: low, medium, high, xhigh, max (provider-dependent)
-    --environment <id-or-path>     Attach to an existing environment (ID or workspace path)
-    --new-environment <kind>       Create a new environment (worktree)
-    --base-branch <branch>         Base branch for a new managed worktree
+    --reasoning-level <level>      Reasoning level id the model lists: low, medium, high, xhigh, max, or a provider-specific id
+    --environment <id-or-path>     Attach to an existing environment (ID or folder path)
+    --new-environment <kind>       Create a fresh personal folder or managed worktree
+    --base-branch <branch>         Base branch or ref for a new managed worktree
+                                   (--new-environment worktree only; an
+                                   --environment-provider takes its branch
+                                   through --environment-inputs)
+    --environment-provider <id>    Run on an environment provider by id (list them with
+                                   `bb environment providers`). The provider
+                                   provisions where the thread runs; its steps show in the
+                                   thread's environment-setup block. Its `requires` names the
+                                   facts it consumes: `host` takes --machine (the local
+                                   machine by default); `gitCheckout` needs this project's
+                                   checkout on that machine to be a Git repository with
+                                   commits; `gitRemote` needs a project remote;
+                                   `projectless` serves only threads with no project.
+    --environment-inputs <json>    JSON value for an --environment-provider that declares
+                                   inputs; `bb environment providers --json` prints each
+                                   provider's inputs as JSON Schema (null when it takes
+                                   none). Omitted, it defaults to {} when the schema
+                                   accepts an empty object and is otherwise required;
+                                   refused when the provider declares no inputs
     --machine <id-or-name>         Run on a machine (--host is an alias)
-    --service-tier <tier>          Service tier: fast, default
+    --service-tier <tier>          Service tier id the provider lists for the model, such as
+                                   default or fast (see `bb provider models`)
+    --option <option=value>        Choose a value for an option the provider's model lists, applied
+                                   before the first message; true or false for an on/off option
+                                   (repeatable; see `bb provider models`)
     --permission-mode <mode>       Permission mode: accept-edits, auto, or full
     --plan                         Send the prompt as the provider's /plan action (plan first, execute after approval)
     --section <id>                 Create the thread in a section
+    --pinned                       Create the thread in Pinned (combines with --section;
+                                   unpinning reveals it in that section)
     --visibility <visibility>      visible or hidden; a child inherits its parent by default
-    --file <path>                  Host-readable absolute or uploaded file path
-    --image <path>                 Host-readable absolute or uploaded image path
+    --parent-notifications <value> auto (default), stuck, or off; which outcomes wake the parent
+    --send-at <when>               Dispatch the first message at an ISO 8601 timestamp or a duration from now (30s, 10m, 2h, 7d)
+    --file <path>                  CLI-local absolute path, file: URL, or uploaded file path
+    --image <path>                 CLI-local absolute path, file: URL, or uploaded image path
     --origin-kind <kind>           Create a fork thread
     --source-thread <id>           Source thread for a fork
     --source-seq-end <seq>         Fork after the source turn containing this event sequence
@@ -39,12 +81,12 @@ Spawning:
   Execution defaults resolve from explicit flags, live parent execution, and
   remembered project defaults. With no remembered model, bb uses the explicitly
   requested provider or Codex and resolves its provider-reported default model
-  on the target machine. The product reasoning and permission defaults are
+  on the target machine (or the first catalog model when none is marked). The product reasoning and permission defaults are
   medium and auto.
-  accept-edits uses workspace sandboxing with user-reviewed escalation. auto uses
-  the same workspace sandbox with provider-native automatic review. full is the
+  accept-edits uses folder sandboxing with user-reviewed escalation. auto uses
+  the same folder sandbox with provider-native automatic review. full is the
   explicit sandbox and approval bypass. Plan mode is separate from permissions.
-  Subagents inherit the parent's permission mode by default, and the parent's mode is a hard ceiling: a child's requested mode can lower it but never exceed it, so a sandboxed parent cannot spawn a full-access child.
+  Subagents inherit the parent's permission mode by default, adapted to the child provider's supported modes. Explicit requests and a thread's recorded mode take precedence; nesting a thread does not cap its permissions. The host permission ceiling still applies.
   Parenting is opt-in. Inside a thread, pass --parent-self to parent the new thread to the current thread.
   Hidden threads are for plugin/background workers. They remain addressable by
   ID while staying out of sidebar organization and unread/pending favicon
@@ -54,25 +96,85 @@ Spawning:
   a hidden thread stay hidden too. Pass --visibility to override the inherited
   value. A hidden child still reports its turns and blockers to its parent
   thread; only source-derived forks stay silent.
+  --parent-notifications chooses which child outcomes wake the parent. auto
+  reports every finished, failed, or interrupted turn and every blocker; a
+  turn that only compacted the child's context (such as /compact) is not
+  reported. A child that fails before a turn starts is reported as failed,
+  including when bb stops it because its provider did not start the turn
+  within 5 minutes. A completed turn is reported with the child's final
+  output, cut after 12,000 characters with a note of how many were left out;
+  `bb thread output <id>` prints all of it. stuck
+  skips completed turns and keeps failures, interruptions, and blockers on an
+  approval or question; the child sends its results with `bb thread tell`, so
+  say so in its prompt. off reports nothing. Under stuck and off, unassigning
+  the child does not notify the former parent either. `bb status` and
+  `bb thread show` print the value for a child thread.
   A machine selector accepts an exact ID or an unambiguous name. It works with
   an unmanaged --environment path, --new-environment worktree, or the personal
-  workspace. It cannot be combined with an existing environment ID because that
-  environment already selects its machine. Without the flag, local/primary
+  folder. It cannot be combined with an existing environment ID because that
+  environment already selects its machine. Without the flag, local/server
   machine resolution is unchanged.
+  Omit --base-branch for bb's default. Default and named branches use the
+  remote when local is equal or behind, preserving local commits when ahead
+  or diverged. Explicit refs are honored exactly. Remote refs such as
+  origin/<branch> are fetched before creation. When bb picked the remote and
+  the fetch fails (for example offline or unauthenticated), the worktree
+  starts from the last fetched copy and provisioning reports it; an explicit
+  origin/<branch> fails instead. refs/remotes/origin/<branch> uses the last
+  fetched copy without fetching.
+  With no environment flag, a new thread gets a fresh worktree of the
+  project's default branch (the project checkout when the project has no
+  branch) on the primary host, or on the persistent machine that holds the
+  project's source when the primary host has none. A child of a live thread
+  in the same project gets a worktree on its parent's machine; a child of an
+  unmanaged non-Git folder reuses its parent's environment.
+  A provider that runs in the bb server (bb harness) has no environment: its
+  thread is filed under --project and nothing is provisioned for it. For such
+  a provider the flags above are a hint and are not acted on. What --machine,
+  --environment, --new-environment (with --base-branch) or
+  --environment-provider names is told to the agent once, with the first
+  message, as one sentence naming the project, the machine, the checkout,
+  worktree or environment, and the git remote when bb knows it. The sentence
+  is for the agent and is not shown in the thread. No worktree is made,
+  nothing is cloned or reserved, and the thread still has no environment: the
+  agent starts there unless the message says otherwise. With none of those
+  flags the agent chooses. A machine or environment bb does not know is
+  refused. `threads.spawn` in the SDK reads `environment` the same way, and
+  so do the project and environment pickers of the app's New thread composer:
+  there the no-project option reads "Agent chooses" for such a provider and
+  sends no hint.
+  Before selecting a provider, run `bb environment providers --project <id>
+  --machine <id-or-name>` to see whether it is available, needs setup, or is
+  unavailable and why. The first-party providers are Project checkout,
+  Worktree, and Personal folder.
+
+Handoff:
+  The app's Hand off to new thread (in the follow-up model picker) starts a new
+  thread that references the source. The new thread is a sibling of the
+  source: it reuses the source environment and copies the source's parent
+  thread, parent notifications and section. A handoff of a root thread stays
+  a root thread. From the CLI, run bb thread spawn with --provider, --model,
+  --environment, the source's --parent-thread, --parent-notifications and
+  --section, and --prompt 'Continue from @thread:THREAD_ID ...'; SDK callers
+  pass the same fields to threads.spawn.
 
 Forking:
 
   bb thread fork <source-thread-id> [options]
 
     --prompt <prompt>              Optional first prompt; omit for an idle fork
+    --prompt-file <path>           Read the first prompt from a file; `-` reads stdin
+    --lifecycle-owner-thread <id>  Archive/delete with this owner
     --source-seq-end <seq>         Fork after the source turn containing this event sequence (tip by default)
-    --workspace <mode>             isolated (default) or reuse
-    --title <title>                Thread title
+    --environment <id-or-path>     Existing environment ID or unmanaged folder path
+    --new-environment <kind>       Create a fresh personal folder or managed worktree
+    --base-branch <branch>         Base branch or ref for a new worktree; omit for the project default
+    --title <title>                Thread title (idle forks default to "(1) <source title>")
     --permission-mode <mode>       Inherit source by default; accepts accept-edits, auto, full
     --visibility <visibility>      visible (default) or hidden
     --agent-context-seed <text>    Persist agent-only context without a first run
-    --file <path>                  Host-readable absolute or uploaded file path
-    --image <path>                 Host-readable absolute or uploaded image path
+    --file <path>                  CLI-local absolute path, file: URL, or uploaded file path
+    --image <path>                 CLI-local absolute path, file: URL, or uploaded image path
 
   Forks clone the source provider session on the same machine and inherit the
   source conversation in their timeline. --source-seq-end anchors the fork on
@@ -80,190 +182,51 @@ Forking:
   inherited timeline both end with that turn (an anchor on a user message
   branches before it, like editing it). Without it a fork clones the session
   tip and inherits every completed turn. Providers that can only clone a whole
-  session accept an anchor only on the source's latest turn. Isolated forks
-  create a fresh managed worktree (or personal workspace for personal threads);
-  reuse attaches the source environment. Omit --prompt to create an idle fork.
+  session accept an anchor only on the source's latest turn. A fork reuses the
+  source environment by default. Use --new-environment personal for a fresh
+  personal folder or --new-environment worktree for a fresh worktree on the
+  source machine; --environment can select another environment or unmanaged
+  path on that machine. A different machine is rejected because the source
+  provider session lives on its original machine. A fork takes the model and
+  reasoning level the source would use for its next turn (its picker choice,
+  else its last turn's), plus its section and pin. Omit --prompt to create an
+  idle fork. A visible idle fork without --title is named after its source with
+  a numbered prefix: "foo" becomes "(1) foo" and "(1) foo" becomes "(2) foo".
+  Forks created with a first prompt get a title from that prompt.
 
-Editing a sent message (requires the default-on `editMessages` experiment):
+Editing a sent message:
 
   bb thread edit-message <id> --message "Replacement text"
+    --message-file <path>               Read the replacement from a file; `-` reads stdin
     --self                              Target the current thread (BB_THREAD_ID)
     --expected-request-sequence <seq>   Select the message and reject a stale target
 
   Without --expected-request-sequence, the latest eligible message is edited.
-  Codex, Claude Code, and Pi threads are supported. The original conversation
-  remains unchanged until the provider prepares the replacement history.
-  Failed and incomplete turns are eligible. If the thread is running,
-  submission stops the current turn and waits for it to settle. It then
-  replaces the selected turn and every later turn while retaining workspace
-  changes. From an agent thread, the command carries `BB_THREAD_ID` so the
-  replacement runs under agent permission policy.
+  Codex, Claude Code, and Pi threads are supported, including failed and
+  incomplete turns; grouped multi-message requests are not editable.
+  `canEditMessages` on `bb thread show --json` reports whether the thread's
+  provider and archive state allow edits. The
+  original conversation remains unchanged until the provider prepares the
+  replacement history. If the thread is running,
+  submission stops the current turn and waits for it to settle. Provider-owned
+  background commands, agents, and workflows are stopped before replacing the
+  session, and retained task cards keep their terminal status. Durable runs
+  managed by the Workflows plugin continue independently. It then
+  replaces the selected turn and every later turn while retaining folder
+  changes. Unsent queued messages remain in the queue and dispatch after the
+  replacement turn when their waits clear. An already-sending queued message
+  must finish before the edit can start. Retries of turns replaced by the edit
+  are removed from the queue. From an agent thread, the command
+  carries `BB_THREAD_ID` so the replacement runs under agent permission policy.
+  An edit is refused if removing its history would erase ownership evidence
+  shared with another thread. Use bb thread clear <id> to start a new session
+  while keeping the history and its ownership evidence.
 
-Listing:
-
-  bb thread list                           List threads
-    --project <id>                         Filter by project
-    --parent-thread <id>                   Filter by parent thread
-    --archived                             Show only archived threads
-    --section <id>                         Filter by section
-    --unsectioned                          Show only threads outside sections
-    --include-hidden                       Include hidden threads
-
-  The table prints ID, Title, Project, and Status. Title uses the thread
-  title, then the fallback title from the first prompt, then "-". Long
-  titles are cut at 60 characters. Project shows the project name; the
-  personal project shows "-". Use --json for the full thread records.
-
-  bb thread search <query>                 Search threads and messages
-  bb thread history <id>                   List prompt history
-
-Sections:
-
-  bb thread section list
-  bb thread section create <name>
-  bb thread section rename <id> <name>
-  bb thread section delete <id> [--yes]
-
-Inspecting:
-
-  bb thread show [id]                      Show thread details and pull request status
-    --self                                 Target current thread
-    --work-status                          Include git working-tree status
-    --git-diff                             Include git diff
-    --diff-target <type>                   Diff scope: uncommitted, branch_committed, all, commit
-    --diff-sha <sha>                       Commit SHA (for --diff-target commit)
-    --diff-merge-base <branch>             Override merge-base branch for diff
-    --merge-base-branches                  List available merge-base branches
-
-  Shows pull request status for the attached environment branch when available.
-
-  bb thread log [id]                       Show thread event log
-    --self                                 Target current thread
-    --format <format>                      Output format: json, minimal, verbose
-    --limit <count>                        Max entries: events for json (oldest first, default 100);
-                                           user-message turns for minimal/verbose (newest first, default 20, max 100)
-    --after-seq <seq>                      Paginate after sequence number (json only)
-    --all                                  Print the whole thread, paging through every entry
-
-  Human formats end with a notice when older history was omitted; --json warns
-  on stderr when more events exist beyond the printed page.
-
-  bb thread output [id]                    Get the final output of a thread
-    --self                                 Target current thread
-
-  bb thread wait <id>                      Wait for a thread status or event (defaults to --status idle)
-    --status <status>                      Wait for this status
-    --event <type>                         Wait for this event type
-    --timeout <seconds>                    Timeout in seconds (default: 1200 / 20 min)
-    --poll-interval <ms>                   Polling interval in milliseconds
-
-Opening threads and files in the app:
-
-  bb thread open <path>                    Open a file in the current BB thread panel
-  bb thread open <thread-id> [path]        Open a thread, optionally with a panel file
-    --line <number>                        Line number to focus
-    --split <placement>                    right, down, left, top, or replace
-  bb thread pane <action> [thread-id]      Maximize, restore, toggle, spotlight, or clear spotlight
-
-  Inside a BB thread, BB_THREAD_ID selects the current thread automatically and
-  the thread ID argument is omitted for file-only opens. Pass an explicit thread
-  ID with --split to open another thread. Outside a BB thread, pass the thread ID
-  as the first argument. A thread already open in a pane is focused instead of
-  duplicated. Edge placement creates panes through the eighth pane; at eight
-  panes, it replaces the focused pane.
-  Pane actions broadcast to connected BB app windows and affect the matching
-  already-open pane without changing its split tree. Spotlight focuses that
-  pane and dims the others; clear-spotlight focuses it and removes split dimming.
-  Paths can be thread-relative workspace paths, or absolute paths inside the
-  target thread workspace. Absolute paths under BB_THREAD_STORAGE open as
-  thread-storage files for the current thread. Use this for Markdown or HTML
-  artifacts you create for the user so they open in the BB IDE.
-
-Messaging:
-
-  bb thread tell <id> <message>            Send a follow-up message
-    --mode <mode>                          Message mode: steer (default), queue, or auto
-    --model <model>                        Model override for this turn
-    --reasoning-level <level>              Reasoning level override
-    --plan                                 Send the message as the provider's /plan action
-    --file <path>                          Host-readable absolute or uploaded file path
-    --image <path>                         Host-readable absolute or uploaded image path
-
-  Tell steers by default, delivering the message immediately into the active
-  turn. Use --mode queue for non-urgent follow-ups that can wait until the agent
-  is free.
-
-  --plan sends the same structured /plan command the composer's plan action
-  sends, so the agent proposes a plan for approval before executing (Claude
-  Code and Codex threads). Plain "/plan ..." text is not recognized; it reaches
-  the provider as literal text. Approve or deny the proposed plan with
-  `bb thread interactions`; `bb thread cancel-plan` leaves Plan mode early.
-  SDK callers build the same input with
-  `createBuiltinPlanCommandTextInput(text)` from `@bb/sdk` and pass it as
-  `input` to `threads.spawn` or `threads.send`.
-
-  bb thread stop [id]                      Stop work and release the agent runtime
-  bb thread compact [id]                   Request compaction of an idle or errored thread's context
-  bb thread cancel-plan [id]               Exit the provider's active Plan mode
-  bb thread clear-goal [id]                Clear the provider's active Goal
-    --self                                 Target current thread
-
-  `thread compact` enqueues the same structured /compact turn used by the
-  composer. Follow the thread timeline for the eventual compaction result.
-
-Ownership:
-
-  bb thread update [id]                    Update thread metadata
-    --self                                 Target current thread
-    --title <title>                        Set title
-    --parent-thread <id>                   Assign to a parent thread
-    --clear-parent-thread                  Remove parent assignment
-    --section <id>                         Move into a section
-    --clear-section                        Remove section assignment
-    --model <model>                        Set the sticky model for the next and later turns
-    --reasoning-level <level>              Set the sticky reasoning level (provider-dependent)
-    --visibility <visibility>              Set visible or hidden
-
-  Model and reasoning updates stay within the thread's current provider. BB
-  validates them against that provider's current model catalog, applies them on
-  the next turn, and keeps using them on later turns until changed.
-
-  bb thread read [id]                      Mark read
-  bb thread unread [id]                    Mark unread
-  bb thread reorder-pinned <id> [--after <id>] [--before <id>]
-
-Queued messages:
-
-  bb thread queue list <thread-id>
-  bb thread queue create <thread-id> <message>
-  bb thread queue update <thread-id> <message-id> <message> [--file <path>] [--image <path>]
-  bb thread queue send <thread-id> <message-id> [--mode auto|steer]
-  bb thread queue reorder <thread-id> <message-id> [--after <id>] [--before <id>]
-  bb thread queue group <thread-id> <boundary-id> --prefix <comma-separated-ids>
-  bb thread queue delete <thread-id> <message-id>
-
-Persisted panel tabs:
-
-  bb thread tabs show <thread-id>
-  bb thread tabs set <thread-id> --expected-revision <n> --tabs-json '<json>'
-
-Lifecycle:
-
-  bb thread archive [id]                   Archive a thread (and children/hidden forks)
-    --self                                 Archive current thread
-
-  `thread stop` preserves the thread history, metadata, environment, and future
-  resume behavior. It stops active work and releases an idle agent runtime.
-  The command succeeds when no runtime is loaded. Archive a finished hidden
-  worker first, then stop it to release memory promptly. A stop that only
-  releases an idle runtime adds no interruption: it leaves the timeline and any
-  pending interaction of that thread untouched.
-
-  bb thread unarchive [id]                 Unarchive a thread
-    --self                                 Unarchive current thread
-
-  bb thread delete <id>                    Delete permanently
-    --yes                                  Skip confirmation
-
-Read-only commands require a thread ID or --self where supported.
-Mutating thread lifecycle and messaging commands require an explicit ID or --self.
+Lifecycle ownership:
+  spawn and fork accept --lifecycle-owner-thread <id> (SDK
+  lifecycleOwnerThreadId, also returned in thread responses, null if
+  independent). The owner must be live; projects, hosts and environments may
+  differ. Ownership is immutable. Archiving the owner archives and stops its
+  dependents; deleting it deletes them. Unarchive the owner before explicitly
+  restoring a dependent. Stop does not cascade. Sidebar parents and ordinary
+  forks keep their own policies.

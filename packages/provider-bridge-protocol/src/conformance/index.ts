@@ -1,3 +1,4 @@
+import { createBridgeDeltaEventCollector } from "../testing/bridge-delta-assembly.js";
 import { ConformanceClient } from "./client.js";
 import {
   runHandshakeScenario,
@@ -5,7 +6,10 @@ import {
   runSessionLifecycleScenarios,
   type ConformanceSessionFixture,
 } from "./scenarios.js";
-export { checkItemOpensBeforeDelta } from "./scenarios.js";
+export {
+  checkItemOpensBeforeDelta,
+  checkPresentationIconsDeclared,
+} from "./scenarios.js";
 export {
   checkRecordedCellReplay,
   RECORDED_CONFORMANCE_CELLS,
@@ -26,40 +30,35 @@ export type {
   ConformanceReport,
   ConformanceSessionFixture,
 };
-export { ConformanceClient } from "./client.js";
 
 export interface RunBridgeConformanceOptions {
   transport: BridgeConformanceTransport;
   session: ConformanceSessionFixture;
-  /** Per-wait timeout. Conformant bridges answer fast; keep this tight. */
+  providerId: string;
   timeoutMs?: number;
 }
 
-/**
- * Drive one bridge through the conformance scenarios: JSON-RPC hygiene, the
- * initialize handshake, then a shared session lifecycle (start → turn →
- * grammar checks → release stop → resume → id-uniqueness). One transport for
- * the whole run, mirroring a real bridge lifetime.
- *
- * Against a conformant bridge every result passes. Against a bridge that is
- * not yet protocol-pure, the failures ARE the migration work list — run it
- * before migrating and pin the report, then make it shrink.
- */
 export async function runBridgeConformance(
   options: RunBridgeConformanceOptions,
 ): Promise<ConformanceReport> {
+  const collector = createBridgeDeltaEventCollector(options.providerId);
   const client = new ConformanceClient(
     options.transport,
     options.timeoutMs ?? 5_000,
+    collector,
   );
 
   const results: ConformanceCheckResult[] = [];
   results.push(...(await runRpcHygieneScenarios(client)));
-  results.push(...(await runHandshakeScenario(client)));
+  const handshake = await runHandshakeScenario(client, options.session);
+  results.push(...handshake.results);
   results.push(
     ...(await runSessionLifecycleScenarios({
       client,
       fixture: options.session,
+      resolveProviderTurnId: (threadId, bbTurnId) =>
+        collector.assembler.getProviderTurnId(threadId, bbTurnId),
+      fork: handshake.capabilities?.fork ?? "none",
     })),
   );
 
@@ -67,7 +66,6 @@ export async function runBridgeConformance(
   return { results, passed: reportPassed(results) };
 }
 
-/** Compact single-line-per-rule rendering for test snapshots and logs. */
 export function formatConformanceReport(report: ConformanceReport): string {
   return report.results
     .map(

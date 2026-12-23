@@ -1,33 +1,22 @@
 import type { ReactNode } from "react";
-import type { PluginPanelActionEntry } from "@/components/plugin/PluginPanelActions";
+import { useNewTabActions, type UseNewTabActionsArgs } from "./NewTabActions";
 import {
-  NewTabActions,
   NewTabFileSearch,
   type NewTabFileSearchProps,
-  type OpenBrowserHandler,
-  type StartTerminalHandler,
 } from "./NewTabFileSearch";
 
-type NewTabPageFileSearchProps = Omit<NewTabFileSearchProps, "idleActions">;
+type NewTabPageFileSearchProps = Omit<NewTabFileSearchProps, "actions">;
 
-interface NewTabPageProps extends NewTabPageFileSearchProps {
-  onOpenBrowser?: OpenBrowserHandler;
-  onStartTerminal?: StartTerminalHandler;
-  pluginActions?: readonly PluginPanelActionEntry[];
-  startTerminalDisabled?: boolean;
-  startTerminalTrailing?: ReactNode;
-}
+type NewTabPageProps = NewTabPageFileSearchProps &
+  UseNewTabActionsArgs & { header?: ReactNode };
 
-/**
- * Browser-style "New Tab" landing page for the secondary panel. The tab body
- * keeps file search primary while secondary commands live in-page, avoiding
- * overlays that can be occluded by native browser/webview surfaces.
- */
 export function NewTabPage({
   autoFocus,
   currentThreadId,
   environmentId,
+  header,
   hostId,
+  hostPathHostId,
   initialQuery,
   onAutoFocusHandled,
   onOpenBrowser,
@@ -39,29 +28,36 @@ export function NewTabPage({
   showFileSearch,
   startTerminalDisabled,
   startTerminalTrailing,
+  worktrees,
 }: NewTabPageProps) {
+  const actions = useNewTabActions({
+    onOpenBrowser,
+    onStartTerminal,
+    pluginActions,
+    startTerminalDisabled,
+    startTerminalTrailing,
+  });
+
   return (
-    <div className="flex min-h-full flex-col gap-3 bg-sidebar px-4 pb-3 pt-1">
+    <div
+      data-panel-new-tab-page=""
+      className="flex min-h-full flex-col gap-3 bg-sidebar px-4 pb-3 pt-1"
+    >
+      {header}
       <NewTabFileSearch
         projectId={projectId}
         environmentId={environmentId}
         hostId={hostId}
+        hostPathHostId={hostPathHostId}
         currentThreadId={currentThreadId}
         autoFocus={autoFocus}
-        idleActions={
-          <NewTabActions
-            onOpenBrowser={onOpenBrowser}
-            onStartTerminal={onStartTerminal}
-            pluginActions={pluginActions}
-            startTerminalDisabled={startTerminalDisabled}
-            startTerminalTrailing={startTerminalTrailing}
-          />
-        }
+        actions={actions}
         initialQuery={initialQuery}
         onAutoFocusHandled={onAutoFocusHandled}
         onSelect={onSelect}
         recentItemsThreadId={recentItemsThreadId}
         showFileSearch={showFileSearch}
+        worktrees={worktrees}
       />
     </div>
   );

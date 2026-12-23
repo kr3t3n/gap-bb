@@ -1,8 +1,12 @@
+import type { JsonValue, ThreadEventPlanStep } from "@bb/domain";
 import type {
   TimelineActivityIntent,
   TimelineApprovalStatus,
   TimelineApprovalWorkRow,
   TimelineCommandWorkRow,
+  TimelineExtensionWorkRow,
+  TimelinePlanStepsWorkRow,
+  TimelineRowPresentation,
   TimelineConversationAttachments,
   TimelineConversationRow,
   TimelineConversationTurnRequest,
@@ -10,6 +14,7 @@ import type {
   TimelineDiffStats,
   TimelineFileChange,
   TimelineFileChangeWorkRow,
+  TimelineFileReadWorkRow,
   TimelineImageViewWorkRow,
   TimelineParentChange,
   TimelineNonOperationSystemRow,
@@ -18,6 +23,7 @@ import type {
   TimelineRow,
   TimelineRowBase,
   TimelineRowStatus,
+  TimelineSearchWorkRow,
   TimelineSystemOperationKind,
   TimelineSystemRow,
   TimelineToolWorkRow,
@@ -72,6 +78,7 @@ interface CommandRowArgs extends RowBaseOverrideArgs {
   exitCode?: number | null;
   id?: string;
   output?: string;
+  presentation?: TimelineRowPresentation;
   seq?: number;
   source?: string | null;
   sourceSeqEnd?: number;
@@ -81,18 +88,74 @@ interface CommandRowArgs extends RowBaseOverrideArgs {
 }
 
 interface ToolRowArgs extends RowBaseOverrideArgs {
-  activityIntents?: TimelineActivityIntent[];
   approvalStatus?: TimelineApprovalStatus;
   callId?: string;
   durationMs?: number | null;
   id?: string;
   output?: string;
+  presentation?: TimelineRowPresentation;
   seq?: number;
   sourceSeqEnd?: number;
   sourceSeqStart?: number;
   status?: TimelineRowStatus;
   toolArgs?: TimelineToolWorkRow["toolArgs"];
   toolName?: string;
+  turnId?: string | null;
+}
+
+interface FileReadRowArgs extends RowBaseOverrideArgs {
+  callId?: string;
+  cmd?: string | null;
+  durationMs?: number | null;
+  id?: string;
+  path: string;
+  presentation?: TimelineRowPresentation;
+  seq?: number;
+  sourceSeqEnd?: number;
+  sourceSeqStart?: number;
+  status?: TimelineRowStatus;
+  turnId?: string | null;
+}
+
+interface SearchRowArgs extends RowBaseOverrideArgs {
+  callId?: string;
+  cmd?: string | null;
+  durationMs?: number | null;
+  id?: string;
+  mode: TimelineSearchWorkRow["mode"];
+  path?: string | null;
+  presentation?: TimelineRowPresentation;
+  query: string;
+  seq?: number;
+  sourceSeqEnd?: number;
+  sourceSeqStart?: number;
+  status?: TimelineRowStatus;
+  turnId?: string | null;
+}
+
+interface ExtensionRowArgs extends RowBaseOverrideArgs {
+  callId?: string;
+  durationMs?: number | null;
+  extensionKind?: TimelineExtensionWorkRow["extensionKind"];
+  id?: string;
+  payload?: JsonValue;
+  presentation?: TimelineRowPresentation;
+  seq?: number;
+  sourceSeqStart?: number;
+  status?: TimelineRowStatus;
+  turnId?: string | null;
+}
+
+interface PlanStepsRowArgs extends RowBaseOverrideArgs {
+  callId?: string;
+  durationMs?: number | null;
+  explanation?: string | null;
+  id?: string;
+  presentation?: TimelineRowPresentation;
+  seq?: number;
+  sourceSeqStart?: number;
+  status?: TimelineRowStatus;
+  steps?: ThreadEventPlanStep[];
   turnId?: string | null;
 }
 
@@ -160,10 +223,12 @@ interface WorkflowRowArgs extends RowBaseOverrideArgs {
   id?: string;
   itemId?: string;
   model?: string | null;
+  script?: TimelineWorkflowWorkRow["script"];
   seq?: number;
   sourceSeqEnd?: number;
   sourceSeqStart?: number;
   status?: TimelineRowStatus;
+  stoppable?: boolean;
   summary?: string | null;
   taskStatus?: TimelineWorkflowWorkRow["taskStatus"];
   taskType?: string;
@@ -242,7 +307,7 @@ interface SystemRowBase extends TimelineRowBase {
 
 interface DelegationRowArgs extends RowBaseOverrideArgs {
   callId?: string;
-  childRows?: TimelineRow[];
+  childRows?: TimelineRow[] | null;
   description?: string | null;
   durationMs?: number | null;
   id?: string;
@@ -268,10 +333,6 @@ interface TurnRowArgs extends RowBaseOverrideArgs {
   turnId?: string;
 }
 
-interface ReadIntentArgs {
-  path: string;
-}
-
 interface RowSequenceArgs {
   seq: number | undefined;
   sourceSeqStart: number | undefined;
@@ -288,6 +349,8 @@ const DEFAULT_COMMAND_ID = "command-1";
 const DEFAULT_CONVERSATION_ID = "conversation-1";
 const DEFAULT_DELEGATION_ID = "delegation-1";
 const DEFAULT_FILE_CHANGE_ID = "file-change-1";
+const DEFAULT_FILE_READ_ID = "file-read-1";
+const DEFAULT_SEARCH_ID = "search-1";
 const DEFAULT_QUESTION_ID = "question-1";
 const DEFAULT_SYSTEM_ID = "system-1";
 const DEFAULT_TOOL_ID = "tool-1";
@@ -301,12 +364,6 @@ function rowSequence({ seq, sourceSeqStart }: RowSequenceArgs): number {
   return seq ?? sourceSeqStart ?? 1;
 }
 
-/**
- * Fixture inputs are written in terms of `durationMs` (intuitive when
- * authoring "this run took 2 seconds"). Production rows store
- * `completedAt = startedAt + durationMs`; this helper does the conversion
- * so tests stay readable while the row shape remains canonical.
- */
 function completedAtFromDuration(
   startedAt: number,
   durationMs: number | null | undefined,
@@ -364,9 +421,6 @@ function commandExitCode({
   if (exitCode !== undefined) {
     return exitCode;
   }
-  // Story and test fixtures default only the common successful command case.
-  // Failure and interruption examples should opt into a concrete exit code
-  // when the rendered state depends on it.
   return status === "completed" ? 0 : null;
 }
 
@@ -425,6 +479,7 @@ export function conversationRow({
     return {
       ...rowBase,
       kind: "conversation",
+      messageSeq: rowBase.sourceSeqEnd,
       role,
       text,
       mentions: [],
@@ -448,19 +503,11 @@ export function conversationRow({
   return {
     ...rowBase,
     kind: "conversation",
+    messageSeq: rowBase.sourceSeqEnd,
     role,
     text,
     attachments,
     turnRequest: null,
-  };
-}
-
-export function readIntent({ path }: ReadIntentArgs): TimelineActivityIntent {
-  return {
-    type: "read",
-    command: `cat ${path}`,
-    name: path.split("/").pop() ?? path,
-    path,
   };
 }
 
@@ -475,6 +522,7 @@ export function commandRow({
   exitCode,
   id = DEFAULT_COMMAND_ID,
   output = "",
+  presentation,
   seq,
   source = "exec_command",
   sourceSeqEnd,
@@ -501,6 +549,7 @@ export function commandRow({
     status,
     callId: callId ?? id,
     command,
+    description: null,
     cwd,
     source,
     output,
@@ -508,17 +557,18 @@ export function commandRow({
     completedAt: completedAtFromDuration(base.startedAt, durationMs),
     approvalStatus,
     activityIntents,
+    ...(presentation === undefined ? {} : { presentation }),
   };
 }
 
 export function toolRow({
-  activityIntents = [],
   approvalStatus = null,
   callId,
   createdAt,
   durationMs = 2_300,
   id = DEFAULT_TOOL_ID,
   output = "",
+  presentation,
   seq,
   sourceSeqEnd,
   sourceSeqStart,
@@ -550,7 +600,175 @@ export function toolRow({
     output,
     completedAt: completedAtFromDuration(base.startedAt, durationMs),
     approvalStatus,
-    activityIntents,
+    ...(presentation ? { presentation } : {}),
+  };
+}
+
+export function fileReadRow({
+  callId,
+  cmd = null,
+  createdAt,
+  durationMs = 60,
+  id = DEFAULT_FILE_READ_ID,
+  path,
+  presentation,
+  seq,
+  sourceSeqEnd,
+  sourceSeqStart,
+  startedAt,
+  status = "completed",
+  threadId,
+  turnId,
+}: FileReadRowArgs): TimelineFileReadWorkRow {
+  const base = baseRow({
+    createdAt,
+    id,
+    seq,
+    sourceSeqEnd,
+    sourceSeqStart,
+    startedAt,
+    threadId,
+    turnId,
+  });
+  return {
+    ...base,
+    kind: "work",
+    workKind: "file-read",
+    status,
+    callId: callId ?? id,
+    path,
+    cmd,
+    completedAt: completedAtFromDuration(base.startedAt, durationMs),
+    ...(presentation ? { presentation } : {}),
+  };
+}
+
+export function searchRow({
+  callId,
+  cmd = null,
+  createdAt,
+  durationMs = 60,
+  id = DEFAULT_SEARCH_ID,
+  mode,
+  path = null,
+  presentation,
+  query,
+  seq,
+  sourceSeqEnd,
+  sourceSeqStart,
+  startedAt,
+  status = "completed",
+  threadId,
+  turnId,
+}: SearchRowArgs): TimelineSearchWorkRow {
+  const base = baseRow({
+    createdAt,
+    id,
+    seq,
+    sourceSeqEnd,
+    sourceSeqStart,
+    startedAt,
+    threadId,
+    turnId,
+  });
+  return {
+    ...base,
+    kind: "work",
+    workKind: "search",
+    status,
+    callId: callId ?? id,
+    mode,
+    query,
+    path,
+    cmd,
+    completedAt: completedAtFromDuration(base.startedAt, durationMs),
+    ...(presentation ? { presentation } : {}),
+  };
+}
+
+export const ECHO_RECEIPT_PRESENTATION: TimelineRowPresentation = {
+  label: { pending: "Writing receipt", completed: "Wrote receipt" },
+  icon: { glyph: "echo-provider/receipt" },
+  title: "hello world",
+  detail: "Echoed **2** items",
+  tint: { light: "#047857", dark: "#6ee7b7" },
+};
+
+export function extensionRow({
+  callId,
+  createdAt,
+  durationMs = 1_500,
+  extensionKind = "echo-provider/receipt",
+  id = "extension_receipt",
+  payload = { prompt: "hello world", itemCount: 2, shouted: false },
+  presentation = ECHO_RECEIPT_PRESENTATION,
+  seq,
+  sourceSeqStart,
+  startedAt,
+  status = "completed",
+  threadId,
+  turnId,
+}: ExtensionRowArgs = {}): TimelineExtensionWorkRow {
+  const base = baseRow({
+    createdAt,
+    id,
+    seq,
+    sourceSeqStart,
+    startedAt,
+    threadId,
+    turnId,
+  });
+  return {
+    ...base,
+    kind: "work",
+    workKind: "extension",
+    status,
+    callId: callId ?? id,
+    extensionKind,
+    payload,
+    presentation,
+    completedAt: completedAtFromDuration(base.startedAt, durationMs),
+  };
+}
+
+export function planStepsRow({
+  callId,
+  createdAt,
+  durationMs = 0,
+  explanation = null,
+  id = "plan_steps_1",
+  presentation,
+  seq,
+  sourceSeqStart,
+  startedAt,
+  status = "completed",
+  steps = [
+    { step: "Read the spec", status: "completed" },
+    { step: "Wire the renderer", status: "active" },
+    { step: "Write tests", status: "pending" },
+  ],
+  threadId,
+  turnId,
+}: PlanStepsRowArgs = {}): TimelinePlanStepsWorkRow {
+  const base = baseRow({
+    createdAt,
+    id,
+    seq,
+    sourceSeqStart,
+    startedAt,
+    threadId,
+    turnId,
+  });
+  return {
+    ...base,
+    kind: "work",
+    workKind: "plan-steps",
+    status,
+    callId: callId ?? id,
+    steps,
+    explanation,
+    completedAt: completedAtFromDuration(base.startedAt, durationMs),
+    ...(presentation ? { presentation } : {}),
   };
 }
 
@@ -733,12 +951,14 @@ export function workflowRow({
   sourceSeqStart,
   startedAt,
   status = "completed",
+  stoppable = false,
   summary = null,
   taskStatus = "completed",
   taskType = "local_workflow",
   threadId,
   turnId,
   usage = null,
+  script = null,
   workflow = null,
   workflowName = "fixture-workflow",
 }: WorkflowRowArgs = {}): TimelineWorkflowWorkRow {
@@ -763,19 +983,16 @@ export function workflowRow({
     description,
     model,
     taskStatus,
+    stoppable,
     workflow,
     usage,
     summary,
     error,
+    script,
     completedAt: completedAtFromDuration(base.startedAt, durationMs),
   };
 }
 
-/**
- * A backgrounded shell command (Bash run_in_background). Reuses the workflow
- * work row with `taskType: "local_bash"` and no workflow snapshot — the shell
- * lifecycle only carries description, status, and a terminal summary.
- */
 export function backgroundCommandRow(
   args: WorkflowRowArgs = {},
 ): TimelineWorkflowWorkRow {
@@ -786,6 +1003,28 @@ export function backgroundCommandRow(
     usage: null,
     ...args,
     taskType: "local_bash",
+  });
+}
+
+export function backgroundScriptRow(
+  args: WorkflowRowArgs = {},
+): TimelineWorkflowWorkRow {
+  return workflowRow({
+    description: "Running the integration suite",
+    workflowName: null,
+    workflow: null,
+    usage: null,
+    script: {
+      jobId: "j_42",
+      startedAt: null,
+      currentCall: null,
+      lastNotice: null,
+      outputTail: null,
+      outputBytes: 0,
+      result: null,
+    },
+    ...args,
+    taskType: "local_script",
   });
 }
 
@@ -886,6 +1125,7 @@ export function questionRow({
         { value: "complete", label: "Complete" },
       ],
       allowFreeText: true,
+      required: true,
     },
   ],
   seq,
@@ -1045,10 +1285,13 @@ export function delegationRow({
     status,
     callId: callId ?? id,
     toolName,
+    childRef: null,
+    background: false,
     subagentType,
     description,
     output,
     completedAt: completedAtFromDuration(base.startedAt, durationMs),
+    backgroundScript: null,
     childRows,
   };
 }

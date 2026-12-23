@@ -1,33 +1,37 @@
-import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  markThreadDeleted,
+  createProjectSource,
+  createProjectSourceFolder,
+  listStoredEventRows,
+  setEnvironmentColumns,
   setExperiments,
   setThreadExecutionOverride,
 } from "@bb/db";
 import {
   defaultExperiments,
   encodeClientTurnRequestIdNumber,
+  normalizeProviderNativeRoots,
+  turnScope,
 } from "@bb/domain";
 import { validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import type { PluginAgentConfigurationContext } from "@get-bb/plugin-sdk";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
 import type { DiscoveredSkill } from "@bb/host-daemon-contract";
+import { skillFrontmatterBlock } from "@bb/skill-index/metadata";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
-import { readSkillTreeManifest } from "../../src/services/skills/injected-skills.js";
+import { SkillTreeRegistry } from "../../src/services/skills/injected-skills.js";
 import type { PluginAgentToolContribution } from "../../src/services/plugins/plugin-service.js";
+import { resolveThreadRuntimeCommandConfig } from "../../src/services/threads/thread-runtime-config.js";
 import {
-  resolvePermissionEscalation,
-  resolveExecutionOptions,
-  resolveThreadRuntimeCommandConfig,
-} from "../../src/services/threads/thread-runtime-config.js";
-import {
+  buildExecutionOptions,
   buildThreadStartCommand,
   prepareTurnSubmitCommandPayload,
 } from "../../src/services/threads/thread-commands.js";
 import {
   seedEnvironment,
+  seedEvent,
   seedHostSession,
   seedPrimaryHost,
   seedProjectWithSource,
@@ -38,7 +42,10 @@ import {
   registerHostRpcResponder,
   type HostRpcResponder,
 } from "../helpers/host-rpc.js";
-import { stubHostArtifact } from "../helpers/provider-registry.js";
+import {
+  configuredAcpProvider,
+  stubHostArtifact,
+} from "../helpers/provider-registry.js";
 import type { TestAppHarness } from "../helpers/test-app.js";
 import { textInput } from "../helpers/prompt-input.js";
 import { withTestHarness } from "../helpers/test-app.js";
@@ -104,48 +111,46 @@ function registerRemoteRuntimeFileResponder(
     hostId: args.hostId,
     sessionId: args.sessionId,
     handle: ({ command }) => {
-      if (command.type === "host.list_files") {
-        const prefix = `${command.path}${path.sep}`;
-        const files = [...args.files.keys()]
-          .filter((filePath) => filePath.startsWith(prefix))
-          .map((filePath) => path.relative(command.path, filePath))
-          .filter((relativePath) => {
-            const segments = relativePath.split(path.sep);
-            return segments.length === 2 && segments[1] === "SKILL.md";
-          })
-          .sort()
-          .slice(0, command.limit)
-          .map((relativePath) => ({
-            name: path.basename(relativePath),
-            path: relativePath.split(path.sep).join("/"),
-          }));
-        return { ok: true, result: { files, truncated: false } };
-      }
-      if (command.type === "host.read_file") {
-        const content = args.files.get(command.path);
-        if (content === undefined) {
-          return {
-            ok: false,
-            errorCode: "ENOENT",
-            errorMessage: `Path does not exist: ${command.path}`,
-          };
-        }
-        const bytes = Buffer.from(content, "utf8");
+      if (command.type === "host.read_workspace_agent_context") {
+        const skillsRootPath = path.posix.join(
+          command.rootPath,
+          ".bb",
+          "skills",
+        );
+        const projectSkills = [...args.files.entries()]
+          .map(([filePath, content]) => ({
+            segments: path.posix
+              .relative(skillsRootPath, filePath)
+              .split(path.posix.sep),
+            content,
+          }))
+          .filter(
+            ({ segments }) =>
+              segments.length === 2 &&
+              segments[0] !== ".." &&
+              segments[1] === "SKILL.md",
+          )
+          .map(({ segments, content }) => ({
+            kind: "file" as const,
+            directoryName: segments[0]!,
+            frontmatter: skillFrontmatterBlock(content),
+          }))
+          .sort((left, right) =>
+            left.directoryName.localeCompare(right.directoryName),
+          );
+        const agentInstructions =
+          args.files
+            .get(path.posix.join(command.rootPath, ".bb", "AGENTS.md"))
+            ?.trim() || null;
         return {
           ok: true,
           result: {
-            path: command.path,
-            content,
-            contentEncoding: "utf8",
-            sha256: createHash("sha256").update(bytes).digest("hex"),
-            sizeBytes: bytes.length,
+            agentInstructions,
+            projectSkills,
+            projectSkillsTruncated: false,
+            sharedSkills: args.sharedSkills ?? [],
+            folders: [],
           },
-        };
-      }
-      if (command.type === "host.list_skills") {
-        return {
-          ok: true,
-          result: { skills: args.sharedSkills ?? [] },
         };
       }
       throw new Error(`Unexpected remote runtime RPC ${command.type}`);
@@ -154,24 +159,23 @@ function registerRemoteRuntimeFileResponder(
 }
 
 describe("thread runtime config", () => {
-  it("attaches custom ACP launch specs to thread start and turn submit commands", async () => {
+  it("carries a configured ACP agent's launch spec on thread start and turn submit", async () => {
     await withTestHarness(
       {
-        customAcpAgents: [
-          {
+        extraProviders: [
+          await configuredAcpProvider({
             id: "custom",
             displayName: "Custom ACP",
             command: "custom-agent",
             args: ["serve"],
             env: { CUSTOM_AGENT_TOKEN: "token" },
-            supportsManualCompaction: false,
             cwd: "/agent-home",
             modelCli: {
               listArgs: ["models", "list"],
               selectFlag: "--model",
               primaryModels: ["model-a"],
             },
-          },
+          }),
         ],
       },
       async (harness) => {
@@ -228,143 +232,6 @@ describe("thread runtime config", () => {
           syncGeneratedTitle: false,
           thread,
         });
-        expect(startCommand.acpLaunchSpec).toEqual(expectedSpec);
-        expect(startCommand.dynamicTools).toEqual([
-          expect.objectContaining({
-            name: "update_environment_directory",
-          }),
-        ]);
-        expect(startCommand.instructions).toContain(
-          "update_environment_directory",
-        );
-
-        const submitCommand = await prepareTurnSubmitCommandPayload(
-          harness.deps,
-          {
-            environment,
-            execution,
-            permissionEscalation: "ask",
-            input: textInput("continue"),
-            target: { mode: "start" },
-            thread,
-          },
-        );
-        expect(submitCommand.acpLaunchSpec).toEqual(expectedSpec);
-        expect(submitCommand.resumeContext.acpLaunchSpec).toEqual(expectedSpec);
-        expect(submitCommand.resumeContext.dynamicTools).toEqual([
-          expect.objectContaining({
-            name: "update_environment_directory",
-          }),
-        ]);
-        expect(submitCommand.resumeContext.instructions).toContain(
-          "update_environment_directory",
-        );
-      },
-    );
-  });
-
-  it.each([
-    {
-      expectedSpec: {
-        displayName: "opencode",
-        command: "opencode",
-        args: ["acp"],
-        env: {},
-      },
-      providerId: "acp-opencode",
-      requestedModel: "opencode/default",
-    },
-    {
-      expectedSpec: {
-        displayName: "Grok Build",
-        command: "grok",
-        args: ["agent", "stdio"],
-        env: {},
-        modelCli: {
-          listArgs: ["models"],
-          selectFlag: "--model",
-          primaryModels: ["grok-4.5", "grok-composer-2.5-fast"],
-        },
-        permissionCli: {
-          full: ["--always-approve"],
-          insertAfterArgs: 1,
-        },
-        reasoningCli: {
-          flag: "--reasoning-effort",
-          supportedLevels: ["low", "medium", "high"],
-          levelValues: {
-            none: "low",
-            xhigh: "high",
-            ultracode: "high",
-            max: "high",
-          },
-          defaultLevel: "high",
-        },
-      },
-      providerId: "acp-grok",
-      requestedModel: "grok-4.5",
-    },
-    {
-      expectedSpec: {
-        displayName: "Hermes Agent",
-        command: "hermes",
-        args: ["acp"],
-        env: {},
-        nativeReasoning: {
-          configId: "reasoning_effort",
-          supportedLevels: ["none", "low", "medium", "high", "xhigh", "max"],
-          defaultLevel: "medium",
-        },
-      },
-      providerId: "acp-hermes-agent",
-      requestedModel: "acp-default",
-    },
-  ])(
-    "carries plugin-declared ACP launch specs for $providerId in bridge options",
-    async ({ expectedSpec, providerId, requestedModel }) => {
-      await withTestHarness(async (harness) => {
-        const { host } = seedHostSession(harness.deps, {
-          id: `host-runtime-known-${providerId}`,
-        });
-        const { project } = seedProjectWithSource(harness.deps, {
-          hostId: host.id,
-        });
-        const environment = seedEnvironment(harness.deps, {
-          hostId: host.id,
-          projectId: project.id,
-          path: "/tmp/known-acp",
-        });
-        const thread = seedThread(harness.deps, {
-          projectId: project.id,
-          environmentId: environment.id,
-          providerId,
-        });
-        seedThreadRuntimeState(harness.deps, {
-          environmentId: environment.id,
-          providerThreadId: `provider-${providerId}`,
-          threadId: thread.id,
-        });
-        const execution = {
-          model: requestedModel,
-          permissionMode: "accept-edits",
-          reasoningLevel: "medium",
-          serviceTier: "default",
-          source: "client/turn/requested",
-        } as const;
-
-        const startCommand = await buildThreadStartCommand(harness.deps, {
-          environment,
-          execution,
-          fork: null,
-          permissionEscalation: "ask",
-          input: textInput("hello"),
-          projectId: project.id,
-          providerId,
-          requestId: encodeClientTurnRequestIdNumber({ value: 102 }),
-          syncGeneratedTitle: false,
-          thread,
-        });
-        expect(startCommand.acpLaunchSpec).toBeUndefined();
         expect(startCommand.bridgeLaunch.providerOptions).toMatchObject({
           acpLaunchSpec: expectedSpec,
         });
@@ -388,11 +255,9 @@ describe("thread runtime config", () => {
             thread,
           },
         );
-        expect(submitCommand.acpLaunchSpec).toBeUndefined();
         expect(submitCommand.bridgeLaunch.providerOptions).toMatchObject({
           acpLaunchSpec: expectedSpec,
         });
-        expect(submitCommand.resumeContext.acpLaunchSpec).toBeUndefined();
         expect(
           submitCommand.resumeContext.bridgeLaunch.providerOptions,
         ).toMatchObject({ acpLaunchSpec: expectedSpec });
@@ -404,125 +269,17 @@ describe("thread runtime config", () => {
         expect(submitCommand.resumeContext.instructions).toContain(
           "update_environment_directory",
         );
-      });
-    },
-  );
-
-  it.each([
-    {
-      childProviderId: "codex",
-      expectedPermissionMode: "auto",
-      parentProviderId: null,
-      name: "defaults root-thread execution permission mode to auto",
-      requestedModel: "gpt-5",
-    },
-    {
-      childProviderId: "codex",
-      expectedPermissionMode: "auto",
-      parentProviderId: "codex",
-      name: "defaults child execution permission mode to auto without parent history or project defaults",
-      requestedModel: "gpt-5",
-    },
-    {
-      childProviderId: "pi",
-      expectedPermissionMode: "full",
-      parentProviderId: "pi",
-      name: "defaults Pi child execution permission mode to full",
-      requestedModel: "openai-codex/gpt-5.4",
-    },
-  ])(
-    "$name",
-    async ({
-      childProviderId,
-      expectedPermissionMode,
-      parentProviderId,
-      requestedModel,
-    }) => {
-      await withTestHarness(async (harness) => {
-        const { host } = seedHostSession(harness.deps, {
-          id: `host-runtime-${childProviderId}-${parentProviderId ?? "root"}`,
-        });
-        const { project } = seedProjectWithSource(harness.deps, {
-          hostId: host.id,
-        });
-        const environment = seedEnvironment(harness.deps, {
-          hostId: host.id,
-          projectId: project.id,
-        });
-        const parentThread =
-          parentProviderId === null
-            ? null
-            : seedThread(harness.deps, {
-                projectId: project.id,
-                environmentId: environment.id,
-                providerId: parentProviderId,
-              });
-        const thread = seedThread(harness.deps, {
-          projectId: project.id,
-          environmentId: environment.id,
-          parentThreadId: parentThread?.id ?? null,
-          providerId: childProviderId,
-        });
-
-        const execution = await resolveExecutionOptions(harness.deps, {
-          threadId: thread.id,
-          requestedExecution: {
-            model: requestedModel,
-            source: "client/turn/requested",
-          },
-        });
-
-        expect(execution.permissionMode).toBe(expectedPermissionMode);
-      });
-    },
-  );
-
-  it("uses project permission defaults for child threads without parent execution history", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-runtime-managed-child-project-default-permission-mode",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-      });
-      const parentThread = seedThread(harness.deps, {
-        projectId: project.id,
-        environmentId: environment.id,
-      });
-      const childThread = seedThread(harness.deps, {
-        projectId: project.id,
-        environmentId: environment.id,
-        parentThreadId: parentThread.id,
-        providerId: "codex",
-      });
-
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: childThread.id,
-        projectDefaults: {
-          providerId: "codex",
-          model: "gpt-5",
-          reasoningLevel: "medium",
-          permissionMode: "accept-edits",
-          serviceTier: "default",
-        },
-        requestedExecution: {
-          model: "gpt-5",
-          source: "client/turn/requested",
-        },
-      });
-
-      expect(execution.permissionMode).toBe("accept-edits");
-    });
+      },
+    );
   });
 
-  it("inherits live parent execution permission before project defaults", async () => {
+  it("carries a bundled ACP agent's launch spec on thread start and turn submit", async () => {
+    const providerId = "acp-opencode";
+    const requestedModel = "opencode/default";
+    const expectedSpec = { command: "opencode", args: ["acp"] };
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {
-        id: "host-runtime-child-parent-execution-permission-mode",
+        id: `host-runtime-known-${providerId}`,
       });
       const { project } = seedProjectWithSource(harness.deps, {
         hostId: host.id,
@@ -530,47 +287,82 @@ describe("thread runtime config", () => {
       const environment = seedEnvironment(harness.deps, {
         hostId: host.id,
         projectId: project.id,
+        path: "/tmp/known-acp",
       });
-      const parentThread = seedThread(harness.deps, {
+      const thread = seedThread(harness.deps, {
         projectId: project.id,
         environmentId: environment.id,
+        providerId,
       });
       seedThreadRuntimeState(harness.deps, {
-        threadId: parentThread.id,
         environmentId: environment.id,
-        providerThreadId: "provider-parent-permission-mode",
+        providerThreadId: `provider-${providerId}`,
+        threadId: thread.id,
+      });
+      const execution = {
+        model: requestedModel,
         permissionMode: "accept-edits",
-      });
-      const childThread = seedThread(harness.deps, {
+        reasoningLevel: "medium",
+        serviceTier: "default",
+        source: "client/turn/requested",
+      } as const;
+
+      const startCommand = await buildThreadStartCommand(harness.deps, {
+        environment,
+        execution,
+        fork: null,
+        permissionEscalation: "ask",
+        input: textInput("hello"),
         projectId: project.id,
-        environmentId: environment.id,
-        parentThreadId: parentThread.id,
-        providerId: "codex",
+        providerId,
+        requestId: encodeClientTurnRequestIdNumber({ value: 102 }),
+        syncGeneratedTitle: false,
+        thread,
       });
-
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: childThread.id,
-        projectDefaults: {
-          providerId: "codex",
-          model: "gpt-5",
-          reasoningLevel: "medium",
-          permissionMode: "accept-edits",
-          serviceTier: "default",
-        },
-        requestedExecution: {
-          model: "gpt-5",
-          source: "client/turn/requested",
-        },
+      expect(startCommand.bridgeLaunch.providerOptions).toMatchObject({
+        acpLaunchSpec: expectedSpec,
       });
+      expect(startCommand.dynamicTools).toEqual([
+        expect.objectContaining({
+          name: "update_environment_directory",
+        }),
+      ]);
+      expect(startCommand.instructions).toContain(
+        "update_environment_directory",
+      );
 
-      expect(execution.permissionMode).toBe("accept-edits");
+      const submitCommand = await prepareTurnSubmitCommandPayload(
+        harness.deps,
+        {
+          environment,
+          execution,
+          permissionEscalation: "ask",
+          input: textInput("continue"),
+          target: { mode: "start" },
+          thread,
+        },
+      );
+      expect(submitCommand.bridgeLaunch.providerOptions).toMatchObject({
+        acpLaunchSpec: expectedSpec,
+      });
+      expect(
+        submitCommand.resumeContext.bridgeLaunch.providerOptions,
+      ).toMatchObject({ acpLaunchSpec: expectedSpec });
+      expect(submitCommand.resumeContext.dynamicTools).toEqual([
+        expect.objectContaining({
+          name: "update_environment_directory",
+        }),
+      ]);
+      expect(submitCommand.resumeContext.instructions).toContain(
+        "update_environment_directory",
+      );
     });
   });
 
-  it("treats ghost parent references as root-thread execution defaults", async () => {
+  it("tells the daemon whether the thread's provider session has accepted input", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {
-        id: "host-runtime-deleted-parent-permission-mode",
+        id: "host-runtime-prompted",
       });
       const { project } = seedProjectWithSource(harness.deps, {
         hostId: host.id,
@@ -578,37 +370,61 @@ describe("thread runtime config", () => {
       const environment = seedEnvironment(harness.deps, {
         hostId: host.id,
         projectId: project.id,
+        path: "/tmp/prompted",
       });
-      const deletedParent = seedThread(harness.deps, {
+      const thread = seedThread(harness.deps, {
         projectId: project.id,
         environmentId: environment.id,
       });
-      markThreadDeleted(harness.db, harness.hub, {
-        threadId: deletedParent.id,
-      });
-      const childThread = seedThread(harness.deps, {
-        projectId: project.id,
+      const execution = {
+        model: "gpt-5",
+        permissionMode: "full",
+        reasoningLevel: "medium",
+        serviceTier: "default",
+        source: "client/turn/requested",
+      } as const;
+      const seedAcceptedInput = (providerThreadId: string, sequence: number) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId,
+          sequence,
+          type: "turn/input/accepted",
+          scope: turnScope(`turn-${sequence}`),
+          data: {
+            clientRequestId: encodeClientTurnRequestIdNumber({
+              value: sequence,
+            }),
+          },
+        });
+      const providerThreadPrompted = async () =>
+        (
+          await prepareTurnSubmitCommandPayload(harness.deps, {
+            environment,
+            execution,
+            permissionEscalation: "ask",
+            input: textInput("continue"),
+            target: { mode: "start" },
+            thread,
+          })
+        ).resumeContext.providerThreadPrompted;
+
+      seedThreadRuntimeState(harness.deps, {
         environmentId: environment.id,
-        parentThreadId: deletedParent.id,
-        providerId: "codex",
+        providerThreadId: "provider-old",
+        threadId: thread.id,
       });
-
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: childThread.id,
-        projectDefaults: {
-          providerId: "codex",
-          model: "gpt-5",
-          reasoningLevel: "medium",
-          permissionMode: "accept-edits",
-          serviceTier: "default",
-        },
-        requestedExecution: {
-          model: "gpt-5",
-          source: "client/turn/requested",
-        },
+      seedAcceptedInput("provider-old", 3);
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-new",
+        sequenceStart: 4,
+        threadId: thread.id,
       });
+      expect(await providerThreadPrompted()).toBe(false);
 
-      expect(execution.permissionMode).toBe("accept-edits");
+      seedAcceptedInput("provider-new", 6);
+      expect(await providerThreadPrompted()).toBe(true);
     });
   });
 
@@ -629,14 +445,11 @@ describe("thread runtime config", () => {
         environmentId: environment.id,
       });
 
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: thread.id,
-        requestedExecution: {
-          model: "gpt-5",
-          permissionMode: "accept-edits",
-          source: "client/turn/requested",
-        },
-      });
+      const execution = await buildExecutionOptions(
+        harness.deps,
+        { model: "gpt-5", permissionMode: "accept-edits" },
+        { threadId: thread.id },
+      );
 
       expect(execution.permissionMode).toBe("accept-edits");
     });
@@ -661,52 +474,14 @@ describe("thread runtime config", () => {
       });
 
       await expect(
-        resolveExecutionOptions(harness.deps, {
-          threadId: thread.id,
-          requestedExecution: {
-            model: "openai/codex-mini",
-            permissionMode: "accept-edits",
-            source: "client/turn/requested",
-          },
-        }),
+        buildExecutionOptions(
+          harness.deps,
+          { model: "openai/codex-mini", permissionMode: "accept-edits" },
+          { threadId: thread.id },
+        ),
       ).rejects.toThrow("Provider pi only supports full permission mode.");
     });
   });
-
-  it.each(["none", "max"] as const)(
-    "accepts %s reasoning for Pi sessions",
-    async (reasoningLevel) => {
-      await withTestHarness(async (harness) => {
-        const { host } = seedHostSession(harness.deps, {
-          id: `host-runtime-pi-${reasoningLevel}-reasoning`,
-        });
-        const { project } = seedProjectWithSource(harness.deps, {
-          hostId: host.id,
-        });
-        const environment = seedEnvironment(harness.deps, {
-          hostId: host.id,
-          projectId: project.id,
-        });
-        const thread = seedThread(harness.deps, {
-          projectId: project.id,
-          environmentId: environment.id,
-          providerId: "pi",
-        });
-
-        const execution = await resolveExecutionOptions(harness.deps, {
-          threadId: thread.id,
-          requestedExecution: {
-            model: "openai-codex/gpt-5.6-luna",
-            permissionMode: "full",
-            reasoningLevel,
-            source: "client/turn/requested",
-          },
-        });
-
-        expect(execution.reasoningLevel).toBe(reasoningLevel);
-      });
-    },
-  );
 
   it("rejects reasoning levels unsupported by the provider", async () => {
     await withTestHarness(async (harness) => {
@@ -727,16 +502,13 @@ describe("thread runtime config", () => {
       });
 
       await expect(
-        resolveExecutionOptions(harness.deps, {
-          threadId: thread.id,
-          requestedExecution: {
-            model: "gpt-5.4",
-            reasoningLevel: "ultracode",
-            source: "client/turn/requested",
-          },
-        }),
+        buildExecutionOptions(
+          harness.deps,
+          { model: "gpt-5.4", reasoningLevel: "ultracode" },
+          { threadId: thread.id },
+        ),
       ).rejects.toThrow(
-        "Provider codex does not support ultracode reasoning level. Supported reasoning levels: low, medium, high, xhigh, max, ultra.",
+        "Provider codex does not support ultracode reasoning level. Supported reasoning levels: none, low, medium, high, xhigh, max, ultra.",
       );
     });
   });
@@ -747,7 +519,7 @@ describe("thread runtime config", () => {
         name: "release-notes",
         rootPath: path.join(harness.config.dataDir, "skills"),
       });
-      const builtinSourceRootPath = await writeRuntimeSkill({
+      await writeRuntimeSkill({
         name: "bb-cli",
         rootPath: harness.config.builtinSkillsRootPath,
       });
@@ -775,13 +547,11 @@ describe("thread runtime config", () => {
         environmentId: environment.id,
         providerId: "codex",
       });
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: thread.id,
-        requestedExecution: {
-          model: "gpt-5",
-          source: "client/turn/requested",
-        },
-      });
+      const execution = await buildExecutionOptions(
+        harness.deps,
+        { model: "gpt-5" },
+        { threadId: thread.id },
+      );
 
       const command = await buildThreadStartCommand(harness.deps, {
         environment,
@@ -798,14 +568,6 @@ describe("thread runtime config", () => {
 
       expect(command.injectedSkillSources).toEqual([
         {
-          kind: "tree",
-          sourceType: "builtin",
-          name: "bb-cli",
-          description: "Use bb-cli when server runtime tests run.",
-          treeHash: readSkillTreeManifest(builtinSourceRootPath).treeHash,
-          entryPath: "SKILL.md",
-        },
-        {
           kind: "workspace-path",
           sourceType: "project",
           name: "project-helper",
@@ -818,7 +580,8 @@ describe("thread runtime config", () => {
           sourceType: "data-dir",
           name: "release-notes",
           description: "Use release-notes when server runtime tests run.",
-          treeHash: readSkillTreeManifest(sourceRootPath).treeHash,
+          treeHash: (await new SkillTreeRegistry().readTree(sourceRootPath))
+            .treeHash,
           entryPath: "SKILL.md",
         },
       ]);
@@ -844,18 +607,18 @@ describe("thread runtime config", () => {
           environmentId: environment.id,
           providerId,
         });
-        const execution = await resolveExecutionOptions(harness.deps, {
-          threadId: thread.id,
-          requestedExecution: {
+        const execution = await buildExecutionOptions(
+          harness.deps,
+          {
             model:
               providerId === "codex"
                 ? "gpt-5"
                 : providerId === "pi"
                   ? "pi-model"
                   : "claude-sonnet-4-6",
-            source: "client/turn/requested",
           },
-        });
+          { threadId: thread.id },
+        );
         return buildThreadStartCommand(harness.deps, {
           environment,
           execution,
@@ -870,8 +633,6 @@ describe("thread runtime config", () => {
         });
       }
 
-      // The default knobs each bridge receives when the user changed nothing.
-      // A wrong default here silently turns a provider feature off.
       const codex = await build("codex");
       expect(codex.options.providerOptions).toEqual({
         memoryEnabled: true,
@@ -883,12 +644,17 @@ describe("thread runtime config", () => {
 
       const claudeCode = await build("claude-code");
       expect(claudeCode.options.providerOptions).toEqual({
+        artifactsEnabled: false,
+        chromeEnabled: false,
+        commandDescriptionsEnabled: false,
+        disable1MContext: false,
+        fullAccessApprovalsEnabled: false,
         memoryEnabled: true,
         providerSubagentsEnabled: true,
+        sandboxEnabled: true,
         workflowsEnabled: true,
       });
 
-      // A provider that derives nothing still carries an explicit empty bag.
       const pi = await build("pi");
       expect(pi.options.providerOptions).toEqual({});
     });
@@ -898,15 +664,14 @@ describe("thread runtime config", () => {
     await withTestHarness(async (harness) => {
       const pluginId = "provider-hooked";
       const registration = buildPluginProviderRegistration({
+        iconHash: null,
         available: true,
         pluginId,
         declaration: validatePluginProviderDeclaration({
           id: "hooked",
           displayName: "Hooked",
+          maintenance: { health: false, usage: false, installation: false },
           capabilities: {
-            experimental_providerHealth: false,
-            experimental_providerUsage: false,
-            experimental_providerInstallation: false,
             supportsServiceTier: false,
             supportsNativeUserQuestion: false,
             fork: "none",
@@ -917,7 +682,7 @@ describe("thread runtime config", () => {
             reasoningLevels: ["medium"],
           },
           composerActions: ["plan"],
-          experimental_deriveProviderOptions: (context) => ({
+          deriveProviderOptions: (context) => ({
             seen: {
               threadId: context.threadId,
               projectId: context.projectId,
@@ -930,8 +695,16 @@ describe("thread runtime config", () => {
         }),
         readSettings: () => ({ verbose: true }),
       });
-      harness.deps.providerRegistry.register({ ...registration, pluginId });
-      harness.deps.pluginHostArtifacts.set(pluginId, stubHostArtifact(pluginId));
+      harness.deps.providerRegistry.register({
+        reportBridgeFailure: () => undefined,
+        ...registration,
+        pluginId,
+        iconNames: new Set<string>(),
+      });
+      harness.deps.pluginHostArtifacts.set(
+        pluginId,
+        stubHostArtifact(pluginId),
+      );
 
       const { host } = seedHostSession(harness.deps, {
         id: "host-provider-hook",
@@ -1039,15 +812,11 @@ describe("thread runtime config", () => {
       });
 
       expect(command.input).toEqual(input);
-      // The shared contract carries the BB prompt mode; the Claude plugin's
-      // hook maps it onto its own native flag inside the opaque bag.
       expect(command.options.promptMode).toBe("plan");
       expect(command.options.providerOptions).toMatchObject({
         claudeCodePermissionMode: "plan",
       });
 
-      // A provider that declares no plan action never sees the mode: the
-      // `/plan` text stays an ordinary mention.
       const piThread = seedThread(harness.deps, {
         projectId: project.id,
         environmentId: environment.id,
@@ -1099,31 +868,22 @@ describe("thread runtime config", () => {
         reasoningLevelOverride: "high",
       });
 
-      // No model/reasoning in the request: the override sticks for this turn.
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: thread.id,
-        requestedExecution: { source: "client/turn/requested" },
-      });
+      const execution = await buildExecutionOptions(
+        harness.deps,
+        {},
+        { threadId: thread.id },
+      );
       expect(execution.model).toBe("claude-opus-4-8");
       expect(execution.reasoningLevel).toBe("high");
 
-      // An explicit per-turn request still wins over the sticky override.
-      const oneOff = await resolveExecutionOptions(harness.deps, {
-        threadId: thread.id,
-        requestedExecution: {
-          model: "claude-sonnet-4-6",
-          reasoningLevel: "low",
-          source: "client/turn/requested",
-        },
-      });
+      const oneOff = await buildExecutionOptions(
+        harness.deps,
+        { model: "claude-sonnet-4-6", reasoningLevel: "low" },
+        { threadId: thread.id },
+      );
       expect(oneOff.model).toBe("claude-sonnet-4-6");
       expect(oneOff.reasoningLevel).toBe("low");
     });
-  });
-
-  it("derives ask escalation only for user-initiated work", () => {
-    expect(resolvePermissionEscalation({ initiator: "user" })).toBe("ask");
-    expect(resolvePermissionEscalation({ initiator: "system" })).toBe("deny");
   });
 
   it("resolves the workspace, storage path, and environment directory dynamic tool", async () => {
@@ -1138,12 +898,36 @@ describe("thread runtime config", () => {
         hostId,
         projectId: project.id,
         path: "/tmp/runtime-project-root",
+        environmentProviderId: "project-checkout",
       });
       const thread = seedThread(harness.deps, {
         projectId: project.id,
         environmentId: environment.id,
       });
 
+      const pluginContexts: Array<
+        Omit<PluginAgentConfigurationContext, "pluginMetadata">
+      > = [];
+      setPluginAgentContributions({
+        listSkillRootContributions: () => [],
+        listAgentTools: () => [],
+        listInstructionContributions: () => [],
+        findAgentTool: () => undefined,
+        invokeAgentTool: async () => ({
+          success: false,
+          contentItems: [{ type: "inputText", text: "unused" }],
+        }),
+        resolveMention: async () => ({ ok: false, error: "unused" }),
+        resolveAgentConfiguration: async (args) => {
+          pluginContexts.push(args.context);
+          return {
+            tools: [],
+            toolNamespaces: [],
+            selectedSkillIdsByPlugin: new Map(),
+            dynamicInstructions: [],
+          };
+        },
+      });
       const runtimeConfig = await resolveThreadRuntimeCommandConfig(
         harness.deps,
         {
@@ -1154,16 +938,29 @@ describe("thread runtime config", () => {
             id: environment.id,
             path: environment.path,
             status: environment.status,
-            workspaceProvisionType: environment.workspaceProvisionType,
           },
         },
       );
+      setPluginAgentContributions(undefined);
 
       expect(runtimeConfig.workspacePath).toBe("/tmp/runtime-project-root");
       expect(runtimeConfig.threadStoragePath).toBe(
         `/tmp/bb-host-data/${hostId}/thread-storage/${thread.id}`,
       );
-      expect(runtimeConfig.workspaceProvisionType).toBe("unmanaged");
+      const threadTokenEntries = runtimeConfig.contributedEnv.filter(
+        (entry) => entry.name === "BB_THREAD_TOKEN",
+      );
+      expect(threadTokenEntries).toEqual([
+        expect.objectContaining({ source: { core: "thread-token" } }),
+      ]);
+      const threadToken = threadTokenEntries[0]?.value;
+      expect(
+        typeof threadToken === "string" &&
+          harness.deps.threadTokens.verify({
+            threadId: thread.id,
+            token: threadToken,
+          }),
+      ).toBe(true);
       expect(runtimeConfig.dynamicTools).toEqual([
         expect.objectContaining({
           name: "update_environment_directory",
@@ -1172,71 +969,17 @@ describe("thread runtime config", () => {
           }),
         }),
       ]);
-      expect(runtimeConfig.instructions).toContain(
+      expect(runtimeConfig.instructions).not.toContain(
         "You are working inside bb, an agentic IDE",
       );
-      expect(runtimeConfig.instructions).toContain("bb status");
-      expect(runtimeConfig.instructions).toContain("bb guide");
-      expect(runtimeConfig.instructions).toContain("Markdown links");
+      expect(runtimeConfig.instructions).not.toContain("bb status");
+      expect(runtimeConfig.instructions).not.toContain("bb guide");
+      expect(runtimeConfig.instructions).not.toContain("Markdown links");
       expect(runtimeConfig.instructions).toContain(
         "update_environment_directory",
       );
-    });
-  });
-
-  it("keeps local-host workspace .bb/AGENTS.md instructions unchanged", async () => {
-    await withTestHarness(async (harness) => {
-      const hostId = "host-runtime-agents-md";
-      seedHostSession(harness.deps, { id: hostId });
-      seedPrimaryHost(harness.deps, hostId);
-      const workspacePath = path.join(
-        harness.config.dataDir,
-        "agents-md-workspace",
-      );
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId,
-        path: workspacePath,
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId,
-        projectId: project.id,
-        path: workspacePath,
-      });
-      const thread = seedThread(harness.deps, {
-        projectId: project.id,
-        environmentId: environment.id,
-        providerId: "codex",
-      });
-      await writeWorkspaceAgentInstructions({
-        content:
-          "# Project Rules\n\nAlways run the smoke test before pushing.\n",
-        workspacePath,
-      });
-
-      const runtimeConfig = await resolveThreadRuntimeCommandConfig(
-        harness.deps,
-        {
-          thread,
-          model: "test-model",
-          environment: {
-            hostId: environment.hostId,
-            id: environment.id,
-            path: environment.path,
-            status: environment.status,
-            workspaceProvisionType: environment.workspaceProvisionType,
-          },
-        },
-      );
-
-      expect(runtimeConfig.instructionMode).toBe("append");
-      expect(runtimeConfig.instructions).toContain(
-        "You are working inside bb, an agentic IDE",
-      );
-      expect(runtimeConfig.instructions).toContain(
-        "The following workspace instructions come from .bb/AGENTS.md:",
-      );
-      expect(runtimeConfig.instructions).toContain(
-        "Always run the smoke test before pushing.",
+      expect(pluginContexts[0]?.environment?.workspaceProvisionType).toBe(
+        "unmanaged",
       );
     });
   });
@@ -1254,7 +997,7 @@ describe("thread runtime config", () => {
         ...defaultExperiments,
       });
       const workspacePath = "/remote/runtime-agents-workspace";
-      const agentInstructionsPath = path.join(
+      const agentInstructionsPath = path.posix.join(
         workspacePath,
         ".bb",
         "AGENTS.md",
@@ -1295,17 +1038,358 @@ describe("thread runtime config", () => {
       expect(runtimeConfig.instructions).toContain(
         "# Remote Rules\n\nRead me from the remote daemon.",
       );
-      expect(responder.requests).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            command: expect.objectContaining({
-              type: "host.read_file",
-              path: agentInstructionsPath,
-              rootPath: workspacePath,
-            }),
-          }),
-        ]),
+      expect(responder.requests.map(({ command }) => command)).toEqual([
+        expect.objectContaining({
+          type: "host.read_workspace_agent_context",
+          rootPath: workspacePath,
+          folderPaths: [],
+        }),
+      ]);
+      expect(runtimeConfig.additionalWorkspaceFolders).toEqual([]);
+      expect(runtimeConfig.instructions).not.toContain(
+        "You are working across these folders:",
       );
+    });
+  });
+
+  it("gives the session the project's and the environment's folders, without duplicates, and reports a missing one once", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-runtime-folders",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const workspacePath = "/work/app";
+      const existing = new Set(["/work/app", "/work/api", "/work/docs"]);
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "host.find_git_repos") {
+            return {
+              ok: true,
+              result: {
+                folders: command.folderPaths.map((folderPath) => ({
+                  path: folderPath,
+                  exists: existing.has(folderPath),
+                  gitRoot:
+                    existing.has(folderPath) && folderPath !== "/work/docs"
+                      ? folderPath
+                      : null,
+                  repos:
+                    folderPath === "/work/docs"
+                      ? [
+                          {
+                            path: "/work/docs/notes",
+                            gitRoot: "/work/docs/notes",
+                          },
+                        ]
+                      : [],
+                  truncated: false,
+                })),
+              },
+            };
+          }
+          if (command.type !== "host.read_workspace_agent_context") {
+            throw new Error(`Unexpected RPC ${command.type}`);
+          }
+          return {
+            ok: true,
+            result: {
+              agentInstructions: null,
+              projectSkills: [],
+              projectSkillsTruncated: false,
+              sharedSkills: [],
+              folders: command.folderPaths.map((folderPath) => ({
+                path: folderPath,
+                exists: existing.has(folderPath),
+                isGitRepo: folderPath !== "/work/docs",
+              })),
+            },
+          };
+        },
+      });
+      const { project, source } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: workspacePath,
+      });
+      const otherHost = seedHostSession(harness.deps, {
+        id: "host-runtime-folders-other",
+      }).host;
+      const otherSource = createProjectSource(harness.db, harness.hub, {
+        projectId: project.id,
+        type: "local_path",
+        hostId: otherHost.id,
+        path: "/elsewhere/app",
+      });
+      for (const folderPath of ["/work/api", "/work/gone"]) {
+        createProjectSourceFolder(harness.db, harness.hub, {
+          projectId: project.id,
+          projectSourceId: source.id,
+          path: folderPath,
+        });
+      }
+      createProjectSourceFolder(harness.db, harness.hub, {
+        projectId: project.id,
+        projectSourceId: otherSource.id,
+        path: "/elsewhere/api",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: workspacePath,
+      });
+      setEnvironmentColumns(harness.db, environment.id, {
+        additionalPaths: [
+          { path: "/work/docs", replaces: null },
+          { path: "/work/api", replaces: null },
+        ],
+      });
+      const thread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+      });
+      const resolve = () =>
+        resolveThreadRuntimeCommandConfig(harness.deps, {
+          thread,
+          environment,
+          model: "test-model",
+        });
+      const missingNotices = () =>
+        listStoredEventRows(harness.db, {
+          threadId: thread.id,
+          types: ["system/operation"],
+        });
+
+      const runtimeConfig = await resolve();
+
+      expect(responder.requests.map(({ command }) => command)).toEqual([
+        expect.objectContaining({
+          type: "host.read_workspace_agent_context",
+          folderPaths: ["/work/app", "/work/api", "/work/gone", "/work/docs"],
+        }),
+        expect.objectContaining({
+          type: "host.find_git_repos",
+          folderPaths: ["/work/app", "/work/api", "/work/gone", "/work/docs"],
+        }),
+      ]);
+      expect(runtimeConfig.additionalWorkspaceFolders).toEqual([
+        "/work/api",
+        "/work/docs",
+      ]);
+      expect(runtimeConfig.instructions).toContain(
+        [
+          "You are working across these folders:",
+          "- Main folder (your working directory): /work/app (git repository)",
+          "- Additional folder: /work/api (git repository)",
+          "- Additional folder: /work/gone (missing on this machine, so you cannot use it this session)",
+          "- Additional folder: /work/docs (not a git repository)",
+          "  - Git repository inside it: /work/docs/notes",
+        ].join("\n"),
+      );
+      expect(missingNotices()).toHaveLength(1);
+
+      await resolve();
+      expect(missingNotices()).toHaveLength(1);
+
+      existing.add("/work/gone");
+      const recovered = await resolve();
+      expect(recovered.additionalWorkspaceFolders).toEqual([
+        "/work/api",
+        "/work/gone",
+        "/work/docs",
+      ]);
+      existing.delete("/work/gone");
+      await resolve();
+      expect(missingNotices()).toHaveLength(2);
+    });
+  });
+
+  it("replaces a project folder the environment branched with its worktree, and keeps the others shared", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-runtime-replaced-folders",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const workspacePath = "/worktrees/thr-1/app";
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "host.find_git_repos") {
+            return {
+              ok: true,
+              result: {
+                folders: command.folderPaths.map((folderPath) => ({
+                  path: folderPath,
+                  exists: true,
+                  gitRoot: folderPath,
+                  repos: [],
+                  truncated: false,
+                })),
+              },
+            };
+          }
+          if (command.type !== "host.read_workspace_agent_context") {
+            throw new Error(`Unexpected RPC ${command.type}`);
+          }
+          return {
+            ok: true,
+            result: {
+              agentInstructions: null,
+              projectSkills: [],
+              projectSkillsTruncated: false,
+              sharedSkills: [],
+              folders: command.folderPaths.map((folderPath) => ({
+                path: folderPath,
+                exists: true,
+                isGitRepo: true,
+              })),
+            },
+          };
+        },
+      });
+      const { project, source } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/work/app",
+      });
+      for (const folderPath of ["/work/api", "/work/web"]) {
+        createProjectSourceFolder(harness.db, harness.hub, {
+          projectId: project.id,
+          projectSourceId: source.id,
+          path: folderPath,
+        });
+      }
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: workspacePath,
+      });
+      setEnvironmentColumns(harness.db, environment.id, {
+        additionalPaths: [
+          { path: "/worktrees/thr-1/api", replaces: "/work/api" },
+        ],
+      });
+      const thread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+      });
+
+      const runtimeConfig = await resolveThreadRuntimeCommandConfig(
+        harness.deps,
+        { thread, environment, model: "test-model" },
+      );
+
+      expect(responder.requests.map(({ command }) => command)).toEqual([
+        expect.objectContaining({
+          type: "host.read_workspace_agent_context",
+          folderPaths: [workspacePath, "/work/web", "/worktrees/thr-1/api"],
+        }),
+        expect.objectContaining({
+          type: "host.find_git_repos",
+          folderPaths: [workspacePath, "/work/web", "/worktrees/thr-1/api"],
+        }),
+      ]);
+      expect(runtimeConfig.additionalWorkspaceFolders).toEqual([
+        "/work/web",
+        "/worktrees/thr-1/api",
+      ]);
+      expect(runtimeConfig.instructions).not.toContain("/work/api ");
+    });
+  });
+
+  it.each([
+    {
+      name: "names the repos found inside a main folder that is not a repo",
+      isGitRepo: false,
+      expectedBlock: [
+        "You are working across these folders:",
+        "- Main folder (your working directory): /work/repos (not a git repository)",
+        "  - Git repository inside it: /work/repos/api",
+        "  - Git repository inside it: /work/repos/web",
+      ].join("\n"),
+      expectedTypes: [
+        "host.read_workspace_agent_context",
+        "host.find_git_repos",
+      ],
+    },
+    {
+      name: "leaves a single-repo thread's instructions alone without looking for repos",
+      isGitRepo: true,
+      expectedBlock: null,
+      expectedTypes: ["host.read_workspace_agent_context"],
+    },
+  ])("$name", async ({ isGitRepo, expectedBlock, expectedTypes }) => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-runtime-repos",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "host.find_git_repos") {
+            return {
+              ok: true,
+              result: {
+                folders: command.folderPaths.map((folderPath) => ({
+                  path: folderPath,
+                  exists: true,
+                  gitRoot: null,
+                  repos: ["api", "web"].map((name) => ({
+                    path: `${folderPath}/${name}`,
+                    gitRoot: `${folderPath}/${name}`,
+                  })),
+                  truncated: false,
+                })),
+              },
+            };
+          }
+          if (command.type !== "host.read_workspace_agent_context") {
+            throw new Error(`Unexpected RPC ${command.type}`);
+          }
+          return {
+            ok: true,
+            result: {
+              agentInstructions: null,
+              projectSkills: [],
+              projectSkillsTruncated: false,
+              sharedSkills: [],
+              folders: [],
+            },
+          };
+        },
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/work/repos",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/work/repos",
+        isGitRepo,
+      });
+      const thread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+      });
+
+      const runtimeConfig = await resolveThreadRuntimeCommandConfig(
+        harness.deps,
+        { thread, environment, model: "test-model" },
+      );
+
+      expect(responder.requests.map(({ command }) => command.type)).toEqual(
+        expectedTypes,
+      );
+      if (expectedBlock === null) {
+        expect(runtimeConfig.instructions ?? "").not.toContain(
+          "You are working across these folders",
+        );
+      } else {
+        expect(runtimeConfig.instructions).toContain(expectedBlock);
+      }
     });
   });
 
@@ -1347,7 +1431,7 @@ describe("thread runtime config", () => {
       );
 
       expect(runtimeConfig.instructions).not.toContain(
-        "The following workspace instructions come from .bb/AGENTS.md:",
+        "The following folder instructions come from .bb/AGENTS.md:",
       );
     });
   });
@@ -1365,13 +1449,13 @@ describe("thread runtime config", () => {
         ...defaultExperiments,
       });
       const workspacePath = "/remote/runtime-skills-workspace";
-      const skillRootPath = path.join(
+      const skillRootPath = path.posix.join(
         workspacePath,
         ".bb",
         "skills",
         "remote-review",
       );
-      const skillFilePath = path.join(skillRootPath, "SKILL.md");
+      const skillFilePath = path.posix.join(skillRootPath, "SKILL.md");
       const responder = registerRemoteRuntimeFileResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
@@ -1416,23 +1500,12 @@ describe("thread runtime config", () => {
         sourceRootPath: skillRootPath,
         skillFilePath,
       });
-      expect(responder.requests).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            command: expect.objectContaining({
-              type: "host.list_files",
-              path: path.join(workspacePath, ".bb", "skills"),
-            }),
-          }),
-          expect.objectContaining({
-            command: expect.objectContaining({
-              type: "host.read_file",
-              path: skillFilePath,
-              rootPath: workspacePath,
-            }),
-          }),
-        ]),
-      );
+      expect(responder.requests.map(({ command }) => command)).toEqual([
+        expect.objectContaining({
+          type: "host.read_workspace_agent_context",
+          rootPath: workspacePath,
+        }),
+      ]);
     });
   });
 
@@ -1449,14 +1522,14 @@ describe("thread runtime config", () => {
           id: "host-runtime-shared-skills",
         });
         const workspacePath = "/remote/runtime-shared-skills";
-        const skillFilePath = path.join(
+        const skillFilePath = path.posix.join(
           workspacePath,
           ".agents",
           "skills",
           "portable-review",
           "SKILL.md",
         );
-        registerRemoteRuntimeFileResponder(harness, {
+        const responder = registerRemoteRuntimeFileResponder(harness, {
           hostId: host.id,
           sessionId: session.id,
           files: new Map(),
@@ -1467,6 +1540,8 @@ describe("thread runtime config", () => {
               description: "Review code from one shared source.",
               filePath: skillFilePath,
               rootKind: "shared-project",
+              realPath: skillFilePath,
+              contentSha256: "a".repeat(64),
               linked: false,
             },
           ],
@@ -1496,9 +1571,26 @@ describe("thread runtime config", () => {
           sourceType: "shared-project",
           name: "portable-review",
           description: "Review code from one shared source.",
-          sourceRootPath: path.dirname(skillFilePath),
+          sourceRootPath: path.posix.dirname(skillFilePath),
           skillFilePath,
         });
+        expect(responder.requests.map(({ command }) => command)).toMatchObject([
+          {
+            type: "host.read_workspace_agent_context",
+            includeAgentInstructions: true,
+            projectSkillRead: {
+              limit: 1_000,
+              maxFileBytes: 10 * 1024 * 1024,
+              maxFrontmatterBytes: 4 * 1024 * 1024,
+              excludeNames: expect.arrayContaining(["venv", "node_modules"]),
+            },
+            rootPath: workspacePath,
+            sharedSkillRoots: normalizeProviderNativeRoots({
+              user: [".agents/skills"],
+              project: [".agents/skills"],
+            }),
+          },
+        ]);
       },
     );
   });
@@ -1545,15 +1637,15 @@ describe("thread runtime config", () => {
             id: environment.id,
             path: environment.path,
             status: environment.status,
-            workspaceProvisionType: environment.workspaceProvisionType,
           },
         },
       );
 
+      expect(runtimeConfig.instructionMode).toBe("append");
       const userSource =
         "The following user instructions come from <dataDir>/AGENTS.md:";
       const workspaceSource =
-        "The following workspace instructions come from .bb/AGENTS.md:";
+        "The following folder instructions come from .bb/AGENTS.md:";
       expect(runtimeConfig.instructions).toContain(userSource);
       expect(runtimeConfig.instructions).toContain(
         "Prefer concise progress updates.",
@@ -1570,8 +1662,6 @@ describe("thread runtime config", () => {
 
   describe("plugin contributeInstructions assembly", () => {
     afterEach(() => {
-      // withTestHarness rebinds this on each createApp; clear so a later
-      // isolated test doesn't see a leftover stub if harness cleanup races.
       setPluginAgentContributions(undefined);
     });
 
@@ -1659,7 +1749,6 @@ describe("thread runtime config", () => {
               id: environment.id,
               path: environment.path,
               status: environment.status,
-              workspaceProvisionType: environment.workspaceProvisionType,
             },
           },
         );
@@ -1687,7 +1776,7 @@ describe("thread runtime config", () => {
       });
     });
 
-    it("skips null/empty providers, truncates long text, and isolates throws", async () => {
+    it("skips null/empty providers and truncates long text", async () => {
       await withTestHarness(async (harness) => {
         const hostId = "host-runtime-plugin-instr-edge";
         seedHostSession(harness.deps, { id: hostId });
@@ -1705,7 +1794,8 @@ describe("thread runtime config", () => {
           environmentId: environment.id,
         });
 
-        const longBody = "x".repeat(5000);
+        const globalInstructions = "g".repeat(15_700);
+        const longBody = "x".repeat(40_000);
         stubContributions({
           instructions: [
             {
@@ -1717,10 +1807,8 @@ describe("thread runtime config", () => {
               provider: () => "   \n\t  ",
             },
             {
-              pluginId: "boom",
-              provider: () => {
-                throw new Error("provider boom");
-              },
+              pluginId: "global",
+              provider: () => globalInstructions,
             },
             {
               pluginId: "verbose",
@@ -1743,7 +1831,6 @@ describe("thread runtime config", () => {
               id: environment.id,
               path: environment.path,
               status: environment.status,
-              workspaceProvisionType: environment.workspaceProvisionType,
             },
           },
         );
@@ -1755,9 +1842,6 @@ describe("thread runtime config", () => {
         expect(instructions).not.toContain(
           'The following instructions come from the BB plugin "blank":',
         );
-        expect(instructions).not.toContain(
-          'The following instructions come from the BB plugin "boom":',
-        );
         expect(instructions).toContain(
           'The following instructions come from the BB plugin "verbose":',
         );
@@ -1765,10 +1849,56 @@ describe("thread runtime config", () => {
           'The following instructions come from the BB plugin "ok":',
         );
         expect(instructions).toContain("still contributes");
-        // Truncated to 4096 chars — the full 5000-x body must not appear.
         expect(instructions).not.toContain(longBody);
-        expect(instructions).toContain("x".repeat(4096));
-        expect(instructions).not.toContain("x".repeat(4097));
+        expect(instructions).toContain(globalInstructions);
+        expect(instructions).toContain("x".repeat(32_768));
+        expect(instructions).not.toContain("x".repeat(32_769));
+      });
+    });
+
+    it("cuts long plugin instructions without splitting an emoji", async () => {
+      await withTestHarness(async (harness) => {
+        const hostId = "host-runtime-plugin-instr-emoji";
+        seedHostSession(harness.deps, { id: hostId });
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId,
+          path: "/tmp/runtime-plugin-instr-emoji",
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId,
+          projectId: project.id,
+          path: "/tmp/runtime-plugin-instr-emoji",
+        });
+        const thread = seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+        });
+        stubContributions({
+          instructions: [
+            {
+              pluginId: "emoji",
+              provider: () => `${"x".repeat(32_767)}\u{1F600} beyond the cap`,
+            },
+          ],
+        });
+
+        const runtimeConfig = await resolveThreadRuntimeCommandConfig(
+          harness.deps,
+          {
+            thread,
+            model: "test-model",
+            environment: {
+              hostId: environment.hostId,
+              id: environment.id,
+              path: environment.path,
+              status: environment.status,
+            },
+          },
+        );
+
+        expect(runtimeConfig.instructions).not.toMatch(/[\uD800-\uDFFF]/u);
+        expect(runtimeConfig.instructions).toContain("x".repeat(32_767));
+        expect(runtimeConfig.instructions).not.toContain("beyond the cap");
       });
     });
   });

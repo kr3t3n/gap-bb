@@ -12,6 +12,10 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import {
+  RUNTIME_SHIM_NPM_SPECIFIERS,
+  VERSIONED_RUNTIME_SLOT_BY_SPECIFIER,
+} from "../src/runtime-shims.mjs";
 
 // Node 20 does not expose the browser-compatible Navigator global added in
 // later Node releases. Some shared browser runtimes (currently @pierre/diffs)
@@ -31,45 +35,25 @@ const appRequire = createRequire(
   path.join(scriptDir, "..", "..", "..", "apps", "app", "package.json"),
 );
 
-const RUNTIME_MODULE_IDS = [
-  "react",
-  "react-dom",
-  "react-dom/client",
-  "react/jsx-runtime",
-  "react/jsx-dev-runtime",
-  // Portaling radix families (plugin design §5.5): shimmed so vendored
-  // components share the host's dismissable-layer/focus/scroll-lock world.
-  // Non-portal radix has no singleton semantics and bundles per plugin.
-  "@radix-ui/react-alert-dialog",
-  "@radix-ui/react-context-menu",
-  "@radix-ui/react-dialog",
-  "@radix-ui/react-dropdown-menu",
-  "@radix-ui/react-hover-card",
-  "@radix-ui/react-menubar",
-  "@radix-ui/react-navigation-menu",
-  "@radix-ui/react-popover",
-  "@radix-ui/react-select",
-  "@radix-ui/react-tooltip",
-  // toast() must reach the host toaster; vaul mutates document.body styles.
-  "sonner",
-  "vaul",
-  // Diff rendering: FileDiff reads the host's WorkerPoolContextProvider
-  // (React context identity requires one module copy) and sharing keeps
-  // shiki's grammars out of plugin bundles.
-  "@pierre/diffs",
-  "@pierre/diffs/react",
-  // Host-resident libraries (RUNTIME_SLOT_BY_SPECIFIER rule 2): no singleton
-  // semantics, shimmed so plugin bundles stop duplicating them.
-  "clsx",
-  "tailwind-merge",
-  "class-variance-authority",
-];
+// The shimmed npm modules, from the same list `bb plugin build` shims
+// (src/runtime-shims.mjs) so the manifest can never miss a slot.
+const RUNTIME_MODULE_IDS = RUNTIME_SHIM_NPM_SPECIFIERS;
 
 /**
  * Workspace TypeScript modules exposed as slots. Not requireable, so their
  * export lists come from esbuild metadata like the SDK facade's.
  */
 const RUNTIME_SOURCE_MODULES = {
+  "@bb/shared-ui/voice-input-textarea": path.join(
+    scriptDir,
+    "..",
+    "..",
+    "shared-ui",
+    "src",
+    "components",
+    "ui",
+    "voice-input-textarea.tsx",
+  ),
   "@bb/shared-ui/icon": path.join(
     scriptDir,
     "..",
@@ -174,6 +158,12 @@ pushEntry(
 for (const id of RUNTIME_MODULE_IDS) {
   pushEntry(id, await namedExportsOf(id));
 }
+const versionChunks = [];
+for (const id of Object.keys(VERSIONED_RUNTIME_SLOT_BY_SPECIFIER)) {
+  pushEntry(id, await namedExportsOf(id));
+  const { version } = appRequire(`${id}/package.json`);
+  versionChunks.push(`  ${JSON.stringify(id)}: ${JSON.stringify(version)},`);
+}
 for (const [id, entryPoint] of Object.entries(RUNTIME_SOURCE_MODULES)) {
   pushEntry(id, await sourceModuleExports(entryPoint));
 }
@@ -192,6 +182,10 @@ const output = `// GENERATED FILE — do not edit by hand.
 
 export const RUNTIME_EXPORT_MANIFEST: Record<string, readonly string[]> = {
 ${entries}
+};
+
+export const RUNTIME_PACKAGE_VERSIONS: Record<string, string> = {
+${versionChunks.join("\n")}
 };
 `;
 

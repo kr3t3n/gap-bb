@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { BbDesktopInfo } from "@bb/desktop-contract";
+import { RAIL_PADDING_PX, type BbDesktopInfo } from "@bb/desktop-contract";
 import { createBbDesktopApi } from "@/test/bb-desktop-test-utils";
 import {
-  MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS,
-  MACOS_TRAFFIC_LIGHT_RESERVE_OFFSET_CLASS,
+  DEFAULT_WINDOW_FIND_TOP_OFFSET,
+  applyAppFrameGeometry,
+  resolveWindowFindTopOffset,
   shouldReserveMacosTrafficLights,
 } from "./bb-desktop";
 
@@ -17,19 +18,35 @@ const desktopInfo: BbDesktopInfo = {
   version: "0.0.0-test",
 };
 
+const macosDesktopApi = createBbDesktopApi(desktopInfo);
+
+function applyGeometry(
+  desktopApi: Parameters<typeof applyAppFrameGeometry>[1],
+): Map<string, string> {
+  const properties = new Map<string, string>();
+  applyAppFrameGeometry(
+    {
+      style: {
+        setProperty: (name: string, value: string) =>
+          properties.set(name, value),
+      },
+    },
+    desktopApi,
+  );
+  return properties;
+}
+
 describe("desktop chrome geometry", () => {
   it("reserves macOS traffic-light space only when lights are visible", () => {
-    const desktopApi = createBbDesktopApi(desktopInfo);
-
     expect(
       shouldReserveMacosTrafficLights({
-        desktopInfo: desktopApi,
+        desktopInfo: macosDesktopApi,
         windowState: { isFullScreen: false },
       }),
     ).toBe(true);
     expect(
       shouldReserveMacosTrafficLights({
-        desktopInfo: desktopApi,
+        desktopInfo: macosDesktopApi,
         windowState: { isFullScreen: true },
       }),
     ).toBe(false);
@@ -41,33 +58,35 @@ describe("desktop chrome geometry", () => {
     ).toBe(false);
   });
 
-  // The traffic-light reserve is px geometry, not typography. Both the page
-  // header and the collapsed split-workspace panel land their leading content
-  // at the same absolute x (just right of the pinned sidebar trigger) from the
-  // same `px-4` base inset. A silent drift here reintroduces BB-46's overlap,
-  // so lock the target.
-  it("lands the collapsed reserve at the traffic-light-clearing target", () => {
-    const px = (className: string): number => {
-      const match = /\[(\d+)px\]/.exec(className);
-      if (match === null) {
-        throw new Error(`no px token in "${className}"`);
-      }
-      return Number(match[1]);
-    };
+  it("writes the frame sizes everywhere but the title bar only on macOS", () => {
+    const properties = applyGeometry(null);
 
-    const TRIGGER_OFFSET = px(MACOS_TRAFFIC_LIGHT_RESERVE_OFFSET_CLASS); // 84
-    const TRIGGER_BUTTON = 28;
-    const TRIGGER_GAP = 8;
-    // Where the pinned sidebar trigger ends: leading content must clear it.
-    const TARGET = TRIGGER_OFFSET + TRIGGER_BUTTON + TRIGGER_GAP; // 120
-
-    // Both surfaces are flush at the window top-left and inset their content
-    // with `px-4`: the page header content row and the collapsed
-    // split-workspace panel's top chrome.
-    const BASE_INSET = 16;
-
-    expect(BASE_INSET + px(MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS)).toBe(
-      TARGET,
+    expect(properties.get("--bb-frame-rail-padding")).toBe(
+      `${RAIL_PADDING_PX}px`,
     );
+    expect(properties.has("--bb-window-title-bar-height")).toBe(false);
   });
+});
+
+describe("resolveWindowFindTopOffset", () => {
+  it.each([
+    { chromeRowHeight: "3rem", rootFontSize: "20px", expected: 60 },
+    {
+      chromeRowHeight: "",
+      rootFontSize: "16px",
+      expected: DEFAULT_WINDOW_FIND_TOP_OFFSET,
+    },
+    {
+      chromeRowHeight: "4vh",
+      rootFontSize: "16px",
+      expected: DEFAULT_WINDOW_FIND_TOP_OFFSET,
+    },
+  ])(
+    "resolves $chromeRowHeight against a $rootFontSize root to $expected",
+    ({ chromeRowHeight, rootFontSize, expected }) => {
+      expect(resolveWindowFindTopOffset(chromeRowHeight, rootFontSize)).toBe(
+        expected,
+      );
+    },
+  );
 });

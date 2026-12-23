@@ -3,14 +3,19 @@ import {
   createPluginArtifact,
   deletePluginArtifact,
   deleteInstalledPlugin,
-  getInstalledPluginRegistration,
   getInstalledPlugin,
   listPluginArtifacts,
+  listPluginArtifactsAtOrUnderPath,
+  listPluginArtifactsInGitCheckout,
+  listPluginArtifactsUnderPath,
+  listPluginKvKeys,
+  setPluginArtifactGitCheckoutRoot,
+  setPluginKvValue,
   upsertInstalledPlugin,
   type DbConnection,
 } from "../../src/index.js";
 import type { UpsertInstalledPluginInput } from "../../src/data/plugins.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
 describe("normalized plugin persistence", () => {
   let db: DbConnection;
@@ -72,7 +77,7 @@ describe("normalized plugin persistence", () => {
       "/cache/artifact-1.tgz",
     );
 
-    expect(getInstalledPluginRegistration(db, "linear")).toMatchObject({
+    expect(getInstalledPlugin(db, "linear")).toMatchObject({
       provenance: "catalog",
       catalogEntryId: "linear",
       catalogMarketplaceName: "bb-community",
@@ -84,7 +89,7 @@ describe("normalized plugin persistence", () => {
     });
     expect(listPluginArtifacts(db, "linear")).toHaveLength(1);
     expect(deletePluginArtifact(db, "artifact-1")).toBe(true);
-    expect(getInstalledPluginRegistration(db, "linear")?.activeArtifactId).toBe(
+    expect(getInstalledPlugin(db, "linear")?.activeArtifactId).toBe(
       null,
     );
   });
@@ -146,8 +151,6 @@ describe("normalized plugin persistence", () => {
       sourceGitRefKind: null,
     });
 
-    // Reinstalling the same id against a ref must clear the range trio, or a
-    // later resolution would still range over tags.
     upsertInstalledPlugin(db, {
       ...common,
       id: "ranged",
@@ -166,6 +169,53 @@ describe("normalized plugin persistence", () => {
       sourceGitRequestedRef: "main",
       sourceGitRefKind: "branch",
     });
+  });
+
+  it("backfills a git artifact's checkout root only while it is missing", () => {
+    createPluginArtifact(db, {
+      id: "legacy-git",
+      pluginId: "notes",
+      sourceKind: "git",
+      npmResolvedVersion: null,
+      gitResolvedCommit: "abcdef1234567",
+      gitCheckoutRoot: "/cache/placeholder",
+      path: "/cache/repo/abcdef1234567/plugins/notes",
+      integrity: null,
+      contentHash: null,
+      validationResult: "valid",
+      validatedAt: 100,
+    });
+    createPluginArtifact(db, {
+      id: "npm-artifact",
+      pluginId: "notes",
+      sourceKind: "npm",
+      npmResolvedVersion: "1.0.0",
+      gitResolvedCommit: null,
+      gitCheckoutRoot: null,
+      path: "/cache/notes.tgz",
+      integrity: "sha512-example",
+      contentHash: null,
+      validationResult: "valid",
+      validatedAt: 100,
+    });
+    db.$client
+      .prepare("UPDATE plugin_artifacts SET git_checkout_root = NULL WHERE id = ?")
+      .run("legacy-git");
+
+    expect(
+      setPluginArtifactGitCheckoutRoot(db, "npm-artifact", "/cache/repo"),
+    ).toBe(false);
+    expect(
+      setPluginArtifactGitCheckoutRoot(db, "legacy-git", "/cache/repo"),
+    ).toBe(true);
+    expect(
+      setPluginArtifactGitCheckoutRoot(db, "legacy-git", "/cache/other"),
+    ).toBe(false);
+    expect(
+      listPluginArtifactsInGitCheckout(db, "/cache/repo").map(
+        (artifact) => artifact.id,
+      ),
+    ).toEqual(["legacy-git"]);
   });
 
   it("retains artifact records when a plugin registration is removed", () => {
@@ -209,5 +259,42 @@ describe("normalized plugin persistence", () => {
 
     expect(deleteInstalledPlugin(db, "retained")).toBe(true);
     expect(listPluginArtifacts(db, "retained")).toHaveLength(1);
+  });
+
+  it("matches LIKE metacharacters in key and path prefixes literally", () => {
+    for (const key of ["a_b/1", "axb/2", "50%/3", "50x/4", "c\\d/5", "cxd/6"]) {
+      setPluginKvValue(db, "kv-plugin", key, "value");
+    }
+    expect(listPluginKvKeys(db, "kv-plugin", "a_b")).toEqual(["a_b/1"]);
+    expect(listPluginKvKeys(db, "kv-plugin", "50%")).toEqual(["50%/3"]);
+    expect(listPluginKvKeys(db, "kv-plugin", "c\\")).toEqual(["c\\d/5"]);
+
+    for (const [id, path] of [
+      ["root", "/cache/a_b"],
+      ["child", "/cache/a_b/child"],
+      ["sibling", "/cache/axb/child"],
+    ] as const) {
+      createPluginArtifact(db, {
+        id,
+        pluginId: "path-plugin",
+        sourceKind: "npm",
+        npmResolvedVersion: "1.0.0",
+        gitResolvedCommit: null,
+        gitCheckoutRoot: null,
+        path,
+        integrity: "sha512-example",
+        contentHash: null,
+        validationResult: "valid",
+        validatedAt: 100,
+      });
+    }
+    expect(
+      listPluginArtifactsUnderPath(db, "/cache/a_b", "/").map(({ id }) => id),
+    ).toEqual(["child"]);
+    expect(
+      listPluginArtifactsAtOrUnderPath(db, "/cache/a_b", "/").map(
+        ({ id }) => id,
+      ),
+    ).toEqual(["root", "child"]);
   });
 });

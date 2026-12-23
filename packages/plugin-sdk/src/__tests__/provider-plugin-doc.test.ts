@@ -1,27 +1,3 @@
-/**
- * Guardrail G10 — docs/provider-plugin-api.md stays true to the types.
- *
- * The target-state doc describes the surface every provider workstream keeps
- * true. Its ```ts blocks are target-state pseudo-code (the registration block
- * uses the stabilized names the `experimental_` fields will take;
- * `TimelineRow { kind, payload, presentation }` is a sketch), so they cannot
- * be compiled as-is. This test does the next best thing and does it
- * mechanically:
- *
- *  1. every ```ts block is extracted and its field names parsed;
- *  2. each block is mapped, field by field, onto the real contract — a zod
- *     schema key, a TypeScript interface key (checked at the type level with
- *     `satisfies`), or an explicit `gap` naming the workstream that lands it;
- *  3. a gap that has quietly landed fails (the schema now has the key), so the
- *     map can only move toward "no gaps";
- *  4. a doc edit that adds, removes, or renames a block or a field fails until
- *     this map is updated, which is the review hook.
- *
- * TODO(WS-final, stabilization): once the doc's blocks are real code (the
- * registration API, the timeline renderer slot, `TimelineRow.presentation`),
- * replace the field maps with an actual compile of the blocks through the
- * TypeScript compiler API against the published `bundled-types/` bundle.
- */
 import { readFile } from "node:fs/promises";
 import {
   bridgeCapabilitiesSchema,
@@ -36,7 +12,7 @@ import {
 } from "@bb/domain";
 import {
   timelineCommandWorkRowSchema,
-  type TimelineRow,
+  type TimelineCommandWorkRow,
 } from "@bb/server-contract";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type { z } from "zod";
@@ -54,11 +30,6 @@ const DOC_URL = new URL(
   import.meta.url,
 );
 
-// ---------------------------------------------------------------------------
-// Field maps. A value is where the field lives today, or `{ gap }` naming the
-// workstream that lands it.
-// ---------------------------------------------------------------------------
-
 type Gap = { gap: `WS${string}` };
 
 type DeclarationPath =
@@ -66,64 +37,69 @@ type DeclarationPath =
   | `capabilities.${keyof PluginProviderCapabilities}`
   | `strings.${keyof PluginProviderStrings}`;
 
-/** §1 `bb.providers.register({...})` → `PluginProviderDeclaration`. */
 const REGISTRATION_FIELDS = {
   id: "id",
   displayName: "displayName",
-  family: "experimental_family",
+  family: "family",
   icon: "icon",
-  strings: "experimental_strings",
+  strings: "strings",
   signInHint: "strings.signInHint",
   expiredHint: "strings.expiredHint",
   installUrl: "strings.installUrl",
   brandPrefix: "strings.brandPrefix",
   planModeCopy: "strings.planModeCopy",
   iconTint: "strings.iconTint",
+  capabilities: "capabilities",
   permissionModes: "capabilities.permissionModes",
-  reasoningLevels: "experimental_reasoningLevels",
-  serviceTiers: "experimental_serviceTiers",
+  reasoningLevels: "reasoningLevels",
+  serviceTiers: "serviceTiers",
   fork: "capabilities.fork",
   supportsNativeUserQuestion: "capabilities.supportsNativeUserQuestion",
   supportsManualCompaction: "capabilities.supportsManualCompaction",
-  maintenance: {
-    gap: "WS-final (stabilization): folds capabilities.experimental_provider{Health,Usage,Installation} into one object when the experimental_ prefixes drop — declaring the same three facts twice during the transition would violate one-fact-one-place",
-  },
+  supportsThreadArchive: "capabilities.supportsThreadArchive",
+  supportsThreadRename: "capabilities.supportsThreadRename",
+  supportsServiceTier: "capabilities.supportsServiceTier",
+  maintenance: "maintenance",
   composerActions: "composerActions",
-  extensionKinds: "experimental_extensionKinds",
-  models: "experimental_models",
-  env: "experimental_env",
-  deriveProviderOptions: "experimental_deriveProviderOptions",
+  completedTurnDisplay: "completedTurnDisplay",
+  extensionKinds: "extensionKinds",
+  models: "models",
+  env: "env",
+  deriveProviderOptions: "deriveProviderOptions",
 } as const satisfies Record<string, DeclarationPath | Gap>;
 
 type DeclarationGapKeys = {
-  [K in keyof typeof REGISTRATION_FIELDS]: (typeof REGISTRATION_FIELDS)[K] extends Gap
-    ? K
-    : never;
+  [
+    K in keyof typeof REGISTRATION_FIELDS
+  ]: (typeof REGISTRATION_FIELDS)[K] extends Gap ? K : never;
 }[keyof typeof REGISTRATION_FIELDS];
 type DeclarationGapsNotLanded = Extract<
   DeclarationGapKeys,
   keyof PluginProviderDeclaration | keyof PluginProviderCapabilities
 >;
 
-/** §2 handshake block → `bridgeCapabilitiesSchema`. */
 const HANDSHAKE_FIELDS = {
   grammarVersions: "grammarVersions",
   sessionRestore: "sessionRestore",
   threadArchive: "threadArchive",
   threadRename: "threadRename",
+  threadGoalClear: "threadGoalClear",
+  fork: "fork",
   approvalEnforcedBy: "approvalEnforcedBy",
   steerMode: "steerMode",
+  skills: "skills",
+  mcpServers: "mcpServers",
 } as const satisfies Record<
   string,
   keyof z.infer<typeof bridgeCapabilitiesSchema> | Gap
 >;
 
-/** §2 execution options block → `bridgeExecutionOptionsSchema`. */
 const EXECUTION_OPTION_FIELDS = {
   model: "model",
   serviceTier: "serviceTier",
   reasoningLevel: "reasoningLevel",
   promptMode: "promptMode",
+  sessionOptions: "sessionOptions",
   instructions: "instructions",
   providerOptions: "providerOptions",
 } as const satisfies Record<
@@ -131,7 +107,6 @@ const EXECUTION_OPTION_FIELDS = {
   keyof z.infer<typeof bridgeExecutionOptionsSchema> | Gap
 >;
 
-/** §2 `provider/recovery` block → `providerRecoveryNotificationSchema`. */
 const RECOVERY_FIELDS = {
   kind: "kind",
   message: "message",
@@ -141,7 +116,6 @@ const RECOVERY_FIELDS = {
   keyof z.infer<typeof providerRecoveryNotificationSchema> | Gap
 >;
 
-/** §3 delegation block → `threadEventDelegationItemSchema`. */
 const DELEGATION_FIELDS = {
   childRef: "childRef",
   label: "label",
@@ -153,7 +127,6 @@ const DELEGATION_FIELDS = {
   keyof z.infer<typeof threadEventDelegationItemSchema> | Gap
 >;
 
-/** §3 presentation block → `threadEventItemPresentationSchema`. */
 type PresentationPath =
   | "presentation"
   | keyof ThreadEventItemPresentation
@@ -168,9 +141,6 @@ const PRESENTATION_FIELDS = {
   completed: "label.completed",
   icon: "icon",
   glyph: "icon.glyph",
-  asset: {
-    gap: "WS3 (projection + renderers): a durable, content-addressed asset icon; persisted presentation is glyph-only until then (item-presentation.ts)",
-  },
   title: "title",
   detail: "detail",
   suppress: "suppress",
@@ -179,29 +149,19 @@ const PRESENTATION_FIELDS = {
   dark: "tint.dark",
 } as const satisfies Record<string, PresentationPath | Gap>;
 
-/**
- * §5 `TimelineRow { kind, payload, presentation }` → the `TimelineRow` union
- * (type level) and a representative row schema (runtime).
- */
 const TIMELINE_ROW_FIELDS = {
   kind: "kind",
-  payload: { gap: "WS3 (projection): one folded row shape for every item" },
-  presentation: { gap: "WS3 (projection): presentation rides every row" },
-} as const satisfies Record<string, keyof TimelineRow | Gap>;
+  payload: {
+    gap: "WS3 (projection): one folded `payload` for every kind; rows stay typed per kind and only extension rows carry `payload`",
+  },
+  presentation: "presentation",
+} as const satisfies Record<string, keyof TimelineCommandWorkRow | Gap>;
 type TimelineRowGapsNotLanded = Extract<
-  "payload" | "presentation",
-  keyof TimelineRow
+  "payload",
+  keyof TimelineCommandWorkRow
 >;
 
-/** §5 `app.slots.timelineRenderer` → `PluginAppSlots`. */
-type TimelineRendererSlotNotLanded = Extract<
-  "timelineRenderer" | "experimental_timelineRenderer",
-  keyof PluginAppSlots
->;
-
-// ---------------------------------------------------------------------------
-// Doc parsing
-// ---------------------------------------------------------------------------
+type TimelineRendererSlot = PluginAppSlots["experimental_timelineRenderer"];
 
 function extractTsBlocks(markdown: string): string[] {
   return [...markdown.matchAll(/```ts\n([\s\S]*?)```/gu)].map(
@@ -209,11 +169,6 @@ function extractTsBlocks(markdown: string): string[] {
   );
 }
 
-/**
- * `  foo?: string,` / `foo: {` / `foo(ctx) {` / `{ foo: string` → "foo".
- * One field per line after the caller splits one-line object types on commas;
- * comments are ignored.
- */
 function fieldNames(block: string): string[] {
   const names = new Set<string>();
   for (const rawLine of block.split("\n")) {
@@ -224,7 +179,6 @@ function fieldNames(block: string): string[] {
   return [...names].sort();
 }
 
-/** `{ model, serviceTier?, providerOptions: JsonValue } & P` → the bare names. */
 function bareFieldNames(block: string): string[] {
   const body = block.replace(/\/\/.*$/gmu, "").split("&")[0] ?? "";
   return [
@@ -296,22 +250,20 @@ function expectLandedPresent(
   ).toEqual([]);
 }
 
-// ---------------------------------------------------------------------------
-
 describe("guardrail G10: docs/provider-plugin-api.md matches the contract", () => {
   it("has exactly the code blocks this test maps, in order", async () => {
     const blocks = extractTsBlocks(await readFile(DOC_URL, "utf8"));
     const headings = blocks.map((block) => block.split("\n")[0]?.trim());
     expect(headings).toEqual([
       "bb.providers.register({",
-      "export const providerBridge = defineProviderBridge({ handleLine, start, onClose })",
+      "export const experimental_providerBridge = experimental_defineProviderBridge({",
       "{",
-      "{ model, serviceTier?, reasoningLevel, promptMode?, instructions,",
+      "{ model, serviceTier?, reasoningLevel, promptMode?, sessionOptions?,",
       "// provider/recovery",
       "{ childRef: string, label: string, status: ItemStatus,",
       "presentation: {",
       "TimelineRow { kind: string, payload, presentation }",
-      "app.slots.timelineRenderer({ kind, component })",
+      "app.slots.experimental_timelineRenderer({ kind, component });",
     ]);
   });
 
@@ -320,22 +272,16 @@ describe("guardrail G10: docs/provider-plugin-api.md matches the contract", () =
     expect(fieldNames(registration ?? "")).toEqual(
       Object.keys(REGISTRATION_FIELDS).sort(),
     );
-    // Type-level: a gap that landed on the declaration turns this into a
-    // non-never union and fails `tsc`.
     expectTypeOf<DeclarationGapsNotLanded>().toBeNever();
   });
 
   it("§2 the bridge entry point is exported from @get-bb/plugin-sdk/provider-bridge", () => {
-    // The doc names it `defineProviderBridge`; the export carries the
-    // experimental_ prefix until the stabilization audit drops it.
     expect(typeof providerBridgeSdk.experimental_defineProviderBridge).toBe(
       "function",
     );
   });
 
   it("§2 the assembler ships with the conformance kit and JSON-RPC harness as provider-bridge/testing", () => {
-    // The doc names the entry `@get-bb/plugin-sdk/provider-bridge/testing`;
-    // the value exports carry the experimental_ prefix until stabilization.
     expect(
       typeof providerBridgeTestingSdk.experimental_createDeltaAssembler,
     ).toBe("function");
@@ -361,7 +307,6 @@ describe("guardrail G10: docs/provider-plugin-api.md matches the contract", () =
     expectLandedPresent(HANDSHAKE_FIELDS, capabilityKeys, "handshake");
     expectGapsNotLanded(HANDSHAKE_FIELDS, capabilityKeys, "handshake");
 
-    // The doc writes the options as a one-line type with bare names.
     expect(
       bareFieldNames(executionOptions ?? "").filter(
         (name) => name !== "JsonValue",
@@ -406,7 +351,6 @@ describe("guardrail G10: docs/provider-plugin-api.md matches the contract", () =
 
     expect(
       fieldNames(
-        // `label: { pending: string, completed: string }` sits on one line.
         (presentation ?? "").replaceAll(",", ",\n").replaceAll("{", "{\n"),
       ),
     ).toEqual(Object.keys(PRESENTATION_FIELDS).sort());
@@ -415,11 +359,11 @@ describe("guardrail G10: docs/provider-plugin-api.md matches the contract", () =
     expectLandedPresent(PRESENTATION_FIELDS, presentationKeys, "presentation");
   });
 
-  it("§5 projection and renderer slot are still gaps owned by WS3", () => {
+  it("§5 presentation rides every work row and the renderer slot exists (WS3)", () => {
     const rowKeys = schemaKeys(timelineCommandWorkRowSchema);
     expectLandedPresent(TIMELINE_ROW_FIELDS, rowKeys, "TimelineRow");
     expectGapsNotLanded(TIMELINE_ROW_FIELDS, rowKeys, "TimelineRow");
     expectTypeOf<TimelineRowGapsNotLanded>().toBeNever();
-    expectTypeOf<TimelineRendererSlotNotLanded>().toBeNever();
+    expectTypeOf<TimelineRendererSlot>().toBeFunction();
   });
 });

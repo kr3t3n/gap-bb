@@ -1,8 +1,8 @@
+import { requestMatchesEntityTag } from "../../src/services/files/entity-tag.js";
 import { Buffer } from "node:buffer";
 import { describe, expect, it } from "vitest";
 import {
   createDaemonFileContentResponse,
-  requestMatchesEntityTag,
   type DaemonFileReadResult,
 } from "../../src/services/hosts/daemon-file-response.js";
 
@@ -33,15 +33,6 @@ describe("createDaemonFileContentResponse", () => {
     expect(Buffer.from(await response.arrayBuffer())).toEqual(IMAGE_BYTES);
   });
 
-  it("keeps caller-provided cache-control and content-type", () => {
-    const response = createDaemonFileContentResponse(IMAGE_RESULT, {
-      headers: { "cache-control": "no-store", "content-type": "text/html" },
-    });
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(response.headers.get("content-type")).toBe("text/html");
-    expect(response.headers.get("etag")).toBe('"abc123"');
-  });
-
   it("answers 304 without a body when If-None-Match carries the current tag", async () => {
     const response = createDaemonFileContentResponse(IMAGE_RESULT, {
       ifNoneMatch: 'W/"other", "abc123"',
@@ -57,25 +48,31 @@ describe("createDaemonFileContentResponse", () => {
     expect(changed.status).toBe(200);
   });
 
-  it("omits Last-Modified when the daemon has no mtime", () => {
+  it("answers 304 when the daemon omitted unchanged content", async () => {
     const response = createDaemonFileContentResponse({
       path: IMAGE_RESULT.path,
-      content: IMAGE_RESULT.content,
       contentEncoding: IMAGE_RESULT.contentEncoding,
       mimeType: IMAGE_RESULT.mimeType,
       sizeBytes: IMAGE_RESULT.sizeBytes,
       sha256: IMAGE_RESULT.sha256,
+      notModified: true,
     });
-    expect(response.headers.has("last-modified")).toBe(false);
+    expect(response.status).toBe(304);
+    expect(response.headers.get("etag")).toBe('"abc123"');
+    expect((await response.arrayBuffer()).byteLength).toBe(0);
   });
 });
 
 describe("requestMatchesEntityTag", () => {
-  it("matches wildcard, exact, and weak-prefixed tags", () => {
+  it("compares weakly across wildcard, exact, and listed tags", () => {
     expect(requestMatchesEntityTag(undefined, '"a"')).toBe(false);
     expect(requestMatchesEntityTag("*", '"a"')).toBe(true);
     expect(requestMatchesEntityTag('"a"', '"a"')).toBe(true);
     expect(requestMatchesEntityTag('W/"a"', '"a"')).toBe(true);
+    expect(requestMatchesEntityTag('"a"', 'W/"a"')).toBe(true);
+    expect(requestMatchesEntityTag('"b", W/"a"', 'W/"a"')).toBe(true);
     expect(requestMatchesEntityTag('"b", "c"', '"a"')).toBe(false);
+    expect(requestMatchesEntityTag('W/"b"', 'W/"a"')).toBe(false);
+    expect(requestMatchesEntityTag('"ab"', 'W/"a"')).toBe(false);
   });
 });

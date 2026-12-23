@@ -1,13 +1,42 @@
+import { outputJson, printJsonResult } from "../../command-result.js";
 import { Command } from "commander";
 import { updateThreadTabsRequestSchema } from "@bb/server-contract";
+import {
+  RESTART_RESUME_RETRY_REASON,
+  queuedMessageWaitHolderSchema,
+  type PromptInput,
+  type QueuedMessageWaitHolder,
+} from "@bb/domain";
+import type { ThreadQueuedMessagesResult } from "@bb/sdk";
+import {
+  columnWidths,
+  printBorderlessTable,
+  truncateCell,
+} from "../../table.js";
+import { describeQueueWait } from "./actions.js";
+import { resolveSenderThreadId } from "../../context-env.js";
+import { formatQueueSendCountdown, parseSendAt } from "./send-time.js";
 import { action } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
 import {
+  requireTextInput,
+  resolveTextInput,
+  TEXT_FILE_HELP_SUFFIX,
+} from "../../text-input.js";
+import {
   confirmDestructiveAction,
-  outputJson,
+  parseReasoningLevel,
   requireThreadIdOrSelf,
 } from "../helpers.js";
-import { buildPromptInputs, collectOption } from "./helpers.js";
+import {
+  addPromptAttachmentOptions,
+  preparePromptInputs,
+  type PromptAttachmentOptions,
+  parsePermissionMode,
+  parseServiceTier,
+  PERMISSION_MODE_HELP,
+  SERVICE_TIER_HELP,
+} from "./helpers.js";
 
 interface JsonOptions {
   json?: boolean;
@@ -29,13 +58,23 @@ interface HistoryOptions extends JsonOptions {
   limit?: string;
 }
 
-interface QueueCreateOptions extends JsonOptions {
+interface QueueListOptions extends JsonOptions {
+  waitHolder?: string;
+}
+
+interface QueueCreateOptions extends JsonOptions, PromptAttachmentOptions {
+  messageFile?: string;
   model?: string;
 }
 
-interface QueueUpdateOptions extends JsonOptions {
-  file?: string[];
-  image?: string[];
+interface QueueUpdateOptions extends JsonOptions, PromptAttachmentOptions {
+  clearSendAt?: boolean;
+  messageFile?: string;
+  model?: string;
+  permissionMode?: string;
+  reasoningLevel?: string;
+  sendAt?: string;
+  serviceTier?: string;
 }
 
 interface QueueSendOptions extends JsonOptions {
@@ -57,19 +96,87 @@ interface ReorderPinnedOptions extends JsonOptions {
   before?: string;
 }
 
+const THREAD_SEARCH_LIMIT_PER_GROUP_MAX = 50;
+
 function parsePositiveInteger(
   value: string | undefined,
   flag: string,
+  maximum?: number,
 ): string | undefined {
   if (value === undefined) return undefined;
   if (!/^\d+$/u.test(value) || Number(value) < 1) {
     throw new Error(`${flag} must be a positive integer.`);
   }
+  if (maximum !== undefined && Number(value) > maximum) {
+    throw new Error(`${flag} must be at most ${maximum}.`);
+  }
   return value;
 }
 
-function printHumanJson(value: unknown): void {
-  console.log(JSON.stringify(value, null, 2));
+const MAX_QUEUE_TEXT_WIDTH = 40;
+
+function printQueueTable(rows: ThreadQueuedMessagesResult): void {
+  const now = Date.now();
+  const table = rows.map((row) => [
+    row.id,
+    row.threadId,
+    row.initiator === "user"
+      ? ""
+      : row.initiator === "system"
+        ? "System"
+        : (row.senderThreadId ?? "Agent"),
+    truncateCell(
+      row.payload.kind === "retry" &&
+        row.payload.reason === RESTART_RESUME_RETRY_REASON
+        ? `Resume after ${RESTART_RESUME_RETRY_REASON}`
+        : queuedMessagePreview(row.content),
+      MAX_QUEUE_TEXT_WIDTH,
+    ),
+    row.state,
+    truncateCell(
+      row.failureReason === null
+        ? describeQueueWait(row)
+        : `Failed: ${row.failureReason}`,
+      MAX_QUEUE_TEXT_WIDTH,
+    ),
+    formatQueueSendCountdown(row.sendAt, now),
+  ]);
+  printBorderlessTable(
+    {
+      head: [
+        "ID",
+        "Thread",
+        "Sender",
+        "Message",
+        "State",
+        "Waiting on",
+        "Send at",
+      ],
+      colWidths: columnWidths(table, [2, 6, 6, 7, 5, 10, 7]),
+    },
+    table,
+  );
+  for (const row of rows) {
+    if (row.failureReason === null) continue;
+    console.log(`Failed ${row.id}: ${row.failureReason}`);
+    console.log(`Retry: bb thread queue send ${row.threadId} ${row.id}`);
+  }
+}
+
+function queuedMessagePreview(content: PromptInput[]): string {
+  const text = content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join(" ");
+  return text.trim() === "" ? "(no text)" : text;
+}
+
+function parseWaitHolder(value: string): QueuedMessageWaitHolder {
+  const parsed = queuedMessageWaitHolderSchema.safeParse(value.trim());
+  if (parsed.success) return parsed.data;
+  throw new Error(
+    `Invalid --wait-holder value '${value}'. Expected 'plugin:<plugin-id>'.`,
+  );
 }
 
 export function registerOrganizationCommands(
@@ -150,16 +257,22 @@ export function registerOrganizationCommands(
   parent
     .command("search <query>")
     .description("Search threads and messages")
-    .option("--limit <count>", "Maximum results per group")
+    .option(
+      "--limit <count>",
+      `Maximum results per group (1-${THREAD_SEARCH_LIMIT_PER_GROUP_MAX})`,
+    )
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (query: string, opts: SearchOptions) => {
         const result = await createCliBbSdk(getUrl()).threads.search({
           query,
-          limitPerGroup: parsePositiveInteger(opts.limit, "--limit"),
+          limitPerGroup: parsePositiveInteger(
+            opts.limit,
+            "--limit",
+            THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
+          ),
         });
-        if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        printJsonResult(result);
       }),
     );
 
@@ -174,8 +287,7 @@ export function registerOrganizationCommands(
           threadId: id,
           limit: parsePositiveInteger(opts.limit, "--limit"),
         });
-        if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        printJsonResult(result);
       }),
     );
 
@@ -223,32 +335,68 @@ export function registerOrganizationCommands(
     .command("queue")
     .description("Manage queued thread messages");
   queue
-    .command("list <threadId>")
-    .description("List queued messages")
+    .command("list [threadId]")
+    .description("List queued messages; omit the thread to list every one")
+    .option(
+      "--wait-holder <holder>",
+      "Filter to rows one plugin is holding: plugin:<plugin-id>",
+    )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (threadId: string, opts: JsonOptions) => {
-        const result = await createCliBbSdk(
-          getUrl(),
-        ).threads.queuedMessages.list({ threadId });
+      action(async (threadId: string | undefined, opts: QueueListOptions) => {
+        const sdk = createCliBbSdk(getUrl());
+        const result =
+          threadId === undefined
+            ? await sdk.threads.queue.list({
+                ...(opts.waitHolder
+                  ? { waitHolder: parseWaitHolder(opts.waitHolder) }
+                  : {}),
+              })
+            : await sdk.threads.queuedMessages.list({ threadId });
         if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        if (result.length === 0) {
+          console.log("No queued messages found");
+          return;
+        }
+        printQueueTable(result);
       }),
     );
-  queue
-    .command("create <threadId> <message>")
-    .description("Create a queued text message")
+  const createMessage = queue
+    .command("create <threadId> [message]")
+    .description("Create a queued message with text and attachments")
     .option("--model <model>", "Model override for the queued message")
+    .option(
+      "--message-file <path>",
+      `Read the message from a file instead of [message]; ${TEXT_FILE_HELP_SUFFIX}`,
+    );
+  addPromptAttachmentOptions(createMessage)
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        async (threadId: string, message: string, opts: QueueCreateOptions) => {
-          const result = await createCliBbSdk(
-            getUrl(),
-          ).threads.queuedMessages.create({
+        async (
+          threadId: string,
+          inlineMessage: string | undefined,
+          opts: QueueCreateOptions,
+        ) => {
+          const message = await requireTextInput({
+            file: opts.messageFile,
+            fileLabel: "--message-file",
+            inline: inlineMessage,
+            inlineLabel: "<message>",
+          });
+          const sdk = createCliBbSdk(getUrl());
+          const input = await preparePromptInputs({
+            sdk,
+            target: { threadId },
+            message,
+            attachments: opts,
+          });
+          const senderThreadId = resolveSenderThreadId(threadId);
+          const result = await sdk.threads.queuedMessages.create({
             threadId,
-            input: [{ type: "text", text: message, mentions: [] }],
+            input,
             ...(opts.model ? { model: opts.model } : {}),
+            ...(senderThreadId !== undefined ? { senderThreadId } : {}),
           });
           if (outputJson(opts, result)) return;
           console.log(
@@ -257,32 +405,76 @@ export function registerOrganizationCommands(
         },
       ),
     );
-  queue
-    .command("update <threadId> <messageId> <message>")
-    .description("Update a queued message in place")
-    .option(
-      "--file <path>",
-      "Pass a host-readable absolute or uploaded attachment file path (repeatable)",
-      collectOption,
-      [],
+  const updateMessage = queue
+    .command("update <threadId> <messageId> [message]")
+    .description(
+      "Update a queued message's text, send time, or execution options in place",
     )
     .option(
-      "--image <path>",
-      "Pass a host-readable absolute or uploaded attachment image path (repeatable)",
-      collectOption,
-      [],
+      "--message-file <path>",
+      `Read the message from a file instead of [message]; ${TEXT_FILE_HELP_SUFFIX}`,
+    );
+  addPromptAttachmentOptions(updateMessage)
+    .option(
+      "--send-at <when>",
+      "Change when it sends: an ISO 8601 timestamp (2026-08-25T09:00) or a duration from now (30s, 10m, 2h, 7d); the message text is optional",
     )
+    .option(
+      "--clear-send-at",
+      "Remove its send time so it goes once nothing else holds it; the message text is optional",
+    )
+    .option(
+      "--model <model>",
+      "Model ID to send it with; the message text is optional",
+    )
+    .option(
+      "--reasoning-level <level>",
+      "Reasoning level id the model lists: low, medium, high, xhigh, max, or a provider-specific id",
+    )
+    .option("--permission-mode <mode>", PERMISSION_MODE_HELP)
+    .option("--service-tier <tier>", SERVICE_TIER_HELP)
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
         async (
           threadId: string,
           messageId: string,
-          message: string,
+          inlineMessage: string | undefined,
           opts: QueueUpdateOptions,
         ) => {
-          const queuedMessages =
-            createCliBbSdk(getUrl()).threads.queuedMessages;
+          if (opts.sendAt !== undefined && opts.clearSendAt === true) {
+            throw new Error(
+              "Provide only one of --send-at or --clear-send-at.",
+            );
+          }
+          const sendAt =
+            opts.sendAt !== undefined
+              ? parseSendAt(opts.sendAt)
+              : opts.clearSendAt === true
+                ? null
+                : undefined;
+          const execution = {
+            model: opts.model,
+            permissionMode: parsePermissionMode(opts.permissionMode),
+            reasoningLevel: parseReasoningLevel(opts.reasoningLevel),
+            serviceTier: parseServiceTier(opts.serviceTier),
+          };
+          const changesExecution = Object.values(execution).some(
+            (value) => value !== undefined,
+          );
+          const textInput = {
+            file: opts.messageFile,
+            fileLabel: "--message-file",
+            inline: inlineMessage,
+            inlineLabel: "<message>",
+          };
+          const attachesFiles = opts.file.length > 0 || opts.image.length > 0;
+          const message =
+            (sendAt === undefined && !changesExecution) || attachesFiles
+              ? await requireTextInput(textInput)
+              : await resolveTextInput(textInput);
+          const sdk = createCliBbSdk(getUrl());
+          const queuedMessages = sdk.threads.queuedMessages;
           const existing = (await queuedMessages.list({ threadId })).find(
             (queuedMessage) => queuedMessage.id === messageId,
           );
@@ -291,18 +483,42 @@ export function registerOrganizationCommands(
               `Queued message ${messageId} not found on thread ${threadId}.`,
             );
           }
+          const input =
+            message === undefined
+              ? undefined
+              : await preparePromptInputs({
+                  sdk,
+                  target: { threadId },
+                  message,
+                  attachments: opts,
+                });
           const result = await queuedMessages.update({
             threadId,
             queuedMessageId: messageId,
             expectedUpdatedAt: existing.updatedAt,
-            input: buildPromptInputs({
-              message,
-              files: opts.file,
-              images: opts.image,
-            }),
+            ...(input === undefined ? {} : { input }),
+            ...(sendAt === undefined ? {} : { sendAt }),
+            ...(execution.model === undefined
+              ? {}
+              : { model: execution.model }),
+            ...(execution.permissionMode === undefined
+              ? {}
+              : { permissionMode: execution.permissionMode }),
+            ...(execution.reasoningLevel === undefined
+              ? {}
+              : { reasoningLevel: execution.reasoningLevel }),
+            ...(execution.serviceTier === undefined
+              ? {}
+              : { serviceTier: execution.serviceTier }),
           });
           if (outputJson(opts, result)) return;
-          console.log(`Queued message ${messageId} updated`);
+          console.log(
+            sendAt === undefined
+              ? `Queued message ${messageId} updated`
+              : result.sendAt === null
+                ? `Queued message ${messageId} updated; it has no send time`
+                : `Queued message ${messageId} updated; sends at ${new Date(result.sendAt).toLocaleString()}`,
+          );
         },
       ),
     );
@@ -324,6 +540,12 @@ export function registerOrganizationCommands(
             mode: opts.mode,
           });
           if (outputJson(opts, result)) return;
+          if (result.delivery === "queued") {
+            console.log(
+              `Queued message ${messageId} is still queued (${describeQueueWait(result.queuedMessage)})`,
+            );
+            return;
+          }
           console.log(`Queued message ${messageId} sent`);
         },
       ),
@@ -422,8 +644,7 @@ export function registerOrganizationCommands(
         const result = await createCliBbSdk(getUrl()).threads.tabs.get({
           threadId,
         });
-        if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        printJsonResult(result);
       }),
     );
   tabs

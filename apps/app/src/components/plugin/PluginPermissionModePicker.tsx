@@ -4,7 +4,6 @@ import { PermissionModePicker } from "@/components/pickers/PermissionModePicker"
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
 import { resolvePluginExecutionRouting } from "./plugin-execution-routing";
 
-/** Controlled SDK adapter over BB's permission capability and ceiling policy. */
 export function PluginPermissionModePicker({
   providerId,
   value,
@@ -24,7 +23,7 @@ export function PluginPermissionModePicker({
     initialProviderId: providerId,
     initialPermissionMode: value,
     resetKey: controlledKey,
-    resolveProviderRouting: () => resolvedRouting.query,
+    resolveProviderRouting: () => resolvedRouting.routing,
   });
   const providerMatches =
     providerId.length > 0 && controller.selectedProviderId === providerId;

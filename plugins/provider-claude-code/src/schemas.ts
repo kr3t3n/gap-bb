@@ -16,7 +16,6 @@ export const claudeWebSearchArgsSchema = z
     query: z.string().optional(),
   })
   .passthrough();
-export type ClaudeWebSearchArgs = z.infer<typeof claudeWebSearchArgsSchema>;
 
 export const claudeWebFetchArgsSchema = z
   .object({
@@ -24,7 +23,6 @@ export const claudeWebFetchArgsSchema = z
     prompt: z.string().optional(),
   })
   .passthrough();
-export type ClaudeWebFetchArgs = z.infer<typeof claudeWebFetchArgsSchema>;
 
 export const toolUseBlockSchema = z.object({
   type: z.literal("tool_use"),
@@ -55,6 +53,10 @@ export const toolResultBlockSchema = z.object({
   tool_use_result: claudeToolUseResultSchema.nullish(),
 });
 
+export const toolResultContentBlocksSchema = z.array(
+  z.object({ type: z.string() }).passthrough(),
+);
+
 export const thinkingBlockSchema = z
   .object({
     type: z.literal("thinking"),
@@ -75,8 +77,16 @@ export const sdkUsageSchema = z
   .object({
     input_tokens: z.number().optional(),
     output_tokens: z.number().optional(),
-    cache_read_input_tokens: z.number().optional(),
-    cache_creation_input_tokens: z.number().optional(),
+    cache_read_input_tokens: z.number().nonnegative().optional(),
+    cache_creation_input_tokens: z.number().nonnegative().optional(),
+    cache_creation: z
+      .object({
+        ephemeral_5m_input_tokens: z.number().nonnegative().optional(),
+        ephemeral_1h_input_tokens: z.number().nonnegative().optional(),
+      })
+      .nullable()
+      .optional()
+      .catch(undefined),
   })
   .passthrough();
 export type ClaudeSdkUsage = z.infer<typeof sdkUsageSchema>;
@@ -164,6 +174,22 @@ export const claudeSystemMessageSchema = z
   })
   .passthrough();
 
+export const claudeBlockingInformationalSystemMessageSchema =
+  claudeSystemMessageSchema
+    .extend({
+      subtype: z.literal("informational"),
+      content: z.string(),
+      prevent_continuation: z.literal(true),
+    })
+    .passthrough();
+
+export const claudePromptBlockedByHookOutcomeSchema = z
+  .object({
+    kind: z.literal("blocked_by_hook"),
+    reason: z.string().trim().min(1),
+  })
+  .passthrough();
+
 export const claudeApiRetryMessageSchema = claudeSystemMessageSchema
   .extend({
     subtype: z.literal("api_retry"),
@@ -219,11 +245,6 @@ export const claudeModelRefusalNoFallbackSystemMessageSchema =
     })
     .passthrough();
 
-// -- Background task / workflow messages -------------------------------------
-// Shapes mirror @anthropic-ai/claude-agent-sdk sdk.d.ts (SDKTaskStartedMessage
-// et al). workflow_progress is intentionally untyped in the SDK; records are
-// parsed permissively so CLI additions never fail translation.
-
 const claudeTaskUsageSchema = z
   .object({
     total_tokens: z.number(),
@@ -244,6 +265,7 @@ export const claudeTaskStartedMessageSchema = claudeSystemMessageSchema
     workflow_name: z.string().optional(),
     prompt: z.string().optional(),
     skip_transcript: z.boolean().optional(),
+    is_backgrounded: z.boolean().optional(),
   })
   .passthrough();
 
@@ -283,11 +305,6 @@ export const claudeTaskProgressMessageSchema = claudeSystemMessageSchema
     usage: claudeTaskUsageSchema,
     last_tool_name: z.string().optional(),
     summary: z.string().optional(),
-    /**
-     * Delta batch of workflow progress records (CLI ≥2.1.160, untyped in the
-     * SDK). Elements are parsed individually; unknown record kinds are
-     * ignored.
-     */
     workflow_progress: z.array(z.unknown()).optional(),
   })
   .passthrough();
@@ -310,7 +327,6 @@ export const claudeWorkflowAgentRecordSchema = z
     type: z.literal("workflow_agent"),
     index: z.number(),
     label: z.string(),
-    /** Raw record state machine value (start/progress/done/error); permissive for forward compat. */
     state: z.string(),
     model: z.string().optional(),
     phaseIndex: z.number().optional(),
@@ -379,6 +395,9 @@ export const claudeUserMessageSchema = z
   .object({
     type: z.literal("user"),
     message: z.unknown(),
+    uuid: z.string().min(1).optional(),
+    isSynthetic: z.boolean().optional(),
+    parent_tool_use_id: z.string().nullable().optional(),
   })
   .passthrough();
 export type ClaudeUserMessage = z.infer<typeof claudeUserMessageSchema>;
@@ -394,8 +413,6 @@ export type ClaudeResultSubtype = z.infer<typeof claudeResultSubtypeSchema>;
 
 const claudeMessageOriginSchema = z
   .object({
-    // The SDK treats an absent origin as human and can add new non-human
-    // provenance kinds over time. The translator only needs that distinction.
     kind: z.string().min(1),
   })
   .passthrough();
@@ -411,6 +428,7 @@ export const claudeResultMessageSchema = z
     usage: z.unknown().optional(),
     modelUsage: z.unknown().optional(),
     origin: claudeMessageOriginSchema.optional(),
+    user_message_uuids: z.array(z.string()).optional(),
   })
   .passthrough();
 export type ClaudeResultMessage = z.infer<typeof claudeResultMessageSchema>;
@@ -419,8 +437,6 @@ const claudeRateLimitInfoSchema = z
   .object({
     status: z.string().min(1),
     resetsAt: z.number().optional(),
-    // Claude adds provider-defined windows over time. Keep the raw key instead
-    // of rejecting new model families or account tiers.
     rateLimitType: z.string().min(1).optional(),
     overageStatus: z.string().min(1).optional(),
     overageDisabledReason: z.string().min(1).optional(),

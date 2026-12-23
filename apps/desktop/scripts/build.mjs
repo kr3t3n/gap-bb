@@ -75,6 +75,7 @@ const desktopBuildDate = readBuildDate(process.env);
 
 const commonOptions = {
   bundle: true,
+  conditions: ["source"],
   define: {
     "process.env.BB_DESKTOP_BUILD_DATE": JSON.stringify(desktopBuildDate),
     "process.env.BB_DESKTOP_COMMIT": JSON.stringify(desktopCommit),
@@ -105,6 +106,20 @@ await Promise.all([
     external: ["electron"],
     format: "cjs",
     outfile: resolve(distDir, "preload.cjs"),
+  }),
+  build({
+    ...commonOptions,
+    entryPoints: [resolve(packageRoot, "src", "browser-page-preload.ts")],
+    external: ["electron"],
+    format: "cjs",
+    outfile: resolve(distDir, "browser-page-preload.cjs"),
+  }),
+  build({
+    ...commonOptions,
+    entryPoints: [resolve(packageRoot, "src", "find-bar-preload.ts")],
+    external: ["electron"],
+    format: "cjs",
+    outfile: resolve(distDir, "find-bar-preload.cjs"),
   }),
   build({
     ...commonOptions,

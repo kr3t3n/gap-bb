@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type Key,
   type ReactNode,
 } from "react";
@@ -15,11 +16,9 @@ import {
   type ImperativePanelGroupHandle,
 } from "react-resizable-panels";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
-import {
-  PersistentResponsiveDrawerShell,
-  useResponsiveDrawerRealization,
-} from "@bb/shared-ui/responsive-overlay";
+import { useResponsiveDrawerRealization } from "@bb/shared-ui/responsive-overlay";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { CompactSecondaryPanelShelf } from "./CompactSecondaryPanelShelf";
 import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
 import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
 import {
@@ -28,14 +27,24 @@ import {
   type PaneSecondaryPanelViewModel,
 } from "@/views/thread-detail/PaneContext";
 import {
-  getPanelCollapseTransitionStyle,
-  PANEL_COLLAPSE_TRANSITION_CLASS,
+  getPanelCollapseTransitionClass,
+  PanelCollapseTransitionsReadyContext,
   usePanelCollapseTransitionsReady,
 } from "./panelTransitionTokens";
-import { secondaryPanelWidthPercentAtom } from "./threadSecondaryPanelAtoms";
+import {
+  SecondaryPanelWidthPercentAtomContext,
+  type SecondaryPanelWidthPercentAtom,
+} from "./threadSecondaryPanelAtoms";
+import {
+  isCompactSidebarDrawerShowing,
+  subscribeCompactSidebarDrawerShowing,
+} from "@/components/ui/sidebar-mobile-drawer-visibility";
+import {
+  SecondaryPanelMinimumContext,
+  useSecondaryPanelSizing,
+} from "./secondaryPanelSizing";
 
 const FULL_PANEL_SIZE_PERCENT = 100;
-const MAIN_PANEL_MIN_SIZE_PERCENT = 30;
 
 function noopToggleMainCollapse(): void {}
 
@@ -51,14 +60,7 @@ interface SecondaryPanelLayoutProps {
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
-  /**
-   * Identity of the physical resizable host. Defaults to `resetKey` for
-   * surfaces whose content identity and host identity are the same.
-   *
-   * A routed surface can keep this stable while `resetKey` changes so the
-   * mounted main subtree survives navigation, while drawer realization and
-   * transition readiness still reset for the new content.
-   */
+  onSwipeOpen?: () => void;
   panelGroupKey?: Key;
   resetKey: Key;
   contentKey: string;
@@ -74,19 +76,14 @@ interface SecondaryPanelLayoutProps {
   renderPanel: (args: SecondaryPanelRenderArgs) => ReactNode;
   renderHostedPanel?: (panel: ReactNode) => ReactNode;
   composerHost: PluginComposerHost | null;
+  widthPercentAtom: SecondaryPanelWidthPercentAtom;
 }
 
-/**
- * The common layout for a page with a right-hand secondary panel.
- *
- * Page components provide their main content and the panel itself. This
- * component owns the responsive split/drawer behavior that must stay identical
- * between new-thread and thread-detail pages.
- */
 export function SecondaryPanelLayout({
   open,
   onToggle,
   onClose,
+  onSwipeOpen,
   panelGroupKey,
   resetKey,
   contentKey,
@@ -96,40 +93,51 @@ export function SecondaryPanelLayout({
   mainHeader,
   main,
   collapse,
-  renderPanel,
+  renderPanel: renderWorkspacePanel,
   renderHostedPanel,
   composerHost,
+  widthPercentAtom,
 }: SecondaryPanelLayoutProps) {
+  const { ref: sizingRef, minimum: minimumSize } = useSecondaryPanelSizing();
   const paneContext = useOptionalPaneContext();
+  const renderPanel = useCallback(
+    (args: SecondaryPanelRenderArgs) => (
+      <SecondaryPanelWidthPercentAtomContext.Provider value={widthPercentAtom}>
+        {renderWorkspacePanel(args)}
+      </SecondaryPanelWidthPercentAtomContext.Provider>
+    ),
+    [renderWorkspacePanel, widthPercentAtom],
+  );
   const secondaryPanelHost = paneContext?.secondaryPanelHost ?? null;
   const renderAsDrawer = useIsCompactViewport();
+  const sidebarDrawerShowing = useSyncExternalStore(
+    subscribeCompactSidebarDrawerShowing,
+    isCompactSidebarDrawerShowing,
+    () => false,
+  );
+  const previousSidebarDrawerShowing = useRef(sidebarDrawerShowing);
+  useEffect(() => {
+    const sidebarOpened =
+      sidebarDrawerShowing && !previousSidebarDrawerShowing.current;
+    previousSidebarDrawerShowing.current = sidebarDrawerShowing;
+    if (!renderAsDrawer || !open || !sidebarOpened) return;
+    onClose();
+  }, [onClose, open, renderAsDrawer, sidebarDrawerShowing]);
   const transitionsReady = usePanelCollapseTransitionsReady(
     resetKey,
     !renderAsDrawer,
   );
-  const persistedSecondaryWidthPercent = useAtomValue(
-    secondaryPanelWidthPercentAtom,
-  );
+  const persistedSecondaryWidthPercent = useAtomValue(widthPercentAtom);
   const isMainCollapsed = open && !renderAsDrawer && collapse?.active === true;
 
   const horizontalPanelGroupRef = useRef<ImperativePanelGroupHandle | null>(
     null,
   );
-  // Width changes should not interrupt an active resize drag. The saved width
-  // is only read when another event changes the layout.
-  const persistedSecondaryWidthRef = useRef(persistedSecondaryWidthPercent);
-  useEffect(() => {
-    persistedSecondaryWidthRef.current = persistedSecondaryWidthPercent;
-  }, [persistedSecondaryWidthPercent]);
-
   useLayoutEffect(() => {
     const group = horizontalPanelGroupRef.current;
     if (group === null || renderAsDrawer) {
       return;
     }
-    // A page may not render its secondary panel until it has content. The
-    // panel group validates layouts against its currently registered panels,
-    // so a two-entry layout would throw while only the main panel exists.
     if (group.getLayout().length !== 2) {
       return;
     }
@@ -143,9 +151,11 @@ export function SecondaryPanelLayout({
       return;
     }
 
-    const secondaryWidth = persistedSecondaryWidthRef.current;
-    group.setLayout([FULL_PANEL_SIZE_PERCENT - secondaryWidth, secondaryWidth]);
-  }, [isMainCollapsed, open, renderAsDrawer]);
+    group.setLayout([
+      FULL_PANEL_SIZE_PERCENT - persistedSecondaryWidthPercent,
+      persistedSecondaryWidthPercent,
+    ]);
+  }, [isMainCollapsed, open, persistedSecondaryWidthPercent, renderAsDrawer]);
 
   const [isCompactDrawerContentSettled, setIsCompactDrawerContentSettled] =
     useState(false);
@@ -179,12 +189,21 @@ export function SecondaryPanelLayout({
     compactDrawerContentSettleFrameRef.current = null;
   }, []);
 
+  const [settleInputs, setSettleInputs] = useState({
+    open,
+    renderAsDrawer,
+    resetKey,
+  });
+  if (
+    settleInputs.open !== open ||
+    settleInputs.renderAsDrawer !== renderAsDrawer ||
+    settleInputs.resetKey !== resetKey
+  ) {
+    setSettleInputs({ open, renderAsDrawer, resetKey });
+    setIsCompactDrawerContentSettled(false);
+  }
   useLayoutEffect(() => {
     cancelCompactDrawerContentSettleFrame();
-    // Native browser visibility is external to React and must be revoked
-    // before paint when the drawer identity changes.
-    // oxlint-disable-next-line react/set-state-in-effect
-    setIsCompactDrawerContentSettled(false);
   }, [cancelCompactDrawerContentSettleFrame, open, renderAsDrawer, resetKey]);
 
   useLayoutEffect(
@@ -289,6 +308,7 @@ export function SecondaryPanelLayout({
       panel: renderHostedPanel?.(inlinePanel) ?? inlinePanel,
       onToggle,
       transitionsReady,
+      widthPercentAtom,
     }),
     [
       composerHost,
@@ -299,18 +319,21 @@ export function SecondaryPanelLayout({
       open,
       renderHostedPanel,
       transitionsReady,
+      widthPercentAtom,
     ],
   );
   usePaneSecondaryPanelRegistration(secondaryPanelHost, hostedPanelModel);
 
   const mainContent = (
     <div
-      data-conversation-collapsed={isMainCollapsed}
+      data-split-pane-id={
+        secondaryPanelHost === null ? paneContext?.paneId : undefined
+      }
       inert={isMainCollapsed}
       className={cn(
         "flex min-h-0 min-w-0 flex-1 flex-col transition-opacity",
         secondaryPanelHost === null && "h-full",
-        PANEL_COLLAPSE_TRANSITION_CLASS,
+        getPanelCollapseTransitionClass(transitionsReady),
         isMainCollapsed && "opacity-0",
       )}
     >
@@ -329,19 +352,15 @@ export function SecondaryPanelLayout({
   }
 
   return (
-    <>
-      <div className="flex min-h-0 w-full min-w-0 flex-1">
+    <PanelCollapseTransitionsReadyContext.Provider value={transitionsReady}>
+      <div ref={sizingRef} className="flex min-h-0 w-full min-w-0 flex-1">
         <PanelGroup
           key={panelGroupKey ?? resetKey}
           ref={horizontalPanelGroupRef}
+          data-split-resize-grid-root=""
           direction="horizontal"
           className="@container h-full min-w-0 flex-1"
-          // A clipped group cannot be programmatically scrolled by an iframe's
-          // scrollIntoView call, which would otherwise move the entire page.
-          style={{
-            overflow: "clip",
-            ...getPanelCollapseTransitionStyle(transitionsReady),
-          }}
+          style={{ overflow: "clip" }}
         >
           <Panel
             id={mainPanelId}
@@ -355,35 +374,32 @@ export function SecondaryPanelLayout({
                   ? FULL_PANEL_SIZE_PERCENT - persistedSecondaryWidthPercent
                   : FULL_PANEL_SIZE_PERCENT
             }
-            minSize={MAIN_PANEL_MIN_SIZE_PERCENT}
+            minSize={minimumSize.min * 100}
             order={1}
+            style={{ overflow: "clip" }}
             className={cn(
-              "min-w-0 overflow-clip transition-[flex-grow,flex-basis]",
-              PANEL_COLLAPSE_TRANSITION_CLASS,
+              "min-w-0 transition-[flex-grow,flex-basis]",
+              getPanelCollapseTransitionClass(transitionsReady),
             )}
           >
             {mainContent}
           </Panel>
-          {inlinePanel}
+          <SecondaryPanelMinimumContext.Provider value={minimumSize}>
+            {inlinePanel}
+          </SecondaryPanelMinimumContext.Provider>
         </PanelGroup>
       </div>
       {renderAsDrawer ? (
-        <PersistentResponsiveDrawerShell
+        <CompactSecondaryPanelShelf
           open={open}
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) {
-              onClose();
-            }
-          }}
+          onClose={onClose}
+          onOpen={onSwipeOpen}
           srLabel={drawerLabel}
-          contentClassName="h-[92dvh] max-h-[92dvh]"
           onContentAnimationEnd={handleDrawerContentAnimationEnd}
         >
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {isPanelRealized ? drawerPanel : drawerFallback}
-          </div>
-        </PersistentResponsiveDrawerShell>
+          {isPanelRealized ? drawerPanel : drawerFallback}
+        </CompactSecondaryPanelShelf>
       ) : null}
-    </>
+    </PanelCollapseTransitionsReadyContext.Provider>
   );
 }

@@ -1,12 +1,21 @@
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import type {
   PluginSidebarSplitPane,
   PluginSidebarThreadSplit,
+  PluginSidebarThreadSplitOptions,
 } from "@get-bb/plugin-sdk";
 import { usePaneContentSplitIndicator } from "@/components/sidebar/paneContentSplitIndicator";
 import { useThreadRowSplitDrag } from "@/components/sidebar/useThreadRowSplitDrag";
+import {
+  resolveThreadTitleDisplayText,
+  useThreadTitleMentionResourcesGetter,
+} from "@/components/thread/ThreadTitleMentions";
 import { getThreadDisplayTitle } from "./thread-title";
-import { useSidebarThreadEntry } from "./plugin-sidebar-hooks";
+import {
+  useSidebarThreadEntriesStore,
+  useSidebarThreadEntry,
+} from "./sidebar-thread-entries";
+import type { DroppedThreadMention } from "./thread-mention-drop";
 import type { PaneContent } from "./split-layout";
 
 const NO_SPLIT: PluginSidebarThreadSplit = {
@@ -15,23 +24,42 @@ const NO_SPLIT: PluginSidebarThreadSplit = {
   layout: null,
 };
 
-/**
- * Per-row drag-to-split support for a plugin thread list — the same two host
- * hooks the built-in `ThreadRow` uses, re-exposed as a prop bag plus plain
- * data. The plugin owns the element; the host owns the gesture.
- */
 export function useSidebarThreadSplit(
   threadId: string,
+  options?: PluginSidebarThreadSplitOptions,
 ): PluginSidebarThreadSplit {
+  const entries = useSidebarThreadEntriesStore();
   const entry = useSidebarThreadEntry(threadId);
-  // An unknown thread still has to run both hooks unconditionally, so it uses
-  // placeholder content that can never match a real pane.
   const projectId = entry?.projectId ?? "";
-  const title = entry ? getThreadDisplayTitle(entry) : "";
+  const getTitleResources = useThreadTitleMentionResourcesGetter();
+  const getTitle = useCallback(
+    () =>
+      entry === null
+        ? ""
+        : resolveThreadTitleDisplayText(
+            getThreadDisplayTitle(entry),
+            getTitleResources(),
+          ),
+    [entry, getTitleResources],
+  );
+  const dragThreadIds = options?.dragThreadIds;
+  const getMentionThreads = useMemo(() => {
+    if (dragThreadIds === undefined || dragThreadIds.length < 2) {
+      return undefined;
+    }
+    return (): readonly DroppedThreadMention[] =>
+      dragThreadIds.flatMap((id) => {
+        const dragged = entries.get(id);
+        return dragged === null
+          ? []
+          : [{ threadId: id, label: getThreadDisplayTitle(dragged) }];
+      });
+  }, [dragThreadIds, entries]);
   const { onPointerDown } = useThreadRowSplitDrag({
     projectId,
     threadId,
-    title,
+    getTitle,
+    getMentionThreads,
   });
   const content = useMemo<PaneContent>(
     () => ({ kind: "thread", projectId, threadId }),
@@ -46,8 +74,6 @@ export function useSidebarThreadSplit(
         ? null
         : indicator.miniMap.map((slot) => ({
             paneId: slot.paneId,
-            // Renamed from the host's terse w/h: a plugin contract should not
-            // inherit an internal abbreviation.
             rect: {
               x: slot.rect.x,
               y: slot.rect.y,

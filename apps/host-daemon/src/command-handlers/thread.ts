@@ -1,34 +1,42 @@
 import fs from "node:fs/promises";
-import type { PromptInput } from "@bb/domain";
-import type { HostDaemonCommandResult } from "@bb/host-daemon-contract";
-import { resolveContainedPath } from "@bb/process-utils";
+import path from "node:path";
+import type { AgentRuntimeBridgeLaunch } from "@bb/agent-runtime";
+import { flattenPromptInputGroups } from "@bb/domain";
+import { killProcessesWithCwdUnder } from "@bb/process-utils";
+import {
+  COMPETING_TURN_ERROR_CODE,
+  STALE_TURN_ERROR_CODE,
+  STEER_UNCONFIRMED_ERROR_CODE,
+  TURN_START_UNCONFIRMED_ERROR_CODE,
+  type HostDaemonCommandResult,
+} from "@bb/host-daemon-contract";
 import type { RuntimeEntry } from "../runtime-manager.js";
 import {
   CommandDispatchError,
-  defaultProviderInstallationStatus,
   ExpectedCommandDispatchError,
   resolveRuntimeBridgeLaunch,
   type CommandDispatchOptions,
   type CommandOf,
 } from "../command-dispatch-support.js";
 import {
+  requireContainedPath,
   stagePromptAttachmentGroups,
   stagePromptAttachments,
 } from "./prompt-attachments.js";
+import { providerInstallationGateKey } from "../provider-installation-gate.js";
 import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
+import {
+  currentTurnSubmitTrace,
+  markTurnSubmitTraceSpan,
+} from "../turn-submit-trace.js";
 
 type TurnSubmitCommand = CommandOf<"turn.submit">;
 type ExistingThreadRuntimeCommand =
   | TurnSubmitCommand
   | CommandOf<"thread.goal.clear">;
 
-// The server marks a thread active before the provider's turn/started reaches
-// it. An auto/steer submit created in that gap carries no expected turn id even
-// though the preceding command is already opening one. The daemon serializes
-// turn submissions, so give the runtime-owned turn state a bounded chance to
-// catch up. If it is still pending after that bound, fail closed rather than
-// launch a competing turn.
 const TURN_SUBMIT_ACTIVE_TURN_WAIT_MS = 5_000;
+const TURN_SUBMIT_STEER_ATTEMPTS = 2;
 
 interface ResumeThreadRuntimeIfMissingArgs {
   command: ExistingThreadRuntimeCommand;
@@ -49,26 +57,33 @@ interface StageThreadCommandInputArgs {
 interface StagedThreadCommandInput {
   cleanup: () => Promise<void>;
   input: TurnSubmitCommand["input"];
-  inputGroups?: TurnSubmitCommand["inputGroups"];
 }
 
+export async function deleteThreadStorage(
+  command: CommandOf<"thread.storage.delete">,
+  options: CommandDispatchOptions,
+): Promise<void> {
+  const storagePath = requireContainedPath(
+    options.threadStorageRootPath,
+    path.join(options.threadStorageRootPath, command.threadId),
+    "Thread storage path escapes the storage root",
+  );
+  await killProcessesWithCwdUnder({ directories: [storagePath] });
+  await fs.rm(storagePath, { recursive: true, force: true });
+}
+
+type ThreadStartRuntimeCommand =
+  | CommandOf<"thread.start">
+  | CommandOf<"thread.rewind.prepare">;
+
 interface RequireSupportedProviderCliArgs {
-  command: CommandOf<"thread.start"> | CommandOf<"thread.rewind.prepare">;
+  command: ThreadStartRuntimeCommand;
   options: CommandDispatchOptions;
 }
 
-function requireConfinedPath(rootPath: string, candidatePath: string): string {
-  const resolved = resolveContainedPath({
-    rootPath,
-    candidatePath,
-  });
-  if (!resolved) {
-    throw new CommandDispatchError(
-      "invalid_path",
-      "Thread storage path escapes the storage root",
-    );
-  }
-  return resolved;
+interface ThreadStartRuntime {
+  bridgeLaunch: AgentRuntimeBridgeLaunch;
+  entry: RuntimeEntry;
 }
 
 async function cleanupAfterPostStagingFailure(
@@ -76,24 +91,14 @@ async function cleanupAfterPostStagingFailure(
 ): Promise<void> {
   try {
     await cleanup();
-  } catch {
-    // Preserve the runtime/provisioning failure that triggered cleanup.
-  }
+  } catch {}
 }
 
-async function cleanupStagedInputs(
-  cleanups: readonly (() => Promise<void>)[],
-): Promise<void> {
-  await Promise.all(cleanups.map((cleanup) => cleanup()));
-}
-
-function groupedInputForRuntime(
-  inputGroups: readonly PromptInput[][],
-): PromptInput[] {
-  return inputGroups.flatMap((input, index) =>
-    index === 0
-      ? input
-      : [{ type: "text" as const, text: "\n\n", mentions: [] }, ...input],
+function isUnconfirmedSubmitError(error: unknown): boolean {
+  return (
+    error instanceof CommandDispatchError &&
+    (error.code === STEER_UNCONFIRMED_ERROR_CODE ||
+      error.code === TURN_START_UNCONFIRMED_ERROR_CODE)
   );
 }
 
@@ -101,26 +106,39 @@ async function requireSupportedProviderCliForThreadStart({
   command,
   options,
 }: RequireSupportedProviderCliArgs): Promise<void> {
-  if (!command.bridgeLaunch.capabilities.experimental_providerInstallation) {
+  if (!command.bridgeLaunch.capabilities.providerInstallation) {
     return;
   }
 
-  const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-    command.bridgeLaunch,
-    options,
+  const requirement =
+    command.type === "thread.rewind.prepare"
+      ? ("thread_rewind" as const)
+      : undefined;
+  await options.refreshShellEnv({ allowStale: true });
+  const installationEnv = command.contributedEnv.filter(
+    ({ source }) => !("core" in source && source.core === "thread-token"),
   );
-  const status = await (
-    options.providerInstallationStatus ?? defaultProviderInstallationStatus
-  )({
-    providerId: command.providerId,
-    bridgeLaunch,
-    ...(command.acpLaunchSpec === undefined
-      ? {}
-      : { acpLaunchSpec: command.acpLaunchSpec }),
-    ...(command.type === "thread.rewind.prepare"
-      ? { requirement: "thread_rewind" as const }
-      : {}),
-  });
+  const status = await options.runtimeManager.providerInstallationGate.run(
+    providerInstallationGateKey({
+      providerId: command.providerId,
+      bridgeLaunch: command.bridgeLaunch,
+      requirement,
+      contributedEnv: installationEnv,
+    }),
+    async () => {
+      const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+        command.bridgeLaunch,
+        options,
+      );
+      return options.providerInstallationStatus({
+        providerId: command.providerId,
+        bridgeLaunch,
+        checkUpdates: false,
+        ...(requirement !== undefined ? { requirement } : {}),
+        contributedEnv: installationEnv,
+      });
+    },
+  );
   if (!status.versionUnsupported) {
     return;
   }
@@ -138,7 +156,6 @@ async function requireSupportedProviderCliForThreadStart({
 async function stageThreadCommandInput(
   args: StageThreadCommandInputArgs,
 ): Promise<StagedThreadCommandInput> {
-  const cleanups: (() => Promise<void>)[] = [];
   if (args.command.inputGroups !== undefined) {
     const stagedGroups = await stagePromptAttachmentGroups({
       fetchProjectAttachment: args.fetchProjectAttachment,
@@ -150,12 +167,11 @@ async function stageThreadCommandInput(
     });
     return {
       cleanup: stagedGroups.cleanup,
-      input: groupedInputForRuntime(stagedGroups.inputGroups),
-      inputGroups: stagedGroups.inputGroups,
+      input: flattenPromptInputGroups(stagedGroups.inputGroups),
     };
   }
 
-  const stagedInput = await stagePromptAttachments({
+  return stagePromptAttachments({
     fetchProjectAttachment: args.fetchProjectAttachment,
     input: args.command.input,
     projectId: args.projectId,
@@ -163,12 +179,24 @@ async function stageThreadCommandInput(
     threadStorageRootPath: args.threadStorageRootPath,
     threadId: args.command.threadId,
   });
-  cleanups.push(stagedInput.cleanup);
+}
 
-  return {
-    cleanup: () => cleanupStagedInputs(cleanups),
-    input: stagedInput.input,
-  };
+async function resolveThreadStartRuntime(
+  command: ThreadStartRuntimeCommand,
+  options: CommandDispatchOptions,
+): Promise<ThreadStartRuntime> {
+  const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+    command.bridgeLaunch,
+    options,
+  );
+  const entry = await requireResolvedWorkspaceForCommand({
+    environmentId: command.environmentId,
+    injectedSkillSources: command.injectedSkillSources,
+    runtimeManager: options.runtimeManager,
+    targetThreadId: command.threadId,
+    workspaceContext: command.workspaceContext,
+  });
+  return { bridgeLaunch, entry };
 }
 
 async function resumeThreadRuntimeIfMissing(
@@ -189,22 +217,27 @@ async function resumeThreadRuntimeIfMissing(
     command.resumeContext.bridgeLaunch ?? command.bridgeLaunch,
     options,
   );
+  const workspaceRoots =
+    await options.runtimeManager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders: resumeContext.additionalWorkspaceFolders,
+      entry,
+      threadId: command.threadId,
+    });
   await entry.runtime.resumeThread({
-    ...(command.resumeContext.acpLaunchSpec !== undefined
-      ? { acpLaunchSpec: command.resumeContext.acpLaunchSpec }
-      : command.acpLaunchSpec !== undefined
-        ? { acpLaunchSpec: command.acpLaunchSpec }
-        : {}),
+    ...workspaceRoots,
     bridgeLaunch,
+    skillRoots: entry.skillRoots,
     environmentId: command.environmentId,
     threadId: command.threadId,
     projectId: resumeContext.projectId,
     providerThreadId: resumeContext.providerThreadId,
+    providerThreadPrompted: resumeContext.providerThreadPrompted,
     providerId: resumeContext.providerId,
+    contributedEnv: resumeContext.contributedEnv,
     options: command.options,
     instructions: resumeContext.instructions,
     dynamicTools: resumeContext.dynamicTools,
-    disallowedTools: resumeContext.disallowedTools,
+    mcpServers: resumeContext.mcpServers,
     instructionMode: resumeContext.instructionMode,
   });
 }
@@ -215,9 +248,10 @@ export async function startThread(
 ): Promise<HostDaemonCommandResult<"thread.start">> {
   await requireSupportedProviderCliForThreadStart({ command, options });
   if (command.threadStoragePath) {
-    const confined = requireConfinedPath(
+    const confined = requireContainedPath(
       options.threadStorageRootPath,
       command.threadStoragePath,
+      "Thread storage path escapes the storage root",
     );
     await fs.mkdir(confined, { recursive: true });
   }
@@ -228,36 +262,31 @@ export async function startThread(
     threadStorageRootPath: options.threadStorageRootPath,
   });
   try {
-    const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-      command.bridgeLaunch,
+    const { bridgeLaunch, entry } = await resolveThreadStartRuntime(
+      command,
       options,
     );
-    const entry = await requireResolvedWorkspaceForCommand({
-      dataDir: options.dataDir,
-      environmentId: command.environmentId,
-      injectedSkillSources: command.injectedSkillSources,
-      runtimeManager: options.runtimeManager,
-      targetThreadId: command.threadId,
-      workspaceContext: command.workspaceContext,
-    });
+    const workspaceRoots =
+      await options.runtimeManager.resolveThreadWorkspaceRoots({
+        additionalWorkspaceFolders: command.additionalWorkspaceFolders,
+        entry,
+        threadId: command.threadId,
+      });
     const result = await entry.runtime.startThread({
-      ...(command.acpLaunchSpec !== undefined
-        ? { acpLaunchSpec: command.acpLaunchSpec }
-        : {}),
+      ...workspaceRoots,
       bridgeLaunch,
+      skillRoots: entry.skillRoots,
       environmentId: command.environmentId,
       threadId: command.threadId,
       projectId: command.projectId,
       providerId: command.providerId,
+      contributedEnv: command.contributedEnv,
       clientRequestId: command.requestId,
       input: staged.input,
-      ...(staged.inputGroups !== undefined
-        ? { inputGroups: staged.inputGroups }
-        : {}),
       options: command.options,
       instructions: command.instructions,
       dynamicTools: command.dynamicTools,
-      disallowedTools: command.disallowedTools,
+      mcpServers: command.mcpServers,
       instructionMode: command.instructionMode,
       ...(command.fork ? { fork: command.fork } : {}),
     });
@@ -273,34 +302,32 @@ export async function prepareThreadRewind(
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"thread.rewind.prepare">> {
   await requireSupportedProviderCliForThreadStart({ command, options });
-  const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-    command.bridgeLaunch,
+  const { bridgeLaunch, entry } = await resolveThreadStartRuntime(
+    command,
     options,
   );
-  const entry = await requireResolvedWorkspaceForCommand({
-    dataDir: options.dataDir,
-    environmentId: command.environmentId,
-    injectedSkillSources: command.injectedSkillSources,
-    runtimeManager: options.runtimeManager,
-    targetThreadId: command.threadId,
-    workspaceContext: command.workspaceContext,
-  });
+  const workspaceRoots =
+    await options.runtimeManager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders: command.additionalWorkspaceFolders,
+      entry,
+      threadId: command.threadId,
+    });
   return entry.runtime.prepareThreadRewind({
-    ...(command.acpLaunchSpec !== undefined
-      ? { acpLaunchSpec: command.acpLaunchSpec }
-      : {}),
+    ...workspaceRoots,
     bridgeLaunch,
+    skillRoots: entry.skillRoots,
     environmentId: command.environmentId,
     threadId: command.threadId,
     leaseId: command.leaseId,
     projectId: command.projectId,
     providerId: command.providerId,
+    contributedEnv: command.contributedEnv,
     sourceProviderThreadId: command.sourceProviderThreadId,
     retainThroughProviderCheckpoint: command.retainThroughProviderCheckpoint,
     options: command.options,
     instructions: command.instructions,
     dynamicTools: command.dynamicTools,
-    disallowedTools: command.disallowedTools,
+    mcpServers: command.mcpServers,
     instructionMode: command.instructionMode,
   });
 }
@@ -323,17 +350,14 @@ export async function ensureThreadRuntime(
 ): Promise<RuntimeEntry> {
   const { resumeContext } = command;
   const entry = await requireResolvedWorkspaceForCommand({
-    dataDir: options.dataDir,
     environmentId: command.environmentId,
     injectedSkillSources: resumeContext.injectedSkillSources,
     runtimeManager: options.runtimeManager,
     targetThreadId: command.threadId,
     workspaceContext: resumeContext.workspaceContext,
   });
+  markTurnSubmitTraceSpan("skills.staged");
 
-  // A new turn owns the provider session, so it interrupts an old turn that
-  // the thread left behind. A goal clear does not own it, so it waits for
-  // that turn instead of stopping it.
   const released =
     await options.runtimeManager.releaseThreadFromOtherEnvironments({
       activeTurn: command.type === "turn.submit" ? "interrupt" : "keep",
@@ -348,83 +372,97 @@ export async function ensureThreadRuntime(
     );
   }
   await resumeThreadRuntimeIfMissing({ command, entry, options });
+  markTurnSubmitTraceSpan("runtime.ready");
   return entry;
 }
 
 async function runSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
-): Promise<HostDaemonCommandResult<"turn.submit">> {
-  await entry.runtime.runTurn({
+  workspaceRoots: {
+    additionalWorkspaceWriteRoots: readonly string[];
+    additionalDirectories: readonly string[];
+  },
+): Promise<void> {
+  const result = await entry.runtime.runTurn({
+    ...workspaceRoots,
     threadId: command.threadId,
     input: command.input,
-    ...(command.inputGroups !== undefined
-      ? { inputGroups: command.inputGroups }
-      : {}),
     clientRequestId: command.requestId,
     options: command.options,
+    contributedEnv: command.resumeContext.contributedEnv,
     instructions: command.resumeContext.instructions,
   });
-  return { appliedAs: "new-turn" };
+  if (result.status === "unconfirmed") {
+    throw new CommandDispatchError(
+      TURN_START_UNCONFIRMED_ERROR_CODE,
+      `The agent did not confirm the turn start for thread ${command.threadId} before the request timed out`,
+    );
+  }
 }
 
 async function steerSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
   expectedTurnId: string,
-): Promise<HostDaemonCommandResult<"turn.submit">> {
-  const result = await entry.runtime.steerTurn({
-    threadId: command.threadId,
-    expectedTurnId,
-    input: command.input,
-    ...(command.inputGroups !== undefined
-      ? { inputGroups: command.inputGroups }
-      : {}),
-    clientRequestId: command.requestId,
-    options: command.options,
-    instructions: command.resumeContext.instructions,
-  });
+  interrupt: boolean,
+  workspaceRoots: {
+    additionalWorkspaceWriteRoots: readonly string[];
+    additionalDirectories: readonly string[];
+  },
+): Promise<void> {
+  let targetTurnId = expectedTurnId;
+  let activeTurnId: string | null = null;
+  for (let attempt = 0; attempt < TURN_SUBMIT_STEER_ATTEMPTS; attempt += 1) {
+    const result = await entry.runtime.steerTurn({
+      ...workspaceRoots,
+      threadId: command.threadId,
+      expectedTurnId: targetTurnId,
+      input: command.input,
+      clientRequestId: command.requestId,
+      options: command.options,
+      interrupt,
+      contributedEnv: command.resumeContext.contributedEnv,
+      instructions: command.resumeContext.instructions,
+    });
 
-  if (result.status === "steered") {
-    return { appliedAs: "steer" };
-  }
-  // A stale steer still represents a user send intent. If the target turn
-  // ended before dispatch reached the daemon, preserve the message as a new turn.
-  if (command.target.mode === "auto" || command.target.mode === "steer") {
-    return runSubmittedTurn(command, entry);
+    if (result.status === "steered") {
+      return;
+    }
+    if (result.status === "unconfirmed") {
+      throw new CommandDispatchError(
+        STEER_UNCONFIRMED_ERROR_CODE,
+        `The agent did not confirm the steer for turn ${targetTurnId} before the request timed out`,
+      );
+    }
+    activeTurnId = result.activeTurnId;
+    if (attempt === TURN_SUBMIT_STEER_ATTEMPTS - 1) {
+      break;
+    }
+    const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
+    if (liveTurnId === null) {
+      return runSubmittedTurn(command, entry, workspaceRoots);
+    }
+    if (liveTurnId === targetTurnId) {
+      break;
+    }
+    targetTurnId = liveTurnId;
   }
 
   throw new CommandDispatchError(
-    "stale_turn",
-    `Expected active turn ${expectedTurnId} for thread ${command.threadId}, but active turn is ${result.activeTurnId ?? "none"}`,
+    STALE_TURN_ERROR_CODE,
+    `Expected active turn ${targetTurnId} for thread ${command.threadId}, but active turn is ${activeTurnId ?? "none"}`,
   );
 }
 
-async function resolveSubmittedTurnTarget(
+async function resolveLiveSubmittedTurnTarget(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
 ): Promise<string | null> {
-  if (command.target.mode === "start") {
-    return null;
-  }
-  // Explicit steer preserves its vouched target. Auto mode intentionally
-  // rebases onto the daemon's live turn when the server snapshot is stale.
-  if (
-    command.target.mode === "steer" &&
-    command.target.expectedTurnId !== null
-  ) {
-    return command.target.expectedTurnId;
-  }
   const activeTurnId = entry.runtime.getActiveTurnId(command.threadId);
   if (activeTurnId !== null) {
     return activeTurnId;
   }
-  if (command.target.expectedTurnId !== null) {
-    return command.target.expectedTurnId;
-  }
-  // With no active id, a live thread means the runtime has accepted a start
-  // whose turn/started event is still pending. If that prior turn already
-  // completed, it is no longer live and this input can start immediately.
   if (!entry.runtime.getLiveThreadIds().includes(command.threadId)) {
     return null;
   }
@@ -437,18 +475,61 @@ async function resolveSubmittedTurnTarget(
   if (awaitedTurnId !== null) {
     return awaitedTurnId;
   }
-  // The timeout and provider event can race. Re-read both facts before
-  // deciding whether the previous start completed or remains unresolved.
   const refreshedTurnId = entry.runtime.getActiveTurnId(command.threadId);
   if (refreshedTurnId !== null) {
     return refreshedTurnId;
   }
   if (entry.runtime.getLiveThreadIds().includes(command.threadId)) {
-    throw new Error(
+    throw new CommandDispatchError(
+      COMPETING_TURN_ERROR_CODE,
       `Refusing to start a competing turn while ${command.threadId} is still starting`,
     );
   }
   return null;
+}
+
+async function resolveSubmittedTurnTarget(
+  command: TurnSubmitCommand,
+  entry: RuntimeEntry,
+): Promise<string | null> {
+  if (command.target.mode === "start") {
+    return null;
+  }
+  if (
+    command.target.mode === "steer" &&
+    command.target.expectedTurnId !== null
+  ) {
+    return command.target.expectedTurnId;
+  }
+  return (
+    (await resolveLiveSubmittedTurnTarget(command, entry)) ??
+    command.target.expectedTurnId
+  );
+}
+
+async function deliverSubmittedTurn(
+  command: TurnSubmitCommand,
+  entry: RuntimeEntry,
+  options: CommandDispatchOptions,
+): Promise<void> {
+  const workspaceRoots =
+    await options.runtimeManager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders:
+        command.resumeContext.additionalWorkspaceFolders,
+      entry,
+      threadId: command.threadId,
+    });
+  const resolvedTurnId = await resolveSubmittedTurnTarget(command, entry);
+  if (command.target.mode === "start" || resolvedTurnId === null) {
+    return runSubmittedTurn(command, entry, workspaceRoots);
+  }
+  return steerSubmittedTurn(
+    command,
+    entry,
+    resolvedTurnId,
+    command.target.interrupt,
+    workspaceRoots,
+  );
 }
 
 export async function submitTurn(
@@ -462,12 +543,10 @@ export async function submitTurn(
     projectId: command.resumeContext.projectId,
     threadStorageRootPath: options.threadStorageRootPath,
   });
+  markTurnSubmitTraceSpan("input.staged");
   const stagedCommand = {
     ...command,
     input: staged.input,
-    ...(staged.inputGroups !== undefined
-      ? { inputGroups: staged.inputGroups }
-      : {}),
   };
   try {
     await resumeThreadRuntimeIfMissing({
@@ -475,26 +554,13 @@ export async function submitTurn(
       entry,
       options,
     });
-    const resolvedTurnId = await resolveSubmittedTurnTarget(
-      stagedCommand,
-      entry,
-    );
-    switch (command.target.mode) {
-      case "start":
-        return await runSubmittedTurn(stagedCommand, entry);
-      case "auto":
-        return resolvedTurnId
-          ? await steerSubmittedTurn(stagedCommand, entry, resolvedTurnId)
-          : await runSubmittedTurn(stagedCommand, entry);
-      case "steer":
-        if (!resolvedTurnId) {
-          // The server saw no active turn, but the user's intent is still "send".
-          return await runSubmittedTurn(stagedCommand, entry);
-        }
-        return await steerSubmittedTurn(stagedCommand, entry, resolvedTurnId);
-    }
+    await deliverSubmittedTurn(stagedCommand, entry, options);
   } catch (error) {
-    await cleanupAfterPostStagingFailure(staged.cleanup);
+    if (!isUnconfirmedSubmitError(error)) {
+      await cleanupAfterPostStagingFailure(staged.cleanup);
+    }
     throw error;
   }
+  markTurnSubmitTraceSpan("bridge.turnStarted");
+  return { trace: currentTurnSubmitTrace() };
 }

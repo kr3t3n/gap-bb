@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  describeServerUrl,
   loadRemoteServerPage,
+  REMOTE_SERVER_RESPONSE_TIMEOUT_MS,
   type LoadRemoteServerPageArgs,
 } from "../src/remote-server-load.js";
 
@@ -14,7 +14,6 @@ interface TestHarness extends LoadRemoteServerPageArgs {
   warnings: string[];
 }
 
-// What `BrowserWindow.loadURL` rejects with when nothing answers at the target.
 function createElectronLoadError(url: string): Error {
   const error = new Error(`ERR_CONNECTION_REFUSED (-102) loading '${url}/'`);
   error.stack =
@@ -51,6 +50,17 @@ function createHarness(
 }
 
 describe("loadRemoteServerPage", () => {
+  it("gives the remote server a response deadline so a silent server reaches the error view", async () => {
+    const harness = createHarness({ loadUrl: vi.fn(async () => {}) });
+
+    await expect(loadRemoteServerPage(harness)).resolves.toBe(true);
+
+    expect(harness.loadUrl).toHaveBeenCalledWith({
+      responseTimeoutMs: REMOTE_SERVER_RESPONSE_TIMEOUT_MS,
+      url: "http://bb-host.tailnet.ts.net:38886",
+    });
+  });
+
   it("turns an unreachable host into a named error view with the way out", async () => {
     const harness = createHarness();
 
@@ -59,9 +69,13 @@ describe("loadRemoteServerPage", () => {
     expect(harness.shownErrors).toHaveLength(1);
     const view = harness.shownErrors[0];
     expect(view?.title).toBe("Could not reach this bb server");
-    expect(view?.details).toContain("http://bb-host.tailnet.ts.net:38886");
-    expect(view?.details).toContain("Window ▸ Server");
-    expect(view?.details).toContain("This Mac");
+    expect(view?.details).toBe(
+      "The bb server at http://bb-host.tailnet.ts.net:38886 did not answer. Check that the machine is awake and reachable.",
+    );
+    expect(view?.actions.map((action) => action.id)).toEqual([
+      "retry",
+      "choose-server",
+    ]);
     expect(view?.details).not.toContain("rejectAndCleanup");
     expect(view?.details).not.toContain("node:electron");
 
@@ -71,15 +85,15 @@ describe("loadRemoteServerPage", () => {
 
   it("keeps credentials and query tokens off the screen and out of the log", async () => {
     const harness = createHarness({
-      serverUrl: "https://user:hunter2@bb.example.com:8443/?token=s3cret",
+      serverUrl:
+        "https://user:hunter2@bb.example.com:8443/app?token=s3cret#frag",
     });
 
     await expect(loadRemoteServerPage(harness)).resolves.toBe(false);
 
-    const details = harness.shownErrors[0]?.details ?? "";
-    expect(details).toContain("https://bb.example.com:8443");
-    expect(details).not.toContain("hunter2");
-    expect(details).not.toContain("s3cret");
+    expect(harness.shownErrors[0]?.details).toBe(
+      "The bb server at https://bb.example.com:8443 did not answer. Check that the machine is awake and reachable.",
+    );
     const logged = harness.warnings[0] ?? "";
     expect(logged).toContain("https://bb.example.com:8443");
     expect(logged).not.toContain("hunter2");
@@ -93,26 +107,5 @@ describe("loadRemoteServerPage", () => {
 
     expect(harness.shownErrors).toHaveLength(0);
     expect(harness.warnings).toHaveLength(0);
-  });
-
-  it("reports a successful load without touching the error view", async () => {
-    const harness = createHarness({ loadUrl: vi.fn(async () => {}) });
-
-    await expect(loadRemoteServerPage(harness)).resolves.toBe(true);
-
-    expect(harness.shownErrors).toHaveLength(0);
-    expect(harness.warnings).toHaveLength(0);
-  });
-});
-
-describe("describeServerUrl", () => {
-  it("names only the origin", () => {
-    expect(
-      describeServerUrl("http://user:pw@host.ts.net:38886/app?token=x#y"),
-    ).toBe("the bb server at http://host.ts.net:38886");
-  });
-
-  it("falls back to a generic label for an unparseable URL", () => {
-    expect(describeServerUrl("not a url")).toBe("the saved bb server");
   });
 });

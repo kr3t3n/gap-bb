@@ -8,14 +8,21 @@
 #   SERVER_URL=http://127.0.0.1:41999 \
 #   e2e/scripts/ci-run-flows.sh <simulator udid> <artifacts dir> [flow...]
 #
-# Default flows (in this order; later ones depend on seeds the earlier ones
-# leave alone): smoke, phase1-shell, phase4a-timeline, phase3-compose,
-# phase4b-send, phase6-panel. The script creates the threads the title-based
-# flows open ("P4b send" idle; "P6 panel thread" with a dirty managed
-# worktree) through the API first.
+# Default flows (in this order): shell-launch, shell-deep-link, shell-send,
+# shell-send-sidebar-swipe, shell-unreachable-server. Every one drives the
+# WebView shell, so the backend must be started with
+# BB_MOBILE_E2E_SERVE_APP=1 and apps/app must be built (`pnpm exec turbo run
+# build --filter=@bb/app`); without them the server answers API routes only and
+# the shell shows its native error state.
+#
+# shell-connect is not in the default set: it needs the connect stub backend
+# (`pnpm --filter @bb/integration-tests e2e:mobile-connect-stub`), so it runs
+# on its own.
 #
 # Environment: SERVER_URL (default http://127.0.0.1:41999; the flows' own
-# env blocks point at the same port), MAESTRO_FLAGS (extra `maestro test`
+# env blocks point at the same port), SERVER_DATA_DIR (the backend's data dir,
+# from e2e/scripts/backend-data-dir.sh; every flow gets a fresh pairing code
+# minted with its local token), MAESTRO_FLAGS (extra `maestro test`
 # flags). Needs maestro + java on PATH. Every flow gets
 # `-e BB_E2E_EMBEDDED_BUNDLE=1` (see ../subflows/launch-app.yaml); pass
 # `--dev-client` as the first argument to drive a dev client through Metro
@@ -37,27 +44,14 @@ ARTIFACTS="${2:?artifacts dir}"
 shift 2
 FLOWS=("$@")
 if [ ${#FLOWS[@]} -eq 0 ]; then
-  FLOWS=(smoke phase1-shell phase4a-timeline phase3-compose phase4b-send phase6-panel)
+  FLOWS=(shell-launch shell-deep-link shell-send shell-send-sidebar-swipe shell-unreachable-server)
 fi
 
 export SERVER_URL="${SERVER_URL:-http://127.0.0.1:41999}"
+if [ -z "${SERVER_DATA_DIR:-}" ]; then
+  echo "SERVER_DATA_DIR is unset, so no pairing codes are minted and flows that sign in will fail (see e2e/scripts/backend-data-dir.sh)" >&2
+fi
 mkdir -p "$ARTIFACTS"
-
-needs() {
-  local flow
-  for flow in "${FLOWS[@]}"; do
-    [ "$flow" = "$1" ] && return 0
-  done
-  return 1
-}
-
-# Seeds for the title-based flows (idempotent per title).
-if needs phase4b-send; then
-  THREAD_TITLE="P4b send" scripts/create-idle-thread.sh
-fi
-if needs phase6-panel; then
-  THREAD_TITLE="P6 panel thread" scripts/phase6-diff-setup.sh
-fi
 
 failed=()
 for flow in "${FLOWS[@]}"; do
@@ -65,9 +59,20 @@ for flow in "${FLOWS[@]}"; do
   out="$ARTIFACTS/$flow"
   mkdir -p "$out"
   echo "::group::maestro $flow"
+  PAIRING_ENV=()
+  if [ -n "${SERVER_DATA_DIR:-}" ]; then
+    if ! pairing_code=$(scripts/mint-pairing-code.sh); then
+      echo "FAIL $flow (could not mint a pairing code)"
+      failed+=("$flow")
+      echo "::endgroup::"
+      continue
+    fi
+    PAIRING_ENV=(-e "PAIRING_CODE=$pairing_code")
+  fi
   # shellcheck disable=SC2086
   if maestro --device "$UDID" test \
       ${LAUNCH_ENV[@]+"${LAUNCH_ENV[@]}"} \
+      ${PAIRING_ENV[@]+"${PAIRING_ENV[@]}"} \
       --format junit --output "$out/junit.xml" \
       --test-output-dir "$out" \
       ${MAESTRO_FLAGS:-} \
@@ -79,6 +84,20 @@ for flow in "${FLOWS[@]}"; do
     # A failed flow can leave the app on any screen; the next flow cold-starts
     # it, but keep a screenshot of where this one ended.
     xcrun simctl io "$UDID" screenshot "$out/final-screen.png" >/dev/null 2>&1 || true
+    cleanup="$out/cleanup"
+    mkdir -p "$cleanup"
+    if maestro --device "$UDID" test \
+        ${LAUNCH_ENV[@]+"${LAUNCH_ENV[@]}"} \
+        --format junit --output "$cleanup/junit.xml" \
+        --test-output-dir "$cleanup" \
+        ${MAESTRO_FLAGS:-} \
+        "subflows/clear-open-confirmation.yaml" 2>&1 | tee "$cleanup/maestro.log"; then
+      echo "RESET after $flow"
+    else
+      echo "Failed to clear native state after $flow; stopping before the next flow" >&2
+      echo "::endgroup::"
+      break
+    fi
   fi
   echo "::endgroup::"
 done

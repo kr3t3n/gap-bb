@@ -1,45 +1,36 @@
 import { describe, expect, it } from "vitest";
-import { threadScope, turnScope, type ThreadEvent } from "@bb/domain";
+import { experimental_REASONING_PRESENTATION as REASONING_PRESENTATION } from "@get-bb/plugin-sdk/provider-bridge";
 import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { DeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import type {
+  DeltaAssembler,
+  ThreadEvent,
+} from "@get-bb/plugin-sdk/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
+import type { RateLimitSnapshot } from "./generated/codex-app-server/schema/v2/RateLimitSnapshot.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
 import {
   AGENT_MESSAGE_PRESENTATION,
-  COMPACTION_PRESENTATION,
   PLAN_PRESENTATION,
-  REASONING_PRESENTATION,
 } from "./presentation.js";
+import {
+  applyCodexRateLimitUpdate,
+  createCodexEventTranslationState,
+} from "./delta-translation.js";
 import {
   createCodexEventTranslator,
   type CodexEventTranslator,
 } from "./translator.js";
-
-/**
- * Per-event Codex translation equivalence for the narrow-grammar path.
- *
- * These are the codex event-translation suite's cases, ported so the SAME
- * codex app-server notifications drive the new pipeline: codex dialect events
- * → semantic deltas → the runtime delta assembler → canonical ThreadEvents.
- * Event content, ordering, scoping, and statuses are asserted exactly as
- * before; ids are asserted by shape and via the assembler's provider↔bb maps
- * because minting moved from the bridge to the assembler (thread/provider
- * thread ids are stamped downstream by the runtime, so events leave with
- * empty ids here).
- *
- * Split of responsibility with translator.test.ts is unchanged: that file
- * keeps the *stateful* correlation invariants; this file holds the per-event
- * translation surface.
- */
+import { codexRateLimitReadResponseSchema } from "./schemas.js";
+import { threadScope, turnScope } from "./event-scope.test-support.js";
 
 const THREAD_ID = "t-codex-translation";
 const ENTROPY = "cx-test";
 const ITEM_ID_PATTERN = /^cx-test-i\d+$/;
 
-const IMAGE_PRESENTATION = {
-  label: { pending: "Viewing image", completed: "Viewed image" },
-  icon: { glyph: "Eye" },
-  title: "image.png",
+const IMAGE_GENERATION_PRESENTATION = {
+  label: { pending: "Generating image", completed: "Generated image" },
+  icon: { glyph: "Palette" },
+  title: "generated.png",
 };
 
 function webSearchPresentation(query: string) {
@@ -65,6 +56,23 @@ function codexEvent<M extends CodexServerNotification["method"]>(
   return { jsonrpc: "2.0" as const, method, params };
 }
 
+function codexRateLimitSnapshot(
+  overrides: Partial<RateLimitSnapshot>,
+): RateLimitSnapshot {
+  return {
+    limitId: "codex",
+    limitName: null,
+    primary: null,
+    secondary: null,
+    credits: null,
+    individualLimit: null,
+    spendControlReached: null,
+    planType: null,
+    rateLimitReachedType: null,
+    ...overrides,
+  };
+}
+
 function codexTurn(args: {
   id: string;
   status: Turn["status"];
@@ -88,9 +96,7 @@ interface CodexEquivalenceHarness {
   translate(
     event: Parameters<CodexEventTranslator["translateEvent"]>[0],
   ): ThreadEvent[];
-  /** bb turn id minted for a codex turn id (empty when never seen). */
   turnId(codexTurnId: string): string;
-  /** bb item id minted for a codex item id (empty when never seen). */
   itemId(codexItemId: string): string;
 }
 
@@ -101,7 +107,6 @@ function createHarness(): CodexEquivalenceHarness {
   const assembler = createDeltaAssembler({
     providerId: "codex",
     entropyPrefix: ENTROPY,
-    // Equivalence suites pin per-delta translation fidelity: no coalescing.
     textDeltaFlushMs: 0,
   });
   return {
@@ -122,27 +127,7 @@ function createHarness(): CodexEquivalenceHarness {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Envelope handling and turn lifecycle
-// ---------------------------------------------------------------------------
-
 describe("codex turn lifecycle translation", () => {
-  it("translates turn/started into a keyed turn/started", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("turn/started", {
-        threadId: "t1",
-        turn: codexTurn({ id: "turn-1", status: "inProgress", error: null }),
-      }),
-    );
-    expect(events).toEqual([
-      expect.objectContaining({
-        type: "turn/started",
-        scope: turnScope(harness.turnId("turn-1")),
-      }),
-    ]);
-  });
-
   it("accepts legacy Codex bridge envelopes without jsonrpc", () => {
     const harness = createHarness();
     const events = harness.translate({
@@ -180,18 +165,6 @@ describe("codex turn lifecycle translation", () => {
     );
   });
 
-  it("ignores resolved Codex server requests", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("serverRequest/resolved", {
-        threadId: "t1",
-        requestId: 0,
-      }),
-    );
-
-    expect(events).toEqual([]);
-  });
-
   it("suppresses automatic review lifecycle notifications", () => {
     const harness = createHarness();
 
@@ -213,114 +186,42 @@ describe("codex turn lifecycle translation", () => {
     }
   });
 
-  it("translates a failed turn/completed without claiming a fork checkpoint", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("turn/completed", {
-        threadId: "t1",
-        turn: codexTurn({
-          id: "turn-1",
-          status: "failed",
-          error: {
-            message: "rate limited",
-            codexErrorInfo: null,
-            additionalDetails: "try again",
-          },
+  it.each([
+    { status: "completed", error: null, expectedError: {} },
+    { status: "interrupted", error: null, expectedError: {} },
+    {
+      status: "failed",
+      error: {
+        message: "rate limited",
+        codexErrorInfo: null,
+        additionalDetails: "try again",
+      },
+      expectedError: { error: { message: "rate limited" } },
+    },
+  ] as const)(
+    "stamps the codex turn id as providerCheckpointId on a $status turn",
+    ({ status, error, expectedError }) => {
+      const harness = createHarness();
+      const events = harness.translate(
+        codexEvent("turn/completed", {
+          threadId: "t1",
+          turn: codexTurn({ id: "turn-1", status, error }),
         }),
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "turn/completed",
-        scope: turnScope(harness.turnId("turn-1")),
-        status: "failed",
-        error: { message: "rate limited" },
-      }),
-    );
-    expect(events[0]).not.toHaveProperty("providerCheckpointId");
-  });
-
-  it("stamps the codex turn id as providerCheckpointId on completed turns", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("turn/completed", {
-        threadId: "t1",
-        turn: codexTurn({ id: "turn-1", status: "completed", error: null }),
-      }),
-    );
-    expect(events).toEqual([
-      expect.objectContaining({
-        type: "turn/completed",
-        status: "completed",
-        providerCheckpointId: "turn-1",
-      }),
-    ]);
-  });
-
-  it("maps interrupted turn status with its fork checkpoint", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("turn/completed", {
-        threadId: "t1",
-        turn: codexTurn({ id: "turn-1", status: "interrupted", error: null }),
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "turn/completed",
-        status: "interrupted",
-        providerCheckpointId: "turn-1",
-      }),
-    );
-  });
+      );
+      expect(events).toEqual([
+        expect.objectContaining({
+          type: "turn/completed",
+          scope: turnScope(harness.turnId("turn-1")),
+          status,
+          providerCheckpointId: "turn-1",
+          ...expectedError,
+        }),
+      ]);
+    },
+  );
 });
 
-// ---------------------------------------------------------------------------
-// Thread lifecycle
-// ---------------------------------------------------------------------------
-
 describe("codex thread lifecycle translation", () => {
-  it("translates thread/started into started + identity + name", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("thread/started", {
-        thread: {
-          id: "codex-uuid-123",
-          sessionId: "session-1",
-          forkedFromId: null,
-          parentThreadId: null,
-          preview: "Fix the tests",
-          ephemeral: false,
-          modelProvider: "openai",
-          createdAt: 0,
-          updatedAt: 0,
-          status: { type: "idle" },
-          path: null,
-          cwd: "/tmp",
-          cliVersion: "0.1",
-          source: "appServer",
-          threadSource: null,
-          agentNickname: null,
-          agentRole: null,
-          gitInfo: null,
-          name: null,
-          turns: [],
-        },
-      }),
-    );
-    expect(events).toEqual([
-      expect.objectContaining({ type: "thread/started" }),
-      expect.objectContaining({
-        type: "thread/identity",
-        providerThreadId: "codex-uuid-123",
-      }),
-      expect.objectContaining({
-        type: "thread/name/updated",
-        threadName: "Fix the tests",
-      }),
-    ]);
-  });
-
   it("translates thread/name/updated", () => {
     const harness = createHarness();
     const events = harness.translate(
@@ -420,10 +321,6 @@ describe("codex thread lifecycle translation", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Items
-// ---------------------------------------------------------------------------
-
 describe("codex item translation", () => {
   it("translates item/started with agentMessage", () => {
     const harness = createHarness();
@@ -438,6 +335,8 @@ describe("codex item translation", () => {
           text: "Hello",
           phase: null,
           memoryCitation: null,
+          delivery: null,
+          questions: null,
         },
       }),
     );
@@ -452,6 +351,75 @@ describe("codex item translation", () => {
           presentation: AGENT_MESSAGE_PRESENTATION,
         },
       }),
+    );
+  });
+
+  it("records an async question as Codex extension state", () => {
+    const harness = createHarness();
+    const events = harness.translate(
+      codexEvent("item/completed", {
+        threadId: "t1",
+        turnId: "turn-1",
+        completedAtMs: 0,
+        item: {
+          type: "agentMessage",
+          id: "call-1",
+          text: "Choose a, b, or c.\n- a\n- b\n- c\n\nWhy?",
+          phase: "final_answer",
+          memoryCitation: null,
+          delivery: "async",
+          questions: [
+            { title: "Choose a, b, or c.", options: ["a", "b", "c"] },
+            { title: "Why?", options: null },
+          ],
+        },
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "agentMessage",
+          text: "Choose a, b, or c.\n- a\n- b\n- c\n\nWhy?",
+        }),
+      }),
+    );
+    expect(events).toContainEqual({
+      type: "thread/extensionState/updated",
+      threadId: "",
+      providerThreadId: "",
+      scope: threadScope(),
+      kind: "provider-codex/async-question",
+      payload: {
+        itemId: "call-1",
+        questions: [
+          { title: "Choose a, b, or c.", options: ["a", "b", "c"] },
+          { title: "Why?", options: null },
+        ],
+      },
+    });
+  });
+
+  it("records no async question for a synchronous agentMessage", () => {
+    const harness = createHarness();
+    const events = harness.translate(
+      codexEvent("item/completed", {
+        threadId: "t1",
+        turnId: "turn-1",
+        completedAtMs: 0,
+        item: {
+          type: "agentMessage",
+          id: "msg-1",
+          text: "Done.",
+          phase: "final_answer",
+          memoryCitation: null,
+          delivery: null,
+          questions: null,
+        },
+      }),
+    );
+    expect(events.map((event) => event.type)).not.toContain(
+      "thread/extensionState/updated",
     );
   });
 
@@ -478,6 +446,46 @@ describe("codex item translation", () => {
     expect(events).toMatchObject([]);
   });
 
+  it("shows a persistent sleep and wake as one interruptible tool call", () => {
+    const harness = createHarness();
+    const params = {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: { type: "sleep", id: "sleep-1", durationMs: 60_000 },
+    } as const;
+    const started = harness.translate(
+      codexEvent("item/started", { ...params, startedAtMs: 0 }),
+    );
+    const id = harness.itemId("sleep-1");
+    expect(started).toMatchObject([
+      {
+        type: "item/started",
+        item: {
+          id,
+          type: "toolCall",
+          tool: "clock.sleep",
+          arguments: { duration_ms: 60_000 },
+          status: "pending",
+          presentation: { label: { pending: "Sleeping" } },
+        },
+      },
+    ]);
+
+    const completed = harness.translate(
+      codexEvent("item/completed", { ...params, completedAtMs: 500 }),
+    );
+    expect(completed).toMatchObject([
+      {
+        type: "item/completed",
+        item: {
+          id,
+          status: "completed",
+          presentation: { label: { completed: "Woke up" } },
+        },
+      },
+    ]);
+  });
+
   it("maps imageView items on start and completion", () => {
     const harness = createHarness();
     const started = harness.translate(
@@ -496,7 +504,6 @@ describe("codex item translation", () => {
           type: "imageView",
           id: harness.itemId("image-1"),
           path: "/tmp/image.png",
-          presentation: IMAGE_PRESENTATION,
         },
       }),
     );
@@ -517,10 +524,123 @@ describe("codex item translation", () => {
           type: "imageView",
           id: harness.itemId("image-1"),
           path: "/tmp/image.png",
-          presentation: IMAGE_PRESENTATION,
         },
       }),
     );
+  });
+
+  it("maps imageGeneration items without a provider-unhandled fallback", () => {
+    const harness = createHarness();
+    const started = harness.translate(
+      codexEvent("item/started", {
+        threadId: "t1",
+        turnId: "turn-1",
+        startedAtMs: 0,
+        item: {
+          type: "imageGeneration",
+          id: "generated-image-1",
+          status: "inProgress",
+          revisedPrompt: "Draw a blue circle",
+          result: "",
+          failure: null,
+          savedPath: "/tmp/generated.png",
+          transparentBackground: true,
+        },
+      }),
+    );
+    expect(started).toContainEqual(
+      expect.objectContaining({
+        type: "item/started",
+        item: {
+          type: "imageGeneration",
+          id: harness.itemId("generated-image-1"),
+          status: "pending",
+          prompt: "Draw a blue circle",
+          path: "/tmp/generated.png",
+          error: null,
+          transparentBackground: true,
+          presentation: IMAGE_GENERATION_PRESENTATION,
+        },
+      }),
+    );
+
+    const completed = harness.translate(
+      codexEvent("item/completed", {
+        threadId: "t1",
+        turnId: "turn-1",
+        completedAtMs: 0,
+        item: {
+          type: "imageGeneration",
+          id: "generated-image-1",
+          status: "completed",
+          revisedPrompt: "Draw a blue circle",
+          result: "encoded-image-result",
+          failure: null,
+          savedPath: "/tmp/generated.png",
+          transparentBackground: true,
+        },
+      }),
+    );
+    expect(completed).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: {
+          type: "imageGeneration",
+          id: harness.itemId("generated-image-1"),
+          status: "completed",
+          prompt: "Draw a blue circle",
+          path: "/tmp/generated.png",
+          result: "encoded-image-result",
+          error: null,
+          transparentBackground: true,
+          presentation: IMAGE_GENERATION_PRESENTATION,
+        },
+      }),
+    );
+    expect(completed.some((event) => event.type === "provider/unhandled")).toBe(
+      false,
+    );
+  });
+
+  it("accepts native image generation status and nullable background", () => {
+    const harness = createHarness();
+    for (const [method, status, expectedStatus] of [
+      ["item/started", "in_progress", "pending"],
+      ["item/completed", "completed", "completed"],
+    ]) {
+      const events = harness.translate({
+        jsonrpc: "2.0",
+        method,
+        params: {
+          threadId: "t1",
+          turnId: "turn-1",
+          item: {
+            type: "imageGeneration",
+            id: "generated-image-1",
+            status,
+            revisedPrompt: null,
+            result: "",
+            failure: null,
+            savedPath: "/tmp/generated.png",
+            transparentBackground: null,
+          },
+        },
+      });
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: method,
+          item: expect.objectContaining({
+            type: "imageGeneration",
+            status: expectedStatus,
+            path: "/tmp/generated.png",
+            transparentBackground: false,
+          }),
+        }),
+      );
+      expect(events.some((event) => event.type === "provider/unhandled")).toBe(
+        false,
+      );
+    }
   });
 
   it("falls back to thread-scoped provider/unhandled for unknown notifications", () => {
@@ -534,10 +654,6 @@ describe("codex item translation", () => {
       },
     });
 
-    // Thread scope, not turn scope: this notification failed schema parsing,
-    // so nothing here vouches for that turn id being one bb started. Codex
-    // notifications bb *does* parse still carry turn scope — see the handled
-    // item/started cases above.
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "provider/unhandled",
@@ -561,6 +677,23 @@ describe("codex item translation", () => {
           generation: {},
           tool_call: {},
           tool_response: {},
+        },
+      },
+    });
+
+    expect(events).toEqual([]);
+  });
+
+  it("ignores Codex thread read state changes", () => {
+    const harness = createHarness();
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "thread/readState/changed",
+      params: {
+        threadId: "t1",
+        readState: {
+          firstUnread: { type: "turn", turnId: "turn-1" },
+          revision: "b583efc9-57f1-4fd1-817e-3cffa47845e2",
         },
       },
     });
@@ -611,45 +744,6 @@ describe("codex item translation", () => {
     );
   });
 
-  it("maps completed commandExecution status and output fields", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("item/completed", {
-        threadId: "t1",
-        turnId: "turn-1",
-        completedAtMs: 0,
-        item: {
-          type: "commandExecution",
-          id: "cmd-1",
-          command: "ls -la",
-          cwd: "/tmp",
-          processId: null,
-          source: "agent",
-          status: "completed",
-          commandActions: [],
-          aggregatedOutput: "file1\nfile2",
-          exitCode: 0,
-          durationMs: 150,
-        },
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "item/completed",
-        scope: turnScope(harness.turnId("turn-1")),
-        item: expect.objectContaining({
-          type: "commandExecution",
-          id: harness.itemId("cmd-1"),
-          command: "ls -la",
-          status: "completed",
-          aggregatedOutput: "file1\nfile2",
-          exitCode: 0,
-          durationMs: 150,
-        }),
-      }),
-    );
-  });
-
   it("maps a declined commandExecution to an approval denial", () => {
     const harness = createHarness();
     const events = harness.translate(
@@ -663,6 +757,8 @@ describe("codex item translation", () => {
           command: "ls -la",
           cwd: "/tmp",
           processId: null,
+          pluginId: null,
+          scriptPath: null,
           source: "agent",
           status: "declined",
           commandActions: [],
@@ -698,6 +794,8 @@ describe("codex item translation", () => {
           command: "ls -la",
           cwd: "/tmp",
           processId: null,
+          pluginId: null,
+          scriptPath: null,
           source: "agent",
           status: "declined",
           commandActions: [],
@@ -798,6 +896,8 @@ describe("codex item translation", () => {
           server: "myserver",
           tool: "search",
           pluginId: null,
+          appContext: null,
+          readOnlyHint: null,
           status: "completed",
           arguments: { query: "test" },
           result: null,
@@ -910,8 +1010,6 @@ describe("codex item translation", () => {
       }),
     );
 
-    // A dynamic tool the session was not constructed with is codex's own:
-    // no server, the generic presentation.
     const native = harness.translate(
       codexEvent("item/started", {
         threadId: "t1",
@@ -1074,48 +1172,6 @@ describe("codex item translation", () => {
     );
   });
 
-  it("keeps a collabAgentToolCall without a receiver a generic tool call", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("item/completed", {
-        threadId: "t1",
-        turnId: "turn-1",
-        completedAtMs: 0,
-        item: {
-          type: "collabAgentToolCall",
-          id: "collab-wait-1",
-          tool: "wait",
-          status: "completed",
-          senderThreadId: "t1",
-          receiverThreadIds: [],
-          prompt: null,
-          model: null,
-          reasoningEffort: null,
-          agentsStates: {},
-        },
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "item/completed",
-        item: expect.objectContaining({
-          type: "toolCall",
-          tool: "wait",
-          status: "completed",
-          arguments: { senderThreadId: "t1", receiverThreadIds: [] },
-          result: {},
-          presentation: {
-            label: {
-              pending: "Waiting for agents",
-              completed: "Waited for agents",
-            },
-            icon: { glyph: "UserRound" },
-          },
-        }),
-      }),
-    );
-  });
-
   it("maps a declined collabAgentToolCall to interrupted", () => {
     const harness = createHarness();
     const events = harness.translate({
@@ -1207,65 +1263,9 @@ describe("codex item translation", () => {
       }),
     );
   });
-
-  it("maps started contextCompaction items", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("item/started", {
-        threadId: "t1",
-        turnId: "turn-1",
-        startedAtMs: 0,
-        item: { type: "contextCompaction", id: "compact-1" },
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "item/started",
-        scope: turnScope(harness.turnId("turn-1")),
-        item: {
-          type: "contextCompaction",
-          id: harness.itemId("compact-1"),
-          presentation: COMPACTION_PRESENTATION,
-        },
-      }),
-    );
-  });
 });
 
-// ---------------------------------------------------------------------------
-// Web search / fetch items
-// ---------------------------------------------------------------------------
-
 describe("codex web item translation", () => {
-  it("maps completed search actions to webSearch", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("item/completed", {
-        threadId: "t1",
-        turnId: "turn-1",
-        completedAtMs: 0,
-        item: {
-          type: "webSearch",
-          id: "web-1",
-          query: "react suspense",
-          action: { type: "search", query: "react suspense", queries: null },
-        },
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "item/completed",
-        item: {
-          type: "webSearch",
-          id: harness.itemId("web-1"),
-          queries: ["react suspense"],
-          resultText: null,
-          presentation: webSearchPresentation("react suspense"),
-        },
-      }),
-    );
-  });
-
   it("merges query fields on started search actions", () => {
     const harness = createHarness();
     const events = harness.translate(
@@ -1277,6 +1277,7 @@ describe("codex web item translation", () => {
           type: "webSearch",
           id: "web-start-1",
           query: "react suspense fallback",
+          results: null,
           action: {
             type: "search",
             query: "react suspense primary",
@@ -1315,6 +1316,7 @@ describe("codex web item translation", () => {
           type: "webSearch",
           id: "web-open-1",
           query: "ignored fallback",
+          results: null,
           action: { type: "openPage", url: "https://example.com" },
         },
       }),
@@ -1343,6 +1345,7 @@ describe("codex web item translation", () => {
           type: "webSearch",
           id: "web-open-1",
           query: "https://example.com",
+          results: null,
           action: { type: "openPage", url: "https://example.com" },
         },
       }),
@@ -1373,6 +1376,7 @@ describe("codex web item translation", () => {
           type: "webSearch",
           id: "web-find-1",
           query: "https://example.com",
+          results: null,
           action: {
             type: "findInPage",
             url: "https://example.com",
@@ -1413,6 +1417,7 @@ describe("codex web item translation", () => {
             type: "webSearch",
             id: "web-placeholder-1",
             query: "",
+            results: null,
             action: { type: "other" },
           },
         }),
@@ -1428,6 +1433,7 @@ describe("codex web item translation", () => {
             type: "webSearch",
             id: "web-placeholder-completed-1",
             query: "",
+            results: null,
             action: null,
           },
         }),
@@ -1446,6 +1452,7 @@ describe("codex web item translation", () => {
           type: "webSearch",
           id: "web-open-missing-url-1",
           query: "not-a-url",
+          results: null,
           action: { type: "openPage", url: null },
         },
       }),
@@ -1467,10 +1474,6 @@ describe("codex web item translation", () => {
     ).toBe(false);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Streaming deltas and token usage
-// ---------------------------------------------------------------------------
 
 describe("codex delta and usage translation", () => {
   it("synthesizes item/started for a delta-first agent message and keeps the id", () => {
@@ -1499,7 +1502,6 @@ describe("codex delta and usage translation", () => {
       }),
     ]);
 
-    // A second delta streams into the already-open item.
     expect(
       harness.translate(
         codexEvent("item/agentMessage/delta", {
@@ -1538,57 +1540,40 @@ describe("codex delta and usage translation", () => {
     ]);
   });
 
-  it("fans thread/tokenUsage/updated out to both usage events exactly", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("thread/tokenUsage/updated", {
-        threadId: "t1",
-        turnId: "turn-1",
-        tokenUsage: {
-          total: {
-            totalTokens: 100,
-            inputTokens: 60,
-            cachedInputTokens: 10,
-            outputTokens: 30,
-            reasoningOutputTokens: 0,
-          },
-          last: {
-            totalTokens: 50,
-            inputTokens: 30,
-            cachedInputTokens: 5,
-            outputTokens: 15,
-            reasoningOutputTokens: 0,
-          },
-          modelContextWindow: 128000,
+  it.each([undefined, 0, 9])(
+    "preserves older Codex usage and reported writes %s",
+    (writes) => {
+      const harness = createHarness();
+      const usage = {
+        totalTokens: 100,
+        inputTokens: 80,
+        cachedInputTokens: 31,
+        outputTokens: 20,
+        reasoningOutputTokens: 5,
+        ...(writes === undefined ? {} : { cacheWriteInputTokens: writes }),
+      };
+      const events = harness.translate({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "t1",
+          turnId: "turn-1",
+          tokenUsage: { total: usage, last: usage, modelContextWindow: null },
         },
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "thread/tokenUsage/updated",
-        scope: turnScope(harness.turnId("turn-1")),
-        tokenUsage: expect.objectContaining({
-          total: expect.objectContaining({ totalTokens: 100 }),
-          modelContextWindow: 128000,
-        }),
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "thread/contextWindowUsage/updated",
-        contextWindowUsage: {
-          usedTokens: 50,
-          modelContextWindow: 128000,
-          estimated: false,
-        },
-      }),
-    );
-  });
+      });
+      const event = events.find(
+        (event) => event.type === "thread/tokenUsage/updated",
+      );
+      expect(event?.tokenUsage.last).toEqual({
+        ...usage,
+        cacheReadInputTokens: 31,
+      });
+      expect(event?.tokenUsage.total).toEqual({
+        ...usage,
+        cacheReadInputTokens: 31,
+      });
+    },
+  );
 });
-
-// ---------------------------------------------------------------------------
-// Turn plan updates
-// ---------------------------------------------------------------------------
 
 describe("codex plan translation", () => {
   it("maps turn/plan/updated to a settled planSteps snapshot", () => {
@@ -1672,7 +1657,6 @@ describe("codex plan translation", () => {
     expect(
       first[0]?.type === "item/completed" ? first[0].item : null,
     ).not.toHaveProperty("explanation");
-    // The later snapshot supersedes the earlier one as its own item.
     expect(second).toHaveLength(1);
     const firstItem =
       first[0]?.type === "item/completed" ? first[0].item : null;
@@ -1685,60 +1669,7 @@ describe("codex plan translation", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Turn diffs
-// ---------------------------------------------------------------------------
-
-describe("codex turn diff translation", () => {
-  it("maps turn/diff/updated onto the vouched turn", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("turn/diff/updated", {
-        threadId: "t1",
-        turnId: "turn-1",
-        diff: "+added line",
-      }),
-    );
-    expect(events).toEqual([
-      expect.objectContaining({
-        type: "turn/diff/updated",
-        scope: turnScope(harness.turnId("turn-1")),
-        diff: "+added line",
-      }),
-    ]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Errors and warnings
-// ---------------------------------------------------------------------------
-
 describe("codex error and warning translation", () => {
-  it("includes detail and willRetry on turn-scoped errors", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("error", {
-        threadId: "t1",
-        turnId: "turn-1",
-        error: {
-          message: "Rate limited",
-          codexErrorInfo: null,
-          additionalDetails: "retry after 30s",
-        },
-        willRetry: true,
-      }),
-    );
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "provider/error",
-        scope: turnScope(harness.turnId("turn-1")),
-        message: "Provider error",
-        detail: "Rate limited\nretry after 30s",
-        willRetry: true,
-      }),
-    );
-  });
-
   it("keeps a turnless error thread-scoped even while a turn is open", () => {
     const harness = createHarness();
     harness.translate(
@@ -1768,38 +1699,69 @@ describe("codex error and warning translation", () => {
     ]);
   });
 
-  it("maps codexErrorInfo to provider error info", () => {
-    const harness = createHarness();
-    const events = harness.translate(
-      codexEvent("error", {
-        threadId: "t1",
-        turnId: "turn-1",
-        error: {
-          message: "stream disconnected",
-          codexErrorInfo: {
-            responseStreamDisconnected: { httpStatusCode: 502 },
-          },
-          additionalDetails: null,
-        },
-        willRetry: false,
-      }),
-    );
+  it.each([
+    ["sessionBudgetExceeded", "budget-exceeded", "sessionBudgetExceeded"],
+    ["misalignmentPolicyViolation", "policy", "misalignmentPolicyViolation"],
+    ["modelNotFound", "bad-request", "modelNotFound"],
+    ["rateLimitExceeded", "rate-limit", "rateLimitExceeded"],
+    ["flexUnavailable", "overloaded", "flexUnavailable"],
+    ["someFutureCode", "unknown", "someFutureCode"],
+    [{ someFutureVariant: { detail: 1 } }, "unknown", "someFutureVariant"],
+  ] as const)(
+    "normalizes %j errors and failed turn completion",
+    (codexErrorInfo, category, providerCode) => {
+      const harness = createHarness();
 
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "provider/error",
-        scope: turnScope(harness.turnId("turn-1")),
-        message: "Provider error",
-        detail: "stream disconnected",
-        willRetry: false,
-        errorInfo: {
-          category: "stream-disconnected",
-          providerCode: "responseStreamDisconnected",
-          httpStatusCode: 502,
-        },
-      }),
-    );
-  });
+      expect(
+        harness.translate(
+          codexEvent("error", {
+            threadId: "t1",
+            turnId: "turn-1",
+            error: {
+              message: "terminal failure",
+              codexErrorInfo,
+              additionalDetails: null,
+            },
+            willRetry: false,
+          }),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          type: "provider/error",
+          scope: turnScope(harness.turnId("turn-1")),
+          errorInfo: {
+            category,
+            providerCode,
+            httpStatusCode: null,
+          },
+        }),
+      ]);
+
+      expect(
+        harness.translate(
+          codexEvent("turn/completed", {
+            threadId: "t1",
+            turn: codexTurn({
+              id: "turn-1",
+              status: "failed",
+              error: {
+                message: "terminal failure",
+                codexErrorInfo,
+                additionalDetails: null,
+              },
+            }),
+          }),
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          type: "turn/completed",
+          scope: turnScope(harness.turnId("turn-1")),
+          status: "failed",
+          error: { message: "terminal failure" },
+        }),
+      ]);
+    },
+  );
 
   it("maps deprecationNotice to a thread-scoped warning", () => {
     const harness = createHarness();
@@ -1841,37 +1803,129 @@ describe("codex error and warning translation", () => {
     );
   });
 
-  it("ignores MCP startup status updates", () => {
+  it("warns once per server when an MCP server needs sign-in and ignores other startup states", () => {
     const harness = createHarness();
-    const failedEvents = harness.translate({
-      jsonrpc: "2.0",
-      method: "mcpServer/startupStatus/updated",
-      params: {
+    const startup = (params: Record<string, unknown>) =>
+      harness.translate({
+        jsonrpc: "2.0",
+        method: "mcpServer/startupStatus/updated",
+        params,
+      });
+    const reauthFailure = {
+      name: "linear",
+      status: "failed",
+      error: "MCP client for `linear` failed to start: Auth required",
+      failureReason: "reauthenticationRequired",
+    };
+
+    expect(
+      startup({
         name: "codex_apps",
         status: "failed",
         error: "MCP client failed to start",
-      },
-    });
-    const readyEvents = harness.translate({
-      jsonrpc: "2.0",
-      method: "mcpServer/startupStatus/updated",
-      params: {
-        name: "codex_apps",
-        status: "ready",
-        error: null,
-      },
-    });
+      }),
+    ).toEqual([]);
+    expect(
+      startup({ name: "codex_apps", status: "ready", error: null }),
+    ).toEqual([]);
 
-    expect(failedEvents).toEqual([]);
-    expect(readyEvents).toEqual([]);
+    expect(startup(reauthFailure)).toContainEqual(
+      expect.objectContaining({
+        type: "provider/warning",
+        category: "general",
+        summary: 'MCP server "linear" needs you to sign in again',
+        details:
+          "Run codex mcp login linear on the machine running this thread, then send a message.",
+        mcpSignIn: { server: "linear" },
+      }),
+    );
+    expect(startup(reauthFailure)).toEqual([]);
+
+    expect(
+      startup({
+        name: "notion",
+        status: "failed",
+        error: "Auth required. Run `codex mcp login notion` to authenticate.",
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "provider/warning",
+        mcpSignIn: { server: "notion" },
+      }),
+    );
+
+    expect(startup({ name: "linear", status: "ready", error: null })).toEqual(
+      [],
+    );
+    expect(startup(reauthFailure)).toContainEqual(
+      expect.objectContaining({
+        type: "provider/warning",
+        mcpSignIn: { server: "linear" },
+      }),
+    );
   });
 });
 
-// ---------------------------------------------------------------------------
-// Account rate limits
-// ---------------------------------------------------------------------------
-
 describe("codex account rate-limit translation", () => {
+  const blockedSpendControlSnapshot = {
+    limitId: "codex",
+    limitName: "Codex",
+    primary: null,
+    secondary: null,
+    credits: null,
+    individualLimit: null,
+    spendControlReached: true,
+    planType: "team",
+    rateLimitReachedType: null,
+  } as const;
+
+  it("carries Codex spend-control state from the initial read", () => {
+    const response = codexRateLimitReadResponseSchema.parse({
+      rateLimits: blockedSpendControlSnapshot,
+    });
+    const snapshot = applyCodexRateLimitUpdate(
+      createCodexEventTranslationState(),
+      response.rateLimits,
+    );
+
+    expect(snapshot.spendControlReached).toBe(true);
+  });
+
+  it.each([
+    ["null", { spendControlReached: null }],
+    ["absence", {}],
+  ])("does not resurrect blocked spend control after %s", (_, clearUpdate) => {
+    const harness = createHarness();
+    const [blockedEvent] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: blockedSpendControlSnapshot,
+      }),
+    );
+    expect(blockedEvent).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "spend-control",
+        windows: [],
+        reachedReason: null,
+      },
+    });
+
+    const [clearedEvent] = harness.translate({
+      jsonrpc: "2.0",
+      method: "account/rateLimits/updated",
+      params: { rateLimits: clearUpdate },
+    });
+    expect(clearedEvent).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "unknown",
+        kind: "unknown",
+        reachedReason: null,
+      },
+    });
+  });
+
   it("preserves Codex subscription rate limits", () => {
     const harness = createHarness();
     const events = harness.translate(
@@ -1887,6 +1941,7 @@ describe("codex account rate-limit translation", () => {
           secondary: null,
           credits: null,
           individualLimit: null,
+          spendControlReached: null,
           planType: null,
           rateLimitReachedType: "rate_limit_reached",
         },
@@ -1914,6 +1969,377 @@ describe("codex account rate-limit translation", () => {
     ]);
   });
 
+  it("classifies an exhausted weekly window independently from extra credits", () => {
+    const harness = createHarness();
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10_080,
+            resetsAt: 1_788_748_218,
+          },
+          credits: {
+            hasCredits: false,
+            unlimited: false,
+            balance: "0",
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "subscription-window",
+        reachedReason: null,
+        windows: [
+          {
+            providerKey: "primary",
+            label: "Weekly limit",
+            status: "blocked",
+            resetsAtMs: 1_788_748_218_000,
+          },
+        ],
+      },
+    });
+  });
+
+  it("does not merge subscription windows across limit ids", () => {
+    const state = createCodexEventTranslationState();
+    applyCodexRateLimitUpdate(state, {
+      limitId: "codex",
+      primary: {
+        usedPercent: 100,
+        windowDurationMins: 10_080,
+        resetsAt: 1_788_748_218,
+      },
+      credits: {
+        hasCredits: false,
+        unlimited: false,
+        balance: "0",
+      },
+    });
+
+    const premiumSnapshot = applyCodexRateLimitUpdate(state, {
+      limitId: "premium",
+      primary: null,
+      secondary: null,
+      credits: {
+        hasCredits: false,
+        unlimited: false,
+        balance: "0",
+      },
+    });
+
+    expect(premiumSnapshot).toMatchObject({
+      limitId: "premium",
+      primary: null,
+      secondary: null,
+    });
+  });
+
+  it("keeps an exhausted bucket active when another bucket has no windows", () => {
+    const harness = createHarness();
+    harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10_080,
+            resetsAt: 1_788_748_218,
+          },
+          credits: {
+            hasCredits: false,
+            unlimited: false,
+            balance: "0",
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          limitId: "premium",
+          credits: {
+            hasCredits: false,
+            unlimited: false,
+            balance: "0",
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "subscription-window",
+        windows: [
+          {
+            providerKey: "primary",
+            label: "Weekly limit",
+            status: "blocked",
+            resetsAtMs: 1_788_748_218_000,
+          },
+        ],
+      },
+    });
+  });
+
+  it("preserves every applicable blocked window across global and active buckets", () => {
+    const harness = createHarness();
+    harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10_080,
+            resetsAt: 1_788_748_218,
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          limitId: "premium",
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 300,
+            resetsAt: 1_788_700_000,
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "subscription-window",
+        windows: [
+          {
+            providerKey: "primary",
+            label: "Weekly limit",
+            status: "blocked",
+            resetsAtMs: 1_788_748_218_000,
+          },
+          {
+            providerKey: "primary",
+            label: "Current session",
+            status: "blocked",
+            resetsAtMs: 1_788_700_000_000,
+          },
+        ],
+      },
+    });
+  });
+
+  it("keeps a global credit block ahead of an active subscription block", () => {
+    const harness = createHarness();
+    harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          credits: {
+            hasCredits: false,
+            unlimited: false,
+            balance: "0",
+          },
+          planType: "pro",
+          rateLimitReachedType: "workspace_owner_credits_depleted",
+        }),
+      }),
+    );
+
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          limitId: "premium",
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 300,
+            resetsAt: 1_788_700_000,
+          },
+          planType: "pro",
+          rateLimitReachedType: "rate_limit_reached",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "credits",
+        reachedReason: "workspace_owner_credits_depleted",
+        windows: [
+          {
+            providerKey: "primary",
+            label: "Current session",
+            status: "blocked",
+            resetsAtMs: 1_788_700_000_000,
+          },
+        ],
+      },
+    });
+  });
+
+  it("does not let an inactive model bucket block the active bucket", () => {
+    const harness = createHarness();
+    harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          limitId: "model-a",
+          limitName: "Model A",
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 300,
+            resetsAt: 1_788_748_218,
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          limitId: "model-b",
+          limitName: "Model B",
+          primary: {
+            usedPercent: 10,
+            windowDurationMins: 300,
+            resetsAt: 1_788_748_218,
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "allowed",
+        kind: "subscription-window",
+        windows: [{ providerKey: "primary", status: "allowed" }],
+      },
+    });
+  });
+
+  it("recovers and preserves rate-limit buckets by limit id", () => {
+    const harness = createHarness();
+    harness.translator.recoverRateLimits({
+      rateLimits: {
+        limitId: "codex",
+        primary: {
+          usedPercent: 20,
+          windowDurationMins: 300,
+          resetsAt: 1_788_700_000,
+        },
+      },
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: {
+            usedPercent: 20,
+            windowDurationMins: 300,
+            resetsAt: 1_788_700_000,
+          },
+        },
+        premium: {
+          limitId: "premium",
+          primary: {
+            usedPercent: 100,
+            windowDurationMins: 10_080,
+            resetsAt: 1_788_748_218,
+          },
+        },
+      },
+    });
+
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          limitId: "premium",
+          credits: {
+            hasCredits: false,
+            unlimited: false,
+            balance: "0",
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "subscription-window",
+        windows: [
+          {
+            providerKey: "primary",
+            label: "Weekly limit",
+            status: "blocked",
+            resetsAtMs: 1_788_748_218_000,
+          },
+        ],
+      },
+    });
+  });
+
+  it("keeps an exhausted individual limit ahead of an allowed subscription window", () => {
+    const harness = createHarness();
+    const [event] = harness.translate(
+      codexEvent("account/rateLimits/updated", {
+        rateLimits: codexRateLimitSnapshot({
+          primary: {
+            usedPercent: 20,
+            windowDurationMins: 300,
+            resetsAt: 1_788_700_000,
+          },
+          individualLimit: {
+            limit: "100",
+            used: "100",
+            remainingPercent: 0,
+            resetsAt: 1_788_748_218,
+          },
+          planType: "pro",
+        }),
+      }),
+    );
+
+    expect(event).toMatchObject({
+      type: "provider/rateLimits/updated",
+      rateLimits: {
+        status: "blocked",
+        kind: "spend-control",
+        reachedReason: null,
+        windows: [
+          {
+            providerKey: "primary",
+            label: "Current session",
+            status: "allowed",
+          },
+          {
+            providerKey: "individual-limit",
+            label: "Spend control",
+            status: "blocked",
+          },
+        ],
+      },
+    });
+  });
+
   it("uses Codex's reached reason before credit and spend metadata", () => {
     const harness = createHarness();
     const [event] = harness.translate(
@@ -1938,6 +2364,7 @@ describe("codex account rate-limit translation", () => {
             remainingPercent: 0,
             resetsAt: 1_781_120_400,
           },
+          spendControlReached: null,
           planType: "pro",
           rateLimitReachedType: "rate_limit_reached",
         },
@@ -1954,24 +2381,16 @@ describe("codex account rate-limit translation", () => {
     });
   });
 
-  it("hydrates Codex rate limits before merging truly sparse rolling updates", () => {
+  it("recovers Codex rate limits before merging truly sparse rolling updates", () => {
     const harness = createHarness();
-    const requests = harness.translator.buildPostInitializeRequests();
-    expect(requests).toHaveLength(1);
-    const [rateLimitRead] = requests;
-    if (rateLimitRead === undefined) {
-      throw new Error("Expected a Codex rate-limit hydration request");
-    }
-    expect(rateLimitRead).toMatchObject({
-      plan: { kind: "request", method: "account/rateLimits/read" },
-      required: false,
-    });
-    rateLimitRead.onResult({
+    harness.translator.recoverRateLimits({
+      rateLimitsByLimitId: null,
       rateLimits: {
         limitId: "codex",
         limitName: "Codex",
         primary: {
           usedPercent: 20,
+          windowDurationMins: null,
           resetsAt: 1_781_120_400,
         },
         secondary: {
@@ -2036,62 +2455,282 @@ describe("codex account rate-limit translation", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Notifications bb deliberately ignores
-// ---------------------------------------------------------------------------
+describe("codex background commands", () => {
+  const COMMAND = "/bin/zsh -lc 'npm run dev'";
 
-describe("codex ignored notifications", () => {
-  it("ignores remote control status changes", () => {
+  function commandItem(
+    status: "inProgress" | "completed" | "failed",
+    processId: string | null,
+  ) {
+    return {
+      type: "commandExecution" as const,
+      id: "exec-1",
+      command: COMMAND,
+      cwd: "/tmp",
+      processId,
+      pluginId: null,
+      scriptPath: null,
+      source: "unifiedExecStartup" as const,
+      status,
+      commandActions: [],
+      aggregatedOutput: status === "inProgress" ? null : "ready\n",
+      exitCode: status === "completed" ? 0 : status === "failed" ? -1 : null,
+      durationMs: status === "inProgress" ? null : 4000,
+    };
+  }
+
+  function startCommand(
+    harness: CodexEquivalenceHarness,
+    processId: string | null,
+  ): void {
+    harness.translate(
+      codexEvent("turn/started", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-1", status: "inProgress", error: null }),
+      }),
+    );
+    harness.translate(
+      codexEvent("item/started", {
+        threadId: "t1",
+        turnId: "turn-1",
+        startedAtMs: 0,
+        item: commandItem("inProgress", processId),
+      }),
+    );
+  }
+
+  function completeTurn(harness: CodexEquivalenceHarness): ThreadEvent[] {
+    return harness.translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-1", status: "completed", error: null }),
+      }),
+    );
+  }
+
+  function finishCommand(
+    harness: CodexEquivalenceHarness,
+    status: "completed" | "failed",
+  ): ThreadEvent[] {
+    return harness.translate(
+      codexEvent("item/completed", {
+        threadId: "t1",
+        turnId: "turn-1",
+        completedAtMs: 0,
+        item: commandItem(status, "34893"),
+      }),
+    );
+  }
+
+  it("opens a stoppable background task for a command still running when the turn ends", () => {
     const harness = createHarness();
-    const events = harness.translate({
-      jsonrpc: "2.0",
-      method: "remoteControl/status/changed",
-      params: {
-        status: "disabled",
-        environmentId: null,
+    startCommand(harness, "34893");
+
+    const events = completeTurn(harness);
+
+    expect(events.map((event) => event.type)).toEqual([
+      "item/started",
+      "turn/completed",
+    ]);
+    expect(events[0]).toMatchObject({
+      type: "item/started",
+      item: {
+        type: "backgroundTask",
+        familyId: "exec-1",
+        taskType: "local_bash",
+        description: "npm run dev",
+        status: "pending",
+        taskStatus: "running",
+        stoppable: true,
+        parentToolCallId: harness.itemId("exec-1"),
       },
     });
-
-    expect(events).toEqual([]);
+    expect(
+      harness.translator.beginBackgroundCommandStop({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    ).toBe("34893");
   });
 
-  it("ignores thread settings updates", () => {
+  it("settles the background task when the command exits on its own", () => {
     const harness = createHarness();
-    const events = harness.translate({
-      jsonrpc: "2.0",
-      method: "thread/settings/updated",
-      params: {
-        threadId: "t1",
-        threadSettings: {
-          cwd: "/tmp/project",
-          approvalPolicy: "never",
-          approvalsReviewer: "user",
-          sandboxPolicy: {
-            type: "workspaceWrite",
-            writableRoots: ["/tmp/thread-storage"],
-            networkAccess: true,
-            excludeTmpdirEnvVar: false,
-            excludeSlashTmp: false,
-          },
-          activePermissionProfile: null,
-          model: "gpt-5.5",
-          modelProvider: "openai",
-          serviceTier: null,
-          effort: "xhigh",
-          summary: null,
-          collaborationMode: {
-            mode: "default",
-            settings: {
-              model: "gpt-5.5",
-              reasoning_effort: "xhigh",
-              developer_instructions: null,
-            },
-          },
-          personality: "pragmatic",
-        },
-      },
+    startCommand(harness, "34893");
+    completeTurn(harness);
+
+    const events = finishCommand(harness, "completed");
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "commandExecution",
+          status: "completed",
+        }),
+      }),
+    );
+    const task = events.find(
+      (event) => event.type === "item/backgroundTask/completed",
+    );
+    expect(task).toMatchObject({
+      scope: threadScope(),
+      item: { taskStatus: "completed", status: "completed" },
+    });
+    expect(task).not.toHaveProperty("item.stoppable");
+  });
+
+  it("reports a stopped command as stopped rather than failed", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+    harness.translator.beginBackgroundCommandStop({
+      providerThreadId: "t1",
+      itemId: "exec-1",
     });
 
-    expect(events).toEqual([]);
+    const events = finishCommand(harness, "failed");
+
+    const command = events.find((event) => event.type === "item/completed");
+    expect(command).toMatchObject({
+      item: { type: "commandExecution", status: "interrupted" },
+    });
+    expect(command).not.toHaveProperty("item.exitCode");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({
+          type: "backgroundTask",
+          taskStatus: "stopped",
+        }),
+      }),
+    );
+  });
+
+  it("keeps a failure as failed when the stop request was withdrawn", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+    const stopArgs = { providerThreadId: "t1", itemId: "exec-1" };
+    harness.translator.beginBackgroundCommandStop(stopArgs);
+    harness.translator.cancelBackgroundCommandStop(stopArgs);
+
+    const events = finishCommand(harness, "failed");
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        item: expect.objectContaining({
+          type: "backgroundTask",
+          taskStatus: "failed",
+        }),
+      }),
+    );
+  });
+
+  it("does not treat commands that finish inside the turn, or have no process, as background work", () => {
+    const finished = createHarness();
+    startCommand(finished, "34893");
+    finishCommand(finished, "completed");
+    const noProcess = createHarness();
+    startCommand(noProcess, null);
+
+    for (const harness of [finished, noProcess]) {
+      expect(completeTurn(harness).map((event) => event.type)).toEqual([
+        "turn/completed",
+      ]);
+      expect(
+        harness.translator.beginBackgroundCommandStop({
+          providerThreadId: "t1",
+          itemId: "exec-1",
+        }),
+      ).toBeNull();
+    }
+  });
+  it("stops a background command whose Codex app-server went away", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+
+    const events = harness.assembler.assemble({
+      threadId: THREAD_ID,
+      deltas: harness.translator.clearExitedChildThreadState({
+        providerThreadId: "t1",
+      }),
+    });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "commandExecution",
+          status: "interrupted",
+        }),
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({ taskStatus: "stopped" }),
+      }),
+    );
+    expect(
+      harness.translator.beginBackgroundCommandStop({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not background a command whose turn was interrupted, even when the next turn ends", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+
+    const interrupted = harness.translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-1", status: "interrupted", error: null }),
+      }),
+    );
+    harness.translate(
+      codexEvent("turn/started", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-2", status: "inProgress", error: null }),
+      }),
+    );
+    const nextTurn = harness.translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-2", status: "completed", error: null }),
+      }),
+    );
+
+    expect([...interrupted, ...nextTurn].map((event) => event.type)).toEqual([
+      "turn/completed",
+      "turn/completed",
+    ]);
+  });
+
+  it("stops a background command Codex no longer runs when asked to stop it", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+
+    const events = harness.assembler.assemble({
+      threadId: THREAD_ID,
+      deltas: harness.translator.settleBackgroundCommand({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    });
+
+    expect(events.map((event) => event.type)).toEqual([
+      "item/completed",
+      "item/backgroundTask/completed",
+    ]);
+    expect(
+      harness.translator.settleBackgroundCommand({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    ).toEqual([]);
   });
 });

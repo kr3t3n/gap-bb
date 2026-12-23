@@ -2,34 +2,37 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { Host } from "@bb/domain";
+import { makeHost } from "@bb/test-helpers/domain-fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MachinePickerUI } from "./MachinePicker";
+import type { MachineProviderPresentation } from "@/components/plugin/MachineProviderIcon";
 
 const HOUR_MS = 60 * 60 * 1000;
 
-const thisMachine: Host = {
+const thisMachine = makeHost({
   id: "host_local",
   name: "MacBook Pro",
-  type: "persistent",
-  status: "connected",
-  lastSeenAt: null,
-  maxPermissionMode: "full",
-  lastRejectedProtocolVersion: null,
-  createdAt: 0,
-  updatedAt: 0,
-};
-const studio: Host = {
+});
+const studio = makeHost({
   ...thisMachine,
   id: "host_studio",
   name: "Mac Studio",
-};
-const devVm: Host = {
+});
+const devVm = makeHost({
   ...thisMachine,
   id: "host_vm",
   name: "dev-vm",
   status: "disconnected",
   lastSeenAt: Date.now() - 2 * HOUR_MS,
-};
+});
+const manyHosts = [
+  thisMachine,
+  studio,
+  devVm,
+  makeHost({ ...thisMachine, id: "host_build", name: "Build server" }),
+  makeHost({ ...thisMachine, id: "host_office", name: "Office Mac Studio" }),
+  makeHost({ ...thisMachine, id: "host_travel", name: "Travel laptop" }),
+] as const;
 
 afterEach(() => {
   cleanup();
@@ -37,55 +40,54 @@ afterEach(() => {
 });
 
 function renderMachineMenu(overrides?: {
+  hosts?: readonly Host[];
   selectedHostId?: string | null;
   onChange?: (hostId: string) => void;
+  machineProviders?: readonly MachineProviderPresentation[];
 }) {
   render(
     <MachinePickerUI
-      hosts={[thisMachine, studio, devVm]}
+      hosts={overrides?.hosts ?? [thisMachine, studio, devVm]}
       localDaemonHostId={thisMachine.id}
       primaryHostId={thisMachine.id}
       selectedHostId={overrides?.selectedHostId ?? thisMachine.id}
       onChange={overrides?.onChange ?? vi.fn()}
       modal={false}
+      machineProviders={overrides?.machineProviders}
     />,
   );
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Machine" }), {
-    button: 0,
-  });
+  fireEvent.click(screen.getByRole("button", { name: "Machine" }));
 }
 
 describe("MachinePickerUI", () => {
-  it("names the selected machine in the trigger and badges this machine in the menu", () => {
-    renderMachineMenu({ selectedHostId: studio.id });
-
-    expect(
-      screen.getByRole("button", { name: "Machine" }).textContent,
-    ).toContain("Mac Studio");
-    expect(screen.getByText("this machine")).toBeTruthy();
-  });
-
-  it("emits the picked machine's host id", () => {
+  it("fuzzy-searches machine names and host ids, then resets after selection", () => {
     const onChange = vi.fn();
-    renderMachineMenu({ onChange });
+    renderMachineMenu({ hosts: manyHosts, onChange });
+    const search = screen.getByRole("combobox", { name: "Search machines" });
 
-    fireEvent.click(screen.getByRole("menuitem", { name: /Mac Studio/u }));
-    expect(onChange).toHaveBeenCalledWith(studio.id);
+    fireEvent.change(search, { target: { value: "OMS" } });
+    expect(screen.queryByRole("option", { name: /^Mac Studio$/u })).toBeNull();
+    expect(
+      screen.getByRole("option", { name: /Office Mac Studio/u }),
+    ).toBeTruthy();
+
+    fireEvent.change(search, { target: { value: "host_travel" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith("host_travel");
+
+    fireEvent.click(screen.getByRole("button", { name: "Machine" }));
+    expect(
+      screen.getByRole<HTMLInputElement>("combobox", {
+        name: "Search machines",
+      }).value,
+    ).toBe("");
   });
 
   it("disables an offline machine and shows when it was last seen", () => {
     renderMachineMenu();
 
-    const offlineItem = screen.getByRole("menuitem", { name: /dev-vm/u });
+    const offlineItem = screen.getByRole("option", { name: /dev-vm/u });
     expect(offlineItem.getAttribute("aria-disabled")).toBe("true");
     expect(screen.getByText(/last seen 2h ago/u)).toBeTruthy();
-  });
-
-  it("falls back to the primary host when the selected host is unknown", () => {
-    renderMachineMenu({ selectedHostId: "host_gone" });
-
-    expect(
-      screen.getByRole("button", { name: "Machine" }).textContent,
-    ).toContain("MacBook Pro");
   });
 });

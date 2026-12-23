@@ -96,6 +96,7 @@ const THREAD_CONTEXT_ENV_KEYS: readonly string[] = [
   "BB_ENVIRONMENT_ID",
   "BB_THREAD_ID",
   "BB_THREAD_STORAGE",
+  "BB_THREAD_TOKEN",
 ];
 
 const MANAGED_WORKTREE_DIR_NAME = "worktrees";
@@ -160,7 +161,10 @@ function expandHomeDirectory(pathValue: string, homeDir: string): string {
     return homeDir;
   }
 
-  if (pathValue.startsWith("~/")) {
+  if (
+    pathValue.startsWith("~/") ||
+    (process.platform === "win32" && pathValue.startsWith("~\\"))
+  ) {
     return resolve(homeDir, pathValue.slice(2));
   }
 
@@ -304,11 +308,6 @@ export function resolvePortFromEnv(args: ResolvePortFromEnvArgs): number {
   });
 }
 
-/**
- * Remove context that bb injects into an agent shell for one specific thread.
- * Long-lived server and daemon processes must never adopt that identity or the
- * thread-specific storage directory as process-wide configuration.
- */
 export function stripThreadContextEnv(
   baseEnv: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {

@@ -45,51 +45,74 @@ function call(index: number, phase: string | null): WorkflowCallInspection {
   };
 }
 
-describe("workflow UI view", () => {
-  it("preserves distinct undeclared phases and an empty current phase", () => {
-    const run: WorkflowRunInspection = {
-      id: "wfr_test",
-      projectId: "proj_test",
-      originThreadId: "thr_origin",
-      environmentId: "env_test",
-      originProvider: "codex",
-      originModel: "gpt-test",
-      originReasoningLevel: "medium",
-      originPermissionMode: "full",
+function run(calls: WorkflowCallInspection[]): WorkflowRunInspection {
+  return {
+    id: "wfr_test",
+    projectId: "proj_test",
+    originThreadId: "thr_origin",
+    environmentId: "env_test",
+    originProvider: "codex",
+    originModel: "gpt-test",
+    originReasoningLevel: "medium",
+    originPermissionMode: "full",
+    name: "phase-test",
+    source: `export const meta = {
       name: "phase-test",
-      source: `export const meta = {
-        name: "phase-test",
-        description: "Test phase presentation",
-        phases: [{ title: "Declared", detail: "Declared first" }],
-      };
-      return null;`,
-      sourceHash: "source_hash",
-      argsJson: "null",
-      settingsJson: "{}",
-      status: "running",
-      resumedFromRunId: null,
-      resultJson: null,
-      error: null,
-      phase: "Empty Current",
-      replaySafetyVersion: 1,
-      replayBarrierIndex: null,
-      notificationSent: false,
-      notificationOutcome: "pending",
-      notificationAttemptCount: 0,
-      notificationNextAttemptAt: null,
-      notificationError: null,
-      createdAt: 0,
-      startedAt: 0,
-      finishedAt: null,
-      calls: [
-        call(0, "Declared"),
-        call(1, "Dynamic B"),
-        call(2, null),
-        call(3, "Dynamic A"),
-      ],
+      description: "Test phase presentation",
+      phases: [{ title: "Declared", detail: "Declared first" }],
     };
+    return null;`,
+    sourceHash: "source_hash",
+    argsJson: "null",
+    settingsJson: "{}",
+    status: "running",
+    resumedFromRunId: null,
+    resultJson: null,
+    error: null,
+    phase: "Empty Current",
+    replaySafetyVersion: 1,
+    notificationSent: false,
+    notificationOutcome: "pending",
+    notificationAttemptCount: 0,
+    notificationNextAttemptAt: null,
+    notificationError: null,
+    createdAt: 0,
+    startedAt: 0,
+    finishedAt: null,
+    calls,
+  };
+}
 
-    const view = buildWorkflowRunView(run);
+describe("workflow UI view", () => {
+  it.each([
+    ["a".repeat(80), "a".repeat(80)],
+    ["a".repeat(79) + "👨‍👩‍👧", "a".repeat(79) + "…"],
+    ["文".repeat(41), "文".repeat(39) + "…"],
+    ["a".repeat(78) + "文", "a".repeat(78) + "文"],
+    ["   ", "Agent 1"],
+  ])("fits untitled calls into 80 columns: %s", (prompt, expected) => {
+    const entry = call(0, null);
+    const view = buildWorkflowRunView(
+      run([
+        {
+          ...entry,
+          prompt,
+          options: { ...entry.options, title: null },
+        },
+      ]),
+    );
+    expect(view.unphasedCalls[0]?.label).toBe(expected);
+  });
+
+  it("preserves distinct undeclared phases and an empty current phase", () => {
+    const inspection = run([
+      call(0, "Declared"),
+      call(1, "Dynamic B"),
+      call(2, null),
+      call(3, "Dynamic A"),
+    ]);
+
+    const view = buildWorkflowRunView(inspection);
 
     expect(view.phases.map((phase) => phase.title)).toEqual([
       "Declared",

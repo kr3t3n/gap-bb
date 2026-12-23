@@ -7,7 +7,6 @@ import {
   PROJECT_CHANGE_KINDS,
   SYSTEM_CHANGE_KINDS,
   THREAD_CHANGE_KINDS,
-  threadChangeMetadataSchema,
   type ChangedMessage,
   type ThreadChangeMetadata,
 } from "../src/change-kinds.js";
@@ -36,29 +35,24 @@ function lenientOptionsByEntity(): Map<string, LenientChangedOption> {
 const maximalThreadMetadata: ThreadChangeMetadata = {
   backgroundActivityChanged: true,
   eventTypes: [...threadEventTypeValues],
+  timelineSequence: 42,
   hasPendingInteraction: true,
   projectId: "proj_1",
   statusChange: {
     status: "active",
-    runtime: { displayStatus: "active", hostReconnectGraceExpiresAt: null },
+    runtime: { displayStatus: "active", failure: null },
     activity: {
       activeBackgroundAgentCount: 1,
       activeBackgroundCommandCount: 1,
-      activeGoalCount: 1,
       activePlanModeCount: 1,
       activeWorkflowCount: 1,
     },
     latestAttentionAt: 1_000,
+    statusChangedAt: 2_000,
     updatedAt: 2_000,
   },
 };
 
-/**
- * One message per entity populating every declared field with every declared
- * change kind. The "fixtures stay maximal" test below forces this list to be
- * updated whenever a strict schema grows a field, so the lenient round-trip
- * can never silently skip a new field.
- */
 const maximalChangedMessages: ChangedMessage[] = [
   {
     type: "changed",
@@ -90,14 +84,14 @@ const maximalChangedMessages: ChangedMessage[] = [
     entity: "system",
     changes: [...SYSTEM_CHANGE_KINDS],
   },
+  {
+    type: "changed",
+    entity: "plugin",
+    pluginId: "push-notifications",
+    tags: null,
+  },
 ];
 
-/**
- * Drift guard between the strict outgoing schemas and the hand-maintained
- * lenient inbound twins: a field added to a strict schema but not its lenient
- * counterpart would be silently stripped from every inbound message (zod
- * objects strip unknown keys by default), with no compile or runtime error.
- */
 describe("lenient changed-message schema parity", () => {
   it("declares the same entities and field sets as the strict schemas", () => {
     const strictOptions = strictOptionsByEntity();
@@ -120,17 +114,12 @@ describe("lenient changed-message schema parity", () => {
   it.each(maximalChangedMessages)(
     "lenient parse preserves a maximal strict $entity message",
     (message) => {
-      // The fixture is valid strict output...
       expect(changedMessageSchema.parse(message)).toEqual(message);
-      // ...and the lenient parse must not strip or rewrite any of it.
       expect(changedMessageLenientSchema.parse(message)).toEqual(message);
     },
   );
 
   it("drops a status change a stale client cannot parse but keeps the message", () => {
-    // A newer server may ship a runtime display status this client does not
-    // know. The client must still learn that the status changed (and refetch)
-    // rather than lose the whole notification.
     const parsed = changedMessageLenientSchema.parse({
       type: "changed",
       entity: "thread",
@@ -141,16 +130,15 @@ describe("lenient changed-message schema parity", () => {
           status: "active",
           runtime: {
             displayStatus: "teleporting",
-            hostReconnectGraceExpiresAt: null,
           },
           activity: {
             activeBackgroundAgentCount: 0,
             activeBackgroundCommandCount: 0,
-            activeGoalCount: 0,
             activePlanModeCount: 0,
             activeWorkflowCount: 0,
           },
           latestAttentionAt: 1_000,
+          statusChangedAt: 2_000,
           updatedAt: 2_000,
         },
       },
@@ -164,23 +152,39 @@ describe("lenient changed-message schema parity", () => {
       changes: ["status-changed"],
     });
   });
+});
 
-  it("keeps the maximal fixtures covering every declared strict field", () => {
-    const strictOptions = strictOptionsByEntity();
-    expect(maximalChangedMessages.map((message) => message.entity)).toEqual([
-      ...strictOptions.keys(),
-    ]);
-    for (const message of maximalChangedMessages) {
-      const strictOption = strictOptions.get(message.entity);
-      if (!strictOption) {
-        throw new Error(`Missing strict schema for entity ${message.entity}`);
-      }
-      expect(Object.keys(message).sort(), message.entity).toEqual(
-        Object.keys(strictOption.shape).sort(),
-      );
-    }
-    expect(Object.keys(maximalThreadMetadata).sort()).toEqual(
-      Object.keys(threadChangeMetadataSchema.shape).sort(),
-    );
-  });
+it("canonicalizes watched read identities and caps their UTF-8 encoded read at 16 KiB", async () => {
+  const { pluginReadSubscriptionTargetSchema, realtimeSubscriptionTargetKey } =
+    await import("../src/change-kinds.js");
+  const target = {
+    kind: "plugin-read",
+    pluginId: "demo",
+    method: "status",
+    read: { input: { a: 1, b: 2 } },
+  } as const;
+  expect(realtimeSubscriptionTargetKey(target)).toBe(
+    realtimeSubscriptionTargetKey({
+      ...target,
+      read: { input: { b: 2, a: 1 } },
+    }),
+  );
+  expect(
+    pluginReadSubscriptionTargetSchema.safeParse({
+      ...target,
+      read: { key: "x".repeat(16_374) },
+    }).success,
+  ).toBe(true);
+  expect(
+    pluginReadSubscriptionTargetSchema.safeParse({
+      ...target,
+      read: { key: "x".repeat(16_375) },
+    }).success,
+  ).toBe(false);
+  expect(
+    pluginReadSubscriptionTargetSchema.safeParse({
+      ...target,
+      read: { input: "é".repeat(8192) },
+    }).success,
+  ).toBe(false);
 });

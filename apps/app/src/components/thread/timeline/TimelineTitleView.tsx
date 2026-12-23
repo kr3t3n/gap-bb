@@ -1,5 +1,11 @@
-import { Fragment, useEffect, useState } from "react";
-import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
+import {
+  Fragment,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import {
   assertNever,
   durationToCompactString,
@@ -7,49 +13,45 @@ import {
   type TimelineTitle,
   type TimelineTitleAction,
   type TimelineTitleDecoration,
-  type TimelineTitleLink,
   type TimelineTitleSegment,
   type TimelineTitleSegmentAccent,
   type TimelineTitleTone,
 } from "@bb/thread-view";
+import { useActivityMotion } from "@bb/shared-ui/activity-motion";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { DiffStatsTally } from "@/components/ui/diff-stats-tally.js";
+import { Icon } from "@bb/shared-ui/icon";
+import { DiffStatsTally } from "@bb/shared-ui/diff-stats-tally";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
+import { LiveDurationText } from "./LiveDurationText.js";
+import {
+  ThreadTitleMentions,
+  useResolveThreadTitle,
+  useThreadRoutePath,
+} from "@/components/thread/ThreadTitleMentions";
+import {
+  ConversationMessageOverflowToggle,
+  useIsOverflowing,
+} from "./conversation-message-overflow.js";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
-/**
- * Resolves a title's declared action to a click callback. Return `null` to
- * leave the content as plain (non-interactive) text — the renderer will not
- * surface the action in that case.
- */
 export type TimelineTitleActionResolver = (
   action: TimelineTitleAction,
 ) => (() => void) | null;
 
-/**
- * Resolves a segment-level link target (e.g. a parent thread) to an href the
- * renderer uses for an `<a>` element. Return `null` to render the segment as
- * plain (non-interactive) text — useful when the target is not navigable from
- * the current surface (e.g. a story without routing context).
- */
-export type TimelineTitleLinkResolver = (
-  link: TimelineTitleLink,
-) => string | null;
-
 interface TimelineTitleViewProps {
   title: TimelineTitle;
   onTitleAction?: TimelineTitleActionResolver;
-  resolveSegmentLinkHref?: TimelineTitleLinkResolver;
+  wrap?: boolean;
 }
 
 function emToneClass(tone: TimelineTitleTone): string {
   switch (tone) {
     case "default":
-      // Emphasized work-row targets (command/query/URL/name) sit at medium and
-      // dimmed — the non-file machinery recedes. File paths take the `file`
-      // accent instead (see accentToneClass) and stay at full strength.
       return "font-medium text-foreground opacity-70";
     case "summary":
       return "text-subtle-foreground";
+    case "warning":
+      return "font-medium text-foreground";
     default:
       return assertNever(tone);
   }
@@ -65,8 +67,6 @@ function accentToneClass(
     case "subtle":
       return "text-subtle-foreground";
     case "file":
-      // File-path segments are emphasized timeline targets; keep the medium
-      // weight so they read as the row's anchor.
       return em ? "font-medium text-timeline-accent" : "text-timeline-accent";
     default:
       return assertNever(accent);
@@ -79,20 +79,17 @@ function plainToneClass(tone: TimelineTitleTone): string {
       return "text-muted-foreground";
     case "summary":
       return "text-subtle-foreground";
+    case "warning":
+      return "text-foreground";
     default:
       return assertNever(tone);
   }
 }
 
-function decorationToneClass(tone: TimelineTitleTone): string {
-  switch (tone) {
-    case "default":
-      return "text-muted-foreground";
-    case "summary":
-      return "text-subtle-foreground";
-    default:
-      return assertNever(tone);
-  }
+function badgeToneClass(tone: "neutral" | "destructive"): string {
+  return tone === "destructive"
+    ? "text-destructive-text"
+    : "text-muted-foreground";
 }
 
 const STATUS_DECORATION_TONE_CLASS = "text-subtle-foreground";
@@ -118,38 +115,52 @@ function renderStatusDecorationText(
   );
 }
 
-function renderSegment(
-  segment: TimelineTitleSegment,
-  index: number,
-  tone: TimelineTitleTone,
+function segmentContent(segment: TimelineTitleSegment): ReactNode {
+  return segment.link?.kind === "thread" ? (
+    <ThreadTitleMentions title={segment.text} />
+  ) : (
+    segment.text
+  );
+}
+
+function TimelineTitleSegmentView({
+  segment,
+  tone,
+  interactive,
+  wrap,
+}: {
+  segment: TimelineTitleSegment;
+  tone: TimelineTitleTone;
   interactive: {
     onClick: (() => void) | null;
     linkHref: string | null;
-  },
-): ReactNode {
-  const widthClass = segment.truncate
-    ? "min-w-0 truncate whitespace-pre"
-    : "shrink-0 whitespace-pre";
+  };
+  wrap: boolean;
+}) {
+  const {
+    attach,
+    className: shineClassName,
+    "data-motion": dataMotion,
+  } = useActivityMotion("shine", segment.shimmer);
+  const widthClass = wrap
+    ? "whitespace-pre-wrap"
+    : segment.truncate
+      ? "min-w-0 overflow-hidden text-ellipsis whitespace-pre"
+      : "shrink-0 whitespace-pre";
   const toneClass =
     segment.accent !== undefined
       ? accentToneClass(segment.accent, segment.em)
       : segment.em
         ? emToneClass(tone)
         : plainToneClass(tone);
-  const baseClass = cn(
-    widthClass,
-    toneClass,
-    segment.shimmer ? "animate-shine" : null,
-  );
+  const baseClass = cn(widthClass, toneClass, shineClassName);
 
   if (interactive.linkHref !== null) {
     const href = interactive.linkHref;
     return (
       <RouteAnchor
-        // Title segments live inside a row-level CollapsibleHeader button; HTML
-        // forbids nested <button> elements, so we render a stopped-propagation
-        // anchor — the click/Enter on the link must not also toggle the row.
-        key={index}
+        ref={attach}
+        data-motion={dataMotion}
         href={href}
         className={cn(
           baseClass,
@@ -159,12 +170,12 @@ function renderSegment(
           event.stopPropagation();
         }}
         onKeyDown={(event: KeyboardEvent<HTMLAnchorElement>) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (isNonImeKey(event, "Enter") || event.key === " ") {
             event.stopPropagation();
           }
         }}
       >
-        {segment.text}
+        {segmentContent(segment)}
       </RouteAnchor>
     );
   }
@@ -173,11 +184,8 @@ function renderSegment(
     const onClick = interactive.onClick;
     return (
       <span
-        // Title actions live inside a row-level CollapsibleHeader button; HTML
-        // forbids nested <button> elements, so the action renders as a span
-        // with role="link" and explicit keyboard handling. stopPropagation
-        // keeps a click/Enter on the segment from also toggling the row.
-        key={index}
+        ref={attach}
+        data-motion={dataMotion}
         role="link"
         tabIndex={0}
         className={cn(
@@ -189,46 +197,23 @@ function renderSegment(
           onClick();
         }}
         onKeyDown={(event: KeyboardEvent<HTMLSpanElement>) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (isNonImeKey(event, "Enter") || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
             onClick();
           }
         }}
       >
-        {segment.text}
+        {segmentContent(segment)}
       </span>
     );
   }
 
   return (
-    <span key={index} className={baseClass}>
-      {segment.text}
+    <span ref={attach} data-motion={dataMotion} className={baseClass}>
+      {segmentContent(segment)}
     </span>
   );
-}
-
-/**
- * Ticks the displayed elapsed time locally while the row is still active.
- * The truth is `startedAt` (the wall-clock when the work began); the App
- * derives `now - startedAt` and ticks once per second until the row reaches
- * a terminal status (at which point a static `completedAt - startedAt` is
- * shown by the caller instead). Stays empty until the elapsed time crosses
- * the visible threshold (>1s) to avoid sub-second flicker on row entry.
- */
-function LiveDurationText({ startedAt }: { startedAt: number }) {
-  const [tick, setTick] = useState(() => Date.now() - startedAt);
-
-  useEffect(() => {
-    setTick(Date.now() - startedAt);
-    const interval = window.setInterval(() => {
-      setTick(Date.now() - startedAt);
-    }, 1_000);
-    return () => window.clearInterval(interval);
-  }, [startedAt]);
-
-  if (tick <= 1_000) return null;
-  return <>{durationToCompactString(tick)}</>;
 }
 
 function renderDecoration(
@@ -236,7 +221,7 @@ function renderDecoration(
   index: number,
   tone: TimelineTitleTone,
 ): ReactNode {
-  const baseClass = cn("shrink-0 whitespace-pre", decorationToneClass(tone));
+  const baseClass = cn("shrink-0 whitespace-pre", plainToneClass(tone));
 
   switch (decoration.kind) {
     case "duration": {
@@ -257,9 +242,6 @@ function renderDecoration(
     }
     case "status":
     case "summary-status": {
-      // Status decorations render as compact mono annotations without
-      // parentheses. `title.plain` keeps the canonical parenthesized text for
-      // tooltips and plain renderers.
       if (decoration.kind === "status") {
         const durationText =
           decoration.durationMs === null
@@ -279,12 +261,6 @@ function renderDecoration(
             ) : null}
             {renderStatusDecorationText(
               decoration.status,
-              // Only an emphasized error — one that is the row's primary signal,
-              // i.e. the error that actually fails the thread — carries a subtle
-              // semantic red. Transient work-row errors (a failed command, an
-              // errored fetch the agent recovers from) and denied/interrupted
-              // annotations stay muted. The container's opacity-75 + small mono
-              // keep even the red subtle rather than alarming.
               decoration.status === "error" && decoration.emphasis
                 ? "text-destructive-text"
                 : undefined,
@@ -336,6 +312,22 @@ function renderDecoration(
         />
       );
     }
+    case "badge": {
+      const badgeClass = badgeToneClass(decoration.tone);
+      return (
+        <span
+          key={index}
+          className="inline-flex shrink-0 items-center self-center align-middle"
+          title={decoration.hint}
+        >
+          <Icon
+            name={decoration.glyph}
+            className={cn("size-3.5", badgeClass)}
+            aria-label={decoration.hint}
+          />
+        </span>
+      );
+    }
     default:
       return assertNever(decoration);
   }
@@ -344,30 +336,39 @@ function renderDecoration(
 export function TimelineTitleView({
   title,
   onTitleAction,
-  resolveSegmentLinkHref,
+  wrap = false,
 }: TimelineTitleViewProps) {
   const onClick =
     title.action && onTitleAction ? onTitleAction(title.action) : null;
+  const resolveTitle = useResolveThreadTitle();
+  const threadRoutePath = useThreadRoutePath();
+  const plainTitle = title.segments.some((segment) => segment.link)
+    ? resolveTitle(title.plain)
+    : title.plain;
 
   return (
     <span
-      className="inline-flex min-w-0 max-w-full items-baseline gap-1 overflow-hidden whitespace-nowrap text-sm leading-5"
-      title={title.plain}
+      className={cn(
+        "min-w-0 max-w-full text-sm leading-5",
+        wrap
+          ? "whitespace-pre-wrap [overflow-wrap:anywhere]"
+          : "inline-flex items-baseline gap-1 overflow-hidden whitespace-nowrap",
+      )}
+      title={plainTitle}
     >
-      {/* Literal whitespace text nodes between flex items keep the
-          accessible name well-formed: the browser concatenates text content
-          to compute the role's name, so without spaces siblings would join as
-          "Runningpnpm test". gap-1 handles visual spacing; the spaces handle
-          accessibility. */}
       {title.segments.map((segment, index) => {
-        const linkHref =
-          segment.link && resolveSegmentLinkHref
-            ? resolveSegmentLinkHref(segment.link)
-            : null;
+        const linkHref = segment.link
+          ? threadRoutePath(segment.link.threadId, undefined, null)
+          : null;
         return (
           <Fragment key={`segment-${index}`}>
             {index > 0 ? " " : null}
-            {renderSegment(segment, index, title.tone, { onClick, linkHref })}
+            <TimelineTitleSegmentView
+              segment={segment}
+              tone={title.tone}
+              interactive={{ onClick, linkHref }}
+              wrap={wrap}
+            />
           </Fragment>
         );
       })}
@@ -377,6 +378,34 @@ export function TimelineTitleView({
           {renderDecoration(decoration, index, title.tone)}
         </Fragment>
       ))}
+    </span>
+  );
+}
+
+export function ExpandableTimelineTitle(props: TimelineTitleViewProps) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const overflowing = useIsOverflowing({
+    axis: "vertical",
+    elementRef: ref,
+    enabled: !expanded,
+    measurementKey: props.title.plain,
+  });
+
+  return (
+    <span className="block min-w-0 flex-1">
+      <span
+        ref={ref}
+        className={cn("block text-sm leading-5", !expanded && "line-clamp-2")}
+      >
+        <TimelineTitleView {...props} wrap />
+      </span>
+      {expanded || overflowing ? (
+        <ConversationMessageOverflowToggle
+          expanded={expanded}
+          onToggle={() => setExpanded((value) => !value)}
+        />
+      ) : null}
     </span>
   );
 }

@@ -1,9 +1,13 @@
-import { environments, events, threads } from "@bb/db";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import {
+  getEnvironment,
+  getThread,
+  hasLiveChildThread,
+  getLatestStoredInputAcceptedProviderThreadId,
+  hasStoredSpawnAgentToolCall,
+} from "@bb/db";
 import {
   PromptInput,
   PromptMode,
-  ProjectExecutionDefaults,
   PermissionEscalation,
   ResolvedThreadExecutionOptions,
   RuntimeThreadExecutionOptions,
@@ -14,6 +18,7 @@ import {
 } from "@bb/domain";
 import {
   type HostDaemonCommand,
+  type ThreadStopAim,
   type ThreadStopIntent,
   type TurnSubmitTarget,
 } from "@bb/host-daemon-contract";
@@ -24,8 +29,12 @@ import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   startLiveHostCommand,
 } from "../hosts/live-command.js";
-import { getLastProviderThreadId } from "./thread-events.js";
-import type { ThreadForkDescriptor } from "./thread-provisioning-context.js";
+import {
+  getLastProviderThreadId,
+  requireDispatchableProviderThreadId,
+} from "./thread-events.js";
+import { resolvePendingThreadSessionOptions } from "./thread-session-options.js";
+import type { ThreadForkDescriptor } from "./thread-startup-store.js";
 import {
   resolveThreadRuntimeCommandConfig,
   type ResolvedThreadRuntimeCommandConfig,
@@ -40,7 +49,7 @@ import { clampPermissionModeToHost } from "../hosts/permission-ceiling.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
 import { resolveProviderPlanCommand } from "../providers/provider-plan-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
-import { resolveAcpLaunchSpecForProviderId } from "../system/acp-launch-spec.js";
+import { projectCheckoutPathOnHost } from "../projects/project-workspace.js";
 import {
   requireBridgeLaunchForProviderId,
   resolveBridgeLaunchForProviderId,
@@ -49,6 +58,7 @@ import {
 type ExecutionOptionsRequest = ExistingThreadExecutionInputRequest;
 
 export interface ThreadStopCommandArgs {
+  aimedAt: ThreadStopAim | null;
   environmentId: string;
   hostId: string;
   intent: ThreadStopIntent;
@@ -69,8 +79,6 @@ interface ThreadUnarchiveCommandEnvironment {
 export interface ThreadStartCommandArgs {
   environment: ThreadRuntimeCommandEnvironment;
   execution: ResolvedThreadExecutionOptions;
-  // Non-null ⇒ clone the parent's provider session at its branch point (native
-  // fork) instead of starting fresh. null ⇒ a normal start.
   fork: ThreadForkDescriptor | null;
   permissionEscalation: PermissionEscalation;
   input: PromptInput[];
@@ -85,7 +93,11 @@ export interface ThreadStartCommandArgs {
 interface PreparedTurnSubmitCommandBuildArgs {
   deps: Pick<
     AppDeps,
-    "config" | "db" | "providerRegistry" | "pluginHostArtifacts"
+    | "config"
+    | "db"
+    | "providerRegistry"
+    | "pluginHostArtifacts"
+    | "lifecycleDedupers"
   >;
   environmentId: string;
   hostId: string;
@@ -121,9 +133,9 @@ export type PreparedTurnSubmitCommandPayload = Omit<
 >;
 
 interface RuntimeExecutionOptionsArgs {
-  deps: Pick<AppDeps, "db" | "providerRegistry">;
+  deps: Pick<AppDeps, "db" | "providerRegistry" | "lifecycleDedupers">;
   execution: ResolvedThreadExecutionOptions;
-  hostId: string;
+  host: { id: string; workspacePath: string } | null;
   input: PromptInput[];
   permissionEscalation: PermissionEscalation;
   projectId: string;
@@ -132,9 +144,8 @@ interface RuntimeExecutionOptionsArgs {
 }
 
 interface BuildExecutionOptionsArgs {
-  /** Machine the work lands on; omit to read it from the thread's environment. */
+  defaultModel?: string;
   hostId?: string | null;
-  projectDefaults?: ProjectExecutionDefaults | null;
   threadId: string;
 }
 
@@ -161,8 +172,6 @@ function providerSupportsThreadRename(
 ): boolean {
   const registration = registry.get(providerId);
   if (!registration) {
-    // Unregistered ids (dynamic/custom ACP agents) keep receiving renames,
-    // exactly as they did before the registry.
     return true;
   }
   return registration.info.capabilities.supportsThreadRename;
@@ -179,11 +188,6 @@ function providerSupportsThreadArchiveForwarding(
   return registration.info.capabilities.supportsThreadArchive;
 }
 
-/**
- * The BB prompt mode this prompt entered, if any. Plan mode is entered through
- * the provider's declared `plan` composer action, so a provider that declares
- * none never sees `promptMode` — the `/plan` text stays an ordinary mention.
- */
 function resolvePromptMode(
   registry: ProviderRegistryService,
   args: { input: PromptInput[]; providerId: string },
@@ -198,27 +202,22 @@ function resolvePromptMode(
     : undefined;
 }
 
-/**
- * Last-mile clamp before the daemon runs the turn. The execution plan already
- * clamps, but a queued message carries the mode it was enqueued with, so the
- * machine's current ceiling is re-applied here.
- */
 function toRuntimeExecutionOptions(
   args: RuntimeExecutionOptionsArgs,
 ): RuntimeThreadExecutionOptions {
-  const permissionMode = clampPermissionModeToHost(args.deps, {
-    hostId: args.hostId,
-    permissionMode: args.execution.permissionMode,
-    providerId: args.providerId,
-  });
+  const { host } = args;
+  const permissionMode =
+    host === null
+      ? args.execution.permissionMode
+      : clampPermissionModeToHost(args.deps, {
+          hostId: host.id,
+          permissionMode: args.execution.permissionMode,
+          providerId: args.providerId,
+        });
   const promptMode = resolvePromptMode(args.deps.providerRegistry, {
     input: args.input,
     providerId: args.providerId,
   });
-  // The owning plugin derives its provider-scoped options per command; an
-  // unregistered id (a dynamic ACP agent) derives none. A hook that throws
-  // fails the command with the plugin named rather than running the turn
-  // with default knobs.
   const providerOptions =
     args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({
       threadId: args.threadId,
@@ -227,11 +226,42 @@ function toRuntimeExecutionOptions(
       permissionMode,
       ...(promptMode !== undefined ? { promptMode } : {}),
     }) ?? {};
+  const sessionOptions = resolvePendingThreadSessionOptions(
+    args.deps.db,
+    args.threadId,
+  );
+  const checkoutPath =
+    host === null
+      ? undefined
+      : projectCheckoutPathOnHost(args.deps, args.projectId, host.id);
+  const model =
+    host === null
+      ? null
+      : args.deps.lifecycleDedupers.providerModelCatalogs.getCachedModel(
+          args.deps,
+          {
+            hostId: host.id,
+            providerId: args.providerId,
+            workspacePaths:
+              checkoutPath === undefined
+                ? [host.workspacePath]
+                : [host.workspacePath, checkoutPath],
+            model: args.execution.model,
+          },
+        );
+  const reasoningLevel =
+    model === null ||
+    model.supportedReasoningEfforts.some(
+      (effort) => effort.reasoningEffort === args.execution.reasoningLevel,
+    )
+      ? args.execution.reasoningLevel
+      : undefined;
   const base = {
     model: args.execution.model,
     serviceTier: args.execution.serviceTier,
-    reasoningLevel: args.execution.reasoningLevel,
+    ...(reasoningLevel === undefined ? {} : { reasoningLevel }),
     ...(promptMode !== undefined ? { promptMode } : {}),
+    ...(Object.keys(sessionOptions).length > 0 ? { sessionOptions } : {}),
     providerOptions,
   };
   if (permissionMode === "full") {
@@ -261,14 +291,35 @@ function toRuntimeExecutionOptions(
   };
 }
 
+export function buildServerPlacedExecutionOptions(
+  deps: Pick<AppDeps, "db" | "providerRegistry" | "lifecycleDedupers">,
+  args: {
+    execution: ResolvedThreadExecutionOptions;
+    input: PromptInput[];
+    permissionEscalation: PermissionEscalation;
+    thread: Pick<Thread, "id" | "projectId" | "providerId">;
+  },
+): RuntimeThreadExecutionOptions {
+  return toRuntimeExecutionOptions({
+    deps,
+    execution: args.execution,
+    host: null,
+    input: args.input,
+    permissionEscalation: args.permissionEscalation,
+    projectId: args.thread.projectId,
+    providerId: args.thread.providerId,
+    threadId: args.thread.id,
+  });
+}
+
 export async function buildExecutionOptions(
   deps: Pick<AppDeps, "db" | "hub" | "providerRegistry">,
   request: ExecutionOptionsRequest,
   args: BuildExecutionOptionsArgs,
 ): Promise<ResolvedThreadExecutionOptions> {
   const plan = await resolveExistingThreadExecutionPlan(deps, {
-    ...(args.projectDefaults !== undefined
-      ? { projectDefaults: args.projectDefaults }
+    ...(args.defaultModel !== undefined
+      ? { defaultModel: args.defaultModel }
       : {}),
     ...(args.hostId !== undefined ? { hostId: args.hostId } : {}),
     executionSource: "client/turn/requested",
@@ -282,19 +333,12 @@ export async function buildThreadStartCommand(
   deps: LoggedWorkSessionDeps,
   args: ThreadStartCommandArgs,
 ): Promise<Extract<HostDaemonCommand, { type: "thread.start" }>> {
-  // A graduated provider only has a bridge while its plugin is registered, and
-  // plugins load after the listener starts serving. Wait, or a turn submitted
-  // during that window has no bridgeLaunch to carry and is refused.
   await deps.providerRegistry.whenRegistrationsSettled();
   const runtimeContext = await resolveThreadRuntimeCommandConfig(deps, {
     thread: args.thread,
     environment: args.environment,
     model: args.execution.model,
   });
-  const acpLaunchSpec = resolveAcpLaunchSpecForProviderId(
-    deps,
-    args.providerId,
-  );
   const bridgeLaunch = requireBridgeLaunchForProviderId(deps, args.providerId);
   return {
     type: "thread.start",
@@ -302,11 +346,9 @@ export async function buildThreadStartCommand(
     threadId: args.thread.id,
     workspaceContext: workspaceContextFromPath({
       path: runtimeContext.workspacePath,
-      workspaceProvisionType: runtimeContext.workspaceProvisionType,
     }),
     projectId: args.projectId,
     providerId: args.providerId,
-    ...(acpLaunchSpec !== undefined ? { acpLaunchSpec } : {}),
     bridgeLaunch,
     requestId: args.requestId,
     input: args.input,
@@ -314,14 +356,23 @@ export async function buildThreadStartCommand(
       ? { inputGroups: args.inputGroups }
       : {}),
     options: toRuntimeExecutionOptions({
-      ...args,
       deps,
-      hostId: args.environment.hostId,
+      execution: args.execution,
+      host: {
+        id: args.environment.hostId,
+        workspacePath: runtimeContext.workspacePath,
+      },
       input: args.input,
+      permissionEscalation: args.permissionEscalation,
+      projectId: args.projectId,
+      providerId: args.providerId,
       threadId: args.thread.id,
     }),
     instructions: runtimeContext.instructions,
+    additionalWorkspaceFolders: runtimeContext.additionalWorkspaceFolders,
     dynamicTools: runtimeContext.dynamicTools,
+    mcpServers: runtimeContext.mcpServers,
+    contributedEnv: runtimeContext.contributedEnv,
     injectedSkillSources: runtimeContext.injectedSkillSources,
     instructionMode: runtimeContext.instructionMode,
     threadStoragePath: runtimeContext.threadStoragePath,
@@ -332,10 +383,6 @@ export async function buildThreadStartCommand(
 function buildPreparedTurnSubmitCommandPayload(
   args: PreparedTurnSubmitCommandBuildArgs,
 ): PreparedTurnSubmitCommandPayload {
-  const acpLaunchSpec = resolveAcpLaunchSpecForProviderId(
-    args.deps,
-    args.runtimeContext.providerId,
-  );
   const bridgeLaunch = requireBridgeLaunchForProviderId(
     args.deps,
     args.runtimeContext.providerId,
@@ -344,31 +391,44 @@ function buildPreparedTurnSubmitCommandPayload(
     type: "turn.submit",
     environmentId: args.environmentId,
     threadId: args.threadId,
-    ...(acpLaunchSpec !== undefined ? { acpLaunchSpec } : {}),
     bridgeLaunch,
     input: args.input,
     ...(args.inputGroups !== undefined
       ? { inputGroups: args.inputGroups }
       : {}),
     options: toRuntimeExecutionOptions({
-      ...args,
+      deps: args.deps,
+      execution: args.execution,
+      host: {
+        id: args.hostId,
+        workspacePath: args.runtimeContext.workspacePath,
+      },
       input: args.input,
+      permissionEscalation: args.permissionEscalation,
       projectId: args.runtimeContext.projectId,
       providerId: args.runtimeContext.providerId,
+      threadId: args.threadId,
     }),
     target: args.target,
     resumeContext: {
       workspaceContext: workspaceContextFromPath({
         path: args.runtimeContext.workspacePath,
-        workspaceProvisionType: args.runtimeContext.workspaceProvisionType,
       }),
       projectId: args.runtimeContext.projectId,
       providerId: args.runtimeContext.providerId,
-      ...(acpLaunchSpec !== undefined ? { acpLaunchSpec } : {}),
       bridgeLaunch,
       providerThreadId: args.providerThreadId,
+      providerThreadPrompted:
+        getLatestStoredInputAcceptedProviderThreadId(
+          args.deps.db,
+          args.threadId,
+        ) === args.providerThreadId,
       instructions: args.runtimeContext.instructions,
+      additionalWorkspaceFolders:
+        args.runtimeContext.additionalWorkspaceFolders,
       dynamicTools: args.runtimeContext.dynamicTools,
+      mcpServers: args.runtimeContext.mcpServers,
+      contributedEnv: args.runtimeContext.contributedEnv,
       injectedSkillSources: args.runtimeContext.injectedSkillSources,
       instructionMode: args.runtimeContext.instructionMode,
     },
@@ -390,7 +450,8 @@ export async function prepareTurnSubmitCommandPayload(
 ): Promise<PreparedTurnSubmitCommandPayload> {
   await deps.providerRegistry.whenRegistrationsSettled();
   const providerThreadId = requireProviderThreadId(
-    args.providerThreadId ?? getLastProviderThreadId(deps, args.thread.id),
+    args.providerThreadId ??
+      requireDispatchableProviderThreadId(deps, args.thread.id),
     args.thread.id,
   );
   const runtimeContext = await resolveThreadRuntimeCommandConfig(deps, {
@@ -430,44 +491,6 @@ function requireProviderThreadId(
   return providerThreadId;
 }
 
-function threadHasLiveChildren(
-  deps: Pick<AppDeps, "db">,
-  threadId: string,
-): boolean {
-  const row = deps.db
-    .select({ id: threads.id })
-    .from(threads)
-    .where(
-      and(
-        eq(threads.parentThreadId, threadId),
-        isNull(threads.archivedAt),
-        isNull(threads.deletedAt),
-      ),
-    )
-    .limit(1)
-    .get();
-  return row !== undefined;
-}
-
-function threadHasCodexSpawnAgentToolCall(
-  deps: Pick<AppDeps, "db">,
-  threadId: string,
-): boolean {
-  const row = deps.db
-    .select({ id: events.id })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, threadId),
-        eq(events.itemKind, "toolCall"),
-        sql`json_extract(${events.data}, '$.item.tool') = 'spawnAgent'`,
-      ),
-    )
-    .limit(1)
-    .get();
-  return row !== undefined;
-}
-
 export function dispatchThreadRenameCommand(
   deps: CommandResultSideEffectsDeps,
   args: DispatchThreadRenameCommandArgs,
@@ -494,15 +517,30 @@ export function dispatchThreadRenameCommand(
   });
 }
 
+export function syncThreadTitleToProvider(
+  deps: CommandResultSideEffectsDeps,
+  thread: Thread,
+): void {
+  if (!thread.title || !thread.environmentId) {
+    return;
+  }
+  const environment = getEnvironment(deps.db, thread.environmentId);
+  if (environment?.status !== "ready" || !environment.path) {
+    return;
+  }
+  dispatchThreadRenameCommand(deps, {
+    environment: { id: environment.id, hostId: environment.hostId },
+    providerId: thread.providerId,
+    threadId: thread.id,
+    title: thread.title,
+  });
+}
+
 export function dispatchArchivedThreadProviderArchiveCommand(
   deps: CommandResultSideEffectsDeps,
   args: DispatchArchivedThreadProviderArchiveCommandArgs,
 ): boolean {
-  const thread = deps.db
-    .select()
-    .from(threads)
-    .where(eq(threads.id, args.threadId))
-    .get();
+  const thread = getThread(deps.db, args.threadId);
   if (!thread || thread.archivedAt === null || thread.deletedAt !== null) {
     return false;
   }
@@ -512,11 +550,7 @@ export function dispatchArchivedThreadProviderArchiveCommand(
     return false;
   }
 
-  const environment = deps.db
-    .select()
-    .from(environments)
-    .where(eq(environments.id, thread.environmentId))
-    .get();
+  const environment = getEnvironment(deps.db, thread.environmentId);
   if (!environment) {
     return false;
   }
@@ -534,8 +568,8 @@ export function dispatchArchivedThreadProviderArchiveCommand(
   }
 
   if (
-    threadHasLiveChildren(deps, thread.id) ||
-    threadHasCodexSpawnAgentToolCall(deps, thread.id)
+    hasLiveChildThread(deps.db, thread.id) ||
+    hasStoredSpawnAgentToolCall(deps.db, thread.id)
   ) {
     return false;
   }
@@ -545,13 +579,8 @@ export function dispatchArchivedThreadProviderArchiveCommand(
   }
   const workspaceContext = workspaceContextFromPath({
     path: environment.path,
-    workspaceProvisionType: environment.workspaceProvisionType,
   });
 
-  // Archive can have to spawn the provider bridge from scratch (fresh daemon,
-  // reaped idle session), so it carries the same launch spec as thread.start.
-  // Forwarding is best-effort: with no bridge there is nothing to mirror the
-  // archive onto, so skip rather than dispatch a command the daemon rejects.
   const bridgeLaunch = resolveBridgeLaunchForProviderId(
     deps,
     thread.providerId,
@@ -598,9 +627,6 @@ export function dispatchThreadUnarchiveCommand(
     return false;
   }
 
-  // Unarchive always runs on a fresh provider-maintenance runtime, so it can
-  // never reuse a live process and must carry its own launch spec. Same
-  // best-effort rule as archive: no bridge, nothing to unarchive on.
   const bridgeLaunch = resolveBridgeLaunchForProviderId(
     deps,
     args.thread.providerId,
@@ -635,8 +661,20 @@ export function buildThreadStopCommand(
 ): Extract<HostDaemonCommand, { type: "thread.stop" }> {
   return {
     type: "thread.stop",
+    aimedAt: args.aimedAt,
     environmentId: args.environmentId,
     intent: args.intent,
+    threadId: args.threadId,
+  };
+}
+
+export function buildThreadStorageDeleteCommand(args: {
+  environmentId: string;
+  threadId: string;
+}): Extract<HostDaemonCommand, { type: "thread.storage.delete" }> {
+  return {
+    type: "thread.storage.delete",
+    environmentId: args.environmentId,
     threadId: args.threadId,
   };
 }

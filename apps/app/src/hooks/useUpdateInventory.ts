@@ -1,67 +1,83 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useQueries } from "@tanstack/react-query";
 import type { Host } from "@bb/domain";
 import type { ProviderCliStatusResponse } from "@bb/host-daemon-contract";
-import type { SystemVersionResponse } from "@bb/server-contract";
+import type {
+  PluginShellSummary,
+  SystemAppUpdateStatus,
+  SystemVersionResponse,
+} from "@bb/server-contract";
 import type { BbDesktopInfo } from "@bb/desktop-contract";
+import { adoptProviderCliInstall } from "@/components/provider-cli/provider-cli-install-store";
 import {
   buildProviderCliIssue,
+  hasProviderCliAction,
   isProviderCliIssue,
   isProviderCliUpdateIssue,
   providerCliEntries,
   type ProviderCliIssue,
 } from "@/components/provider-cli/provider-cli-install";
+import { hasActionableReleaseUpdate } from "@/components/app-update/app-update-presentation";
+import { useAppUpdateStatus } from "@/hooks/queries/app-update-queries";
 import { useDesktopUpdateInfo } from "@/hooks/useDesktopUpdateInfo";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import { usePluginShellSummary } from "@/hooks/queries/plugin-shell-summary-queries";
 import { pluginsNeedingAttention } from "@/hooks/usePluginAttention";
 import { selectPrimaryHost, useHosts } from "@/hooks/queries/host-queries";
-import { hostProviderCliStatusQueryKey } from "@/hooks/queries/query-keys";
+import {
+  hostProviderCliInstallJobsQueryKey,
+  hostProviderCliStatusQueryKey,
+} from "@/hooks/queries/query-keys";
 import { SESSION_STATIC_QUERY_POLICY } from "@/hooks/queries/query-policies";
 import {
   useSystemConfig,
   useSystemVersion,
 } from "@/hooks/queries/system-queries";
 import { hostCanRetryUpdate } from "@/lib/host-update-status";
+import { getNativeShell } from "@/lib/native-shell";
+import {
+  mobileAppInstall,
+  type MobileAppInstall,
+} from "@/lib/native-shell/mobile-app-update";
+import { useTimeReached } from "@/hooks/useTimeReached";
 import { sdk } from "@/lib/sdk";
 
 export interface UpdateInventoryMachine {
   host: Host;
   isPrimary: boolean;
-  /** Null while the host is offline or its status is still loading. */
   providerStatus: ProviderCliStatusResponse | null;
   statusPending: boolean;
   statusError: boolean;
-  /**
-   * A re-check is in flight. Distinct from `statusPending`: a query that has
-   * already errored stays in the error status while it refetches, so the row's
-   * Retry needs this to show it is working.
-   */
   statusFetching: boolean;
   issues: ProviderCliIssue[];
-  /** Daemon stuck on an old protocol version; the server can force a retry. */
   canRetryDaemonUpdate: boolean;
+}
+
+export type UpdateInventoryPlugin =
+  | { kind: "update"; plugin: PluginShellSummary; version: string }
+  | {
+      kind: "blocked";
+      plugin: PluginShellSummary;
+      version: string;
+      reasons: string[];
+    };
+
+export interface UpdateInventoryPlugins {
+  trackedCount: number;
+  items: UpdateInventoryPlugin[];
 }
 
 export interface UpdateInventory {
   isLoading: boolean;
   systemVersion: SystemVersionResponse | undefined;
   desktopInfo: BbDesktopInfo | null;
-  /** bb-app (web/npm) has a newer release on the registry. */
   appUpdateAvailable: boolean;
-  /** Desktop shell downloaded an update; a relaunch applies it. */
   desktopUpdateReady: boolean;
+  mobileApp: MobileAppInstall | null;
   machines: UpdateInventoryMachine[];
-  /** Enabled plugins that are not running (incompatible, error, missing). */
+  plugins: UpdateInventoryPlugins | null;
   pluginAttentionCount: number;
-  /** Count of things a user can act on right now. */
   actionableCount: number;
   hasAttention: boolean;
-  /**
-   * Epoch ms when the oldest source in the current inventory was last checked.
-   * Null until the app and every connected machine have returned a result.
-   * Using the oldest source prevents one fresh response from making stale
-   * machine data look current.
-   */
   lastCheckedAt: number | null;
 }
 
@@ -69,7 +85,6 @@ interface UseUpdateInventoryOptions {
   enabled?: boolean;
 }
 
-/** Build the per-machine provider inventory once at the query boundary. */
 export function buildUpdateInventoryProviderIssues(
   providerStatus: ProviderCliStatusResponse,
 ): ProviderCliIssue[] {
@@ -78,29 +93,102 @@ export function buildUpdateInventoryProviderIssues(
     .filter(isProviderCliIssue);
 }
 
-/**
- * One consolidated view of every update bb knows about: the bb app itself
- * (npm registry / desktop feed) plus provider CLIs on every connected
- * machine. Remote daemons follow the server version automatically via
- * protocol self-update. Per-machine bb rows show that automatic handoff while
- * it is running, then offer manual recovery only if the update stalls.
- */
+export function buildUpdateInventoryPlugins(
+  plugins: readonly PluginShellSummary[],
+): UpdateInventoryPlugins {
+  const tracked = plugins.filter((plugin) => plugin.update.tracked);
+  const items = tracked.flatMap((plugin): UpdateInventoryPlugin[] => {
+    const { availableLabel, blockedLabel, blockedReasons } = plugin.update;
+    if (availableLabel !== undefined) {
+      return [{ kind: "update", plugin, version: availableLabel }];
+    }
+    if (blockedLabel !== undefined) {
+      return [
+        {
+          kind: "blocked",
+          plugin,
+          version: blockedLabel,
+          reasons: blockedReasons ?? [],
+        },
+      ];
+    }
+    return [];
+  });
+  items.sort((a, b) =>
+    (a.plugin.name ?? a.plugin.id).localeCompare(b.plugin.name ?? b.plugin.id),
+  );
+  return { trackedCount: tracked.length, items };
+}
+
+export function resolveAppUpdateAvailable(args: {
+  appUpdate: SystemAppUpdateStatus | undefined;
+  isDesktop: boolean;
+  systemVersion: SystemVersionResponse | undefined;
+}): boolean {
+  if (hasActionableReleaseUpdate(args.appUpdate)) return true;
+  return (
+    !args.isDesktop &&
+    args.systemVersion !== undefined &&
+    !args.systemVersion.isDevelopment &&
+    args.systemVersion.updateAvailable
+  );
+}
+
+const SOURCE_UPDATE_BADGE_COMMIT_COUNT = 30;
+const SOURCE_UPDATE_BADGE_AGE_MS = 6 * 60 * 60 * 1000;
+
+export function sourceUpdateBadgeDueAt(
+  appUpdate: SystemAppUpdateStatus | undefined,
+): number | null {
+  if (
+    appUpdate?.support.kind !== "supported" ||
+    appUpdate.support.mode !== "source" ||
+    appUpdate.available?.behindSince == null ||
+    appUpdate.blocked !== null
+  ) {
+    return null;
+  }
+  if (
+    (appUpdate.available.commitCount ?? 0) > SOURCE_UPDATE_BADGE_COMMIT_COUNT
+  ) {
+    return 0;
+  }
+  return (
+    Date.parse(appUpdate.available.behindSince) + SOURCE_UPDATE_BADGE_AGE_MS
+  );
+}
+
+export function updateInventoryHosts(hosts: readonly Host[]): Host[] {
+  return hosts.filter((host) => host.type !== "ephemeral");
+}
+
 export function useUpdateInventory(
   options?: UseUpdateInventoryOptions,
 ): UpdateInventory {
   const enabled = options?.enabled ?? true;
   const systemVersionQuery = useSystemVersion({ enabled });
+  const appUpdateStatusQuery = useAppUpdateStatus({ enabled });
   const systemConfigQuery = useSystemConfig({ enabled });
   const hostsQuery = useHosts({ enabled });
   const { desktopInfo, isDesktop } = useDesktopUpdateInfo();
+  const installedPlugins = usePluginShellSummary({ enabled }).data;
   const pluginAttentionCount = pluginsNeedingAttention(
-    usePluginList({ enabled }).data?.plugins ?? [],
+    installedPlugins ?? [],
   ).length;
+  const pluginUpdatesEnabled =
+    systemConfigQuery.data?.experiments.pluginUpdates === true;
+  const plugins = useMemo(
+    () =>
+      pluginUpdatesEnabled
+        ? buildUpdateInventoryPlugins(installedPlugins ?? [])
+        : null,
+    [installedPlugins, pluginUpdatesEnabled],
+  );
 
   const hosts = useMemo(() => hostsQuery.data ?? [], [hostsQuery.data]);
-  const connectedHosts = useMemo(
-    () => hosts.filter((host) => host.status === "connected"),
-    [hosts],
+  const updateHosts = updateInventoryHosts(hosts);
+  const connectedHosts = updateHosts.filter(
+    (host) => host.status === "connected",
   );
   const primaryHostId =
     selectPrimaryHost(hosts, systemConfigQuery.data?.primaryHostId ?? null)
@@ -126,7 +214,36 @@ export function useUpdateInventory(
     }
   });
 
-  const machines: UpdateInventoryMachine[] = hosts.map((host) => {
+  const installJobQueries = useQueries({
+    queries: connectedHosts.map((host) => ({
+      queryKey: hostProviderCliInstallJobsQueryKey(host.id),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        sdk.hosts.experimental_providerCliInstallJobs.list({
+          hostId: host.id,
+          signal,
+        }),
+      enabled,
+      ...SESSION_STATIC_QUERY_POLICY,
+    })),
+  });
+  const runningInstalls = connectedHosts.flatMap((host, index) => {
+    const providerStatus = providerStatusByHostId.get(host.id)?.data;
+    const jobs = installJobQueries[index]?.data ?? [];
+    if (providerStatus === undefined) return [];
+    return jobs.flatMap((job) => {
+      const status = providerStatus[job.provider];
+      if (job.state !== "running" || status === undefined) return [];
+      const issue = buildProviderCliIssue({ provider: job.provider, status });
+      return issue !== null && hasProviderCliAction(issue)
+        ? [{ hostId: host.id, issue, serverJobId: job.id }]
+        : [];
+    });
+  });
+  useEffect(() => {
+    for (const install of runningInstalls) adoptProviderCliInstall(install);
+  }, [runningInstalls]);
+
+  const machines: UpdateInventoryMachine[] = updateHosts.map((host) => {
     const statusQuery = providerStatusByHostId.get(host.id);
     const providerStatus = statusQuery?.data ?? null;
     const issues =
@@ -146,18 +263,21 @@ export function useUpdateInventory(
   });
 
   const systemVersion = systemVersionQuery.data;
-  // Gate on `isDesktop`, not on `desktopInfo`: the desktop shell answers
-  // `getInfo()` a render or two after mount, and treating that gap as "web"
-  // flashes an npm-upgrade prompt the desktop build never uses.
+  const sourceUpdateDue = useTimeReached(
+    sourceUpdateBadgeDueAt(appUpdateStatusQuery.data),
+  );
   const appUpdateAvailable =
-    !isDesktop &&
-    systemVersion !== undefined &&
-    !systemVersion.isDevelopment &&
-    systemVersion.updateAvailable;
+    sourceUpdateDue ||
+    resolveAppUpdateAvailable({
+      appUpdate: appUpdateStatusQuery.data,
+      isDesktop,
+      systemVersion,
+    });
   const desktopUpdateReady = desktopInfo?.updateDownloaded === true;
-  // Counts what Settings → Updates actually lists. A never-installed CLI is an
-  // install prompt, not an update, and inflating this made a fresh single-agent
-  // setup read as permanently behind.
+  const mobileApp = mobileAppInstall(
+    getNativeShell()?.handshake ?? null,
+    systemConfigQuery.data?.experiments.serverRoutes === true,
+  );
   const actionableCount =
     machines.reduce(
       (count, machine) =>
@@ -168,6 +288,8 @@ export function useUpdateInventory(
     ) +
     (appUpdateAvailable ? 1 : 0) +
     (desktopUpdateReady ? 1 : 0) +
+    (mobileApp?.updateNeeded === true ? 1 : 0) +
+    (plugins?.items.filter((item) => item.kind === "update").length ?? 0) +
     pluginAttentionCount;
 
   const desktopLastCheckedAt =
@@ -192,7 +314,9 @@ export function useUpdateInventory(
     desktopInfo,
     appUpdateAvailable,
     desktopUpdateReady,
+    mobileApp,
     machines,
+    plugins,
     pluginAttentionCount,
     actionableCount,
     hasAttention: actionableCount > 0,

@@ -9,19 +9,22 @@ import type {
 } from "./types.js";
 
 export const MAX_WORKFLOW_SOURCE_BYTES = 512 * 1024;
+export const AGENT_OPTION_KEYS = new Set([
+  "provider",
+  "model",
+  "reasoningLevel",
+  "outputSchema",
+  "schema",
+  "title",
+  "label",
+  "phase",
+]);
 const MAX_SCHEMA_BYTES = 64 * 1024;
 const MAX_SCHEMA_DEPTH = 32;
 const MAX_SCHEMA_NODES = 4_096;
 const MAX_SCHEMA_PROPERTIES = 256;
 const MAX_SCHEMA_ENUM_VALUES = 256;
 
-// Schemas are compiled and evaluated by Ajv in the bb server's Node process,
-// outside the interruptible QuickJS VM. Keep this deliberately smaller than
-// full JSON Schema: every supported assertion is bounded by the existing JSON
-// size limits and validates an instance in linear time. In particular, do not
-// admit regular expressions, recursive references, combinators, or assertions
-// such as uniqueItems whose work can grow superlinearly with attacker-selected
-// input.
 const SUPPORTED_SCHEMA_KEYWORDS = new Set([
   "$comment",
   "additionalProperties",
@@ -108,9 +111,20 @@ function isObject(value: JsonValue): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(jsonValueSchema),
+    z.record(z.string(), jsonValueSchema),
+  ]),
+);
+
 const jsonSchemaValueSchema = z.union([
   z.boolean(),
-  z.record(z.string(), z.json()),
+  z.record(z.string(), jsonValueSchema),
 ]);
 
 const storedAgentOptionsSchema = z
@@ -130,9 +144,9 @@ const storedAgentOptionsSchema = z
   .strict();
 
 export function parseStoredAgentOptions(value: unknown): WorkflowAgentOptions {
-  const options = storedAgentOptionsSchema.parse(value) as WorkflowAgentOptions;
+  const options = storedAgentOptionsSchema.parse(value);
   if (options.outputSchema !== null) {
-    assertValidJsonSchema(options.outputSchema, "stored agent outputSchema");
+    assertSafeJsonSchema(options.outputSchema, "stored agent outputSchema");
   }
   return options;
 }
@@ -149,7 +163,7 @@ function optionalNonEmptyString(
   return value;
 }
 
-export function assertValidJsonSchema(
+function assertSafeJsonSchema(
   schema: JsonValue,
   path: string,
 ): asserts schema is JsonSchema {
@@ -264,6 +278,13 @@ export function assertValidJsonSchema(
   }
 
   assertSupportedSchema(schema, path);
+}
+
+export function assertValidJsonSchema(
+  schema: JsonValue,
+  path: string,
+): asserts schema is JsonSchema {
+  assertSafeJsonSchema(schema, path);
   try {
     new Ajv({ strict: false, allErrors: true }).compile(schema);
   } catch (error) {
@@ -361,18 +382,8 @@ export function parseAgentOptions(
   }
   if (!isObject(value)) throw new Error("agent options must be an object");
 
-  const allowed = new Set([
-    "provider",
-    "model",
-    "reasoningLevel",
-    "outputSchema",
-    "schema",
-    "title",
-    "label",
-    "phase",
-  ]);
   for (const key of Object.keys(value)) {
-    if (!allowed.has(key))
+    if (!AGENT_OPTION_KEYS.has(key))
       throw new Error(`Unknown agent option ${JSON.stringify(key)}`);
   }
 

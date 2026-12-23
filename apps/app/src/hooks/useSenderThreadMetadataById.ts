@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useSyncExternalStore } from "react";
 import {
   notifyManager,
   QueryClientContext,
@@ -79,9 +79,6 @@ function buildSenderThreadMetadataById(
     return metadataById;
   }
 
-  // Prefer the sidebar snapshot for visible threads. It is actively observed
-  // and refetched after title changes, while broader thread-list caches can be
-  // present but inactive and therefore retain an older non-null title.
   for (const thread of getCachedSidebarNavigationThreads(queryClient)) {
     addSenderThreadMetadata(metadataById, thread);
   }
@@ -106,10 +103,6 @@ function buildSenderThreadMetadataById(
 }
 
 function shouldSyncSenderThreadMetadata(event: QueryCacheNotifyEvent): boolean {
-  // The map is built from `query.state.data`, which only changes through
-  // "updated" dispatches. "observerResultsUpdated" fires on observer churn
-  // (subscription changes, tracked-prop recomputes) without a data change, so
-  // reacting to it would only rebuild identical maps.
   return (
     event.type === "updated" &&
     (event.query.queryKey[0] === SIDEBAR_NAVIGATION_QUERY_KEY ||
@@ -131,75 +124,117 @@ function areSenderThreadMetadataEntriesEqual(
   );
 }
 
-function areSenderThreadMetadataMapsEqual(
-  left: ReadonlyMap<string, SenderThreadMetadata>,
-  right: ReadonlyMap<string, SenderThreadMetadata>,
-): boolean {
-  if (left === right) {
-    return true;
-  }
-  if (left.size !== right.size) {
-    return false;
-  }
-  for (const [threadId, entry] of left) {
-    const other = right.get(threadId);
-    if (other === undefined) {
-      return false;
+function mergeSenderThreadMetadata(
+  current: ReadonlyMap<string, SenderThreadMetadata>,
+  next: ReadonlyMap<string, SenderThreadMetadata>,
+): ReadonlyMap<string, SenderThreadMetadata> {
+  let changed = current.size !== next.size;
+  const merged = new Map<string, SenderThreadMetadata>();
+  for (const [threadId, entry] of next) {
+    const previous = current.get(threadId);
+    if (
+      previous !== undefined &&
+      areSenderThreadMetadataEntriesEqual(previous, entry)
+    ) {
+      merged.set(threadId, previous);
+    } else {
+      merged.set(threadId, entry);
+      changed = true;
     }
-    if (!areSenderThreadMetadataEntriesEqual(entry, other)) {
-      return false;
-    }
   }
-  return true;
+  return changed ? merged : current;
 }
 
-/**
- * Resolves agent-message source titles from thread data already held in React
- * Query. Both the timeline and its table of contents use this so their source
- * labels stay in sync without issuing one request per sender thread.
- */
+interface SenderThreadMetadataStore {
+  getSnapshot(): ReadonlyMap<string, SenderThreadMetadata>;
+  subscribe(listener: () => void): () => void;
+}
+
+const EMPTY_SENDER_THREAD_METADATA: ReadonlyMap<string, SenderThreadMetadata> =
+  new Map();
+
+const NO_SENDER_THREAD_METADATA_STORE: SenderThreadMetadataStore = {
+  getSnapshot: () => EMPTY_SENDER_THREAD_METADATA,
+  subscribe: () => () => {},
+};
+
+function createSenderThreadMetadataStore(
+  queryClient: QueryClient,
+): SenderThreadMetadataStore {
+  let metadataById = buildSenderThreadMetadataById(queryClient);
+  let notifiedMetadataById = metadataById;
+  let stale = false;
+  const listeners = new Set<() => void>();
+  const getSnapshot = () => {
+    if (stale) {
+      stale = false;
+      metadataById = mergeSenderThreadMetadata(
+        metadataById,
+        buildSenderThreadMetadataById(queryClient),
+      );
+    }
+    return metadataById;
+  };
+  const sync = () => {
+    if (listeners.size === 0) return;
+    const next = getSnapshot();
+    if (next === notifiedMetadataById) return;
+    notifiedMetadataById = next;
+    for (const listener of [...listeners]) listener();
+  };
+  queryClient.getQueryCache().subscribe((event) => {
+    if (shouldSyncSenderThreadMetadata(event)) {
+      stale = true;
+      notifyManager.schedule(sync);
+    }
+  });
+  return {
+    getSnapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const senderThreadMetadataStores = new WeakMap<
+  QueryClient,
+  SenderThreadMetadataStore
+>();
+
+function useSenderThreadMetadataStore(): SenderThreadMetadataStore {
+  const queryClient = useContext(QueryClientContext) ?? null;
+  if (queryClient === null) return NO_SENDER_THREAD_METADATA_STORE;
+  let store = senderThreadMetadataStores.get(queryClient);
+  if (store === undefined) {
+    store = createSenderThreadMetadataStore(queryClient);
+    senderThreadMetadataStores.set(queryClient, store);
+  }
+  return store;
+}
+
 export function useSenderThreadMetadataById(): ReadonlyMap<
   string,
   SenderThreadMetadata
 > {
-  const queryClient = useContext(QueryClientContext) ?? null;
-  const [metadataById, setMetadataById] = useState(() =>
-    buildSenderThreadMetadataById(queryClient),
+  const store = useSenderThreadMetadataStore();
+  return useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
   );
+}
 
-  useEffect(() => {
-    if (queryClient === null) {
-      return;
-    }
-
-    let subscribed = true;
-    const syncMetadataById = () => {
-      if (subscribed) {
-        // QueryClient has stable identity while the data inside its cache is
-        // mutable. Store the rebuilt map itself so consumers receive a new
-        // state value instead of relying on render-time reads of that object.
-        // Keep the previous map when the rebuild is value-equal: the timeline
-        // feeds this map into context, so a fresh-but-equal reference would
-        // re-render every row on every matching cache event.
-        setMetadataById((current) => {
-          const next = buildSenderThreadMetadataById(queryClient);
-          return areSenderThreadMetadataMapsEqual(current, next)
-            ? current
-            : next;
-        });
-      }
-    };
-    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-      if (shouldSyncSenderThreadMetadata(event)) {
-        notifyManager.schedule(syncMetadataById);
-      }
-    });
-
-    return () => {
-      subscribed = false;
-      unsubscribe();
-    };
-  }, [queryClient]);
-
-  return metadataById;
+export function useSenderThreadMetadata(
+  threadId: string | null,
+): SenderThreadMetadata | null {
+  const store = useSenderThreadMetadataStore();
+  const getEntry = useCallback(
+    () =>
+      threadId === null ? null : (store.getSnapshot().get(threadId) ?? null),
+    [store, threadId],
+  );
+  return useSyncExternalStore(store.subscribe, getEntry, getEntry);
 }

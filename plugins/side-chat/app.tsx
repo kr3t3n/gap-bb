@@ -1,33 +1,24 @@
-// bb-plugin-side-chat frontend — the plugin-owned side chat surface.
-//
-// "Reply in side chat" (message action bar + selection menu) asks the backend
-// for an idle hidden fork, then opens a thread panel tab rendering the fork
-// with the host-owned ThreadChat: a "Replying to" header above the
-// conversation, a per-message "Send to main thread" action on assistant
-// messages.
 import { useCallback, useState } from "react";
 import { toast } from "sonner";
-import { Icon } from "@bb/shared-ui/icon";
+import { Icon } from "@/components/ui/icon";
 import {
   definePluginApp,
   Markdown,
   ThreadChat,
-  useRpc,
-  type PluginMessageActionContext,
-  type PluginThreadPanelActionContext,
-  type PluginThreadPanelProps,
-  type ThreadChatMessageAction,
+  useSdk,
+  type ExperimentalMessageAction,
+  type ExperimentalMessageActionItemInput,
+  type ExperimentalThreadTabActionContext,
+  type ExperimentalPanelController,
+  type ExperimentalThreadActionTabProps,
+  type ExperimentalThreadChatMessageAction,
 } from "@get-bb/plugin-sdk/app";
-import type { sideChatRpcContract } from "./server.js";
 
 const PLUGIN_ID = "side-chat";
 const PANEL_ACTION_ID = "side-chat";
 
-/** Every side-chat tab is labeled like the legacy panel tab. */
 const PANEL_TAB_TITLE = "Side chat";
 
-// A type alias (not an interface) so it is assignable to the JsonValue
-// `params` the host persists with the tab.
 type SideChatPanelParams = {
   threadId: string;
   sourceThreadId: string;
@@ -35,7 +26,6 @@ type SideChatPanelParams = {
   sourceSeqEnd: number | null;
 };
 
-/** Narrow the persisted (untrusted, JSON-round-tripped) panel params. */
 export function parsePanelParams(value: unknown): SideChatPanelParams | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return null;
@@ -61,11 +51,6 @@ export function parsePanelParams(value: unknown): SideChatPanelParams | null {
   };
 }
 
-/**
- * Direct call to this plugin's backend rpc — the message/panel action `run`
- * callbacks are host chrome (not components), so the `useRpc` hook is
- * unavailable there. Same route, envelope, and "local" auth the hook uses.
- */
 async function callBackendRpc(
   method: string,
   input: unknown,
@@ -112,27 +97,9 @@ interface OpenSideChatArgs {
   sourceThreadId: string;
   anchorText: string;
   sourceSeqEnd: number | null;
-  /**
-   * Both call sites' `openPanel` narrowed to what this helper needs. Every
-   * SDK `openPanel` reports whether the host accepted the open, so the two
-   * action kinds share one signature here — this was `unknown` only to
-   * bridge them before they agreed.
-   *
-   * Nothing reads the result: no surface renders a plugin `messageAction`
-   * without a panel to open into, so there is no reachable decline to
-   * handle. `PluginThreadChat` sets `includePluginMessageActions={false}`,
-   * which is what keeps this action out of a side chat's own transcript.
-   */
-  openPanel(options: { title: string; params: SideChatPanelParams }): boolean;
+  panel: ExperimentalPanelController;
 }
 
-/**
- * Single-flight guard: launcher/message-action activations are not debounced
- * by the host, so a double click before the first createSideChat resolves
- * would mint two hidden forks. Equivalent opens (same source/anchor/seq)
- * share the in-flight promise; the map entry clears on settle so a later
- * deliberate re-open still works.
- */
 const inFlightOpens = new Map<string, Promise<void>>();
 
 function openKey({
@@ -146,7 +113,6 @@ function openKey({
   return `${sourceThreadId}|${sourceSeqEnd ?? "tip"}|${anchorText}`;
 }
 
-/** Create the idle hidden fork, then open the panel tab pointing at it. */
 function openSideChat(args: OpenSideChatArgs): Promise<void> {
   const key = openKey(args);
   const pending = inFlightOpens.get(key);
@@ -162,11 +128,28 @@ function openSideChat(args: OpenSideChatArgs): Promise<void> {
   return run;
 }
 
+function replyInSideChat(
+  input: ExperimentalMessageActionItemInput<undefined>,
+  anchorText: string,
+): ExperimentalMessageAction | null {
+  if (input.message.role !== "assistant") return null;
+  return {
+    label: "Reply in side chat",
+    run: () =>
+      openSideChat({
+        sourceThreadId: input.message.threadId,
+        anchorText,
+        sourceSeqEnd: input.message.sourceSeqEnd,
+        panel: input.panel,
+      }),
+  };
+}
+
 async function createAndOpenSideChat({
   sourceThreadId,
   anchorText,
   sourceSeqEnd,
-  openPanel,
+  panel,
 }: OpenSideChatArgs): Promise<void> {
   let threadId: string;
   try {
@@ -185,7 +168,12 @@ async function createAndOpenSideChat({
     );
     throw error;
   }
-  openPanel({
+  panel.openTab({
+    tab: {
+      id: PANEL_ACTION_ID,
+      context: { kind: "thread" },
+      availability: "action",
+    },
     title: PANEL_TAB_TITLE,
     params: {
       threadId,
@@ -200,8 +188,6 @@ function ReplyingTo({ anchorText }: { anchorText: string }) {
   const trimmed = anchorText.trim();
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
-  // Overflow is measured (not assumed from length) so the fade and the
-  // expand affordance only appear when the clamp actually cuts content.
   const measureRef = useCallback((node: HTMLDivElement | null) => {
     if (node !== null) {
       setOverflows(node.scrollHeight > node.clientHeight + 1);
@@ -211,10 +197,6 @@ function ReplyingTo({ anchorText }: { anchorText: string }) {
     return null;
   }
   const clamped = !expanded;
-  // Mirrors the legacy side-chat header: a "Replying to" label above a
-  // recessed bubble rendering the anchor as markdown. Long anchors clamp
-  // with a bottom fade instead of a hard mid-line cut; clicking the bubble
-  // toggles the full quote.
   return (
     <div className="mx-1 mb-2 flex flex-col items-start gap-1">
       <span className="text-xs leading-none text-muted-foreground">
@@ -255,8 +237,8 @@ function ReplyingTo({ anchorText }: { anchorText: string }) {
   );
 }
 
-function SideChatPanel({ params }: PluginThreadPanelProps) {
-  const rpc = useRpc<typeof sideChatRpcContract>();
+function SideChatPanel({ params }: ExperimentalThreadActionTabProps) {
+  const sdk = useSdk();
   const parsed = parsePanelParams(params);
   const sideChatThreadId = parsed?.threadId ?? null;
   const sourceThreadId = parsed?.sourceThreadId ?? null;
@@ -264,11 +246,14 @@ function SideChatPanel({ params }: PluginThreadPanelProps) {
   const sendToMain = useCallback(
     async (message: { text: string; threadId: string }) => {
       if (sourceThreadId === null || sideChatThreadId === null) return;
+      const text = message.text.trim();
+      if (text.length === 0) return;
       try {
-        await rpc.call("sendToMain", {
-          sourceThreadId,
+        await sdk.threads.send({
+          threadId: sourceThreadId,
+          mode: "queue-if-active",
+          input: [{ type: "text", text, mentions: [] }],
           senderThreadId: sideChatThreadId,
-          text: message.text,
         });
         toast.success("Sent to main thread");
       } catch (error) {
@@ -279,7 +264,7 @@ function SideChatPanel({ params }: PluginThreadPanelProps) {
         );
       }
     },
-    [rpc, sideChatThreadId, sourceThreadId],
+    [sdk, sideChatThreadId, sourceThreadId],
   );
 
   if (parsed === null) {
@@ -290,13 +275,15 @@ function SideChatPanel({ params }: PluginThreadPanelProps) {
     );
   }
 
-  const messageActions: ThreadChatMessageAction[] = [
+  const messageActions: ExperimentalThreadChatMessageAction[] = [
     {
       id: "send-to-main",
       title: "Send to main thread",
       icon: "ArrowTurnBackward",
-      roles: ["assistant"],
-      run: (message) => sendToMain(message),
+      experimental_item: ({ message }) =>
+        message.role === "assistant"
+          ? { label: "Send to main thread", run: () => sendToMain(message) }
+          : null,
     },
   ];
 
@@ -306,13 +293,10 @@ function SideChatPanel({ params }: PluginThreadPanelProps) {
         threadId={parsed.threadId}
         variant="compact"
         layout="contained"
-        // The side chat is its own thread: a quick aside may deserve tighter
-        // (or looser) permissions than the thread it forked from, so the
-        // picker stays live here instead of mirroring the source thread.
         permissionPolicy="editable"
         className="min-h-0 flex-1"
         leadingContent={<ReplyingTo anchorText={parsed.sourceMessageText} />}
-        messageActions={messageActions}
+        experimental_messageActions={messageActions}
       />
     </div>
   );
@@ -323,32 +307,25 @@ export default definePluginApp((app) => {
     id: "reply-in-side-chat",
     title: "Reply in side chat",
     icon: "SideChat",
-    async run(context: PluginMessageActionContext) {
-      const anchorText = context.selectedText ?? context.message.text;
-      await openSideChat({
-        sourceThreadId: context.threadId,
-        anchorText,
-        sourceSeqEnd: context.message.sourceSeqEnd,
-        openPanel: (options) =>
-          context.openPanel({ actionId: PANEL_ACTION_ID, ...options }),
-      });
-    },
+    experimental_surfaces: ["thread-view"],
+    experimental_item: (input) => replyInSideChat(input, input.message.text),
+    experimental_selectionItem: (input) =>
+      replyInSideChat(input, input.selection.text),
   });
-  app.slots.threadPanelAction({
+  app.slots.experimental_tab({
+    context: { kind: "thread" },
+    availability: "action",
     id: PANEL_ACTION_ID,
     title: "Start side chat",
     icon: "SideChat",
     component: SideChatPanel,
-    // The embedded chat owns its layout; padded framing would float the
-    // composer above the main thread's baseline.
     layout: "flush",
-    // Launcher activation forks from the thread tip: no anchor, no seed.
-    async run(context: PluginThreadPanelActionContext) {
+    async run(context: ExperimentalThreadTabActionContext) {
       await openSideChat({
         sourceThreadId: context.threadId,
         anchorText: "",
         sourceSeqEnd: null,
-        openPanel: (options) => context.openPanel(options),
+        panel: context.panel,
       });
     },
   });

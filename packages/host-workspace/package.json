@@ -12,18 +12,21 @@
   "types": "./src/index.ts",
   "scripts": {
     "clean": "rimraf dist tsconfig.tsbuildinfo",
-    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
     "@bb/domain": "workspace:*",
-    "@bb/process-utils": "workspace:*"
+    "@bb/process-utils": "workspace:*",
+    "bb-environment-provider-host": "workspace:*"
   },
   "devDependencies": {
     "@bb/test-helpers": "workspace:*",
     "@bb/tsconfig": "workspace:*",
-    "@types/node": "^22.0.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2"
+    "@types/node": "^22.20.5",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
   }
 }

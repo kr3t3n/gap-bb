@@ -1,14 +1,9 @@
 import { createInterface } from "node:readline/promises";
 import {
-  PERSONAL_PROJECT_ID,
   reasoningLevelSchema,
   reasoningLevelValues,
   type ReasoningLevel,
 } from "@bb/domain";
-import type {
-  CommitActionResponse,
-  SquashMergeActionResponse,
-} from "@bb/server-contract";
 import type { ResolvedId } from "../context-env.js";
 
 export {
@@ -19,48 +14,14 @@ export {
 
 const REASONING_LEVELS: readonly ReasoningLevel[] = reasoningLevelValues;
 
-export interface JsonOutputOptions {
-  json?: boolean;
+export function collectOption(value: string, previous: string[]): string[] {
+  return [...previous, value];
 }
 
-/**
- * Print data as formatted JSON and return true, or return false if --json was not requested.
- * Use this as the single JSON output path for all CLI commands.
- */
-export function outputJson(opts: JsonOutputOptions, data: unknown): boolean {
-  if (!opts.json) return false;
-  console.log(JSON.stringify(data, null, 2));
-  return true;
-}
-
-/**
- * Print a context label to stderr when a fallback env ID was used (human output only).
- */
-export function printContextLabel(
-  resolved: ResolvedId,
-  kind: "Thread" | "Project",
-  envVar: string,
-  opts: JsonOutputOptions,
-): void {
-  if (opts.json) return;
+export function printThreadContextLabel(resolved: ResolvedId): void {
   if (resolved.source === "env") {
-    const displayId =
-      kind === "Project" && resolved.id === PERSONAL_PROJECT_ID
-        ? "-"
-        : resolved.id;
-    console.error(`${kind} ${displayId} (from ${envVar})`);
+    console.error(`Thread ${resolved.id} (from BB_THREAD_ID)`);
   }
-}
-
-export function printEnvironmentGitOperationResult(
-  result: CommitActionResponse | SquashMergeActionResponse,
-): void {
-  const flags = [
-    ...(result.action === "commit"
-      ? ["committed"]
-      : [result.merged ? "merged" : "noop"]),
-  ];
-  console.log(`${result.message} [${flags.join(", ")}]`);
 }
 
 export async function confirmDestructiveAction(
@@ -88,9 +49,6 @@ export async function confirmDestructiveAction(
 
 export function getErrorMessage(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
-  // Node's fetch says "fetch failed" and keeps the actionable socket errors
-  // under `cause`. Multi-address connections use an AggregateError, so walk
-  // both links while guarding against malformed cyclic error graphs.
   const seen = new Set<Error>();
   const messages: string[] = [];
   const pending: Error[] = [err];
@@ -131,7 +89,7 @@ export function parseReasoningLevel(
     return parsed.data;
   }
   throw new Error(
-    `Invalid reasoning level '${value}'. Expected ${joinValues(REASONING_LEVELS)}.`,
+    `Invalid reasoning level '${value}'. Expected a level id the model lists, such as ${joinValues(REASONING_LEVELS)}.`,
   );
 }
 
@@ -141,4 +99,36 @@ export function prependErrorContext(context: string, err: unknown): Error {
 
 export function joinValues(values: readonly string[]): string {
   return values.map((value) => `'${value}'`).join(" or ");
+}
+
+export const LIST_COMMAND_DEFAULT_LIMIT = 200;
+
+export function parseNonNegativeIntegerOption(
+  value: string | undefined,
+  optionName: "--limit" | "--offset",
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+$/u.test(value)) {
+    throw new Error(`${optionName} must be a non-negative integer.`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`${optionName} must be a non-negative integer.`);
+  }
+  return parsed;
+}
+
+interface PrintListPageNoticeArgs {
+  count: number;
+  limit: number;
+  noun: string;
+  offset: number | undefined;
+}
+
+export function printListPageNotice(args: PrintListPageNoticeArgs): void {
+  if (args.count < args.limit) return;
+  const offset = args.offset ?? 0;
+  console.error(
+    `(Showing ${args.count} ${args.noun} from offset ${offset}; more may follow. Use --offset ${offset + args.count} for the next page.)`,
+  );
 }

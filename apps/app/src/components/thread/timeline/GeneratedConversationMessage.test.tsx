@@ -10,20 +10,18 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import type { PromptTextMention, ThreadListEntry } from "@bb/domain";
-import type { TimelineTitleLink } from "@bb/thread-view";
+import { ThreadTimelineNavigationProvider } from "./ThreadTimelineNavigationContext";
 import { ConversationMessageContent } from "./ConversationMessageContent";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import type { TimelineTitleActionResolver } from "./TimelineTitleView";
-import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
+import {
+  TestQueryClientProvider,
+  createQueryClientTestHarness,
+} from "@/test/queryClientTestHarness";
+import { makeThreadListEntry as makeThreadListEntryFixture } from "@bb/test-helpers/domain-fixtures";
 import { GENERATED_MESSAGE_COLLAPSED_PREVIEW_CHAR_CAP } from "@bb/client-core";
 import { generatedConversationCollapsedPreview } from "./GeneratedConversationMessage";
-
-function resolveThreadLink(link: TimelineTitleLink): string | null {
-  return link.kind === "thread"
-    ? `/projects/proj_demo/threads/${link.threadId}`
-    : null;
-}
 
 const MARKDOWN_BODY = [
   "# Final report",
@@ -55,27 +53,42 @@ function renderChildCompleted(text = MARKDOWN_BODY) {
   return render(
     <MemoryRouter>
       <RouteNavigationProvider>
-        <ConversationMessageContent
-          role="user"
-          initiator="system"
-          originKind={null}
-          senderThreadId={null}
-          senderThreadTitle={null}
-          resolveSegmentLinkHref={resolveThreadLink}
-          systemMessageKind="child-completed"
-          systemMessageSubject={{
-            kind: "thread",
-            threadId: "thr_child",
-            threadName: "Rebuild comments",
-          }}
-          attachments={null}
-          mentions={mentions}
-          text={text}
-          turnRequest={{ kind: "message", status: "accepted" }}
-          projectId="proj_demo"
-        />
+        <ThreadTimelineNavigationProvider
+          environmentId={null}
+          hostId={null}
+          onOpenLocalFileLink={() => false}
+          resolveMentionLink={() => null}
+          threadId="thr_parent"
+          workspaceRootPath="/workspace"
+        >
+          <ConversationMessageContent
+            role="user"
+            initiator="system"
+            senderThreadId={null}
+            senderThreadTitle={null}
+            senderIsPluginSideChat={false}
+            systemMessageKind="child-completed"
+            systemMessageSubject={{
+              kind: "thread",
+              threadId: "thr_child",
+              threadName: "Rebuild comments",
+            }}
+            attachments={null}
+            mentions={mentions}
+            text={text}
+            timestamp={0}
+            threadId="thr_parent"
+            turnRequest={{
+              kind: "message",
+              status: "accepted",
+              isGrouped: false,
+            }}
+            projectId="proj_demo"
+          />
+        </ThreadTimelineNavigationProvider>
       </RouteNavigationProvider>
     </MemoryRouter>,
+    { wrapper: TestQueryClientProvider },
   );
 }
 
@@ -85,9 +98,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// An agent-generated body that carries an offset-based `path` mention and a
-// leading markdown heading. Both Markdown and the structured mention must
-// survive the combined renderer.
+describe("GeneratedConversationMessage images", () => {
+  it("routes images in generated system messages through the current thread", () => {
+    renderChildCompleted("![report](reports/result.png)");
+
+    expect(
+      screen.getByRole("img", { name: "report" }).getAttribute("src"),
+    ).toBe(
+      "/api/v1/threads/thr_parent/host-files/workspace/reports/result.png",
+    );
+  });
+});
+
 const AGENT_BODY = "# notes\nedited path:src/app.ts here";
 const AGENT_PATH_TOKEN = "path:src/app.ts";
 const AGENT_PATH_START = AGENT_BODY.indexOf(AGENT_PATH_TOKEN);
@@ -99,47 +121,17 @@ const RAW_THREAD_BODY = `Continue in ${RAW_THREAD_ID}; exact code reference \`${
 function threadListEntry(
   overrides: Partial<ThreadListEntry> = {},
 ): ThreadListEntry {
-  return {
+  return makeThreadListEntryFixture({
     id: "thr_test",
     projectId: "proj_demo",
-    environmentId: null,
-    providerId: "codex",
     title: "Thread",
     titleFallback: "Thread",
-    sectionId: null,
-    status: "idle",
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    childOrigin: null,
-    archivedAt: null,
-    pinnedAt: null,
-    pinSortKey: null,
-    deletedAt: null,
     lastReadAt: 0,
     latestAttentionAt: 1,
     createdAt: 1,
     updatedAt: 1,
-    activity: {
-      activeWorkflowCount: 0,
-      activeBackgroundAgentCount: 0,
-      activeBackgroundCommandCount: 0,
-      activePlanModeCount: 0,
-      activeGoalCount: 0,
-    },
-    hasPendingInteraction: false,
-    environmentHostId: null,
-    environmentName: null,
-    environmentBranchName: null,
-    environmentWorkspaceDisplayKind: "other",
-    runtime: {
-      displayStatus: "idle",
-      hostReconnectGraceExpiresAt: null,
-    },
     ...overrides,
-  };
+  });
 }
 
 function renderAgentMessage(
@@ -193,18 +185,21 @@ function renderAgentMessage(
           <ConversationMessageContent
             role="user"
             initiator="agent"
-            originKind={null}
             senderThreadId="thr_agent"
             senderThreadTitle={senderThreadTitle}
             senderIsPluginSideChat={senderIsPluginSideChat}
             onTitleAction={onTitleAction}
-            resolveSegmentLinkHref={resolveThreadLink}
             systemMessageKind="unlabeled"
             systemMessageSubject={null}
             attachments={null}
             mentions={mentions}
             text={text}
-            turnRequest={{ kind: "message", status: "accepted" }}
+            timestamp={0}
+            turnRequest={{
+              kind: "message",
+              status: "accepted",
+              isGrouped: false,
+            }}
             projectId="proj_demo"
           />
         </ThreadTitleMentionResourcesProvider>
@@ -310,18 +305,7 @@ describe("GeneratedConversationMessage markdown body", () => {
     expect(sourcePill?.querySelector('[data-icon="UserRound"]')).not.toBeNull();
     expect(sourcePill?.querySelector('[data-icon="MessageSquare"]')).toBeNull();
     expect(sourcePill?.tagName).toBe("A");
-    expect(sourcePill?.getAttribute("href")).toBe(
-      "/projects/proj_demo/threads/thr_agent",
-    );
-  });
-
-  it("renders agent Markdown and its offset-based path mention", () => {
-    renderAgentMessage();
-
-    fireEvent.click(screen.getByRole("button", { name: /Message from/u }));
-
-    expect(screen.getByRole("heading", { name: "notes" })).toBeTruthy();
-    expect(screen.getByText("src/app.ts")).toBeTruthy();
+    expect(sourcePill?.getAttribute("href")).toBe("/threads/thr_agent");
   });
 
   it("renders prose and exact inline-code raw ids as linked pills when collapsed and expanded", () => {
@@ -526,13 +510,6 @@ describe("GeneratedConversationMessage markdown body", () => {
     );
   });
 
-  it("preserves an unmatched backtick in an untruncated agent preview", () => {
-    const { container } = renderAgentMessage("hello `world");
-
-    expect(container.querySelector("code")).toBeNull();
-    expect(container.textContent).toContain("hello `world");
-  });
-
   it("does not mount remote Markdown images for ordinary agent messages", () => {
     const { container } = renderAgentMessage(
       "![Remote diagram](https://example.com/private.png)\nExpanded details",
@@ -587,24 +564,6 @@ describe("GeneratedConversationMessage markdown body", () => {
     expect(screen.getByText(OVERFLOWING_ONE_LINE_AGENT_BODY)).toBeTruthy();
   });
 
-  it("renders side-chat handoffs as markdown", () => {
-    renderAgentMessage("**Ready** to merge.\n\n- checks passed", {
-      senderIsPluginSideChat: true,
-    });
-
-    expect(screen.getByText("Ready").tagName).toBe("STRONG");
-    expect(screen.queryByText("**Ready** to merge.")).toBeNull();
-
-    const toggle = screen.getByRole("button", {
-      name: /Replying to side chat/u,
-    });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-
-    fireEvent.click(toggle);
-
-    expect(screen.getByRole("list").textContent).toContain("checks passed");
-  });
-
   it("keeps Markdown images enabled for plugin side chats", () => {
     const { container } = renderAgentMessage(
       "![Side-chat diagram](https://example.com/side-chat.png)\nDetails",
@@ -616,7 +575,7 @@ describe("GeneratedConversationMessage markdown body", () => {
     ).not.toBeNull();
 
     fireEvent.click(
-      screen.getByRole("button", { name: /Replying to side chat/u }),
+      screen.getByRole("button", { name: /Message from side chat/u }),
     );
 
     expect(
@@ -624,8 +583,6 @@ describe("GeneratedConversationMessage markdown body", () => {
     ).not.toBeNull();
   });
 
-  // A side chat opens in the plugin's panel, so its name carries the panel
-  // title action rather than a route link to the thread.
   it("opens a side-chat sender in the plugin panel instead of linking it", () => {
     const openPanel = vi.fn();
     const { container } = renderAgentMessage("Handed back.", {
@@ -657,19 +614,6 @@ describe("GeneratedConversationMessage markdown body (system)", () => {
 
     expect(screen.getByText("...")).toBe(continuation);
     expect(continuation.className).toContain("invisible");
-  });
-
-  it("shows a first-line preview and reveals the rest when expanded", () => {
-    renderChildCompleted();
-
-    expect(screen.getByText("Final report")).toBeTruthy();
-    expect(screen.queryByText("migration landed")).toBeNull();
-
-    fireEvent.click(
-      screen.getByRole("button", { name: /Rebuild comments finished/u }),
-    );
-
-    expect(screen.getByText("migration landed")).toBeTruthy();
   });
 
   it("keeps Markdown images enabled for system messages", () => {

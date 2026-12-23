@@ -1,96 +1,90 @@
 {
-  "acp-cursor/approval-allow": {
-    "events": 31,
+  "acp-grok/approval-allow": {
+    "events": 77,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/approval-deny": {
-    "events": 29,
-    "rows": 2,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "acp-cursor/fork": {
-    "events": 0,
-    "rows": 0,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "acp-cursor/model-list": {
-    "events": 0,
-    "rows": 0,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "acp-cursor/resume": {
-    "events": 21,
-    "rows": 2,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "acp-cursor/steer": {
-    "events": 68,
-    "rows": 2,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "acp-cursor/stop-interrupt": {
-    "events": 39,
+  "acp-grok/approval-deny": {
+    "events": 40,
     "rows": 3,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/subagent": {
-    "events": 50,
+  "acp-grok/model-list": {
+    "events": 0,
+    "rows": 0,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/resume": {
+    "events": 34,
+    "rows": 4,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/steer": {
+    "events": 229,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/turn-tools": {
-    "events": 98,
-    "rows": 2,
+  "acp-grok/stop-interrupt": {
+    "events": 87,
+    "rows": 5,
     "unhandled": 0,
-    "grammarDrops": 1
+    "grammarDrops": 0
   },
-  "acp-cursor/user-question": {
-    "events": 26,
+  "acp-grok/subagent": {
+    "events": 105,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/web-search": {
-    "events": 51,
+  "acp-grok/turn-tools": {
+    "events": 69,
+    "rows": 2,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/user-question": {
+    "events": 58,
+    "rows": 2,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/web-search": {
+    "events": 82,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/approval-allow": {
-    "events": 11,
+    "events": 14,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/approval-deny": {
-    "events": 12,
+    "events": 15,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/auth-failure": {
-    "events": 7,
+    "events": 9,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/compaction": {
-    "events": 59,
+    "events": 77,
     "rows": 3,
     "unhandled": 2,
     "grammarDrops": 0
   },
   "claude-code/fork": {
-    "events": 9,
+    "events": 11,
     "rows": 1,
     "unhandled": 0,
     "grammarDrops": 0
@@ -102,49 +96,49 @@
     "grammarDrops": 0
   },
   "claude-code/plan-mode": {
-    "events": 41,
+    "events": 54,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/resume": {
-    "events": 18,
-    "rows": 2,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "claude-code/steer": {
-    "events": 59,
-    "rows": 3,
-    "unhandled": 2,
-    "grammarDrops": 0
-  },
-  "claude-code/stop-interrupt": {
-    "events": 53,
-    "rows": 2,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "claude-code/subagent": {
     "events": 21,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
+  "claude-code/steer": {
+    "events": 77,
+    "rows": 3,
+    "unhandled": 2,
+    "grammarDrops": 0
+  },
+  "claude-code/stop-interrupt": {
+    "events": 55,
+    "rows": 2,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "claude-code/subagent": {
+    "events": 25,
+    "rows": 2,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
   "claude-code/turn-tools": {
-    "events": 13,
+    "events": 17,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/user-question": {
-    "events": 12,
+    "events": 15,
     "rows": 1,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "claude-code/web-search": {
-    "events": 14,
+    "events": 18,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
@@ -169,8 +163,8 @@
   },
   "codex/auth-failure": {
     "events": 16,
-    "rows": 3,
-    "unhandled": 1,
+    "rows": 2,
+    "unhandled": 0,
     "grammarDrops": 0
   },
   "codex/compaction": {
@@ -241,7 +235,7 @@
   },
   "codex/user-question": {
     "events": 18,
-    "rows": 1,
+    "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
@@ -252,9 +246,9 @@
     "grammarDrops": 0
   },
   "pi/compaction": {
-    "events": 66,
+    "events": 37,
     "rows": 3,
-    "unhandled": 2,
+    "unhandled": 0,
     "grammarDrops": 0
   },
   "pi/fork": {
@@ -276,9 +270,9 @@
     "grammarDrops": 0
   },
   "pi/steer": {
-    "events": 66,
+    "events": 37,
     "rows": 3,
-    "unhandled": 2,
+    "unhandled": 0,
     "grammarDrops": 0
   },
   "pi/stop-interrupt": {
@@ -288,20 +282,20 @@
     "grammarDrops": 0
   },
   "pi/subagent": {
-    "events": 41,
+    "events": 40,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "pi/turn-tools": {
-    "events": 38,
+    "events": 18,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
   "pi/user-question": {
     "events": 11,
-    "rows": 1,
+    "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },

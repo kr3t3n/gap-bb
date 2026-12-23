@@ -7,9 +7,11 @@ import type {
 } from "@bb/server-contract";
 import { sdk } from "@/lib/sdk";
 import { registerLocalAttachmentPreview } from "@/lib/attachment-local-previews";
+import { uploadWithinPromptAttachmentLimit } from "@/lib/prompt-attachment-size";
 import {
   applyProjectCreateResult,
   applyProjectDeleteResult,
+  applyProjectUpdateResult,
 } from "../cache-owners/project-cache-owner";
 import {
   invalidateProjectListQueries,
@@ -21,17 +23,6 @@ interface AddLocalProjectSourceRequest {
   projectId: string;
   hostId: string;
   path: string;
-}
-
-interface UpdateLocalProjectSourceRequest {
-  projectId: string;
-  sourceId: string;
-  path: string;
-}
-
-interface DeleteLocalProjectSourceRequest {
-  projectId: string;
-  sourceId: string;
 }
 
 interface UpdateProjectMutationRequest extends UpdateProjectRequest {
@@ -58,16 +49,18 @@ export function useCreateProject() {
   });
 }
 
-export function useUpdateProject() {
+export function useUpdateProject(options?: { showErrorToast?: boolean }) {
   const queryClient = useQueryClient();
 
   return useMutation({
     meta: {
       errorMessage: "Failed to update project.",
+      showErrorToast: options?.showErrorToast ?? true,
     },
     mutationFn: ({ id, ...request }: UpdateProjectMutationRequest) =>
       sdk.projects.update({ projectId: id, ...request }),
-    onSuccess: (_data, variables) => {
+    onSuccess: (project, variables) => {
+      applyProjectUpdateResult({ project, queryClient });
       invalidateProjectUpdateQueries({ projectId: variables.id, queryClient });
     },
   });
@@ -117,11 +110,6 @@ interface AddProjectSourceMutationRequest {
   request: CreateProjectSourceRequest;
 }
 
-/**
- * Source add for the guided machine-setup dialog (clone or existing folder).
- * Errors render inline in the dialog — clone failures carry git stderr the
- * user needs to read — so the global error toast is suppressed.
- */
 export function useAddProjectSource() {
   const queryClient = useQueryClient();
 
@@ -131,55 +119,6 @@ export function useAddProjectSource() {
     },
     mutationFn: ({ projectId, request }: AddProjectSourceMutationRequest) =>
       sdk.projects.sources.add({ projectId, ...request }),
-    onSuccess: (_data, variables) => {
-      invalidateProjectSourceQueries({
-        projectId: variables.projectId,
-        queryClient,
-      });
-    },
-  });
-}
-
-export function useUpdateLocalProjectSource() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to update local source.",
-    },
-    mutationFn: ({
-      projectId,
-      sourceId,
-      path,
-    }: UpdateLocalProjectSourceRequest) =>
-      sdk.projects.sources.update({
-        projectId,
-        sourceId,
-        type: "local_path",
-        path,
-      }),
-    onSuccess: (_data, variables) => {
-      invalidateProjectSourceQueries({
-        projectId: variables.projectId,
-        queryClient,
-      });
-    },
-  });
-}
-
-export function useDeleteLocalProjectSource() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to remove source.",
-    },
-    mutationFn: async ({
-      projectId,
-      sourceId,
-    }: DeleteLocalProjectSourceRequest): Promise<void> => {
-      await sdk.projects.sources.delete({ projectId, sourceId });
-    },
     onSuccess: (_data, variables) => {
       invalidateProjectSourceQueries({
         projectId: variables.projectId,
@@ -199,10 +138,9 @@ export function useUploadPromptAttachment() {
       projectId,
       file,
     }: UploadPromptAttachmentRequest): Promise<UploadedPromptAttachment> => {
-      const uploaded = await sdk.projects.attachments.upload({
-        projectId,
-        clientFile: file,
-      });
+      const uploaded = await uploadWithinPromptAttachmentLimit(file, () =>
+        sdk.projects.attachments.upload({ projectId, clientFile: file }),
+      );
       registerLocalAttachmentPreview(uploaded.path, file);
       return uploaded;
     },

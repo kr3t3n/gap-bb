@@ -1,13 +1,15 @@
 import { and, eq, isNull } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/d1";
 import {
   HANDLE_MAX_LENGTH,
+  affectedRowCount,
   machine,
-  schema,
   validateLabel,
   type ConnectDb,
+  first,
 } from "@bb/connect-db";
+import { openGateDb } from "./connect-db.js";
 import { verifyMachineCredentialDetails } from "./session.js";
+import { methodNotAllowed } from "./json-response.js";
 import { MACHINE_CREDENTIAL_HEADER } from "./protocol-headers.js";
 import type { Env } from "./tunnel-do.js";
 
@@ -19,7 +21,6 @@ function fallbackLabel(machineId: string): string {
   return `machine-${idPrefix || "unknown"}`;
 }
 
-/** Convert a human-readable host name to the shared public-label grammar. */
 export function sanitizeMachineLabelBase(
   desiredName: string,
   machineId: string,
@@ -45,50 +46,41 @@ function labelWithSuffix(base: string, ordinal: number): string {
   return `${stem}${suffix}`;
 }
 
-/** Affected-row count from either driver shape: better-sqlite3 `{changes}` or
- * D1 `{meta: {changes}}`. Anything else is a broken driver — fail fast. */
 function affectedRows(result: unknown): number {
-  if (typeof result === "object" && result !== null) {
-    if ("changes" in result && typeof result.changes === "number") {
-      return result.changes;
-    }
-    if (
-      "meta" in result &&
-      typeof result.meta === "object" &&
-      result.meta !== null &&
-      "changes" in result.meta &&
-      typeof result.meta.changes === "number"
-    ) {
-      return result.meta.changes;
-    }
+  const count = affectedRowCount(result);
+  if (count === null) {
+    throw new Error("machine label update did not report affected rows");
   }
-  throw new Error("machine label update did not report affected rows");
+  return count;
 }
 
 interface MachineLabelAssignmentHooks {
-  /** Test/control barrier before the one atomic source+claim update. */
   beforeAttach?: (candidate: string) => Promise<void>;
 }
 
 function isLabelCollision(error: unknown): boolean {
-  return error instanceof Error && /unique constraint/iu.test(error.message);
+  if (!(error instanceof Error)) return false;
+  return (
+    /unique constraint/iu.test(error.message) || isLabelCollision(error.cause)
+  );
 }
 
-/** Assign once, suffixing through the namespace on collisions. */
 export async function assignMachineLabel(
   db: ConnectDb,
   machineId: string,
   desiredName: string,
   hooks: MachineLabelAssignmentHooks = {},
 ): Promise<string | null> {
-  const row = await db
-    .select({
-      subdomain: machine.subdomain,
-      revokedAt: machine.revokedAt,
-    })
-    .from(machine)
-    .where(eq(machine.id, machineId))
-    .get();
+  const row = await first(
+    db
+      .select({
+        subdomain: machine.subdomain,
+        revokedAt: machine.revokedAt,
+      })
+      .from(machine)
+      .where(eq(machine.id, machineId))
+      .limit(1),
+  );
   if (!row) return null;
   if (row.subdomain !== null) return row.subdomain;
   if (row.revokedAt !== null) return null;
@@ -99,8 +91,6 @@ export async function assignMachineLabel(
     await hooks.beforeAttach?.(candidate);
     let updateResult: unknown;
     try {
-      // machine_label_claim_update runs inside this SQLite statement. Its
-      // global UNIQUE insert and the source update commit or roll back together.
       updateResult = await db
         .update(machine)
         .set({ subdomain: candidate })
@@ -110,19 +100,20 @@ export async function assignMachineLabel(
             isNull(machine.subdomain),
             isNull(machine.revokedAt),
           ),
-        )
-        .run();
+        );
     } catch (error) {
       if (isLabelCollision(error)) continue;
       throw error;
     }
     if (affectedRows(updateResult) === 1) return candidate;
 
-    const current = await db
-      .select({ subdomain: machine.subdomain, revokedAt: machine.revokedAt })
-      .from(machine)
-      .where(eq(machine.id, machineId))
-      .get();
+    const current = await first(
+      db
+        .select({ subdomain: machine.subdomain, revokedAt: machine.revokedAt })
+        .from(machine)
+        .where(eq(machine.id, machineId))
+        .limit(1),
+    );
     if (!current || current.revokedAt !== null) return null;
     if (current.subdomain !== null) return current.subdomain;
   }
@@ -142,22 +133,15 @@ function jsonError(error: string, status: number): Response {
   return Response.json({ error }, { status });
 }
 
-/** `POST /api/connect/machine-label`, authenticated by the daemon credential. */
 export async function handleAssignMachineLabel(
   request: Request,
   env: Env,
 ): Promise<Response> {
   if (request.method !== "POST") {
-    return new Response(JSON.stringify({ error: "method_not_allowed" }), {
-      status: 405,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        allow: "POST",
-      },
-    });
+    return methodNotAllowed("POST");
   }
 
-  const db = drizzle(env.DB, { schema });
+  const { db } = openGateDb(env);
   const credential = request.headers.get(MACHINE_CREDENTIAL_HEADER) ?? "";
   const body: unknown = await request.json().catch(() => null);
   if (

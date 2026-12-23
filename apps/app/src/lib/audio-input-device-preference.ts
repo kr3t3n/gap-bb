@@ -12,8 +12,7 @@ function isStoredAudioInputDeviceId(
   value: string,
 ): value is NonNullable<PreferredAudioInputDeviceId> {
   return (
-    value.trim().length > 0 &&
-    value.length <= MAX_AUDIO_INPUT_DEVICE_ID_LENGTH
+    value.trim().length > 0 && value.length <= MAX_AUDIO_INPUT_DEVICE_ID_LENGTH
   );
 }
 
@@ -41,7 +40,7 @@ const audioInputDevicePreferenceAtom =
     { getOnInit: true },
   );
 
-export function buildAudioInputConstraints(
+function buildAudioInputConstraints(
   preferredDeviceId: PreferredAudioInputDeviceId,
 ): MediaStreamConstraints {
   if (preferredDeviceId === null) {
@@ -53,6 +52,53 @@ export function buildAudioInputConstraints(
       deviceId: { exact: preferredDeviceId },
     },
   };
+}
+
+function canTryAnotherMicrophone(error: unknown): boolean {
+  return (
+    error instanceof DOMException &&
+    [
+      "OverconstrainedError",
+      "NotFoundError",
+      "DevicesNotFoundError",
+      "NotReadableError",
+      "TrackStartError",
+    ].includes(error.name)
+  );
+}
+
+export async function requestAudioInputStream(
+  mediaDevices: Pick<MediaDevices, "getUserMedia" | "enumerateDevices">,
+  preferredDeviceId: PreferredAudioInputDeviceId,
+): Promise<MediaStream> {
+  let lastError: unknown;
+  const candidates =
+    preferredDeviceId === null ? [null] : [preferredDeviceId, null];
+  for (const deviceId of candidates) {
+    try {
+      return await mediaDevices.getUserMedia(
+        buildAudioInputConstraints(deviceId),
+      );
+    } catch (error) {
+      if (!canTryAnotherMicrophone(error)) throw error;
+      lastError = error;
+    }
+  }
+  const devices = await mediaDevices.enumerateDevices();
+  const tried = new Set([preferredDeviceId, "default", ""]);
+  for (const device of devices) {
+    if (device.kind !== "audioinput" || tried.has(device.deviceId)) continue;
+    tried.add(device.deviceId);
+    try {
+      return await mediaDevices.getUserMedia(
+        buildAudioInputConstraints(device.deviceId),
+      );
+    } catch (error) {
+      if (!canTryAnotherMicrophone(error)) throw error;
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
 
 export function useAudioInputDevicePreference() {

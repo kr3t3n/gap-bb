@@ -1,40 +1,22 @@
 import type { ThreadEvent } from "@bb/domain";
+import { createItemRecordStore, type ItemRecordStore } from "./item-records.js";
 import type {
   BuildEventProjectionMessagesOptions,
   EventProjectionMessage,
   EventProjectionTurnStatus,
 } from "./event-projection-types.js";
 import {
-  flushBufferedAssistantMessages,
-  flushBufferedAssistantMessagesForTurn,
-  type AssistantStreamProjectionState,
-} from "./assistant-stream-projection.js";
-import {
   finalizeOperationMessage,
   interruptOperationMessage,
 } from "./parse-operation-message.js";
 import {
-  flushActiveToolCell,
-  flushPendingToolActivityOutput,
-  interruptPendingToolActivity,
-} from "./tool-activity-projection.js";
-import { createToolActivityState } from "./tool-activity-projection.js";
-import {
   createOperationProjectionState,
-  flushPendingFileEditOutput,
   interruptOpenCompactions,
   type CompactionTurnFinalizationStatus,
   type OperationProjectionState,
 } from "./operation-projection.js";
 import type { EventMeta } from "./event-decode.js";
-import {
-  createReasoningProjectionState,
-  finalizeOpenReasoningLifecycles,
-  finalizeOpenReasoningLifecyclesForTurn,
-  type ReasoningProjectionState,
-} from "./reasoning-lifecycle-projection.js";
 import { shouldPreservePendingMessages } from "./user-message-parsing.js";
-import type { BackgroundTaskProjectionState } from "./background-task-projection.js";
 
 export interface CompactionTurnFinalization {
   status: CompactionTurnFinalizationStatus;
@@ -49,17 +31,13 @@ interface TurnPendingFinalization {
   completedAt: number;
   status: TurnPendingFinalizationStatus;
 }
-export interface PendingDelegationTurnLink {
-  callId: string;
-  parentTurnId: string;
-}
 type TurnCompletedStatus = Extract<
   ThreadEvent,
   { type: "turn/completed" }
 >["status"];
 
 interface CompleteTurnArgs {
-  completedAt: number;
+  meta: EventMeta;
   state: ProjectionState;
   status: TurnCompletedStatus;
   turnId: string;
@@ -76,26 +54,15 @@ interface ThreadInterruptedArgs {
   threadId: string;
 }
 
-export interface ProjectionState
-  extends
-    AssistantStreamProjectionState,
-    OperationProjectionState,
-    ReasoningProjectionState,
-    BackgroundTaskProjectionState {
+export interface ProjectionState extends OperationProjectionState {
+  items: ItemRecordStore;
   seenUserKeys: Set<string>;
   openTurnIds: Set<string>;
   closedTurnIds: Set<string>;
   pendingFinalizationByTurnId: Map<string, TurnPendingFinalization>;
   threadInterruptedAt: number | null;
-  delegationParentToolCallIdsByProviderThreadId: Map<string, string>;
   delegationParentToolCallIdsByTurnId: Map<string, string>;
-  delegationTurnIdsByCallId: Map<string, string>;
   suppressedAcceptedRootParentToolCallIdsByTurnId: Map<string, string>;
-  pendingDelegationTurnLinksByProviderThreadId: Map<
-    string,
-    PendingDelegationTurnLink[]
-  >;
-  delegatedTurnLinkCallIds: Set<string>;
 }
 
 export function createProjectionState(): ProjectionState {
@@ -107,19 +74,9 @@ export function createProjectionState(): ProjectionState {
     closedTurnIds: new Set(),
     pendingFinalizationByTurnId: new Map(),
     threadInterruptedAt: null,
-    openAssistantMessagesByKey: new Map(),
-    assistantTextBuffersByKey: new Map(),
-    visibleAssistantMessageKeys: new Set(),
-    finalizedAssistantMessageKeys: new Set(),
-    ...createReasoningProjectionState(),
-    delegationParentToolCallIdsByProviderThreadId: new Map(),
+    items: createItemRecordStore(),
     delegationParentToolCallIdsByTurnId: new Map(),
-    delegationTurnIdsByCallId: new Map(),
     suppressedAcceptedRootParentToolCallIdsByTurnId: new Map(),
-    pendingDelegationTurnLinksByProviderThreadId: new Map(),
-    delegatedTurnLinkCallIds: new Set(),
-    toolActivity: createToolActivityState(),
-    backgroundTasksByItemId: new Map(),
   };
 }
 
@@ -139,11 +96,10 @@ export function onTurnCompleted(args: CompleteTurnArgs): void {
   args.state.openTurnIds.delete(args.turnId);
   if (args.status === "interrupted") {
     args.state.pendingFinalizationByTurnId.set(args.turnId, {
-      completedAt: args.completedAt,
+      completedAt: args.meta.createdAt,
       status: "interrupted",
     });
   }
-  finalizeOpenReasoningLifecyclesForTurn(args.state, args.turnId);
 }
 
 export function onThreadInterrupted(args: ThreadInterruptedArgs): void {
@@ -160,75 +116,70 @@ export function onThreadInterrupted(args: ThreadInterruptedArgs): void {
     });
   }
   closeOpenTurns(args.state);
-  finalizeOpenReasoningLifecycles(args.state);
 }
 
-export function flushProjectionBufferedOutputs(state: ProjectionState): void {
-  flushBufferedAssistantMessages(state);
-  flushPendingToolActivityOutput(state);
-  flushPendingFileEditOutput(state);
-}
-
-export function flushProjectionBufferedOutputsAfterTurnCompleted(
-  state: ProjectionState,
-  turnId: string,
-): void {
-  flushBufferedAssistantMessagesForTurn(state, turnId);
-  // Tool and file-edit buffers predate turn-scoped assistant buffering. Their
-  // call identity is not uniformly scope-qualified, so retain the established
-  // global flush behavior until that state is redesigned end to end.
-  flushPendingToolActivityOutput(state);
-  flushPendingFileEditOutput(state);
-}
-
-function finalizePendingMessages(args: FinalizeProjectionMessagesArgs): void {
-  const shouldPreservePending = shouldPreservePendingMessages(
-    args.options?.threadStatus,
-  );
-  const shouldFinalizeBufferedAssistants =
-    args.options?.threadStatus !== undefined && !shouldPreservePending;
-  if (shouldPreservePending) {
-    flushActiveToolCell(args.state);
-    return;
-  }
-
-  flushPendingToolActivityOutput(args.state);
-  flushPendingFileEditOutput(args.state);
-  interruptPendingToolActivity(args.state, {
-    completedAt: args.state.threadInterruptedAt,
-  });
-
-  for (const fileEdits of args.state.fileEditsByCallId.values()) {
-    for (const fileEdit of fileEdits) {
-      if (fileEdit.status === "pending") {
-        fileEdit.status = "interrupted";
-      }
-    }
-  }
-
-  if (shouldFinalizeBufferedAssistants) {
-    flushBufferedAssistantMessages(args.state);
-  }
-
-  for (const message of args.state.messages) {
-    if (message.kind !== "operation") continue;
-    // Pi can start automatic compaction after it has completed the owning
-    // turn. The thread is idle while that background lifecycle is still in
-    // flight, so idle alone is not evidence that the compaction stopped. Keep
-    // it pending until an explicit completion, provider error, or thread
-    // interruption settles it.
+function callIdsWithRunningBackgroundTasks(
+  messages: readonly EventProjectionMessage[],
+): Set<string> {
+  const callIds = new Set<string>();
+  for (const message of messages) {
     if (
-      args.options?.threadStatus === "idle" &&
-      message.opType === "compaction" &&
-      message.scope.kind === "turn" &&
-      args.state.closedTurnIds.has(message.scope.turnId)
+      message.kind === "workflow" &&
+      message.status === "pending" &&
+      message.parentToolCallId
     ) {
-      continue;
+      callIds.add(message.parentToolCallId);
     }
-    finalizeOperationMessage(message, args.options);
   }
+  return callIds;
+}
 
-  flushActiveToolCell(args.state);
+function interruptPendingToolMessage(
+  state: ProjectionState,
+  message: EventProjectionMessage,
+  stillRunningCallIds: ReadonlySet<string>,
+  completedAt: number | null,
+): void {
+  switch (message.kind) {
+    case "command":
+    case "tool-call":
+    case "delegation":
+      if (
+        message.status === "pending" &&
+        !stillRunningCallIds.has(message.callId)
+      ) {
+        message.status = "interrupted";
+        message.completedAt = completedAt;
+        if (message.kind === "command") {
+          message.output =
+            state.items.currentByItemId.get(message.callId)?.output ??
+            message.output;
+        }
+        message.output ||= "Tool execution interrupted";
+        if (
+          message.kind !== "delegation" &&
+          message.approvalStatus === "waiting_for_approval"
+        ) {
+          message.approvalStatus = null;
+        }
+      }
+      break;
+    case "web-search":
+    case "web-fetch":
+    case "image-generation":
+    case "image-view":
+    case "file-read":
+    case "search":
+    case "plan-steps":
+    case "extension":
+      if (message.status === "pending") {
+        message.status = "interrupted";
+        message.completedAt = completedAt;
+      }
+      break;
+    default:
+      break;
+  }
 }
 
 function getMessageTurnFinalization(
@@ -276,6 +227,12 @@ function finalizePendingMessageForInterruptedTurn(
         message.lifecycle = "interrupted";
       }
       return;
+    case "plugin-form-lifecycle":
+      if (message.status === "pending") {
+        message.status = "interrupted";
+        message.lifecycle = "cancelled";
+      }
+      return;
     case "assistant-text":
     case "delegation":
     case "error":
@@ -284,33 +241,70 @@ function finalizePendingMessageForInterruptedTurn(
   }
 }
 
-function finalizeInterruptedTurnPendingMessages(state: ProjectionState): void {
-  if (state.pendingFinalizationByTurnId.size === 0) {
+function isPendingInTurns(
+  message: EventProjectionMessage,
+  turnIds: ReadonlyMap<string, TurnPendingFinalization>,
+): boolean {
+  return (
+    message.scope.kind === "turn" &&
+    turnIds.has(message.scope.turnId) &&
+    "status" in message &&
+    message.status === "pending"
+  );
+}
+
+export function interruptedTurnFinalizationChangesState(
+  state: ProjectionState,
+  itemMessages: readonly EventProjectionMessage[],
+): boolean {
+  const turnIds = state.pendingFinalizationByTurnId;
+  return (
+    turnIds.size > 0 &&
+    (state.messages.some((message) => isPendingInTurns(message, turnIds)) ||
+      itemMessages.some((message) => isPendingInTurns(message, turnIds)))
+  );
+}
+
+export function finalizeProjectionState({
+  state,
+  options,
+}: FinalizeProjectionMessagesArgs): void {
+  const preservePending = shouldPreservePendingMessages(options?.threadStatus);
+  if (preservePending && state.pendingFinalizationByTurnId.size === 0) {
     return;
   }
 
-  for (const [turnId, finalization] of state.pendingFinalizationByTurnId) {
-    interruptPendingToolActivity(state, {
-      completedAt: finalization.completedAt,
-      turnIds: new Set([turnId]),
-    });
-  }
-
+  const stillRunningCallIds = callIdsWithRunningBackgroundTasks(state.messages);
   for (const message of state.messages) {
     const finalization = getMessageTurnFinalization(
       message,
       state.pendingFinalizationByTurnId,
     );
-    if (!finalization) {
+    if (!finalization && preservePending) continue;
+
+    interruptPendingToolMessage(
+      state,
+      message,
+      stillRunningCallIds,
+      finalization?.completedAt ?? state.threadInterruptedAt,
+    );
+    if (finalization) {
+      finalizePendingMessageForInterruptedTurn(message, finalization);
       continue;
     }
-    finalizePendingMessageForInterruptedTurn(message, finalization);
-  }
-}
 
-export function finalizeProjectionState(
-  args: FinalizeProjectionMessagesArgs,
-): void {
-  finalizeInterruptedTurnPendingMessages(args.state);
-  finalizePendingMessages(args);
+    if (message.kind === "file-edit" && message.status === "pending") {
+      message.status = "interrupted";
+    }
+    if (message.kind !== "operation") continue;
+    if (
+      options?.threadStatus === "idle" &&
+      message.opType === "compaction" &&
+      message.scope.kind === "turn" &&
+      state.closedTurnIds.has(message.scope.turnId)
+    ) {
+      continue;
+    }
+    finalizeOperationMessage(message, options);
+  }
 }

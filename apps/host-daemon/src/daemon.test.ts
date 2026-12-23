@@ -1,11 +1,11 @@
+import { HOST_DAEMON_RESTART_EXIT_CODE } from "@bb/config/machine-service";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it, vi } from "vitest";
 import { createDaemon } from "./daemon.js";
 import { acquireDaemonLock, DAEMON_LOCK_FILE_NAME } from "./lock.js";
 
-const tempDirs: string[] = [];
 type SignalListener = () => void;
 
 class FakeSignalSource {
@@ -28,12 +28,6 @@ class FakeSignalSource {
   }
 }
 
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
 function createLogger() {
   return {
     debug: vi.fn(),
@@ -42,14 +36,6 @@ function createLogger() {
     error: vi.fn(),
   };
 }
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
-});
 
 describe("daemon lifecycle", () => {
   it("prevents a second instance from acquiring the lock", async () => {
@@ -93,7 +79,7 @@ describe("daemon lifecycle", () => {
     });
 
     await daemon.start();
-    await daemon.shutdown("test");
+    await daemon.shutdown("test", 0);
 
     const reacquired = await acquireDaemonLock(dataDir);
     await reacquired();
@@ -107,6 +93,7 @@ describe("daemon lifecycle", () => {
     const startupFailure = new Error("server unavailable");
     const shutdownRuntimes = vi.fn(async () => undefined);
     const releaseLock = vi.fn(async () => undefined);
+    const exitProcess = vi.fn();
     const daemon = createDaemon({
       identity: {
         hostId: "host-1",
@@ -119,6 +106,7 @@ describe("daemon lifecycle", () => {
       },
       releaseLock,
       shutdownRuntimes,
+      exitProcess,
     });
 
     await expect(daemon.start()).rejects.toBe(startupFailure);
@@ -126,6 +114,7 @@ describe("daemon lifecycle", () => {
 
     expect(shutdownRuntimes).toHaveBeenCalledOnce();
     expect(releaseLock).toHaveBeenCalledOnce();
+    expect(exitProcess).not.toHaveBeenCalled();
     expect(logger.info).toHaveBeenCalledWith(
       { mode: "shutdown", reason: "startup-failed" },
       "Shutting down host daemon",
@@ -172,7 +161,7 @@ describe("daemon lifecycle", () => {
 
     await daemon.start();
 
-    await expect(daemon.shutdown("test")).rejects.toThrow("release failed");
+    await expect(daemon.shutdown("test", 0)).rejects.toThrow("release failed");
     await expect(daemon.waitUntilStopped()).rejects.toThrow("release failed");
     expect(logger.error).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -203,8 +192,6 @@ describe("daemon lifecycle", () => {
     await daemon.start();
     signalSource.emit("SIGTERM");
     await expect(daemon.waitUntilStopped()).rejects.toThrow("release failed");
-    // The signal listener logs through stop(...).catch(...), which can run
-    // after waitUntilStopped observes the shutdown failure.
     await vi.waitFor(() => {
       expect(logger.error).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -216,9 +203,9 @@ describe("daemon lifecycle", () => {
     });
   });
 
-  it("forces the process to exit when a shutdown step never finishes", async () => {
+  it("forces the requested exit status when a shutdown step never finishes", async () => {
     const logger = createLogger();
-    const forceExit = vi.fn();
+    const exitProcess = vi.fn();
     const daemon = createDaemon({
       identity: {
         hostId: "host-1",
@@ -227,25 +214,99 @@ describe("daemon lifecycle", () => {
       },
       logger,
       releaseLock: () => new Promise<void>(() => undefined),
-      forceExit,
+      exitProcess,
       shutdownExitGraceMs: 10,
     });
 
     await daemon.start();
-    void daemon.shutdown("self-update");
+    void daemon.shutdown("daemon-lock-lost", 1);
 
     await vi.waitFor(() => {
-      expect(forceExit).toHaveBeenCalledWith(0);
+      expect(exitProcess).toHaveBeenCalledWith(1);
     });
     expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ reason: "self-update" }),
+      expect.objectContaining({ reason: "daemon-lock-lost" }),
       "Host daemon shutdown did not end the process; forcing exit so the service manager can restart it.",
     );
   });
 
-  it("forces the process to exit when cleanup succeeds but the event loop stays alive", async () => {
+  it("exits the process immediately after clean shutdown", async () => {
     const logger = createLogger();
-    const forceExit = vi.fn();
+    const lifecycle: string[] = [];
+    const exitProcess = vi.fn(() => lifecycle.push("exitProcess"));
+    const daemon = createDaemon({
+      identity: {
+        hostId: "host-1",
+        hostName: "test-host",
+        instanceId: "instance-1",
+      },
+      logger,
+      flushEvents: async () => {
+        lifecycle.push("flushEvents");
+      },
+      shutdownRuntimes: async () => {
+        lifecycle.push("shutdownRuntimes");
+      },
+      releaseLock: async () => {
+        lifecycle.push("releaseLock");
+      },
+      exitProcess,
+      shutdownExitGraceMs: 60_000,
+    });
+
+    await daemon.start();
+    await daemon.shutdown("self-update", HOST_DAEMON_RESTART_EXIT_CODE);
+
+    expect(lifecycle).toEqual([
+      "flushEvents",
+      "shutdownRuntimes",
+      "releaseLock",
+      "exitProcess",
+    ]);
+    expect(exitProcess).toHaveBeenCalledWith(HOST_DAEMON_RESTART_EXIT_CODE);
+  });
+
+  it("escalates an active clean shutdown after daemon lock loss", async () => {
+    const logger = createLogger();
+    const exitProcess = vi.fn();
+    let finishRelease: () => void = () => undefined;
+    const releaseBlocked = new Promise<void>((resolve) => {
+      finishRelease = resolve;
+    });
+    const releaseLock = vi.fn(async () => releaseBlocked);
+    const daemon = createDaemon({
+      identity: {
+        hostId: "host-1",
+        hostName: "test-host",
+        instanceId: "instance-1",
+      },
+      logger,
+      releaseLock,
+      exitProcess,
+      shutdownExitGraceMs: 60_000,
+    });
+
+    await daemon.start();
+    const signalShutdown = daemon.shutdown("SIGTERM", 0);
+    await vi.waitFor(() => {
+      expect(releaseLock).toHaveBeenCalledOnce();
+    });
+    const lockLossShutdown = daemon.shutdown("daemon-lock-lost", 1);
+    finishRelease();
+    await Promise.all([signalShutdown, lockLossShutdown]);
+
+    expect(exitProcess).toHaveBeenCalledOnce();
+    expect(exitProcess).toHaveBeenCalledWith(1);
+  });
+
+  it("exits promptly when a signal requests shutdown during startup", async () => {
+    const logger = createLogger();
+    const signalSource = new FakeSignalSource();
+    const exitProcess = vi.fn();
+    let resolveStartup: () => void = () => undefined;
+    const startup = new Promise<void>((resolve) => {
+      resolveStartup = resolve;
+    });
     const daemon = createDaemon({
       identity: {
         hostId: "host-1",
@@ -254,15 +315,23 @@ describe("daemon lifecycle", () => {
       },
       logger,
       releaseLock: async () => undefined,
-      forceExit,
-      shutdownExitGraceMs: 10,
+      onStart: async () => startup,
+      signalSource,
+      exitProcess,
+      shutdownExitGraceMs: 60_000,
     });
 
-    await daemon.start();
-    await daemon.shutdown("self-update");
+    const startPromise = daemon.start();
+    signalSource.emit("SIGTERM");
+    await daemon.waitUntilStopped();
 
-    await vi.waitFor(() => {
-      expect(forceExit).toHaveBeenCalledWith(0);
-    });
+    expect(exitProcess).toHaveBeenCalledWith(0);
+    expect(logger.info).not.toHaveBeenCalledWith(
+      expect.anything(),
+      "Host daemon started",
+    );
+
+    resolveStartup();
+    await startPromise;
   });
 });

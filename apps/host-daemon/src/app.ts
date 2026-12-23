@@ -1,4 +1,8 @@
+import { HOST_DAEMON_RESTART_EXIT_CODE } from "@bb/config/machine-service";
+import { startDesktopBrowserBroker } from "./desktop-browser-broker.js";
+import { MachineEnvironment } from "./machine-environment.js";
 import { CommandRouter } from "./command-router.js";
+import { cancelEnvironmentHooks } from "./command-handlers/environment-hook.js";
 import { createDaemon, type HostDaemon } from "./daemon.js";
 import {
   createEventSink,
@@ -11,11 +15,14 @@ import {
 } from "./interactive-request-registry.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { startHostDaemonHealthMonitor } from "./host-daemon-health-monitor.js";
-import { shutdownDefaultProviderMaintenanceRuntimes } from "./command-dispatch-support.js";
 import { startLocalApiServer, type LocalApiServer } from "./local-api.js";
 import type { HostDaemonLocalApiConfig } from "./local-api-config.js";
 import type { HostDaemonLogger } from "./logger.js";
-import type { HostDaemonDaemonWsMessage } from "@bb/host-daemon-contract";
+import type {
+  HostDaemonDaemonWsMessage,
+  HostDaemonInteractiveRequestKey,
+  HostDaemonOpenThreadWork,
+} from "@bb/host-daemon-contract";
 import {
   RuntimeManager,
   type RuntimeManagerReapIdleProviderSessionsArgs,
@@ -24,10 +31,7 @@ import {
 } from "./runtime-manager.js";
 import { WatchManager } from "./watch-manager.js";
 import { ConnectTunnelClient } from "./connect-tunnel/index.js";
-import {
-  TerminalManager,
-  type TerminalManagerOptions,
-} from "./terminals/terminal-manager.js";
+import { TerminalManager } from "./terminals/terminal-manager.js";
 import {
   createServerClient,
   ServerResponseError,
@@ -45,33 +49,68 @@ import {
 } from "./server-connection.js";
 import { runtimeErrorLogFields, summarizeError } from "./error-utils.js";
 import { ensureThreadStorageRoot } from "./thread-storage-root.js";
-import type { AgentRuntimeOptions } from "@bb/agent-runtime";
-import { createProtocolSelfUpdater } from "./protocol-self-update.js";
 import {
-  type HostType,
-  type ToolCallRequest,
-  type ToolCallResponse,
-} from "@bb/domain";
+  createRuntimeShellEnvCache,
+  type RuntimeShellEnvRefreshArgs,
+} from "./runtime-shell-env-cache.js";
+import type {
+  AgentRuntime,
+  AgentRuntimeOptions,
+  RuntimeOpenBackgroundWork,
+} from "@bb/agent-runtime";
+import { createProtocolSelfUpdater } from "./protocol-self-update.js";
+import type { ServerRouteResolver } from "./server-routes.js";
 import {
   disposeParcelWatcherBackend,
   type HostWatcher,
 } from "@bb/host-watcher";
 import { PluginHostManager } from "./plugin-host-manager.js";
+import {
+  createMachineFactsReader,
+  type MachineFactsReader,
+} from "./machine-facts.js";
+import { resolveHostPlatform } from "./host-platform.js";
+import type { SkillTreeTransport } from "./skill-trees.js";
+import { writeMachineSuspensionMarker } from "./suspension-marker.js";
+import {
+  defaultServerMoveServiceOptions,
+  ServerMoveService,
+} from "./server-move/service.js";
 
 interface SessionState {
   value: string | null;
 }
 
 const INTERACTIVE_INTERRUPT_RETRY_DELAY_MS = 1_000;
-const IDLE_PROVIDER_SESSION_REAP_AFTER_MS = 30 * 60 * 1000;
+const INTERACTIVE_INTERRUPT_MAX_RETRY_DELAY_MS = 60_000;
 const IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS = 5 * 60 * 1000;
 const RUNTIME_SHELL_ENV_REFRESH_TTL_MS = 10_000;
+const ENDED_INTERACTIVE_REQUEST_REASON =
+  "The question was closed while the host was disconnected";
 
-type RuntimeShellEnv = NonNullable<AgentRuntimeOptions["shellEnv"]>;
-
-interface RuntimeShellEnvRefreshEntry {
-  expiresAtMs: number;
-  promise: Promise<RuntimeShellEnv>;
+function collectOpenThreadWork(args: {
+  backgroundWork: readonly RuntimeOpenBackgroundWork[];
+  interactiveRequests: readonly HostDaemonInteractiveRequestKey[];
+}): HostDaemonOpenThreadWork[] {
+  const byThreadId = new Map<string, HostDaemonOpenThreadWork>();
+  const threadWork = (threadId: string): HostDaemonOpenThreadWork => {
+    const existing = byThreadId.get(threadId);
+    if (existing) return existing;
+    const created: HostDaemonOpenThreadWork = {
+      threadId,
+      backgroundItemIds: [],
+      interactiveRequests: [],
+    };
+    byThreadId.set(threadId, created);
+    return created;
+  };
+  for (const work of args.backgroundWork) {
+    threadWork(work.threadId).backgroundItemIds.push(...work.itemIds);
+  }
+  for (const request of args.interactiveRequests) {
+    threadWork(request.threadId).interactiveRequests.push(request);
+  }
+  return [...byThreadId.values()];
 }
 
 interface IdleProviderSessionReaperTimer {
@@ -85,6 +124,7 @@ type IdleProviderSessionReaperIntervalFn = (
 ) => IdleProviderSessionReaperTimer;
 
 interface IdleProviderSessionReaper {
+  setTimeoutMinutes(value: number): void;
   stop(): void;
 }
 
@@ -97,41 +137,39 @@ interface IdleProviderSessionReaperRuntimeManager {
 interface StartIdleProviderSessionReaperArgs {
   logger: HostDaemonLogger;
   nowMs: () => number;
-  resolveProviderSessionReapingEnabled: () => Promise<boolean>;
   runtimeManager: IdleProviderSessionReaperRuntimeManager;
   setIntervalFn: IdleProviderSessionReaperIntervalFn;
 }
 
 interface CreateHostDaemonAppOptions {
   dataDir: string;
-  serverUrl: string;
+  routes: ServerRouteResolver;
   hostKey: string;
   bridgeBundleDir?: string;
-  hostType: HostType;
   hostId: string;
   hostName: string;
   instanceId: string;
   appUrl?: string;
   devAppPort?: number;
   logger: HostDaemonLogger;
-  machineCredential?: string;
-  connectMachineId?: string;
   autoUpdate?: boolean;
+  supervised?: boolean;
   releaseLock: () => Promise<void>;
   localApiConfig: HostDaemonLocalApiConfig | null;
   createRuntime?: RuntimeManagerOptions["createRuntime"];
   runtimeShellEnv?: AgentRuntimeOptions["shellEnv"];
+  localAccessToken?: AgentRuntimeOptions["localAccessToken"];
   runtimeShellEnvResolvedAtMs?: number;
   resolveRuntimeShellEnv?: () => Promise<
     NonNullable<AgentRuntimeOptions["shellEnv"]>
   >;
   nowMs?: () => number;
   hostWatcher?: HostWatcher;
-  onToolCall?: (request: ToolCallRequest) => Promise<ToolCallResponse>;
+  machineFacts?: MachineFactsReader;
   fetchFn?: FetchFn;
   createWebSocket?: CreateReconnectingWebSocket;
   closeMachineAuthProxy?: () => Promise<void>;
-  forceExit?: (code: number) => void;
+  exitProcess?: (code: number) => void;
 }
 
 export interface HostDaemonApp {
@@ -146,37 +184,37 @@ export interface HostDaemonApp {
   connection: ServerConnection;
 }
 
-interface PendingInteractiveInterruptRequest {
-  providerId: string;
-  reason: string;
-  threadIds: readonly string[];
-}
+type PendingInteractiveInterruptRequest =
+  | {
+      kind: "threads";
+      providerId: string;
+      reason: string;
+      threadIds: readonly string[];
+    }
+  | {
+      kind: "withdrawn";
+      reason: string;
+      request: HostDaemonInteractiveRequestKey;
+    };
+
+const WITHDRAWN_INTERACTIVE_REQUEST_REASON =
+  "The agent stopped waiting for this answer";
 
 export function startIdleProviderSessionReaper(
   args: StartIdleProviderSessionReaperArgs,
 ): IdleProviderSessionReaper {
+  let timeoutMinutes: number | null = null;
   let running = false;
   const timer = args.setIntervalFn(() => {
-    if (running) {
+    if (running || timeoutMinutes === null) {
       return;
     }
     running = true;
-    void args
-      .resolveProviderSessionReapingEnabled()
-      .catch((error) => {
-        args.logger.warn(
-          { ...runtimeErrorLogFields(error) },
-          "Failed to read idle provider session experiment policy",
-        );
-        return false;
+    void args.runtimeManager
+      .reapIdleProviderSessions({
+        idleForMs: timeoutMinutes * 60_000,
+        nowMs: args.nowMs(),
       })
-      .then((providerSessionReapingEnabled) =>
-        args.runtimeManager.reapIdleProviderSessions({
-          idleForMs: IDLE_PROVIDER_SESSION_REAP_AFTER_MS,
-          nowMs: args.nowMs(),
-          providerSessionReapingEnabled,
-        }),
-      )
       .then((result) => {
         if (result.reapedSessions.length === 0) {
           return;
@@ -208,6 +246,9 @@ export function startIdleProviderSessionReaper(
   }, IDLE_PROVIDER_SESSION_REAP_INTERVAL_MS);
   timer.unref();
   return {
+    setTimeoutMinutes(value) {
+      timeoutMinutes = value;
+    },
     stop() {
       timer.clear();
     },
@@ -228,6 +269,10 @@ interface MaybeInvalidateSessionArgs {
 export async function createHostDaemonApp(
   options: CreateHostDaemonAppOptions,
 ): Promise<HostDaemonApp> {
+  const machineEnvironment = new MachineEnvironment(
+    process.env,
+    options.runtimeShellEnv ?? {},
+  );
   const threadStorageRootPath = await ensureThreadStorageRoot(options.dataDir);
   const dataDirSkillsRootPath = await ensureDataDirSkillsRootPath(
     options.dataDir,
@@ -249,6 +294,7 @@ export async function createHostDaemonApp(
   let flushPendingInteractiveInterruptsPromise: Promise<void> | null = null;
   let interactiveInterruptRetryTimeout: ReturnType<typeof setTimeout> | null =
     null;
+  let interactiveInterruptRetryDelayMs = INTERACTIVE_INTERRUPT_RETRY_DELAY_MS;
   let eventSink: EventSink;
   let handleServerSessionInvalidated = (
     _args: HandleServerSessionInvalidatedArgs,
@@ -288,42 +334,72 @@ export async function createHostDaemonApp(
     }
   }
 
-  async function flushThreadEventsBeforeInteractiveRegistration(): Promise<void> {
-    // Interactive registration creates server-owned turn-scoped timeline state,
-    // so the server must first observe the provider turn/started for that turn.
+  async function flushThreadEvents(): Promise<void> {
     await eventSink.flush();
   }
 
-  async function flushThreadEventsBeforeToolCall(): Promise<void> {
-    // Dynamic tool calls can append server-owned turn-scoped events, so the
-    // server must first observe any provider turn/started already emitted.
-    await eventSink.flush();
-  }
-
+  const routes = options.routes;
+  const serverUrl = routes.anchorUrl;
+  const machineFacts =
+    options.machineFacts ??
+    createMachineFactsReader({
+      platform: resolveHostPlatform(),
+      logger: options.logger,
+    });
   const serverClient = createServerClient({
-    serverUrl: options.serverUrl,
+    target: () => routes.active(),
+    guardedDownloadTarget: () => routes.guardedDownloadTarget(),
+    hasMachineCredential: () => routes.connectGate() !== null,
+    machineFacts: () => machineFacts.read(),
     hostKey: options.hostKey,
     logger: options.logger,
-    machineCredential: options.machineCredential,
     getSessionId: () => {
       if (!sessionState.value) {
         throw new Error("Server session is not open");
       }
       return sessionState.value;
     },
-    beforeInteractiveRequestRegistrationAttempt:
-      flushThreadEventsBeforeInteractiveRegistration,
+    beforeInteractiveRequestRegistrationAttempt: flushThreadEvents,
     fetchFn: options.fetchFn,
   });
 
   function buildInteractiveInterruptKey(
     request: PendingInteractiveInterruptRequest,
   ): string {
-    return [
-      request.providerId,
-      request.reason,
-      [...request.threadIds].sort().join(","),
-    ].join("|");
+    switch (request.kind) {
+      case "threads":
+        return [
+          request.kind,
+          request.providerId,
+          request.reason,
+          [...request.threadIds].sort().join(","),
+        ].join("|");
+      case "withdrawn":
+        return [
+          request.kind,
+          request.request.threadId,
+          request.request.providerId,
+          request.request.providerThreadId,
+          request.request.providerRequestId,
+        ].join("|");
+    }
+  }
+
+  function sendInteractiveInterrupt(
+    request: PendingInteractiveInterruptRequest,
+  ): Promise<unknown> {
+    switch (request.kind) {
+      case "threads":
+        return runSessionRequest({
+          source: "interruptInteractiveRequests",
+          request: () => serverClient.interruptInteractiveRequests(request),
+        });
+      case "withdrawn":
+        return runSessionRequest({
+          source: "withdrawInteractiveRequest",
+          request: () => serverClient.withdrawInteractiveRequest(request),
+        });
+    }
   }
 
   function clearInteractiveInterruptRetry(): void {
@@ -342,10 +418,23 @@ export async function createHostDaemonApp(
       return;
     }
 
+    const delayMs = interactiveInterruptRetryDelayMs;
+    interactiveInterruptRetryDelayMs = Math.min(
+      delayMs * 2,
+      INTERACTIVE_INTERRUPT_MAX_RETRY_DELAY_MS,
+    );
     interactiveInterruptRetryTimeout = setTimeout(() => {
       interactiveInterruptRetryTimeout = null;
       void flushPendingInteractiveInterrupts();
-    }, INTERACTIVE_INTERRUPT_RETRY_DELAY_MS);
+    }, delayMs);
+  }
+
+  function isRejectedInteractiveInterrupt(error: unknown): boolean {
+    return (
+      error instanceof ServerResponseError &&
+      !error.retryable &&
+      error.code !== "inactive_session"
+    );
   }
 
   async function flushPendingInteractiveInterrupts(): Promise<void> {
@@ -365,18 +454,27 @@ export async function createHostDaemonApp(
 
         const [key, request] = nextEntry;
         try {
-          await runSessionRequest({
-            source: "interruptInteractiveRequests",
-            request: () => serverClient.interruptInteractiveRequests(request),
-          });
+          await sendInteractiveInterrupt(request);
           pendingInteractiveInterrupts.delete(key);
+          interactiveInterruptRetryDelayMs =
+            INTERACTIVE_INTERRUPT_RETRY_DELAY_MS;
         } catch (error) {
+          const logFields = {
+            ...(request.kind === "threads"
+              ? { providerId: request.providerId, threadIds: request.threadIds }
+              : request.request),
+            ...runtimeErrorLogFields(error),
+          };
+          if (isRejectedInteractiveInterrupt(error)) {
+            pendingInteractiveInterrupts.delete(key);
+            options.logger.warn(
+              logFields,
+              "Dropped pending interactive interrupt request the server rejected",
+            );
+            continue;
+          }
           options.logger.warn(
-            {
-              providerId: request.providerId,
-              threadIds: request.threadIds,
-              ...runtimeErrorLogFields(error),
-            },
+            logFields,
             "Failed to flush pending interactive interrupt request",
           );
           scheduleInteractiveInterruptRetry();
@@ -399,7 +497,9 @@ export async function createHostDaemonApp(
       buildInteractiveInterruptKey(request),
       request,
     );
-    void flushPendingInteractiveInterrupts();
+    if (interactiveInterruptRetryTimeout === null) {
+      void flushPendingInteractiveInterrupts();
+    }
   }
 
   eventSink = createEventSink({
@@ -420,37 +520,51 @@ export async function createHostDaemonApp(
       }),
     onRegistrationFailure: ({ error, request }) => {
       enqueueInteractiveInterrupt({
+        kind: "threads",
         providerId: request.providerId,
         reason: `Failed to register interactive request while provider was waiting: ${error.message}`,
         threadIds: [request.threadId],
       });
     },
+    onRequestWithdrawn: (request) => {
+      enqueueInteractiveInterrupt({
+        kind: "withdrawn",
+        reason: WITHDRAWN_INTERACTIVE_REQUEST_REASON,
+        request: {
+          threadId: request.threadId,
+          providerId: request.providerId,
+          providerThreadId: request.providerThreadId,
+          providerRequestId: request.providerRequestId,
+        },
+      });
+    },
   });
 
   let sendServerMessage = (_message: HostDaemonDaemonWsMessage) => false;
+  function logHostWatchError(fields: Record<string, string>): void {
+    options.logger.warn(
+      fields,
+      "Host filesystem watch error (live updates for this path may be stale until it recovers)",
+    );
+  }
   watchManager = new WatchManager({
-    dataDir: options.dataDir,
     hostWatcher: options.hostWatcher,
     refreshWorkspace: (args) =>
       runtimeManager.refreshEnvironmentWorkspace(args),
     shellEnv: () => runtimeManager.getShellEnv(),
     threadStorageRootPath,
-    onThreadStorageChanged: ({ environmentId }) => {
+    onThreadStorageChanged: ({ threadId }) => {
       sendServerMessage({
-        type: "environment-change",
-        environmentId,
-        change: "thread-storage-changed",
+        type: "thread-storage-change",
+        threadId,
       });
     },
     onThreadStorageWatchError: ({ error }) => {
-      options.logger.warn(
-        {
-          watchSource: "thread-storage",
-          rootPath: error.rootPath,
-          watchError: error.message,
-        },
-        "Host filesystem watch error (live updates for this path may be stale until it recovers)",
-      );
+      logHostWatchError({
+        watchSource: "thread-storage",
+        rootPath: error.rootPath,
+        watchError: error.message,
+      });
     },
     onWorkspaceStatusChanged: ({ environmentId, changeKinds }) => {
       for (const change of changeKinds) {
@@ -469,21 +583,17 @@ export async function createHostDaemonApp(
       });
     },
     onWorkspaceStatusWatchError: ({ error }) => {
-      options.logger.warn(
-        {
-          watchSource: "workspace-status",
-          environmentId: error.environmentId,
-          rootPath: error.rootPath,
-          watchError: error.message,
-        },
-        "Host filesystem watch error (live updates for this path may be stale until it recovers)",
-      );
+      logHostWatchError({
+        watchSource: "workspace-status",
+        environmentId: error.environmentId,
+        rootPath: error.rootPath,
+        watchError: error.message,
+      });
     },
   });
   const connectTunnel = new ConnectTunnelClient({
-    serverUrl: options.serverUrl,
+    gate: () => routes.connectGate(),
     hostName: options.hostName,
-    machineCredential: options.machineCredential,
     fetchFn: options.fetchFn,
     logger: options.logger,
     onIdentity: (identity) => {
@@ -499,19 +609,30 @@ export async function createHostDaemonApp(
       );
     },
   });
+  const skillTreeTransport: SkillTreeTransport = {
+    fetchManifest: (treeHash) =>
+      runSessionRequest({
+        source: "fetchSkillTree",
+        request: () => serverClient.fetchSkillTreeManifest(treeHash),
+      }),
+    fetchContent: (treeHash, paths) =>
+      runSessionRequest({
+        source: "fetchSkillTree",
+        request: () => serverClient.fetchSkillTreeContent(treeHash, paths),
+      }),
+  };
   runtimeManager = new RuntimeManager({
     bridgeBundleDir: options.bridgeBundleDir,
     createRuntime: options.createRuntime,
     dataDir: options.dataDir,
     dataDirSkillsRootPath,
-    fetchSkillTree: (treeHash) =>
-      runSessionRequest({
-        source: "fetchSkillTree",
-        request: () => serverClient.fetchSkillTree(treeHash),
-      }),
+    skillTreeTransport,
     hostWatcher: options.hostWatcher,
     logger: options.logger,
     shellEnv: options.runtimeShellEnv,
+    localAccessToken: options.localAccessToken,
+    applyMachineEnvironment: (shell) =>
+      machineEnvironment.shellEnvironment(shell),
     onEvent: ({ environmentId, event }) => {
       try {
         eventSink.emit({
@@ -543,55 +664,62 @@ export async function createHostDaemonApp(
       );
     },
     onDataDirSkillsWatchError: ({ error }) => {
-      options.logger.warn(
-        {
-          watchSource: "data-dir-skills",
-          rootPath: error.rootPath,
-          watchError: error.message,
-        },
-        "Host filesystem watch error (live updates for this path may be stale until it recovers)",
-      );
+      logHostWatchError({
+        watchSource: "data-dir-skills",
+        rootPath: error.rootPath,
+        watchError: error.message,
+      });
     },
-    onWorkspaceStatusChanged: ({ environmentId, changeKinds }) => {
-      for (const change of changeKinds) {
-        sendServerMessage({
-          type: "environment-change",
-          environmentId,
-          change,
+    onToolCall: async (request, signal) => {
+      try {
+        await flushThreadEvents();
+        signal?.throwIfAborted();
+        return await runSessionRequest({
+          source: "callTool",
+          request: () => serverClient.callTool(request, signal),
         });
+      } catch (error) {
+        options.logger.error(
+          {
+            tool: request.tool,
+            threadId: request.threadId,
+            providerThreadId: request.providerThreadId,
+            turnId: request.turnId,
+            callId: request.callId,
+            err: error,
+          },
+          "Failed to forward dynamic tool call to server",
+        );
+        throw error;
       }
     },
-    onToolCall:
-      options.onToolCall ??
-      (async (request) => {
-        try {
-          await flushThreadEventsBeforeToolCall();
-          return await runSessionRequest({
-            source: "callTool",
-            request: () => serverClient.callTool(request),
-          });
-        } catch (error) {
-          options.logger.error(
-            {
-              tool: request.tool,
-              threadId: request.threadId,
-              providerThreadId: request.providerThreadId,
-              turnId: request.turnId,
-              callId: request.callId,
-              err: error,
-            },
-            "Failed to forward dynamic tool call to server",
-          );
-          throw error;
-        }
-      }),
-    onInteractiveRequest: async (request) => {
+    onInteractiveRequest: async (request, signal) => {
       try {
-        return await interactiveRequestRegistry.registerAndWait(request);
+        return await interactiveRequestRegistry.registerAndWait(
+          request,
+          signal,
+        );
       } catch (error) {
         if (
           error instanceof InteractiveRequestRegistryError &&
-          error.code === "interactive_request_rejected"
+          error.code === "interactive_request_withdrawn"
+        ) {
+          options.logger.info(
+            {
+              threadId: request.threadId,
+              providerThreadId: request.providerThreadId,
+              turnId: request.turnId,
+              providerRequestId: request.providerRequestId,
+              kind: request.payload.kind,
+            },
+            "Interactive provider request withdrawn by the provider",
+          );
+          throw error;
+        }
+        if (
+          error instanceof InteractiveRequestRegistryError &&
+          (error.code === "interactive_request_rejected" ||
+            error.code === "interactive_request_ended")
         ) {
           options.logger.warn(
             {
@@ -646,6 +774,7 @@ export async function createHostDaemonApp(
       });
 
       enqueueInteractiveInterrupt({
+        kind: "threads",
         providerId: info.providerId,
         threadIds,
         reason,
@@ -654,54 +783,37 @@ export async function createHostDaemonApp(
     threadStorageRootPath,
   });
   const nowMs = options.nowMs ?? Date.now;
-  let runtimeShellEnvRefreshEntry: RuntimeShellEnvRefreshEntry | null =
-    options.runtimeShellEnvResolvedAtMs === undefined
-      ? null
-      : {
-          expiresAtMs:
-            options.runtimeShellEnvResolvedAtMs +
-            RUNTIME_SHELL_ENV_REFRESH_TTL_MS,
-          promise: Promise.resolve(runtimeManager.getShellEnv()),
-        };
-  const refreshRuntimeShellEnv = async () => {
-    if (!options.resolveRuntimeShellEnv) {
-      return runtimeManager.getShellEnv();
-    }
-    const now = nowMs();
-    if (
-      runtimeShellEnvRefreshEntry &&
-      runtimeShellEnvRefreshEntry.expiresAtMs > now
-    ) {
-      return runtimeShellEnvRefreshEntry.promise;
-    }
-
-    const promise = (async () => {
-      const shellEnv = await options.resolveRuntimeShellEnv?.();
-      if (shellEnv === undefined) {
-        return runtimeManager.getShellEnv();
-      }
-      await runtimeManager.replaceBaseShellEnv(shellEnv);
-      return runtimeManager.getShellEnv();
-    })();
-    const entry = {
-      expiresAtMs: now + RUNTIME_SHELL_ENV_REFRESH_TTL_MS,
-      promise,
-    };
-    runtimeShellEnvRefreshEntry = entry;
-    try {
-      return await promise;
-    } catch (error) {
-      if (runtimeShellEnvRefreshEntry === entry) {
-        runtimeShellEnvRefreshEntry = null;
-      }
-      throw error;
-    }
+  const runtimeShellEnvCache = createRuntimeShellEnvCache({
+    applyShellEnv: (shellEnv) => runtimeManager.replaceBaseShellEnv(shellEnv),
+    now: nowMs,
+    onRefreshError: (error) => {
+      options.logger.warn(
+        { err: error },
+        "Background login-shell environment refresh failed",
+      );
+    },
+    readShellEnv: () => runtimeManager.getShellEnv(),
+    ttlMs: RUNTIME_SHELL_ENV_REFRESH_TTL_MS,
+    ...(options.resolveRuntimeShellEnv
+      ? { resolveShellEnv: options.resolveRuntimeShellEnv }
+      : {}),
+    ...(options.runtimeShellEnvResolvedAtMs === undefined
+      ? {}
+      : { resolvedAtMs: options.runtimeShellEnvResolvedAtMs }),
+  });
+  const withMaintenanceRuntime = async <TResult>(
+    shellEnv: RuntimeShellEnvRefreshArgs,
+    request: (runtime: AgentRuntime) => Promise<TResult>,
+  ): Promise<TResult> => {
+    await runtimeShellEnvCache.refresh(shellEnv);
+    return runtimeManager.withProviderMaintenanceRuntime(
+      { dataDir: options.dataDir },
+      request,
+    );
   };
   const idleProviderSessionReaper = startIdleProviderSessionReaper({
     logger: options.logger,
     nowMs: Date.now,
-    resolveProviderSessionReapingEnabled: async () =>
-      (await serverClient.getRuntimePolicy()).providerSessionReaping,
     runtimeManager,
     setIntervalFn: (callback, intervalMs) => {
       const timer = setInterval(callback, intervalMs);
@@ -715,13 +827,10 @@ export async function createHostDaemonApp(
       };
     },
   });
-  let sendTerminalMessage: TerminalManagerOptions["sendMessage"] = (message) =>
-    sendServerMessage(message);
   const terminalManager = new TerminalManager({
-    dataDir: options.dataDir,
     logger: options.logger,
     runtimeManager,
-    sendMessage: (message) => sendTerminalMessage(message),
+    sendMessage: (message) => sendServerMessage(message),
   });
   const pluginHostManager = new PluginHostManager({
     dataDir: options.dataDir,
@@ -739,6 +848,12 @@ export async function createHostDaemonApp(
         ...event,
       });
     },
+    onWorkerOutput: (event) => {
+      sendServerMessage({
+        type: "plugin-host.worker-output",
+        ...event,
+      });
+    },
     onSignal: (event) => {
       sendServerMessage({
         type: "plugin-host.signal",
@@ -747,107 +862,138 @@ export async function createHostDaemonApp(
     },
   });
 
+  const desktopBrowserBroker = await startDesktopBrowserBroker({
+    dataDir: options.dataDir,
+    hostId: options.hostId,
+    serverUrl,
+    onChanged: (event) => sendServerMessage(event),
+  });
+
+  let requestServerMoveShutdown = async (
+    _reason: string,
+    _exitCode: 0 | 1,
+  ): Promise<void> => undefined;
+  const serverMove = new ServerMoveService({
+    ...defaultServerMoveServiceOptions(),
+    dataDir: options.dataDir,
+    hostId: options.hostId,
+    serverUrl,
+    hostKey: options.hostKey,
+    serverHeaders: routes.anchorHeaders,
+    hostDaemonPort: options.localApiConfig?.port ?? null,
+    autoUpdate: options.autoUpdate ?? false,
+    supervised: options.supervised ?? false,
+    logger: options.logger,
+    ...(options.fetchFn === undefined ? {} : { fetchFn: options.fetchFn }),
+    isServerSessionOpen: () => sessionState.value !== null,
+    getShellEnv: () => runtimeManager.getShellEnv(),
+    emitProgress: (message) => {
+      sendServerMessage(message);
+    },
+    requestShutdown: (reason, exitCode) =>
+      requestServerMoveShutdown(reason, exitCode),
+  });
+
   const router = new CommandRouter({
+    emitEnvironmentHookProgress: (message) => sendServerMessage(message),
+    desktopBrowserBroker,
     dataDir: options.dataDir,
     fetchProjectAttachment: (args) =>
       runSessionRequest({
         source: "fetchProjectAttachment",
         request: () => serverClient.fetchProjectAttachment(args),
       }),
-    fetchSkillTree: (treeHash) =>
-      runSessionRequest({
-        source: "fetchSkillTree",
-        request: () => serverClient.fetchSkillTree(treeHash),
-      }),
+    skillTreeTransport,
     fetchPluginHostArtifact: (args) =>
       runSessionRequest({
         source: "fetchPluginHostArtifact",
         request: () => serverClient.fetchPluginHostArtifact(args),
       }),
     runtimeManager,
-    terminalManager,
-    listModels: async (args) => {
-      await refreshRuntimeShellEnv();
-      return runtimeManager.withProviderMaintenanceRuntime(
-        { dataDir: options.dataDir },
-        (runtime) => runtime.listModels(args),
-      );
-    },
-    providerHealth: async (args) => {
-      await refreshRuntimeShellEnv();
-      return runtimeManager.withProviderMaintenanceRuntime(
-        { dataDir: options.dataDir },
-        (runtime) => runtime.providerHealth(args),
-      );
-    },
-    providerUsage: async (args) => {
-      await refreshRuntimeShellEnv();
-      return runtimeManager.withProviderMaintenanceRuntime(
-        { dataDir: options.dataDir },
-        (runtime) => runtime.providerUsage(args),
-      );
-    },
-    providerInstallationStatus: async (args) => {
-      await refreshRuntimeShellEnv();
-      return runtimeManager.withProviderMaintenanceRuntime(
-        { dataDir: options.dataDir },
-        (runtime) => runtime.providerInstallationStatus(args),
-      );
-    },
-    providerInstallationRun: async (args) => {
-      await refreshRuntimeShellEnv();
-      return runtimeManager.withProviderMaintenanceRuntime(
-        { dataDir: options.dataDir },
-        (runtime) => runtime.providerInstallationRun(args),
-      );
+    listModels: (args) =>
+      withMaintenanceRuntime({ allowStale: false }, (runtime) =>
+        runtime.listModels(args),
+      ),
+    listCommands: (args) =>
+      withMaintenanceRuntime({ allowStale: true }, (runtime) =>
+        runtime.listCommands(args),
+      ),
+    providerHealth: (args) =>
+      withMaintenanceRuntime({ allowStale: false }, (runtime) =>
+        runtime.providerHealth(args),
+      ),
+    providerUsage: (args) =>
+      withMaintenanceRuntime({ allowStale: true }, (runtime) =>
+        runtime.providerUsage(args),
+      ),
+    providerInstallationStatus: (args) =>
+      withMaintenanceRuntime({ allowStale: false }, (runtime) =>
+        runtime.providerInstallationStatus(args),
+      ),
+    providerInstallationRun: (args) =>
+      withMaintenanceRuntime({ allowStale: false }, (runtime) =>
+        runtime.providerInstallationRun(args),
+      ),
+    refreshShellEnv: async (args) => {
+      await runtimeShellEnvCache.refresh(args);
     },
     resolveInteractiveRequest: async (request) => {
       interactiveRequestRegistry.resolve(request);
     },
     ensureConnectTunnelIdentity: () => connectTunnel.ensureTunnelIdentity(),
+    serverMove,
     pluginHostManager,
     threadStorageRootPath,
     logger: options.logger,
-    eventSink: {
-      emit: (event) => eventSink.emit(event),
-      flush: () => eventSink.flush(),
-    },
+    eventSink,
   });
 
   let requestDaemonRestart = (): void => undefined;
+  let requestMachineShutdown = async (): Promise<void> => undefined;
   const connection = new ServerConnection({
-    serverUrl: options.serverUrl,
+    routes,
     hostKey: options.hostKey,
     hostId: options.hostId,
     hostName: options.hostName,
-    hostType: options.hostType,
     dataDir: options.dataDir,
     instanceId: options.instanceId,
     localApiPort: options.localApiConfig?.port ?? null,
     logger: options.logger,
-    machineCredential: options.machineCredential,
-    connectMachineId: options.connectMachineId,
     serverClient,
     protocolSelfUpdater: createProtocolSelfUpdater({
       dataDir: options.dataDir,
       enabled: options.autoUpdate ?? false,
       fetchFn: options.fetchFn,
       logger: options.logger,
-      serverUrl: options.serverUrl,
+      downloadTarget: () => routes.guardedDownloadTarget(),
     }),
     onSelfUpdateInstalled: () => requestDaemonRestart(),
+    onMachineShutdown: () => requestMachineShutdown(),
+    onInteractiveRequestsEnded: ({ reason, requests }) =>
+      interactiveRequestRegistry.endRequests(requests, reason),
+    onServerMoved: (notice) => serverMove.handleServerMoved(notice),
+    onMachineEnvironment: (environment) => {
+      if (machineEnvironment.replace(environment.entries)) {
+        void runtimeManager.invalidateProviderMaintenanceRuntime();
+      }
+    },
+    onIdleProviderSessionTimeout: (value) =>
+      idleProviderSessionReaper.setTimeoutMinutes(value),
     createWebSocket: options.createWebSocket,
+    getTurnCommandThreadIds: () => router.listThreadIdsHandlingTurnCommands(),
     getActiveThreads: () => runtimeManager.listActiveThreads(),
+    getUndeliveredEventThreadIds: () => eventSink.listUndeliveredThreadIds(),
+    getOpenThreadWork: () =>
+      collectOpenThreadWork({
+        backgroundWork: runtimeManager.listOpenBackgroundWork(),
+        interactiveRequests: interactiveRequestRegistry.listOpenRequests(),
+      }),
     getLoadedEnvironments: () => runtimeManager.listLoadedEnvironments(),
     onHostRpcRequest: async (message) => {
-      if (message.command.type === "environment.destroy") {
-        await watchManager.removeEnvironmentWorkspaceWatch(
-          message.command.environmentId,
-        );
-      }
       const response = await router.handleOnlineRpcRequest(message);
       sendServerMessage(response);
     },
+    onHostRpcCancel: (message) => router.cancelOnlineRpcRequest(message),
     onWatchSetReplace: async (message) => {
       await watchManager.replaceWatchSet({
         generation: message.generation,
@@ -864,10 +1010,19 @@ export async function createHostDaemonApp(
     onTerminalMessage: (message) => terminalManager.handleMessage(message),
     onSessionOpened: async (session) => {
       sessionState.value = session.sessionId;
-      // Apply the HTTP session snapshot before the first await. A plugin may
-      // declare shares after session/open and immediately push generation 1;
-      // applying generation 0 synchronously prevents that newer websocket
-      // replacement from being overwritten by the initial empty snapshot.
+      if (session.endedInteractiveRequests.length > 0) {
+        interactiveRequestRegistry.endRequests(
+          session.endedInteractiveRequests,
+          ENDED_INTERACTIVE_REQUEST_REASON,
+        );
+        options.logger.info(
+          {
+            requests: session.endedInteractiveRequests,
+            sessionId: session.sessionId,
+          },
+          "Ended provider questions the server no longer waits on",
+        );
+      }
       connectTunnel.replaceAuthoritativeShareSet(session.connectShares);
       await pluginHostManager.reconcileGenerations(
         session.pluginHostGenerations,
@@ -900,8 +1055,11 @@ export async function createHostDaemonApp(
     },
     setSession: (session) => {
       sessionState.value = session?.sessionId ?? null;
+      desktopBrowserBroker.setConnected(session !== null);
       if (session === null) {
+        terminalManager.releaseOutputStreams();
         clearInteractiveInterruptRetry();
+        interactiveInterruptRetryDelayMs = INTERACTIVE_INTERRUPT_RETRY_DELAY_MS;
       }
     },
   });
@@ -914,8 +1072,8 @@ export async function createHostDaemonApp(
         dataDir: options.dataDir,
         hostId: options.hostId,
         localApiConfig: options.localApiConfig,
-        serverUrl: options.serverUrl,
-        serverPort: Number(new URL(options.serverUrl).port) || 0,
+        serverUrl,
+        serverPort: Number(new URL(serverUrl).port) || 0,
         devAppPort: options.devAppPort,
         appUrl: options.appUrl,
         getConnected: () => connection.sessionId != null,
@@ -941,11 +1099,12 @@ export async function createHostDaemonApp(
     },
     logger: options.logger,
     releaseLock: options.releaseLock,
-    ...(options.forceExit ? { forceExit: options.forceExit } : {}),
+    ...(options.exitProcess ? { exitProcess: options.exitProcess } : {}),
     flushEvents: async () => {
       await eventSink.flush();
     },
     shutdownRuntimes: async () => {
+      await desktopBrowserBroker.close();
       idleProviderSessionReaper.stop();
       eventLoopStallMonitor.stop();
       hostDaemonHealthMonitor.stop();
@@ -954,31 +1113,55 @@ export async function createHostDaemonApp(
       await localApi?.close();
       connectTunnel.shutdown();
       await watchManager.shutdown();
-      // Tear down the isolated parcel watcher child (SIGKILL + clear timers) so
-      // the daemon's event loop can drain and the child is not orphaned.
       disposeParcelWatcherBackend();
       await terminalManager.shutdownAll();
+      terminalManager.dispose();
+      await cancelEnvironmentHooks(runtimeManager);
       await runtimeManager.shutdownAll();
       await eventSink.flush();
       await eventSink.dispose();
-      await shutdownDefaultProviderMaintenanceRuntimes();
       await connection.shutdown();
+      machineEnvironment.replace([]);
     },
     onStart: async () => {
       options.logger.info(
-        { dataDir: options.dataDir, serverUrl: options.serverUrl },
+        { dataDir: options.dataDir, serverUrl },
         "Host daemon connecting",
       );
       await connection.start();
     },
   });
   requestDaemonRestart = () => {
-    void daemon.shutdown("self-update").catch((error) => {
-      options.logger.error({ err: error }, "Self-update shutdown failed");
-    });
+    void daemon
+      .shutdown("self-update", HOST_DAEMON_RESTART_EXIT_CODE)
+      .catch((error) => {
+        options.logger.error({ err: error }, "Self-update shutdown failed");
+      });
   };
+  requestMachineShutdown = async () => {
+    await writeMachineSuspensionMarker(options.dataDir);
+    sendServerMessage({ type: "machine.shutdown-ack" });
+    await daemon.shutdown("machine-shutdown", 0);
+  };
+  requestServerMoveShutdown = (reason, exitCode) =>
+    daemon.shutdown(reason, exitCode);
+  void serverMove
+    .updateServiceDefinition()
+    .catch((error: unknown) => {
+      options.logger.warn(
+        { ...runtimeErrorLogFields(error) },
+        "Failed to add the current OOM settings to the bb service definition",
+      );
+    })
+    .then(() => serverMove.resumeActivation())
+    .catch((error: unknown) => {
+      options.logger.error(
+        { ...runtimeErrorLogFields(error) },
+        "Failed to resume the server move activation",
+      );
+    });
   connection.setSessionCloseHandler((reason) =>
-    daemon.shutdown(`session-close:${reason}`),
+    daemon.shutdown(`session-close:${reason}`, 0),
   );
 
   return {

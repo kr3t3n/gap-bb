@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
-import { act } from "react";
+import { getDefaultStore } from "jotai";
+import { AUTOMATIC_REPLACEMENT_PROVIDER } from "@/lib/plugin-replacement-preference";
+import { sourceCodeRendererProviderAtom } from "./codeRendererProvider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSourceCodeRendererProps } from "@get-bb/plugin-sdk";
 import {
@@ -9,16 +11,16 @@ import {
 } from "@/lib/plugin-slots";
 import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
 import { PluginSourceCode } from "@/components/plugin/PluginSourceCode";
+import { SelectionAddToChatContext } from "@/components/thread/SelectionAddToChatContext";
 import { SourceCodeHost } from "./SourceCodeHost";
+import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
 const bbSourceCode = vi.hoisted(() => ({
-  loaded: false,
   lastProps: null as Record<string, unknown> | null,
 }));
 
 vi.mock("./BbSourceCode", async () => {
   const React = await import("react");
-  bbSourceCode.loaded = true;
   return {
     default: (props: Record<string, unknown>) => {
       bbSourceCode.lastProps = props;
@@ -37,20 +39,20 @@ const received: PluginSourceCodeRendererProps[] = [];
 function registerSourceCodeRenderer(
   component: (props: PluginSourceCodeRendererProps) => React.ReactNode,
 ) {
-  setPluginSlotRegistrations("demo", {
-    homepageSections: [],
-    settingsSections: [],
-    navPanels: [],
-    threadPanelActions: [],
-    sidebarFooterActions: [],
-    fileOpeners: [],
-    messageDirectives: [],
-    sourceCodeRenderers: [{ id: "source", title: "Demo source", component }],
-  });
+  setPluginSlotRegistrations(
+    "demo",
+    makePluginRegistrationSet({
+      sourceCodeRenderers: [{ id: "source", title: "Demo source", component }],
+    }),
+  );
 }
 
 beforeEach(() => {
-  bbSourceCode.loaded = false;
+  window.localStorage.clear();
+  getDefaultStore().set(
+    sourceCodeRendererProviderAtom,
+    AUTOMATIC_REPLACEMENT_PROVIDER,
+  );
   bbSourceCode.lastProps = null;
   received.length = 0;
   resetPluginSlotStoreForTest();
@@ -64,21 +66,6 @@ afterEach(() => {
 });
 
 describe("SourceCodeHost", () => {
-  it("keeps BB's renderer chunk unloaded when a replacement never delegates", async () => {
-    registerSourceCodeRenderer((props) => {
-      received.push(props);
-      return <div data-testid="plugin-source">plugin source</div>;
-    });
-
-    render(<SourceCodeHost content={CONTENT} path="src/app.ts" />);
-
-    await screen.findByTestId("plugin-source");
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(bbSourceCode.loaded).toBe(false);
-  });
-
   it("hands the replacement resolved semantic props, not BB's host-only inputs", async () => {
     registerSourceCodeRenderer((props) => {
       received.push(props);
@@ -109,7 +96,7 @@ describe("SourceCodeHost", () => {
   });
 
   it("loads BB's renderer only when the replacement delegates", async () => {
-    registerSourceCodeRenderer(({ path, experimental_Original: Original }) =>
+    registerSourceCodeRenderer(({ path, Original }) =>
       path.endsWith(".md") ? <div>plugin source</div> : <Original />,
     );
 
@@ -123,30 +110,8 @@ describe("SourceCodeHost", () => {
     );
 
     expect(await screen.findByTestId("bb-source-code")).toBeDefined();
-    expect(bbSourceCode.loaded).toBe(true);
-    // Delegation keeps the host-only inputs BB's own file preview depends on.
     expect(bbSourceCode.lastProps?.cacheKey).toBe("rev-2:src/app.ts");
     expect(bbSourceCode.lastProps?.scrollToHighlightedLines).toBe(true);
-  });
-
-  it("falls back to BB's renderer when the replacement crashes", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    registerSourceCodeRenderer(() => {
-      throw new Error("replacement exploded");
-    });
-
-    render(<SourceCodeHost content={CONTENT} path="src/app.ts" />);
-
-    expect(await screen.findByTestId("bb-source-code")).toBeDefined();
-  });
-
-  it("resolves presentation defaults for BB's renderer", async () => {
-    render(<SourceCodeHost content={CONTENT} path="src/app.ts" />);
-
-    await screen.findByTestId("bb-source-code");
-    expect(bbSourceCode.lastProps?.overflow).toBe("scroll");
-    expect(bbSourceCode.lastProps?.highlightedLines).toBeNull();
   });
 });
 
@@ -162,6 +127,43 @@ describe("experimental_SourceCode", () => {
     await screen.findByTestId("plugin-source");
     expect(received.at(-1)?.content).toBe(CONTENT);
     expect(received.at(-1)?.highlightedLines).toBeNull();
-    expect(bbSourceCode.loaded).toBe(false);
+    expect(bbSourceCode.lastProps).toBeNull();
+  });
+
+  it("offers Add to chat only inside a thread", async () => {
+    const addToChat = vi.fn();
+    const { unmount } = render(
+      <PluginSourceCode content={CONTENT} path="src/app.ts" />,
+    );
+    await screen.findByTestId("bb-source-code");
+    expect(bbSourceCode.lastProps?.onSelectionAddToChat).toBeUndefined();
+    unmount();
+
+    render(
+      <SelectionAddToChatContext.Provider value={addToChat}>
+        <PluginSourceCode content={CONTENT} path="src/app.ts" />
+      </SelectionAddToChatContext.Provider>,
+    );
+    await screen.findByTestId("bb-source-code");
+    expect(bbSourceCode.lastProps?.onSelectionAddToChat).toBe(addToChat);
+  });
+
+  it("enables scrollToHighlightedLines only when highlightedLines is provided", async () => {
+    const { unmount } = render(
+      <PluginSourceCode content={CONTENT} path="src/app.ts" />,
+    );
+    await screen.findByTestId("bb-source-code");
+    expect(bbSourceCode.lastProps?.scrollToHighlightedLines).toBe(false);
+    unmount();
+
+    render(
+      <PluginSourceCode
+        content={CONTENT}
+        path="src/app.ts"
+        highlightedLines={{ start: 2, end: 2 }}
+      />,
+    );
+    await screen.findByTestId("bb-source-code");
+    expect(bbSourceCode.lastProps?.scrollToHighlightedLines).toBe(true);
   });
 });

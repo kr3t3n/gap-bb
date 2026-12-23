@@ -1,11 +1,20 @@
-import { useMemo, useState, type ReactNode } from "react";
-import type { ComposerPlusMenuItem, ComposerView } from "@get-bb/plugin-sdk";
+import { getComposerEditorBridge } from "@/lib/composer-editor-registry";
+import {
+  memo,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import type {
+  ComposerPlusMenuItem,
+  ComposerView,
+  ExperimentalComposerActionContext,
+  PluginComposerApi,
+} from "@get-bb/plugin-sdk";
 import { Button } from "@bb/shared-ui/button";
 import { COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS } from "@bb/shared-ui/coarse-pointer-sizing";
-import {
-  DropdownMenuItem,
-  DropdownMenuLabel,
-} from "@bb/shared-ui/dropdown-menu";
+import { DropdownMenuItem } from "@bb/shared-ui/dropdown-menu";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@bb/shared-ui/popover";
@@ -19,13 +28,15 @@ import type {
   ResolvedComposerPlusMenuItem,
 } from "@/lib/plugin-slot-resolvers";
 import { useComposer, useComposerView } from "@/lib/plugin-sdk-hooks";
-import { usePluginDisplayName } from "@/lib/plugin-logos";
+import { useAppNavigationHost } from "@/lib/app-navigation-host";
+import { useBindPluginActionContext } from "@/lib/plugin-action-context-provider";
 import { useResolvedComposerActions } from "./composer-slot-hooks";
 import { PluginIcon } from "./PluginIcon";
 import { PluginSlotMount } from "./PluginSlotMount";
 import {
   composerScopeIdentity,
-  useOptionalPluginComposerView,
+  useOptionalPluginComposerStaticView,
+  usePluginComposerHost,
 } from "./plugin-composer-host";
 
 const PLUGIN_COMPOSER_INLINE_PLUGIN_LIMIT = 3;
@@ -54,7 +65,7 @@ export function ComposerActionsSlot({
   children?: ReactNode;
   includePluginContributions?: boolean;
 }) {
-  const providedView = useOptionalPluginComposerView();
+  const providedView = useOptionalPluginComposerStaticView();
   const composerView = view ?? providedView;
   const actions = useResolvedComposerActions(
     includePluginContributions ? (composerView?.scope.kind ?? null) : null,
@@ -74,7 +85,7 @@ export function ComposerActionsSlot({
   );
 }
 
-function PluginComposerActionList({
+const PluginComposerActionList = memo(function PluginComposerActionList({
   actions,
   scopeKey,
 }: {
@@ -163,7 +174,7 @@ function PluginComposerActionList({
       ) : null}
     </>
   );
-}
+});
 
 function PluginComposerActionGroupMount({
   group,
@@ -189,7 +200,7 @@ function PluginComposerActionGroupMount({
         <div
           key={`${key}/${scopeKey}`}
           data-plugin-composer-action=""
-          className="flex h-9 max-h-9 shrink-0 items-center overflow-hidden"
+          className="flex h-9 max-h-9 min-w-0 max-w-full shrink-0 items-center overflow-hidden"
         >
           <PluginSlotMount
             pluginId={pluginId}
@@ -249,52 +260,80 @@ function preserveOpenPluginOrder(
 
 export function PluginComposerPlusMenuEntry({
   contribution,
-  showPluginLabel,
   onSelected,
+  slotKind = "composerPlusMenuItem",
 }: {
   contribution: PluginComposerPlusMenuContribution;
-  showPluginLabel: boolean;
-  onSelected(selection: PluginComposerPlusMenuSelection): void;
+  onSelected?(selection: PluginComposerPlusMenuSelection): void;
+  slotKind?: "composerPlusMenuItem" | "composerSendMenuItem";
 }) {
   const { key, pluginId, customizationId, item } = contribution;
   return (
     <PluginSlotMount
       key={key}
       pluginId={pluginId}
-      slotKind="composerPlusMenuItem"
+      slotKind={slotKind}
       slotId={`${customizationId}/${item.id}`}
       crashFallback={<></>}
     >
       <PluginComposerPlusMenuEntryContent
         pluginId={pluginId}
         item={item}
-        showPluginLabel={showPluginLabel}
         onSelected={onSelected}
       />
     </PluginSlotMount>
   );
 }
 
+interface RetiredComposerMenuRunMembers {
+  view: ComposerView;
+}
+
+function useComposerMenuItemDisabled(
+  item: ComposerPlusMenuItem,
+  composer: PluginComposerApi,
+): boolean | undefined {
+  const host = usePluginComposerHost();
+  const subscribe = (listener: () => void) => {
+    if (host === null) return () => {};
+    const unsubscribeDraft = host.subscribeDraft(listener);
+    const unsubscribeSelection = host.subscribeSelection?.(listener);
+    return () => {
+      unsubscribeDraft();
+      unsubscribeSelection?.();
+    };
+  };
+  const readDisabled = () =>
+    typeof item.disabled === "function"
+      ? item.disabled(composer)
+      : item.disabled;
+  return useSyncExternalStore(subscribe, readDisabled, readDisabled);
+}
+
 function PluginComposerPlusMenuEntryContent({
   pluginId,
   item,
-  showPluginLabel,
   onSelected,
 }: {
   pluginId: string;
   item: ComposerPlusMenuItem;
-  showPluginLabel: boolean;
-  onSelected(selection: PluginComposerPlusMenuSelection): void;
+  onSelected?(selection: PluginComposerPlusMenuSelection): void;
 }) {
   const composer = useComposer();
   const view = useComposerView();
-  const pluginDisplayName = usePluginDisplayName(pluginId);
-  const disabled =
-    typeof item.disabled === "function" ? item.disabled(view) : item.disabled;
+  const disabled = useComposerMenuItemDisabled(item, composer);
+  const bind = useBindPluginActionContext();
+  const host = useAppNavigationHost();
 
   const run = async () => {
+    const context: ExperimentalComposerActionContext &
+      RetiredComposerMenuRunMembers = {
+      ...bind(pluginId, () => host),
+      composer,
+      view,
+    };
     try {
-      await item.run({ composer, view });
+      await item.run(context);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(
@@ -306,26 +345,26 @@ function PluginComposerPlusMenuEntryContent({
   };
 
   return (
-    <>
-      {showPluginLabel ? (
-        <DropdownMenuLabel className="text-muted-foreground">
-          {pluginDisplayName}
-        </DropdownMenuLabel>
-      ) : null}
-      <DropdownMenuItem
-        disabled={disabled}
-        aria-description={item.description}
-        onSelect={() => {
-          onSelected({
-            restoreComposerFocus: () => composer.focus(),
-            selectedElement: document.activeElement,
-          });
-          void run();
-        }}
-      >
-        <PluginIcon pluginId={pluginId} icon={item.icon ?? null} />
-        {item.label}
-      </DropdownMenuItem>
-    </>
+    <DropdownMenuItem
+      disabled={disabled}
+      aria-description={item.description}
+      onSelect={() => {
+        onSelected?.({
+          restoreComposerFocus: () => {
+            if (!getComposerEditorBridge(composer.key)?.isPopupOpen())
+              composer.focus();
+          },
+          selectedElement: document.activeElement,
+        });
+        void run();
+      }}
+    >
+      {item.icon ? (
+        <Icon name={item.icon} className="size-4 shrink-0" aria-hidden="true" />
+      ) : (
+        <PluginIcon pluginId={pluginId} icon={null} />
+      )}
+      {item.label}
+    </DropdownMenuItem>
   );
 }

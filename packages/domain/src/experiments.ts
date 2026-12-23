@@ -1,21 +1,17 @@
 import { z } from "zod";
 
-/**
- * User-set experiments (the Settings → Experiments toggles). Distinct from
- * `FeatureFlags`: flags are operator-set via env at server start, experiments
- * are user-toggled at runtime and persisted server-side so server-owned
- * policy (e.g. skill injection) can honor them.
- */
-/**
- * The complete experiment key list. Add an entry here without changing the
- * database schema; experiment values use key/value persistence.
- */
 export const experimentKeys = [
-  "changelogPreview",
-  "editMessages",
-  "mobileApp",
-  "providerSessionReaping",
-  "timelineWindowing",
+  "compactExpiredCache",
+  "serverMove",
+  "performanceDiagnostics",
+  "pluginUpdates",
+  "serverRoutes",
+  "inlineVisEmbedAssets",
+  "replyToThreads",
+  "bbHarness",
+  "mcpGateway",
+  "sidebarPagination",
+  "reasoningSlider",
 ] as const;
 export const experimentKeySchema = z.enum(experimentKeys);
 export type ExperimentKey = z.infer<typeof experimentKeySchema>;
@@ -23,14 +19,36 @@ export type ExperimentKey = z.infer<typeof experimentKeySchema>;
 export const experimentsSchema = z.record(experimentKeySchema, z.boolean());
 export type Experiments = z.infer<typeof experimentsSchema>;
 
-/**
- * Values for an installation that has never saved a toggle. `setExperiments`
- * persists every key, so one that has keeps its stored values instead.
- */
+export const experimentUpdatesSchema = z.partialRecord(
+  experimentKeySchema,
+  z.boolean(),
+);
+export type ExperimentUpdates = z.infer<typeof experimentUpdatesSchema>;
+
 export const defaultExperiments: Experiments = {
-  changelogPreview: false,
-  editMessages: true,
-  mobileApp: false,
-  providerSessionReaping: false,
-  timelineWindowing: false,
+  compactExpiredCache: false,
+  serverMove: false,
+  performanceDiagnostics: false,
+  pluginUpdates: false,
+  serverRoutes: false,
+  inlineVisEmbedAssets: false,
+  replyToThreads: false,
+  bbHarness: false,
+  mcpGateway: false,
+  sidebarPagination: false,
+  reasoningSlider: false,
+};
+
+export const earlyAdopterExperiments: Experiments = {
+  compactExpiredCache: true,
+  serverMove: false,
+  performanceDiagnostics: false,
+  pluginUpdates: true,
+  serverRoutes: true,
+  inlineVisEmbedAssets: true,
+  replyToThreads: true,
+  bbHarness: true,
+  mcpGateway: true,
+  sidebarPagination: true,
+  reasoningSlider: false,
 };

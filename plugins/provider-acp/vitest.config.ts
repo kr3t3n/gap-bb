@@ -1,15 +1,12 @@
-import {
-  defineWorkspaceTestConfig,
-  sharedWorkerProjects,
-} from "../../vitest.shared.js";
+import { defineConfig } from "vitest/config";
 
-export default defineWorkspaceTestConfig({
+export default defineConfig({
+  resolve: { tsconfigPaths: true },
   test: {
+    globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"],
     silent: "passed-only",
-    projects: sharedWorkerProjects({
-      pkgDir: __dirname,
-      name: "bb-plugin-provider-acp",
-      include: ["src/**/*.test.ts"],
-    }),
+    name: "bb-plugin-provider-acp",
+    include: ["*.test.ts", "*.test.tsx", "src/**/*.test.ts"],
+    exclude: ["node_modules/**"],
   },
 });

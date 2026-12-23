@@ -5,7 +5,6 @@ import { join } from "node:path";
 import {
   getPersonalProject,
   getProjectExecutionDefaults,
-  hosts,
   type DbConnection,
 } from "@bb/db";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
@@ -58,67 +57,109 @@ describe("server skeleton", () => {
     });
   });
 
-  it("serves install version metadata without auth", async () => {
-    const harness = await createTestAppHarness();
-    const { app } = createApp(harness.deps, {
-      bbAppArtifactService: {
-        getTarballPath: async () => "/unused",
-        getVersion: async () => "3.2.1-test",
-      },
-    });
-    try {
-      const response = await app.request("/install/version");
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toEqual({
-        version: "3.2.1-test",
-        protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
-      });
-    } finally {
-      await harness.cleanup();
-    }
-  });
-
   it("serves the cached server bb-app tarball without auth", async () => {
     const harness = await createTestAppHarness();
     const tarballPath = join(harness.config.dataDir, "fixture.tgz");
     writeFileSync(tarballPath, "tarball-bytes");
-    const getTarballPath = vi.fn(async () => tarballPath);
+    const digest = "b".repeat(64);
+    const getArtifact = vi.fn(async () => ({
+      digest,
+      path: tarballPath,
+      size: 13,
+    }));
     const { app } = createApp(harness.deps, {
-      bbAppArtifactService: { getTarballPath, getVersion: async () => "test" },
+      bbAppArtifactService: { getArtifact, getVersion: async () => "test" },
     });
     try {
       const response = await app.request("/install/bb-app.tgz");
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("application/gzip");
+      expect(response.headers.get("etag")).toBe(`"sha256-${digest}"`);
+      expect(response.headers.get("x-bb-artifact-sha256")).toBe(digest);
+      expect(response.headers.get("content-length")).toBe("13");
       expect(await response.text()).toBe("tarball-bytes");
-      expect(getTarballPath).toHaveBeenCalledOnce();
+      const unchanged = await app.request("/install/bb-app.tgz", {
+        headers: { "if-none-match": `"sha256-${digest}"` },
+      });
+      expect(unchanged.status).toBe(304);
+      expect(await unchanged.text()).toBe("");
+      expect(getArtifact).toHaveBeenCalledTimes(2);
     } finally {
       await harness.cleanup();
     }
   });
 
-  it("echoes the launcher's launch id on /health only when one was given", async () => {
-    await withTestHarness({ launchId: "launch-123" }, async (harness) => {
-      const response = await harness.app.request("/health");
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toEqual({
-        ok: true,
-        launchId: "launch-123",
+  it("reports an unavailable host package when the cached tarball changed", async () => {
+    const harness = await createTestAppHarness();
+    const tarballPath = join(harness.config.dataDir, "fixture.tgz");
+    writeFileSync(tarballPath, "truncated");
+    const { app } = createApp(harness.deps, {
+      bbAppArtifactService: {
+        getArtifact: async () => ({
+          digest: "b".repeat(64),
+          path: tarballPath,
+          size: 13,
+        }),
+        getVersion: async () => "test",
+      },
+    });
+    try {
+      const response = await app.request("/install/bb-app.tgz");
+      expect(response.status).toBe(500);
+      await expect(readJson(response)).resolves.toMatchObject({
+        code: "host_package_unavailable",
       });
-    });
-    await withTestHarness(async (harness) => {
-      await expect(
-        readJson(await harness.app.request("/health")),
-      ).resolves.toEqual({ ok: true });
-    });
+    } finally {
+      await harness.cleanup();
+    }
   });
 
-  it("serves public routes without auth", async () => {
-    await withTestHarness(async (harness) => {
-      const response = await harness.app.request("/api/v1/hosts");
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toEqual([]);
+  it.each([
+    ["ENOENT", "required server package file or packaging tool is missing"],
+    ["EACCES", "lacks permission"],
+    ["ENOSPC", "ran out of disk space"],
+    ["OTHER", "could not build or read"],
+  ])("reports safe host package diagnostics for %s", async (code, message) => {
+    const harness = await createTestAppHarness();
+    const error = Object.assign(
+      new Error("private server path and credentials"),
+      { code },
+    );
+    const log = vi.spyOn(harness.deps.logger, "error");
+    const { app } = createApp(harness.deps, {
+      bbAppArtifactService: {
+        getArtifact: async () => {
+          throw error;
+        },
+        getVersion: async () => "test",
+      },
     });
+    try {
+      const response = await app.request("/install/bb-app.tgz");
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = await readJson(response);
+      expect(body).toMatchObject({
+        code: "host_package_unavailable",
+        message: expect.stringContaining(message),
+        diagnosticId: expect.any(String),
+      });
+      if (
+        body === null ||
+        typeof body !== "object" ||
+        !("diagnosticId" in body)
+      ) {
+        throw new Error("Missing diagnostic ID");
+      }
+      expect(JSON.stringify(body)).not.toContain("private server path");
+      expect(log).toHaveBeenCalledWith(
+        { err: error, diagnosticId: body.diagnosticId },
+        "Host package download failed",
+      );
+    } finally {
+      log.mockRestore();
+      await harness.cleanup();
+    }
   });
 
   it("rejects internal routes without a bearer token", async () => {
@@ -132,13 +173,13 @@ describe("server skeleton", () => {
           hostId: "host-1",
           instanceId: "instance-1",
           hostName: "Host",
-          hostType: "persistent",
           hasMachineCredential: false,
           platform: "darwin",
           dataDir: "/tmp/host-data",
           localApiPort: null,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
         }),
       });
 
@@ -164,41 +205,6 @@ describe("server skeleton", () => {
         code: "invalid_request",
       });
     });
-  });
-
-  it("logs public API requests that exceed the slow request threshold", async () => {
-    const harness = await createTestAppHarness();
-    const logger = {
-      debug: vi.fn(),
-      error: vi.fn(),
-      info: vi.fn(),
-      warn: vi.fn(),
-    };
-    const serverApp = createApp(
-      {
-        ...harness.deps,
-        logger,
-      },
-      {
-        slowApiRequestLogThresholdMs: 0,
-      },
-    );
-    try {
-      const response = await serverApp.app.request("/api/v1/hosts");
-      expect(response.status).toBe(200);
-      expect(logger.debug).toHaveBeenCalledWith(
-        expect.objectContaining({
-          durationMs: expect.any(Number),
-          method: "GET",
-          path: "/api/v1/hosts",
-          status: 200,
-        }),
-        "Slow API request",
-      );
-    } finally {
-      await serverApp.closeWebSockets();
-      await harness.cleanup();
-    }
   });
 
   it("does not log slow API requests for thread event long-poll waits", async () => {
@@ -237,12 +243,6 @@ describe("server skeleton", () => {
       await serverApp.closeWebSockets();
       await harness.cleanup();
     }
-  });
-
-  it("initializes an in-memory database and applies migrations", () => {
-    const db = initDb(":memory:");
-    expect(db.select().from(hosts).all()).toEqual([]);
-    db.$client.close();
   });
 
   it("ensures the personal project without pinning execution defaults", () => {

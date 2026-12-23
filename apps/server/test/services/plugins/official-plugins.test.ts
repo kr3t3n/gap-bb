@@ -1,23 +1,24 @@
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  createConnection,
-  getInstalledPluginRegistration,
-  migrate,
+  getInstalledPlugin,
+  upsertInstalledPlugin,
+  upsertPluginSourceInstall,
   type DbConnection,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
 import { derivePluginId } from "@bb/domain";
+import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
 import {
   createPluginService,
   type PluginService,
 } from "../../../src/services/plugins/plugin-service.js";
 import {
   BUNDLED_PLUGINS,
-  PLUGIN_CATALOG_CATEGORIES,
   listBundledPluginRegistrations,
   type BundledPluginRegistration,
 } from "../../../src/services/plugins/builtin-registry.js";
@@ -49,7 +50,6 @@ function officialEntry(
     pluginId: "builtin-fixture",
     autoInstall: false,
     defaultEnabled: true,
-    category: "Productivity",
     rootDir: fixtureRoot,
     ...overrides,
   };
@@ -61,10 +61,13 @@ function createService(args: {
   bundled: BundledPluginRegistration[];
 }): PluginService {
   return createPluginService({
+    aiServices: createAiServiceRegistry(),
     telemetry: createNoopTelemetryService(),
     db: args.db,
     hub: {
       getDaemonSessionIdForHost: () => null,
+      notifyPluginChanged: () => {},
+      onWatchedTargets: () => () => {},
       notifyPluginSignal: () => 0,
       notifySystem: () => {},
     },
@@ -86,44 +89,10 @@ describe("official plugin registry invariants", () => {
     }
   });
 
-  it("assigns every bundled plugin to one curated store category", () => {
-    const expectedCategories = {
-      "ask-user-question": "Agent interaction",
-      automations: "Workflow management",
-      connect: "Host access",
-      "custom-instructions": "Context & knowledge",
-      "plugin-api-tester": "Developer tools",
-      docs: "Context & knowledge",
-      github: "Developer tools",
-      "inline-vis": "Interface",
-      "keep-awake": "Host access",
-      memory: "Context & knowledge",
-      "pdf-preview": "Interface",
-      "provider-acp": "Agent interaction",
-      "provider-claude-code": "Agent interaction",
-      "provider-codex": "Agent interaction",
-      "provider-pi": "Agent interaction",
-      "provider-retry": "Agent interaction",
-      secrets: "Developer tools",
-      "side-chat": "Agent interaction",
-      tasks: "Workflow management",
-      workflows: "Workflow management",
-    };
-
+  it("uses one unique bundled name for each plugin", () => {
     expect(new Set(BUNDLED_PLUGINS.map((plugin) => plugin.name)).size).toBe(
       BUNDLED_PLUGINS.length,
     );
-    expect(
-      Object.fromEntries(
-        BUNDLED_PLUGINS.map((plugin) => [plugin.name, plugin.category]),
-      ),
-    ).toEqual(expectedCategories);
-    const validCategories = new Set<string>(PLUGIN_CATALOG_CATEGORIES);
-    expect(
-      BUNDLED_PLUGINS.every((plugin) =>
-        validCategories.has(plugin.category ?? ""),
-      ),
-    ).toBe(true);
   });
 });
 
@@ -134,8 +103,7 @@ describe("store-installed official plugins", () => {
 
   beforeEach(async () => {
     delete globals.__builtinFixtureLoads;
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-community-plugins-"));
   });
 
@@ -173,16 +141,13 @@ describe("store-installed official plugins", () => {
       catalogEntryId: "fixture",
       status: "running",
     });
-    expect(getInstalledPluginRegistration(db, "builtin-fixture")).toMatchObject(
-      {
-        provenance: "catalog",
-        catalogEntryId: "fixture",
-        sourceKind: "builtin",
-        sourceBuiltinName: "fixture",
-      },
-    );
+    expect(getInstalledPlugin(db, "builtin-fixture")).toMatchObject({
+      provenance: "catalog",
+      catalogEntryId: "fixture",
+      sourceKind: "builtin",
+      sourceBuiltinName: "fixture",
+    });
 
-    // A restart reconciles the existing registration instead of dropping it.
     await service.stop();
     service = createService({
       db,
@@ -195,37 +160,62 @@ describe("store-installed official plugins", () => {
     ]);
   });
 
-  it("re-points an installed official plugin when the bundled copy changes", async () => {
-    const mutableRoot = join(workDir, "bb-plugin-builtin-fixture");
-    await cp(fixtureRoot, mutableRoot, { recursive: true });
-    service = createService({
-      db,
-      dataDir: join(workDir, "data"),
-      bundled: [officialEntry({ rootDir: mutableRoot })],
-    });
-    await service.start();
-    await service.installOfficialPlugin("fixture");
-    await service.stop();
+  it.each([true, false])(
+    "moves old BB Community provenance to BB Official when autoInstall is %s",
+    async (autoInstall) => {
+      upsertInstalledPlugin(db, {
+        id: "builtin-fixture",
+        source: "builtin:fixture",
+        provenance: {
+          kind: "catalog",
+          marketplace: "bb-community",
+          entryId: "fixture",
+        },
+        sourceIntent: { kind: "builtin", name: "fixture" },
+        exactResolution: { kind: "builtin" },
+        updateState: {
+          lastCheckAt: null,
+          availableCompatibleVersion: null,
+          newestIncompatibleVersion: null,
+          statusDetail: null,
+        },
+        activeArtifactId: null,
+        rootDir: fixtureRoot,
+        version: "0.1.0",
+        enabled: true,
+      });
+      upsertPluginSourceInstall(db, {
+        pluginId: "builtin-fixture",
+        sourceId: "bb",
+        sourceName: "bb",
+        installedBy: "user",
+        updatedAt: 1,
+      });
+      service = createService({
+        db,
+        dataDir: join(workDir, "data"),
+        bundled: [officialEntry({ autoInstall })],
+      });
 
-    const packageJson = JSON.parse(
-      await readFile(join(mutableRoot, "package.json"), "utf8"),
-    ) as { version: string };
-    await writeFile(
-      join(mutableRoot, "package.json"),
-      JSON.stringify({ ...packageJson, version: "0.2.0" }),
-    );
+      await service.start();
 
-    service = createService({
-      db,
-      dataDir: join(workDir, "data"),
-      bundled: [officialEntry({ rootDir: mutableRoot })],
-    });
-    await service.start();
-
-    expect(service.list()).toMatchObject([
-      { id: "builtin-fixture", version: "0.2.0", status: "running" },
-    ]);
-  });
+      expect(getInstalledPlugin(db, "builtin-fixture")).toMatchObject({
+        provenance: "catalog",
+        catalogEntryId: "fixture",
+        catalogMarketplaceName: "bb-official",
+      });
+      expect(service.list()).toMatchObject([
+        {
+          id: "builtin-fixture",
+          provenance: "catalog",
+          catalogEntryId: "fixture",
+          catalogMarketplaceName: "bb-official",
+          publisherLabel: "BB Official",
+          status: "running",
+        },
+      ]);
+    },
+  );
 
   it("keeps a removed official plugin uninstalled across restarts", async () => {
     service = createService({
@@ -248,7 +238,6 @@ describe("store-installed official plugins", () => {
     await service.start();
     expect(service.list()).toEqual([]);
 
-    // Reinstalling from the store clears the tombstone.
     await expect(
       service.installOfficialPlugin("fixture"),
     ).resolves.toMatchObject({ id: "builtin-fixture", status: "running" });
@@ -274,6 +263,34 @@ describe("store-installed official plugins", () => {
     await service.start();
     expect(service.list()).toMatchObject([
       { id: "builtin-fixture", provenance: "catalog" },
+    ]);
+  });
+
+  it("explicitly installs a missing included plugin with its builtin provenance", async () => {
+    service = createService({
+      db,
+      dataDir: join(workDir, "data"),
+      bundled: [officialEntry({ autoInstall: true, defaultEnabled: false })],
+    });
+    expect(service.list()).toEqual([]);
+
+    await expect(
+      service.installOfficialPlugin("fixture"),
+    ).resolves.toMatchObject({
+      id: "builtin-fixture",
+      source: "builtin:fixture",
+      provenance: "builtin",
+      enabled: true,
+      status: "running",
+    });
+    await service.start();
+    expect(service.list()).toMatchObject([
+      {
+        id: "builtin-fixture",
+        provenance: "builtin",
+        enabled: true,
+        status: "running",
+      },
     ]);
   });
 

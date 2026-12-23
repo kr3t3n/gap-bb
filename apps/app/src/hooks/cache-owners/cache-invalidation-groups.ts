@@ -3,6 +3,7 @@ import { getCachedProjectThreadListInvalidationQueryKeys } from "./query-cache";
 import {
   allProjectPathsQueryKeyPrefix,
   allProjectSourceBranchesQueryKeyPrefix,
+  allProjectSourceFoldersQueryKeyPrefix,
   allThreadConversationOutlineQueryKeyPrefix,
   allThreadPendingInteractionsQueryKeyPrefix,
   allThreadQueuedMessagesQueryKeyPrefix,
@@ -14,6 +15,7 @@ import {
   projectPromptHistoryQueryKey,
   projectPromptHistoryQueryKeyPrefix,
   projectSourceBranchesQueryKeyPrefix,
+  projectSourceFoldersQueryKeyPrefix,
   projectsQueryKey,
   sidebarNavigationQueryKey,
   threadQueuedMessagesQueryKey,
@@ -69,12 +71,14 @@ export function getProjectSourceDependentInvalidationQueryKeys({
       ...sharedKeys,
       allProjectPathsQueryKeyPrefix(),
       allProjectSourceBranchesQueryKeyPrefix(),
+      allProjectSourceFoldersQueryKeyPrefix(),
     ];
   }
   return [
     ...sharedKeys,
     projectPathsQueryKeyPrefix(projectId),
     projectSourceBranchesQueryKeyPrefix(projectId),
+    projectSourceFoldersQueryKeyPrefix(projectId),
   ];
 }
 
@@ -125,21 +129,26 @@ export function getThreadConversationOutlineInvalidationQueryKeys({
     : [allThreadConversationOutlineQueryKeyPrefix()];
 }
 
-/**
- * Timeline-window-only invalidation for realtime `events-appended`. The full
- * conversation outline is refreshed separately at turn boundaries because
- * rebuilding it for every streaming delta is disproportionately expensive.
- * Turn-summary details are also excluded: a completed turn's expanded detail
- * is a fixed `sourceSeqStart..sourceSeqEnd` range and never changes once the
- * turn is done. Mutations that can rewrite history (fork/retry/edit) still use
- * {@link getThreadTimelineInvalidationQueryKeys}, which invalidates all three.
- */
 export function getThreadTimelineWindowInvalidationQueryKeys({
   threadId,
 }: ThreadScopedInvalidationArgs): QueryKey[] {
   return threadId
     ? [threadTimelineQueryKeyPrefix(threadId)]
     : [allThreadTimelineQueryKeyPrefix()];
+}
+
+export function getThreadCompactedHistoryInvalidationQueryKeys({
+  threadId,
+}: ThreadScopedInvalidationArgs): QueryKey[] {
+  return threadId
+    ? [
+        threadTimelineQueryKeyPrefix(threadId),
+        threadTimelineTurnSummaryDetailsQueryKeyPrefix(threadId),
+      ]
+    : [
+        allThreadTimelineQueryKeyPrefix(),
+        allThreadTimelineTurnSummaryDetailsQueryKeyPrefix(),
+      ];
 }
 
 export function getThreadQueueContentInvalidationQueryKeys({

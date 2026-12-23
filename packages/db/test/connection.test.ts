@@ -41,6 +41,96 @@ function getOnlyInfoLog(logger: CapturingSlowQueryLogger): LoggedInfo {
 }
 
 describe("createConnection", () => {
+  it("applies live thresholds to statements prepared before the setting changed", () => {
+    const logger = new CapturingSlowQueryLogger();
+    let thresholdMs = Infinity;
+    const db = createConnection(":memory:", {
+      slowQueryLogger: logger,
+      slowQueryThresholdMs: () => thresholdMs,
+    });
+    migrate(db);
+    try {
+      const statement = db.$client.prepare("SELECT 1");
+      statement.get();
+      expect(logger.infoLogs).toHaveLength(0);
+      thresholdMs = 0;
+      statement.get();
+      expect(getOnlyInfoLog(logger).fields.thresholdMs).toBe(0);
+      logger.clear();
+      thresholdMs = Infinity;
+      statement.get();
+      expect(logger.infoLogs).toHaveLength(0);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it.each(["default", "deferred", "immediate", "exclusive"] as const)(
+    "times complete %s transactions and exec while preserving rollback and receivers",
+    (mode) => {
+      const logger = new CapturingSlowQueryLogger();
+      const db = createConnection(":memory:", {
+        slowQueryLogger: logger,
+        slowQueryThresholdMs: 0,
+      });
+      migrate(db);
+      try {
+        db.$client.exec("CREATE TABLE diagnostic_values (value TEXT)");
+        logger.clear();
+        expect(
+          db.$client.exec(
+            "INSERT INTO diagnostic_values VALUES ('private-value')",
+          ),
+        ).toBe(db.$client);
+        expect(getOnlyInfoLog(logger).fields).toMatchObject({
+          operation: "exec",
+          sql: "INSERT INTO diagnostic_values VALUES ('?')",
+        });
+        const nested = db.$client.transaction(() => {
+          db.$client.exec(
+            "INSERT INTO diagnostic_values VALUES ('rolled-back')",
+          );
+          throw new Error("rollback nested transaction");
+        });
+        const transaction = db.$client.transaction(function (
+          this: { prefix: string },
+          value: string,
+        ) {
+          db.$client
+            .prepare("INSERT INTO diagnostic_values VALUES (?)")
+            .run(value);
+          expect(() => nested()).toThrow("rollback nested transaction");
+          return this.prefix + value;
+        });
+        logger.clear();
+        expect(transaction[mode].call({ prefix: "result:" }, "committed")).toBe(
+          "result:committed",
+        );
+        const transactions = logger.infoLogs.filter(
+          (log) => log.fields.operation === "transaction",
+        );
+        expect(transactions.map((log) => log.fields.sql)).toEqual([
+          "TRANSACTION DEFAULT",
+          `TRANSACTION ${mode.toUpperCase()}`,
+        ]);
+        expect(transactions[1]?.fields).toMatchObject({
+          bindingArgumentCount: 1,
+          cpuDurationMs: expect.any(Number),
+          durationMs: expect.any(Number),
+        });
+        expect(
+          db.$client
+            .prepare("SELECT value FROM diagnostic_values ORDER BY value")
+            .all(),
+        ).toEqual([{ value: "committed" }, { value: "private-value" }]);
+        expect(transaction.default).toBe(transaction);
+        expect(Reflect.get(transaction[mode], "database")).toBe(db.$client);
+      } finally {
+        db.$client.close();
+      }
+    },
+  );
+
   it("logs slow prepared statement executions without parameter values", () => {
     const logger = new CapturingSlowQueryLogger();
     const db = createConnection(":memory:", {
@@ -52,6 +142,7 @@ describe("createConnection", () => {
 
     const infoLog = getOnlyInfoLog(logger);
     expect(infoLog.message).toBe("Slow DB query");
+    expect(infoLog.fields).not.toHaveProperty("diagnostics");
     expect(infoLog.fields.operation).toBe("get");
     expect(infoLog.fields.bindingArgumentCount).toBe(1);
     expect(infoLog.fields.sql).toBe("SELECT ? AS value");
@@ -129,6 +220,71 @@ describe("createConnection", () => {
     expect(infoLog.fields.sql.endsWith("...")).toBe(true);
 
     db.$client.close();
+  });
+
+  it("names transactions by their first write and reports slow statements to the work tracker", () => {
+    const runs: string[] = [];
+    const records: { durationMs: number; label: string }[] = [];
+    const db = createConnection(":memory:", {
+      synchronousWorkTracker: {
+        run(label, work) {
+          const result = work();
+          runs.push(label());
+          return result;
+        },
+        record(label, durationMs) {
+          records.push({ durationMs, label: label() });
+        },
+      },
+    });
+    migrate(db);
+    const signal = new Int32Array(new SharedArrayBuffer(4));
+    db.$client.function("wait_ms", (ms) => {
+      Atomics.wait(signal, 0, 0, Number(ms));
+      return 0;
+    });
+    runs.length = 0;
+    records.length = 0;
+
+    try {
+      db.transaction(
+        (tx) => {
+          tx.select().from(hosts).where(eq(hosts.id, "host-secret")).all();
+          tx.insert(hosts)
+            .values({
+              createdAt: 1,
+              id: "host-secret",
+              name: "Tracked Host",
+              type: "persistent",
+              updatedAt: 1,
+            })
+            .run();
+        },
+        { behavior: "immediate" },
+      );
+      db.transaction((tx) => {
+        tx.select().from(hosts).all();
+      });
+      db.$client.prepare("SELECT wait_ms(20) AS value").get();
+
+      expect(runs).toHaveLength(2);
+      expect(runs[0]).toMatch(
+        /^db:transaction immediate: insert into "hosts" \(/u,
+      );
+      expect(runs[0]!.length).toBeLessThanOrEqual(
+        "db:transaction immediate: ".length + 120,
+      );
+      expect(runs[1]).toMatch(/^db:transaction deferred: select /u);
+      expect(runs.join("\n")).not.toContain("host-secret");
+      const slow = records.find((record) => record.label.includes("wait_ms"));
+      expect(slow?.label).toBe("db:get SELECT wait_ms(20) AS value");
+      expect(slow?.durationMs).toBeGreaterThanOrEqual(15);
+      expect(
+        records.filter((record) => record.label.startsWith("db:transaction")),
+      ).toEqual([]);
+    } finally {
+      db.$client.close();
+    }
   });
 
   it("applies the hot-path sqlite pragmas on a file database", () => {

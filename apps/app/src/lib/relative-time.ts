@@ -1,7 +1,7 @@
+import { formatClockTime, formatMonthDay } from "@bb/shared-ui/lib/date-format";
+
 interface FormatRelativeTimeArgs {
-  /** The past instant being described, in epoch milliseconds. */
   timestamp: number;
-  /** The reference "now", in epoch milliseconds. Passed in for testability. */
   now: number;
 }
 
@@ -10,12 +10,6 @@ const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const WEEK_MS = 7 * DAY_MS;
 
-/**
- * Formats a past timestamp as a compact relative label ("just now", "2m ago",
- * "3h ago", "Yesterday", "2d ago", "3w ago"), falling back to a short absolute
- * date once the gap exceeds a few weeks. Future timestamps collapse to
- * "just now" so a small clock skew never renders a negative duration.
- */
 export function formatRelativeTime({
   timestamp,
   now,
@@ -40,8 +34,33 @@ export function formatRelativeTime({
   if (diffMs < 5 * WEEK_MS) {
     return `${Math.floor(diffMs / WEEK_MS)}w ago`;
   }
-  return new Date(timestamp).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-  });
+  return formatMonthDay(new Date(timestamp));
+}
+
+interface FormatScheduledTimeArgs {
+  timestamp: number;
+  now: number;
+}
+
+export function formatScheduledTime({
+  timestamp,
+  now,
+}: FormatScheduledTimeArgs): string {
+  const target = new Date(timestamp);
+  const clock = formatClockTime(target);
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+  const startOfTarget = new Date(timestamp);
+  startOfTarget.setHours(0, 0, 0, 0);
+  const daysAhead = Math.round(
+    (startOfTarget.getTime() - startOfToday.getTime()) / DAY_MS,
+  );
+  if (daysAhead === 0) {
+    return clock;
+  }
+  if (daysAhead === 1) {
+    return `Tomorrow ${clock}`;
+  }
+  const date = formatMonthDay(target);
+  return `${date} ${clock}`;
 }

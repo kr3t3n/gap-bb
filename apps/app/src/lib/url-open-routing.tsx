@@ -1,3 +1,5 @@
+import { parseApplicationUrl } from "@bb/domain/application-url";
+import { openApplicationUrl } from "./application-url";
 import {
   createContext,
   useCallback,
@@ -7,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { getBbDesktopInfo, isDesktopBrowserAvailable } from "@/lib/bb-desktop";
+import { shellOpenExternal } from "@/lib/native-shell";
 import {
   openUrlByPreference,
   useOpenLinksInAppBrowserPreference,
@@ -29,11 +32,16 @@ const InAppBrowserUrlOpenContext = createContext<OpenInAppBrowserUrl | null>(
 );
 
 export function openUrlInExternalBrowser(url: string): void {
+  if (parseApplicationUrl(url) !== null) {
+    openApplicationUrl(url);
+    return;
+  }
   const desktopInfo = getBbDesktopInfo();
   if (desktopInfo !== null) {
     desktopInfo.openExternalUrl(url);
     return;
   }
+  if (shellOpenExternal(url)) return;
   if (typeof window !== "undefined") {
     window.open(url, "_blank", "noopener,noreferrer");
   }
@@ -50,7 +58,6 @@ export function UrlOpenRoutingProvider({
   );
 }
 
-/** Installs URL opening for a window or a nested browser-capable surface. */
 export function AppNavigationUrlHost({ children }: { children: ReactNode }) {
   const openUrl = useOpenUrlByPreference();
   const capabilities = useMemo(
@@ -71,14 +78,15 @@ function useOpenUrlByPreference(): (url: string) => boolean {
     openInAppBrowser !== null && isDesktopBrowserAvailable();
 
   return useCallback(
-    (url: string) =>
-      openUrlByPreference({
+    (url: string) => {
+      return openUrlByPreference({
         desktopBrowserAvailable,
         openExternalBrowser: openUrlInExternalBrowser,
         openInAppBrowser: openInAppBrowser ?? openUrlInExternalBrowser,
         openLinksInAppBrowser,
         url,
-      }),
+      });
+    },
     [desktopBrowserAvailable, openInAppBrowser, openLinksInAppBrowser],
   );
 }

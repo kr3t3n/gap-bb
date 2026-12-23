@@ -1,4 +1,7 @@
+import { buildPendingSteerMessagesFromEvents } from "../src/build-thread-timeline.js";
+import { assertTimelineSourceOwnership } from "./timeline-source-ownership.js";
 import {
+  buildThreadEvent,
   encodeClientTurnRequestIdNumber,
   threadScope,
   turnScope,
@@ -6,6 +9,7 @@ import {
 import type {
   ApprovalPendingInteractionResolution,
   ClientTurnRequestId,
+  CompletedTurnDisplay,
   PromptInput,
   ProviderRawEvent,
   ProvisioningTranscriptEntry,
@@ -17,8 +21,11 @@ import type {
   ThreadEventRowOfType,
   SystemThreadInterruptedReason,
   ThreadEventWarningCategory,
+  ThreadTimelinePendingTodos,
   ThreadTurnInitiator,
   TurnRequestTarget,
+  SystemMessageKind,
+  SystemMessageSubject,
 } from "@bb/domain";
 import type { TimelineRow } from "@bb/server-contract";
 import type {
@@ -28,19 +35,18 @@ import type {
 } from "../src/event-projection-types.js";
 import {
   buildThreadTimelineFromEvents,
+  buildThreadTimelineTurnDetailsFromEvents,
   formatThreadTimelineText,
 } from "../src/index.js";
-import { decodeThreadEventRow } from "../src/event-decode.js";
 import { EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT } from "../src/accepted-client-request-context.js";
-import { flattenEventProjectionMessagesDeep } from "../src/event-projection-flatten.js";
+import { getProjectionEntryMessages } from "../src/event-projection-flatten.js";
 import { buildEventProjection } from "../src/build-event-projection.js";
 import type { ThreadEventWithMeta } from "../src/build-event-projection.js";
 
 export interface RenderTimelineFixtureArgs {
+  completedTurnDisplay?: CompletedTurnDisplay;
   events: ThreadEventRow[];
   includeNestedRows?: boolean;
-  // `threadName` defaults to "" so existing fixtures need not supply it; pass a
-  // name to exercise operation rows that describe relationships to other threads.
   projectionOptions: Omit<BuildEventProjectionOptions, "threadName"> & {
     threadName?: string;
   };
@@ -48,6 +54,8 @@ export interface RenderTimelineFixtureArgs {
 }
 
 export interface RenderedTimelineFixture {
+  pendingSteers: TimelineRow[];
+  pendingTodos: ThreadTimelinePendingTodos | null;
   events: ThreadEventRow[];
   messages: EventProjectionMessage[];
   projection: EventProjection;
@@ -88,6 +96,8 @@ type ClientTurnRequestedArgs = EventFactoryRowOptions & {
   requestMethod?: "thread/start" | "turn/start";
   senderThreadId?: string | null;
   source?: "spawn" | "tell";
+  systemMessageKind?: SystemMessageKind;
+  systemMessageSubject?: SystemMessageSubject | null;
   target?: TurnRequestTarget;
   text: string;
 };
@@ -121,11 +131,16 @@ interface ClientTurnRejectedArgs extends EventFactoryRowOptions {
 
 interface ReasoningCompletedArgs extends ProviderTurnEventOptions {
   itemId?: string;
+  summary?: string;
   text: string;
 }
 
 interface ReasoningDeltaArgs extends ProviderTurnEventOptions {
   delta: string;
+  itemId?: string;
+}
+
+interface ReasoningStartedArgs extends ProviderTurnEventOptions {
   itemId?: string;
 }
 
@@ -145,6 +160,7 @@ interface FileReadEventArgs extends ProviderTurnEventOptions {
   itemId?: string;
   path: string;
   cmd?: string;
+  presentation?: ThreadEventItemPresentation;
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
 
@@ -154,6 +170,7 @@ interface SearchEventArgs extends ProviderTurnEventOptions {
   query: string;
   path?: string;
   cmd?: string;
+  presentation?: ThreadEventItemPresentation;
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
 
@@ -163,6 +180,26 @@ interface DelegationEventArgs extends ProviderTurnEventOptions {
   label: string;
   background?: boolean;
   summary?: string;
+  presentation?: ThreadEventItemPresentation;
+  status?: "pending" | "completed" | "failed" | "interrupted";
+}
+
+interface PlanStepsEventArgs extends ProviderTurnEventOptions {
+  itemId?: string;
+  steps: Array<{
+    step: string;
+    status?: "pending" | "active" | "completed" | "failed";
+  }>;
+  explanation?: string;
+  presentation?: ThreadEventItemPresentation;
+  status?: "pending" | "completed" | "failed" | "interrupted";
+}
+
+interface ExtensionEventArgs extends ProviderTurnEventOptions {
+  itemId?: string;
+  kind: `${string}/${string}`;
+  payload: JsonValue;
+  presentation: ThreadEventItemPresentation;
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
 
@@ -171,8 +208,10 @@ interface CommandCompletedArgs extends ProviderTurnEventOptions {
   approvalStatus?: "waiting_for_approval" | "denied" | null;
   command: string;
   cwd?: string;
+  description?: string;
   exitCode?: number;
   itemId?: string;
+  presentation?: ThreadEventItemPresentation;
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
 
@@ -209,6 +248,7 @@ interface FileChangeCompletedArgs extends ProviderTurnEventOptions {
     kind: "add" | "delete" | "update";
     path: string;
   }>;
+  error?: string;
   itemId?: string;
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
@@ -217,6 +257,10 @@ type FileChangeStartedArgs = FileChangeCompletedArgs;
 
 interface ContextCompactionArgs extends ProviderTurnEventOptions {
   itemId?: string;
+}
+
+interface TurnMainRunUpdatedArgs extends ProviderTurnEventOptions {
+  state: "idle" | "running";
 }
 
 interface TurnPlanUpdatedArgs extends ProviderTurnEventOptions {
@@ -261,6 +305,7 @@ interface SystemOperationArgs extends EventFactoryRowOptions {
 }
 
 interface SystemThreadInterruptedArgs extends EventFactoryRowOptions {
+  cause?: "host-connection-lost";
   reason?: SystemThreadInterruptedReason;
 }
 
@@ -275,6 +320,25 @@ interface PermissionGrantLifecycleArgs extends DefaultTurnEventOptions {
   toolName?: string;
 }
 
+interface UserQuestionLifecycleArgs extends DefaultTurnEventOptions {
+  interactionId?: string;
+  prompt?: string;
+  providerId?: string;
+  providerRequestId?: string;
+  questionId?: string;
+  status?: "pending" | "resolving" | "resolved" | "interrupted";
+  statusReason?: string | null;
+}
+
+interface PluginFormLifecycleArgs extends DefaultTurnEventOptions {
+  interactionId?: string;
+  pluginId?: string;
+  rendererId?: string;
+  status?: "pending" | "resolving" | "resolved" | "interrupted";
+  statusReason?: string | null;
+  title?: string;
+}
+
 interface LegacyUserMessageArgs extends EventFactoryRowOptions {
   text: string;
   turnId?: string;
@@ -284,12 +348,6 @@ interface ProviderUnhandledArgs extends ProviderTurnEventOptions {
   providerId?: string;
   rawEvent?: ProviderRawEvent;
   rawType?: string;
-}
-
-interface WarningArgs extends EventFactoryRowOptions {
-  category?: ThreadEventWarningCategory;
-  details?: string;
-  summary?: string;
 }
 
 export interface TimelineEventFactory {
@@ -334,7 +392,13 @@ export interface TimelineEventFactory {
   ): ThreadEventRowOfType<"system/manager/user_message">;
   permissionGrantLifecycle(
     args?: PermissionGrantLifecycleArgs,
-  ): ThreadEventRowOfType<"system/permissionGrant/lifecycle">;
+  ): ThreadEventRowOfType<"system/interaction/lifecycle">;
+  pluginFormLifecycle(
+    args?: PluginFormLifecycleArgs,
+  ): ThreadEventRowOfType<"system/interaction/lifecycle">;
+  userQuestionLifecycle(
+    args?: UserQuestionLifecycleArgs,
+  ): ThreadEventRowOfType<"system/interaction/lifecycle">;
   providerError(
     args: ProviderErrorArgs,
   ): ThreadEventRowOfType<"provider/error">;
@@ -353,6 +417,12 @@ export interface TimelineEventFactory {
   reasoningDelta(
     args: ReasoningDeltaArgs,
   ): ThreadEventRowOfType<"item/reasoning/textDelta">;
+  reasoningSummaryDelta(
+    args: ReasoningDeltaArgs,
+  ): ThreadEventRowOfType<"item/reasoning/summaryTextDelta">;
+  reasoningStarted(
+    args?: ReasoningStartedArgs,
+  ): ThreadEventRowOfType<"item/started">;
   systemError(args: SystemErrorArgs): ThreadEventRowOfType<"system/error">;
   systemOperation(
     args: SystemOperationArgs,
@@ -385,6 +455,15 @@ export interface TimelineEventFactory {
   searchCompleted(
     args: SearchEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
+  planStepsCompleted(
+    args: PlanStepsEventArgs,
+  ): ThreadEventRowOfType<"item/completed">;
+  extensionStarted(
+    args: ExtensionEventArgs,
+  ): ThreadEventRowOfType<"item/started">;
+  extensionCompleted(
+    args: ExtensionEventArgs,
+  ): ThreadEventRowOfType<"item/completed">;
   threadCompacted(
     args?: ProviderTurnEventOptions,
   ): ThreadEventRowOfType<"thread/compacted">;
@@ -396,6 +475,9 @@ export interface TimelineEventFactory {
       status?: "completed" | "failed" | "interrupted";
     },
   ): ThreadEventRowOfType<"turn/completed">;
+  turnMainRunUpdated(
+    args: TurnMainRunUpdatedArgs,
+  ): ThreadEventRowOfType<"turn/mainRun/updated">;
   turnPlanUpdated(
     args: TurnPlanUpdatedArgs,
   ): ThreadEventRowOfType<"turn/plan/updated">;
@@ -414,7 +496,52 @@ export interface TimelineEventFactory {
   webFetchStarted(
     args: WebFetchStartedArgs,
   ): ThreadEventRowOfType<"item/started">;
-  warning(args?: WarningArgs): ThreadEventRowOfType<"provider/warning">;
+}
+
+export function decodeThreadEventRow(row: ThreadEventRow): ThreadEventWithMeta {
+  return {
+    event: buildThreadEvent(row),
+    meta: {
+      id: row.id,
+      seq: row.seq,
+      createdAt: row.createdAt,
+    },
+  };
+}
+
+function flattenEventProjectionMessages(
+  projection: EventProjection,
+): EventProjectionMessage[] {
+  const messages: EventProjectionMessage[] = [];
+  for (const entry of projection.entries) {
+    messages.push(...getProjectionEntryMessages(entry));
+  }
+  return messages;
+}
+
+function flattenEventProjectionMessageListDeep(
+  rootMessages: readonly EventProjectionMessage[],
+): EventProjectionMessage[] {
+  const messages: EventProjectionMessage[] = [];
+  for (const message of rootMessages) {
+    messages.push(message);
+    if (message.kind === "delegation") {
+      messages.push(
+        ...flattenEventProjectionMessageListDeep(
+          flattenEventProjectionMessages(message.childProjection),
+        ),
+      );
+    }
+  }
+  return messages;
+}
+
+function flattenEventProjectionMessagesDeep(
+  projection: EventProjection,
+): EventProjectionMessage[] {
+  return flattenEventProjectionMessageListDeep(
+    flattenEventProjectionMessages(projection),
+  );
 }
 
 export function fromRows(rows: ThreadEventRow[]): ThreadEventWithMeta[] {
@@ -597,6 +724,12 @@ export function createTimelineEventFactory(
           source: args.source ?? "tell",
           initiator,
           senderThreadId,
+          ...(args.systemMessageKind !== undefined
+            ? { systemMessageKind: args.systemMessageKind }
+            : {}),
+          ...(args.systemMessageSubject !== undefined
+            ? { systemMessageSubject: args.systemMessageSubject }
+            : {}),
           input: args.input ?? [
             { type: "text", text: args.text, mentions: [] },
           ],
@@ -636,10 +769,15 @@ export function createTimelineEventFactory(
             id: args.itemId ?? `command-${base.seq}`,
             command: args.command,
             cwd: args.cwd ?? "/repo",
+            ...(args.description ? { description: args.description } : {}),
             aggregatedOutput: args.aggregatedOutput,
             exitCode: args.exitCode,
             status: args.status ?? "completed",
             approvalStatus: args.approvalStatus ?? null,
+            ...(args.parentToolCallId
+              ? { parentToolCallId: args.parentToolCallId }
+              : {}),
+            ...(args.presentation ? { presentation: args.presentation } : {}),
           },
         },
       };
@@ -669,10 +807,15 @@ export function createTimelineEventFactory(
             id: args.itemId ?? `command-${base.seq}`,
             command: args.command,
             cwd: args.cwd ?? "/repo",
+            ...(args.description ? { description: args.description } : {}),
             aggregatedOutput: args.aggregatedOutput,
             exitCode: args.exitCode,
             status: args.status ?? "pending",
             approvalStatus: args.approvalStatus ?? null,
+            ...(args.parentToolCallId
+              ? { parentToolCallId: args.parentToolCallId }
+              : {}),
+            ...(args.presentation ? { presentation: args.presentation } : {}),
           },
         },
       };
@@ -690,6 +833,9 @@ export function createTimelineEventFactory(
           item: {
             type: "contextCompaction",
             id: args.itemId ?? "compact-1",
+            ...(args.parentToolCallId
+              ? { parentToolCallId: args.parentToolCallId }
+              : {}),
           },
         },
       };
@@ -707,6 +853,9 @@ export function createTimelineEventFactory(
           item: {
             type: "contextCompaction",
             id: args.itemId ?? "compact-1",
+            ...(args.parentToolCallId
+              ? { parentToolCallId: args.parentToolCallId }
+              : {}),
           },
         },
       };
@@ -724,6 +873,7 @@ export function createTimelineEventFactory(
             changes: args.changes,
             status: args.status ?? "completed",
             approvalStatus: args.approvalStatus ?? null,
+            ...(args.error === undefined ? {} : { error: args.error }),
           },
         },
       };
@@ -777,25 +927,109 @@ export function createTimelineEventFactory(
       );
       return {
         ...base,
-        type: "system/permissionGrant/lifecycle",
+        type: "system/interaction/lifecycle",
         data: {
-          interactionId: args.interactionId ?? "pi_123",
-          providerId: args.providerId ?? "codex",
-          providerRequestId: args.providerRequestId ?? "request-123",
-          status: args.status ?? "pending",
-          resolution: args.resolution ?? null,
-          statusReason: args.statusReason ?? null,
-          subject: {
-            kind: "permission_grant",
-            itemId: args.itemId ?? "item_123",
-            toolName: args.toolName ?? "Bash",
-            permissions: {
-              network: null,
-              fileSystem: {
-                read: ["/tmp/project"],
-                write: [],
+          interaction: {
+            id: args.interactionId ?? "pi_123",
+            status: args.status ?? "pending",
+            statusReason: args.statusReason ?? null,
+            origin: {
+              kind: "provider",
+              providerId: args.providerId ?? "codex",
+              providerRequestId: args.providerRequestId ?? "request-123",
+            },
+            payload: {
+              kind: "approval",
+              reason: null,
+              subject: {
+                kind: "permission_grant",
+                itemId: args.itemId ?? "item_123",
+                toolName: args.toolName ?? "Bash",
+                permissions: {
+                  network: null,
+                  fileSystem: {
+                    read: ["/tmp/project"],
+                    write: [],
+                  },
+                },
               },
             },
+            resolution: args.resolution ?? null,
+          },
+        },
+      };
+    },
+    pluginFormLifecycle(args = {}) {
+      const base = nextDefaultTurnScopedRowBase("plugin-form-lifecycle", args);
+      const status = args.status ?? "resolved";
+      return {
+        ...base,
+        type: "system/interaction/lifecycle",
+        data: {
+          interaction: {
+            id: args.interactionId ?? "pint-form-1",
+            status,
+            statusReason: args.statusReason ?? null,
+            origin: {
+              kind: "plugin",
+              pluginId: args.pluginId ?? "ask-user-question",
+              rendererId: args.rendererId ?? "ask-user-question",
+            },
+            payload: {
+              kind: "plugin",
+              title: args.title ?? "Which split?",
+            },
+            resolution:
+              status === "resolved" ? { kind: "plugin_submitted" } : null,
+          },
+        },
+      };
+    },
+    userQuestionLifecycle(args = {}) {
+      const base = nextDefaultTurnScopedRowBase(
+        "user-question-lifecycle",
+        args,
+      );
+      const status = args.status ?? "resolved";
+      const questionId = args.questionId ?? "question-1";
+      return {
+        ...base,
+        type: "system/interaction/lifecycle",
+        data: {
+          interaction: {
+            id: args.interactionId ?? "pi-user-question",
+            status,
+            statusReason: args.statusReason ?? null,
+            origin: {
+              kind: "provider",
+              providerId: args.providerId ?? "claude-code",
+              providerRequestId: args.providerRequestId ?? "request-123",
+            },
+            payload: {
+              kind: "user_question",
+              questions: [
+                {
+                  id: questionId,
+                  prompt: args.prompt ?? "Which split do you prefer?",
+                  shortLabel: "Split",
+                  multiSelect: false,
+                  options: [{ value: "split-a", label: "Split A" }],
+                  allowFreeText: true,
+                  required: true,
+                },
+              ],
+            },
+            resolution:
+              status === "resolved"
+                ? {
+                    kind: "user_answer",
+                    answers: {
+                      [questionId]: {
+                        selected: ["split-a"],
+                      },
+                    },
+                  }
+                : null,
           },
         },
       };
@@ -881,6 +1115,7 @@ export function createTimelineEventFactory(
         type: "system/thread/interrupted",
         data: {
           reason: args.reason ?? "manual-stop",
+          ...(args.cause ? { cause: args.cause } : {}),
         },
       };
     },
@@ -934,6 +1169,9 @@ export function createTimelineEventFactory(
             status: args.status ?? "pending",
             background: args.background ?? false,
             ...(args.summary === undefined ? {} : { summary: args.summary }),
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
           },
         },
       };
@@ -953,6 +1191,9 @@ export function createTimelineEventFactory(
             status: args.status ?? "completed",
             background: args.background ?? false,
             ...(args.summary === undefined ? {} : { summary: args.summary }),
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
           },
         },
       };
@@ -992,6 +1233,9 @@ export function createTimelineEventFactory(
             path: args.path,
             ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
             status: args.status ?? "pending",
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
           },
         },
       };
@@ -1009,6 +1253,9 @@ export function createTimelineEventFactory(
             path: args.path,
             ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
             status: args.status ?? "completed",
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
           },
         },
       };
@@ -1028,6 +1275,9 @@ export function createTimelineEventFactory(
             ...(args.path === undefined ? {} : { path: args.path }),
             ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
             status: args.status ?? "pending",
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
           },
         },
       };
@@ -1047,6 +1297,67 @@ export function createTimelineEventFactory(
             ...(args.path === undefined ? {} : { path: args.path }),
             ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
             status: args.status ?? "completed",
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
+          },
+        },
+      };
+    },
+    planStepsCompleted(args) {
+      const base = nextProviderTurnScopedRowBase("plan-steps-completed", args);
+      return {
+        ...base,
+        type: "item/completed",
+        data: {
+          ...providerFields(args),
+          item: {
+            type: "planSteps",
+            id: args.itemId ?? `plan-steps-${base.seq}`,
+            steps: args.steps,
+            ...(args.explanation === undefined
+              ? {}
+              : { explanation: args.explanation }),
+            status: args.status ?? "completed",
+            ...(args.presentation === undefined
+              ? {}
+              : { presentation: args.presentation }),
+          },
+        },
+      };
+    },
+    extensionStarted(args) {
+      const base = nextProviderTurnScopedRowBase("extension-started", args);
+      return {
+        ...base,
+        type: "item/started",
+        data: {
+          ...providerFields(args),
+          item: {
+            type: "extension",
+            id: args.itemId ?? `extension-${base.seq}`,
+            kind: args.kind,
+            payload: args.payload,
+            status: args.status ?? "pending",
+            presentation: args.presentation,
+          },
+        },
+      };
+    },
+    extensionCompleted(args) {
+      const base = nextProviderTurnScopedRowBase("extension-completed", args);
+      return {
+        ...base,
+        type: "item/completed",
+        data: {
+          ...providerFields(args),
+          item: {
+            type: "extension",
+            id: args.itemId ?? `extension-${base.seq}`,
+            kind: args.kind,
+            payload: args.payload,
+            status: args.status ?? "completed",
+            presentation: args.presentation,
           },
         },
       };
@@ -1087,6 +1398,17 @@ export function createTimelineEventFactory(
         },
       };
     },
+    turnMainRunUpdated(args) {
+      const base = nextProviderTurnScopedRowBase("turn-main-run-updated", args);
+      return {
+        ...base,
+        type: "turn/mainRun/updated",
+        data: {
+          ...providerFields(args),
+          state: args.state,
+        },
+      };
+    },
     turnPlanUpdated(args) {
       const base = nextProviderTurnScopedRowBase("turn-plan-updated", args);
       return {
@@ -1121,8 +1443,11 @@ export function createTimelineEventFactory(
           item: {
             type: "reasoning",
             id: args.itemId ?? `reasoning-${base.seq}`,
-            summary: [],
+            summary: args.summary ? [args.summary] : [],
             content: [args.text],
+            ...(args.parentToolCallId
+              ? { parentToolCallId: args.parentToolCallId }
+              : {}),
           },
         },
       };
@@ -1136,6 +1461,34 @@ export function createTimelineEventFactory(
           ...providerFields(args),
           itemId: args.itemId ?? `reasoning-${base.seq}`,
           delta: args.delta,
+          ...(args.parentToolCallId
+            ? { parentToolCallId: args.parentToolCallId }
+            : {}),
+        },
+      };
+    },
+    reasoningSummaryDelta(args) {
+      return {
+        ...this.reasoningDelta(args),
+        type: "item/reasoning/summaryTextDelta",
+      };
+    },
+    reasoningStarted(args = {}) {
+      const base = nextProviderTurnScopedRowBase("reasoning-started", args);
+      return {
+        ...base,
+        type: "item/started",
+        data: {
+          ...providerFields(args),
+          item: {
+            type: "reasoning",
+            id: args.itemId ?? `reasoning-${base.seq}`,
+            summary: [],
+            content: [],
+            ...(args.parentToolCallId
+              ? { parentToolCallId: args.parentToolCallId }
+              : {}),
+          },
         },
       };
     },
@@ -1207,20 +1560,42 @@ export function createTimelineEventFactory(
         },
       };
     },
-    warning(args = {}) {
-      const base = nextThreadScopedRowBase("warning", args);
-      return {
-        ...base,
-        type: "provider/warning",
-        data: {
-          providerThreadId: defaults.providerThreadId ?? "provider-thread-1",
-          category: args.category ?? "general",
-          summary: args.summary,
-          details: args.details,
-        },
-      };
-    },
   };
+}
+
+export function flattenTimelineRows(
+  rows: readonly TimelineRow[],
+): TimelineRow[] {
+  return rows.flatMap((row) => {
+    if (row.kind === "turn") {
+      return [row, ...flattenTimelineRows(row.children ?? [])];
+    }
+    if (row.kind === "work" && row.workKind === "delegation") {
+      return [row, ...flattenTimelineRows(row.childRows ?? [])];
+    }
+    return [row];
+  });
+}
+
+export function rowsOfKind<K extends TimelineRow["kind"]>(
+  rows: readonly TimelineRow[],
+  kind: K,
+): Extract<TimelineRow, { kind: K }>[] {
+  return flattenTimelineRows(rows).filter(
+    (row): row is Extract<TimelineRow, { kind: K }> => row.kind === kind,
+  );
+}
+
+type TimelineWorkRow = Extract<TimelineRow, { kind: "work" }>;
+
+export function workRowsOfKind<K extends TimelineWorkRow["workKind"]>(
+  rows: readonly TimelineRow[],
+  workKind: K,
+): Extract<TimelineWorkRow, { workKind: K }>[] {
+  return flattenTimelineRows(rows).filter(
+    (row): row is Extract<TimelineWorkRow, { workKind: K }> =>
+      row.kind === "work" && row.workKind === workKind,
+  );
 }
 
 export function renderTimelineFixture(
@@ -1236,9 +1611,11 @@ export function renderTimelineFixture(
       : args.projectionOptions.turnMessageDetail,
   });
   const commonProjectionOptions = {
-    includeProviderUnhandledOperations:
-      args.projectionOptions.includeProviderUnhandledOperations ?? false,
+    completedTurnDisplay: args.completedTurnDisplay ?? "collapse",
+    includeDiagnosticOperations:
+      args.projectionOptions.includeDiagnosticOperations ?? false,
     isLatestPage: true,
+    summarizeShellCommands: true,
     threadStatus: args.projectionOptions.threadStatus ?? "idle",
     threadName: args.projectionOptions.threadName ?? "",
     workspaceRoot: null,
@@ -1250,14 +1627,49 @@ export function renderTimelineFixture(
     options: {
       ...commonProjectionOptions,
       includeNestedRows,
-      turnMessageDetail: includeNestedRows
-        ? "full"
-        : args.projectionOptions.turnMessageDetail,
+      omitSettledDelegationChildRows: false,
     },
   });
   const rows = timeline.rows;
+  const ownershipProjection =
+    includeNestedRows || args.projectionOptions.turnMessageDetail === "full"
+      ? projection
+      : buildEventProjection(decodedEvents, {
+          ...args.projectionOptions,
+          threadName: args.projectionOptions.threadName ?? "",
+          turnMessageDetail: "full",
+        });
+  const pendingMessages = buildPendingSteerMessagesFromEvents(
+    EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+    decodedEvents,
+    commonProjectionOptions,
+  );
+  const lazyRows = rows.map((row) => {
+    if (row.kind !== "turn") return row;
+    const details = buildThreadTimelineTurnDetailsFromEvents({
+      events: decodedEvents,
+      options: {
+        ...commonProjectionOptions,
+        sourceSeqStart: row.sourceSeqStart,
+        turnId: row.turnId,
+      },
+    });
+    if (details.kind !== "matched") {
+      throw new Error(`Missing lazy details for timeline summary ${row.id}`);
+    }
+    return { ...row, children: details.rows };
+  });
+  for (const candidateRows of [rows, lazyRows]) {
+    assertTimelineSourceOwnership(
+      decodedEvents,
+      ownershipProjection,
+      candidateRows,
+      pendingMessages,
+    );
+  }
+
   const messages = flattenEventProjectionMessagesDeep(projection);
-  const text = formatThreadTimelineText(rows, {
+  const text = formatThreadTimelineText([...rows, ...timeline.pendingSteers], {
     color: false,
     verbose: args.verbose ?? true,
   });
@@ -1268,6 +1680,8 @@ export function renderTimelineFixture(
   return {
     events: args.events,
     messages,
+    pendingSteers: timeline.pendingSteers,
+    pendingTodos: timeline.pendingTodos,
     projection,
     rows,
     text,

@@ -1,14 +1,25 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { readRetryDiagnostic, decisions } from "./src/diagnostics.js";
+import {
+  retryAvailabilityMethod,
+  retryAvailabilityContract,
+  type RetryAvailability,
+} from "./src/retry-contract.js";
+import { definePlugin, defineService, remote } from "@get-bb/plugin-sdk/next";
+import type {} from "./src/service-contract.js";
 import { registerProviderRetryCli } from "./src/cli.js";
-import { providerRetryRpcContract } from "./src/contract.js";
 import {
   DEFAULT_MAXIMUM_WAIT_MS,
-  ProviderRetryService,
-} from "./src/service.js";
+  decideRetry,
+  isRateLimitFailure,
+  type RetryDecision,
+} from "./src/retry-policy.js";
 
+const pool = defineService("provider-retry.v1", {
+  availability: remote(retryAvailabilityContract[retryAvailabilityMethod]),
+});
 const MAXIMUM_WAIT_OPTIONS = ["6 hours", "24 hours", "No limit"] as const;
 
-function maximumWaitMs(value: string | boolean | undefined): number | null {
+function maximumWaitMs(value: string): number | null {
   switch (value) {
     case "6 hours":
       return DEFAULT_MAXIMUM_WAIT_MS;
@@ -23,96 +34,85 @@ function maximumWaitMs(value: string | boolean | undefined): number | null {
   }
 }
 
-function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", () => resolve(), { once: true });
-  });
-}
+export default definePlugin({
+  inject: ["threads", "cli", "logger", "storage", "settings"],
+  async apply(ctx) {
+    const settings = ctx.settings.define({
+      maximumWait: {
+        type: "select",
+        label: "Maximum automatic wait",
+        description:
+          "Do not schedule a subscription-limit retry when its reset is farther away than this.",
+        options: [...MAXIMUM_WAIT_OPTIONS],
+        default: "6 hours",
+      },
+    });
+    const initialSettings = await settings.get();
+    let maximumWait = maximumWaitMs(initialSettings.maximumWait);
+    settings.onChange((next) => {
+      maximumWait = maximumWaitMs(next.maximumWait);
+    });
 
-function logFailure(bb: BbPluginApi, operation: string, error: unknown): void {
-  bb.log.warn(
-    `${operation}: ${error instanceof Error ? error.message : String(error)}`,
-  );
-}
-
-export default async function plugin(bb: BbPluginApi) {
-  const settings = bb.settings.define({
-    maximumWait: {
-      type: "select",
-      label: "Maximum automatic wait",
-      description:
-        "Do not schedule a retry when the reported reset is farther away than this.",
-      options: [...MAXIMUM_WAIT_OPTIONS],
-      default: "6 hours",
-    },
-  });
-  const initialSettings = await settings.get();
-  const service = new ProviderRetryService(
-    bb,
-    undefined,
-    maximumWaitMs(initialSettings.maximumWait),
-  );
-  settings.onChange((next) => {
-    service.setMaximumWaitMs(maximumWaitMs(next.maximumWait));
-  });
-  bb.onDispose(() => service.dispose());
-
-  bb.rpc.register(providerRetryRpcContract, {
-    async providerRetryCancel({ threadId }) {
-      return { cancelled: await service.cancel(threadId) };
-    },
-    providerRetryStatus({ threadId }) {
-      return { view: service.status(threadId) };
-    },
-  });
-  registerProviderRetryCli(bb, service);
-
-  async function reconcile(
-    threadId: string,
-    trackedOnly = false,
-  ): Promise<void> {
-    try {
-      await (trackedOnly
-        ? service.reconcileTracked(threadId)
-        : service.reconcile(threadId));
-    } catch (error) {
-      logFailure(bb, `Could not inspect provider retry for ${threadId}`, error);
-    }
-  }
-
-  bb.events.on("thread.failed", async ({ thread }) => {
-    await reconcile(thread.id);
-  });
-  bb.events.on("thread.active", async ({ thread }) => {
-    await reconcile(thread.id, true);
-  });
-  bb.events.on("thread.idle", async ({ thread }) => {
-    await reconcile(thread.id, true);
-  });
-  bb.events.on("thread.archived", ({ thread }) => service.supersede(thread.id));
-  bb.events.on("thread.deleted", ({ thread }) =>
-    service.deleteThread(thread.id),
-  );
-
-  bb.background.service("provider-retry-scheduler", {
-    async start(signal) {
-      const unsubscribeHost = bb.sdk.subscribe({
-        event: "host:changed",
-        callback: (event) => {
-          if (
-            event.id !== undefined &&
-            event.changes.includes("host-connected")
-          ) {
-            service.hostChanged(event.id);
+    const getDecision = (threadId: string) =>
+      readRetryDiagnostic(ctx.storage.kv, threadId);
+    ctx.provide(decisions, {
+      getDecision,
+      read: ({ threadId }) => getDecision(threadId),
+    });
+    ctx.on("turn/failed", async (event) => {
+      let availability: RetryAvailability = { kind: "not-routed" };
+      if (isRateLimitFailure(event)) {
+        const sources = await ctx.discover(pool);
+        for (const source of sources) {
+          try {
+            const result = await source.availability(
+              { threadId: event.threadId, requestId: event.requestId },
+              { signal: AbortSignal.timeout(5_000) },
+            );
+            if (result.kind !== "not-routed") {
+              availability = result;
+              break;
+            }
+          } catch (error) {
+            ctx.logger.warn(
+              `Retry availability failed for ${event.threadId}: ${String(error)}`,
+            );
+            availability = {
+              kind: "unavailable",
+              reason: "source-unavailable",
+            };
           }
-        },
-      });
-      try {
-        await waitForAbort(signal);
-      } finally {
-        unsubscribeHost();
+        }
       }
-    },
-  });
-}
+      const decision = decideRetry({
+        availability,
+        failure: event,
+        maximumWaitMs: maximumWait,
+        now: Date.now(),
+        random: Math.random(),
+      });
+      const recordDecision = () =>
+        ctx.storage.kv.set(`decision:${event.threadId}`, {
+          requestId: event.requestId,
+          observedAt: Date.now(),
+          availability,
+          decision,
+        });
+      if (decision.kind === "decline") {
+        await recordDecision();
+        ctx.logger.info(
+          `Automatic retry skipped for ${event.threadId}: ${decision.reason}${availability.kind === "unavailable" ? ` (${availability.reason})` : ""}.`,
+        );
+        return;
+      }
+      await ctx.threads.retry(event.threadId, {
+        turnRequestId: event.requestId,
+        sendAt: decision.sendAt,
+        reason: decision.reason,
+      });
+      await recordDecision();
+    });
+
+    registerProviderRetryCli(ctx.cli, ctx.threads.queue, getDecision);
+  },
+});

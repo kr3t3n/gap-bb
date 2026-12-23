@@ -1,11 +1,13 @@
 import { type PromptInput } from "@bb/domain";
+import { truncateWithEllipsis } from "@bb/text-utils";
 import { fileNameFromPath } from "@bb/thread-view";
 import { promptInputToDraft, type PromptDraftState } from "./prompt-draft.js";
 
-const QUEUED_MESSAGE_PREVIEW_MAX_CHARS = 140;
+const QUEUED_MESSAGE_PREVIEW_MAX_WIDTH = 140;
 
 interface FormatQueuedMessagePreviewOptions {
   truncate?: boolean;
+  startsThread?: boolean;
 }
 
 function visibleQueuedMessageInput(
@@ -51,13 +53,9 @@ export function formatQueuedMessagePreview(
   const text = getQueuedMessageVisibleText(visibleInput);
   const trimmedText = text.replace(/\s+/g, " ").trim();
   if (trimmedText.length > 0) {
-    if (
-      options.truncate === false ||
-      trimmedText.length <= QUEUED_MESSAGE_PREVIEW_MAX_CHARS
-    ) {
-      return trimmedText;
-    }
-    return `${trimmedText.slice(0, QUEUED_MESSAGE_PREVIEW_MAX_CHARS - 1)}...`;
+    return options.truncate === false
+      ? trimmedText
+      : truncateWithEllipsis(trimmedText, QUEUED_MESSAGE_PREVIEW_MAX_WIDTH);
   }
 
   const attachmentCount = countQueuedMessageAttachments(visibleInput);
@@ -79,7 +77,7 @@ export function formatQueuedMessagePreview(
     return `Attachment only (${attachmentCount} files)`;
   }
 
-  return "(empty message)";
+  return options.startsThread === true ? "Start thread" : "(empty message)";
 }
 
 export function queuedInputToDraft(

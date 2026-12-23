@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { shellSingleQuote } from "@bb/test-helpers";
 import {
   buildStandaloneShellExports,
   buildDaemonRestartCommand,
@@ -12,10 +13,10 @@ import {
   createTestGitRepo,
   killProcess,
   loadDotEnv,
+  readQaServerAuthorization,
   repoRoot,
   reservePort,
   resolveStandaloneParentPid,
-  shellQuote,
   startQaServer,
   STANDALONE_INSTANCE_ENV,
   STANDALONE_PARENT_PID_ENV,
@@ -93,7 +94,8 @@ async function main() {
     });
     serverProcess = qaServer.process;
 
-    const enrollKey = await createHostEnrollKey(serverUrl);
+    const serverAuthorization = readQaServerAuthorization(serverDataDir);
+    const enrollKey = await createHostEnrollKey(serverUrl, serverAuthorization);
 
     daemonProcess = spawnLoggedProcess({
       command: "node",
@@ -114,16 +116,16 @@ async function main() {
       logPath: daemonLogPath,
     });
 
-    const host = await waitForConnectedHost(serverUrl);
-    const project = await createProject(serverUrl, {
+    const host = await waitForConnectedHost(serverUrl, serverAuthorization);
+    const project = await createProject(serverUrl, serverAuthorization, {
       name: "Standalone QA Project",
       source: { type: "local_path", hostId: host.id, path: projectRoot },
     });
 
     const cleanupCommand =
-      `pnpm --silent --dir ${shellQuote(repoRoot)} --filter @bb/qa standalone:stop ` +
-      `--state ${shellQuote(statePath)} && ` +
-      `pnpm --silent --dir ${shellQuote(repoRoot)} --filter @bb/qa standalone:cleanup`;
+      `pnpm --silent --dir ${shellSingleQuote(repoRoot)} --filter @bb/qa standalone:stop ` +
+      `--state ${shellSingleQuote(statePath)} && ` +
+      `pnpm --silent --dir ${shellSingleQuote(repoRoot)} --filter @bb/qa standalone:cleanup`;
     const restartDaemonCommand = buildDaemonRestartCommand({
       cwd: repoRoot,
       daemonPid: daemonProcess.pid,
@@ -136,10 +138,12 @@ async function main() {
       logPath: daemonLogPath,
       parentPid,
       pidPath: daemonRestartPidPath,
+      serverDataDir,
       serverUrl,
     });
 
     const cliEnv = {
+      BB_DATA_DIR: serverDataDir,
       BB_HOST_DAEMON_PORT: String(daemonPort),
       BB_PROJECT_ID: project.id,
       BB_SERVER_URL: serverUrl,

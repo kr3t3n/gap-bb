@@ -1,9 +1,9 @@
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createConnection,
   createProject,
@@ -14,22 +14,21 @@ import {
   type SlowDbQueryLogger,
   getDatabaseAutoVacuumMode,
   getDatabaseFreelistStats,
-  getDatabaseMaintenanceActivity,
-  isDatabaseMaintenanceIdle,
   listDeferredLegacyTables,
   migrate,
   noopNotifier,
+  startWalCheckpointer,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { ServerLogger } from "../../src/types.js";
-import { runDatabaseMaintenanceSweep } from "../../src/services/system/periodic-sweeps.js";
+import {
+  runDatabaseMaintenanceSweep,
+  runPluginDatabaseMaintenanceSweep,
+} from "../../src/services/system/periodic-sweeps.js";
 import { testLogger } from "../helpers/test-app.js";
 
-const ONE_HOUR_MS = 60 * 60_000;
-// The non-isolated server project shares the production module's last-sweep
-// clock across files. Start beyond wall time so another test that uses
-// Date.now() cannot make these synthetic sweeps look too early.
-const SWEEP_TIME_START_MS = Date.now() + 24 * ONE_HOUR_MS;
 const FREELIST_ROW_COUNT = 1_200;
 const SQLITE_BUSY_HEADROOM_MS = 1_000;
 const TEST_DEFERRED_LEGACY_TABLE_NAMES = [
@@ -40,8 +39,6 @@ const TEST_DEFERRED_LEGACY_TABLE_NAMES = [
   "project_operations",
   "thread_operations",
 ];
-
-let sweepTimeMs = SWEEP_TIME_START_MS;
 
 interface TempDatabasePath {
   dbPath: string;
@@ -74,11 +71,6 @@ function createCapturingServerLogger() {
   return { logger, warnMessages };
 }
 
-function nextSweepTime(): number {
-  sweepTimeMs += 2 * ONE_HOUR_MS;
-  return sweepTimeMs;
-}
-
 function createTempDatabasePath(): TempDatabasePath {
   const dir = mkdtempSync(join(tmpdir(), "bb-server-db-maintenance-"));
   return {
@@ -104,6 +96,30 @@ function createLegacyDatabaseFile(dbPath: string): void {
   }
 }
 
+function walRestartCount(dbPath: string): number {
+  const header = Buffer.alloc(16);
+  const fd = openSync(`${dbPath}-wal`, "r");
+  try {
+    readSync(fd, header, 0, header.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return header.readUInt32BE(12);
+}
+
+async function runSweepWithCheckpointer(
+  db: DbConnection,
+  logger: ServerLogger = testLogger,
+): Promise<void> {
+  const walCheckpointer = startWalCheckpointer({ logger });
+  walCheckpointer.attach(db.$client);
+  try {
+    await runDatabaseMaintenanceSweep({ db, logger, walCheckpointer });
+  } finally {
+    await walCheckpointer.stop();
+  }
+}
+
 function quoteSqlIdentifier(identifier: string): string {
   return `"${identifier.replaceAll('"', '""')}"`;
 }
@@ -121,13 +137,13 @@ function createDeferredLegacyTables(db: DbConnection): void {
 function markDatabaseBusy(db: DbConnection): void {
   const host = upsertHost(db, noopNotifier, {
     name: "maintenance-host",
-    type: "persistent",
   });
   const { project } = createProject(db, noopNotifier, {
     name: "maintenance-project",
     source: { type: "local_path", hostId: host.id, path: "/tmp/project" },
   });
   createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "codex",
     status: "active",
@@ -135,7 +151,6 @@ function markDatabaseBusy(db: DbConnection): void {
 }
 
 function buildFreelist(db: DbConnection): void {
-  // Build a freelist: insert several pages of data, then delete it.
   db.$client.exec(
     "CREATE TABLE scratch_blobs (id INTEGER PRIMARY KEY, blob TEXT)",
   );
@@ -153,8 +168,7 @@ function buildFreelist(db: DbConnection): void {
 }
 
 function setupBusyDatabaseWithFreelist() {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   markDatabaseBusy(db);
   buildFreelist(db);
 
@@ -171,49 +185,30 @@ function setupBusyFileDatabaseWithFreelist(tempDatabase: TempDatabasePath) {
 }
 
 describe("runDatabaseMaintenanceSweep", () => {
-  it("drops deferred legacy tables on an idle maintenance pass", () => {
-    const db = createConnection(":memory:");
-    migrate(db);
+  it("drops deferred legacy tables on an idle maintenance pass", async () => {
+    const db = createMigratedConnection();
     createDeferredLegacyTables(db);
     expect(listDeferredLegacyTables(db)).toEqual(
       [...TEST_DEFERRED_LEGACY_TABLE_NAMES].sort(),
     );
 
-    runDatabaseMaintenanceSweep({ db, logger: testLogger }, nextSweepTime());
+    await runSweepWithCheckpointer(db);
 
     expect(listDeferredLegacyTables(db)).toEqual([]);
   });
 
-  it("skips deferred legacy table cleanup while app work is active", () => {
+  it("skips deferred legacy table cleanup while app work is active", async () => {
     const { db } = setupBusyDatabaseWithFreelist();
     createDeferredLegacyTables(db);
 
-    runDatabaseMaintenanceSweep({ db, logger: testLogger }, nextSweepTime());
+    await runSweepWithCheckpointer(db);
 
     expect(listDeferredLegacyTables(db)).toEqual(
       [...TEST_DEFERRED_LEGACY_TABLE_NAMES].sort(),
     );
   });
 
-  it("reclaims freed pages incrementally even when the instance is not idle", () => {
-    const { db } = setupBusyDatabaseWithFreelist();
-
-    // Precondition: there is reclaimable space and the instance is busy, so the
-    // old full-VACUUM path would have skipped maintenance.
-    const before = getDatabaseFreelistStats(db);
-    expect(before.freelistCount).toBeGreaterThan(0);
-    expect(isDatabaseMaintenanceIdle(getDatabaseMaintenanceActivity(db))).toBe(
-      false,
-    );
-
-    runDatabaseMaintenanceSweep({ db, logger: testLogger }, nextSweepTime());
-
-    expect(getDatabaseFreelistStats(db).freelistCount).toBeLessThan(
-      before.freelistCount,
-    );
-  });
-
-  it("skips busy legacy databases before dbstat or full maintenance", () => {
+  it("leaves idle auto_vacuum=NONE databases untouched without scanning pages", async () => {
     const tempDatabase = createTempDatabasePath();
     try {
       createLegacyDatabaseFile(tempDatabase.dbPath);
@@ -224,21 +219,15 @@ describe("runDatabaseMaintenanceSweep", () => {
       });
       try {
         migrate(db);
-        expect(getDatabaseAutoVacuumMode(db)).toBe("none");
-        markDatabaseBusy(db);
+        expect(getDatabaseAutoVacuumMode(db.$client)).toBe("none");
         buildFreelist(db);
-        const before = getDatabaseFreelistStats(db);
+        const before = getDatabaseFreelistStats(db.$client);
         slowQueryLogger.clear();
 
-        runDatabaseMaintenanceSweep(
-          { db, logger: testLogger },
-          nextSweepTime(),
-        );
+        await runSweepWithCheckpointer(db);
 
-        expect(getDatabaseAutoVacuumMode(db)).toBe("none");
-        expect(getDatabaseFreelistStats(db).freelistCount).toBe(
-          before.freelistCount,
-        );
+        expect(getDatabaseAutoVacuumMode(db.$client)).toBe("none");
+        expect(getDatabaseFreelistStats(db.$client)).toEqual(before);
         expect(
           slowQueryLogger.debugLogs.some((log) => log.sql.includes("dbstat")),
         ).toBe(false);
@@ -250,7 +239,47 @@ describe("runDatabaseMaintenanceSweep", () => {
     }
   });
 
-  it("does not wait on a WAL reader during incremental maintenance", () => {
+  it("vacuums in chunks and yields to the event loop between them", async () => {
+    const { db } = setupBusyDatabaseWithFreelist();
+    const before = getDatabaseFreelistStats(db.$client);
+    expect(before.freelistCount).toBeGreaterThan(512);
+    let yielded = false;
+    setImmediate(() => {
+      yielded = true;
+    });
+
+    await runSweepWithCheckpointer(db);
+
+    expect(yielded).toBe(true);
+    expect(getDatabaseFreelistStats(db.$client).freelistCount).toBeLessThan(
+      before.freelistCount - 256,
+    );
+  });
+
+  it("lets the WAL restart between vacuum chunks without checkpointing on the main connection", async () => {
+    const tempDatabase = createTempDatabasePath();
+    try {
+      const { db } = setupBusyFileDatabaseWithFreelist(tempDatabase);
+      try {
+        const before = getDatabaseFreelistStats(db.$client);
+        expect(before.freelistCount).toBeGreaterThan(256 * 4);
+        const restartsBefore = walRestartCount(tempDatabase.dbPath);
+
+        await runSweepWithCheckpointer(db);
+
+        expect(getDatabaseFreelistStats(db.$client).freelistCount).toBe(0);
+        expect(
+          walRestartCount(tempDatabase.dbPath) - restartsBefore,
+        ).toBeGreaterThanOrEqual(3);
+      } finally {
+        db.$client.close();
+      }
+    } finally {
+      tempDatabase.cleanup();
+    }
+  });
+
+  it("does not wait on a WAL reader during incremental maintenance", async () => {
     const tempDatabase = createTempDatabasePath();
     try {
       const { db } = setupBusyFileDatabaseWithFreelist(tempDatabase);
@@ -260,19 +289,16 @@ describe("runDatabaseMaintenanceSweep", () => {
         readerDb.exec("BEGIN");
         readerTransactionOpen = true;
         readerDb.prepare("SELECT COUNT(*) FROM scratch_blobs").get();
-        const before = getDatabaseFreelistStats(db);
+        const before = getDatabaseFreelistStats(db.$client);
         const startedAt = performance.now();
 
-        runDatabaseMaintenanceSweep(
-          { db, logger: testLogger },
-          nextSweepTime(),
-        );
+        await runSweepWithCheckpointer(db);
 
         const elapsedMs = performance.now() - startedAt;
         expect(elapsedMs).toBeLessThan(
           DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS + SQLITE_BUSY_HEADROOM_MS,
         );
-        expect(getDatabaseFreelistStats(db).freelistCount).toBeLessThan(
+        expect(getDatabaseFreelistStats(db.$client).freelistCount).toBeLessThan(
           before.freelistCount,
         );
       } finally {
@@ -287,7 +313,7 @@ describe("runDatabaseMaintenanceSweep", () => {
     }
   });
 
-  it("returns quickly when a WAL writer blocks incremental maintenance", () => {
+  it("returns quickly when a WAL writer blocks incremental maintenance", async () => {
     const tempDatabase = createTempDatabasePath();
     try {
       const { db } = setupBusyFileDatabaseWithFreelist(tempDatabase);
@@ -296,18 +322,18 @@ describe("runDatabaseMaintenanceSweep", () => {
       try {
         writerDb.exec("BEGIN IMMEDIATE");
         writerTransactionOpen = true;
-        const before = getDatabaseFreelistStats(db);
+        const before = getDatabaseFreelistStats(db.$client);
         const { logger, warnMessages } = createCapturingServerLogger();
         const startedAt = performance.now();
 
-        runDatabaseMaintenanceSweep({ db, logger }, nextSweepTime());
+        await runSweepWithCheckpointer(db, logger);
 
         const elapsedMs = performance.now() - startedAt;
         expect(elapsedMs).toBeLessThan(
           DATABASE_MAINTENANCE_BUSY_TIMEOUT_MS + SQLITE_BUSY_HEADROOM_MS,
         );
         expect(warnMessages).toHaveLength(1);
-        expect(getDatabaseFreelistStats(db).freelistCount).toBe(
+        expect(getDatabaseFreelistStats(db.$client).freelistCount).toBe(
           before.freelistCount,
         );
       } finally {
@@ -316,6 +342,113 @@ describe("runDatabaseMaintenanceSweep", () => {
         }
         writerDb.close();
         db.$client.close();
+      }
+    } finally {
+      tempDatabase.cleanup();
+    }
+  });
+
+  it("reports the pages already reclaimed when a WAL writer blocks a later chunk", async () => {
+    const tempDatabase = createTempDatabasePath();
+    try {
+      const { db } = setupBusyFileDatabaseWithFreelist(tempDatabase);
+      const writerDb = new Database(tempDatabase.dbPath);
+      const logger = {
+        debug: vi.fn(),
+        error: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+      };
+      const checkpointer = startWalCheckpointer({ logger: testLogger });
+      checkpointer.attach(db.$client);
+      try {
+        const before = getDatabaseFreelistStats(db.$client);
+        expect(before.freelistCount).toBeGreaterThan(256 * 2);
+
+        await runDatabaseMaintenanceSweep({
+          db,
+          logger,
+          walCheckpointer: {
+            ...checkpointer,
+            async checkpoint(database) {
+              await checkpointer.checkpoint(database);
+              if (
+                !writerDb.inTransaction &&
+                getDatabaseFreelistStats(database).freelistCount <
+                  before.freelistCount
+              ) {
+                writerDb.exec("BEGIN IMMEDIATE");
+              }
+            },
+          },
+        });
+
+        const after = getDatabaseFreelistStats(db.$client);
+        expect(after.freelistCount).toBe(before.freelistCount - 256);
+        expect(logger.info).not.toHaveBeenCalled();
+        expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+          {
+            err: expect.objectContaining({ code: "SQLITE_BUSY" }),
+            result: { before, after },
+          },
+          "Incremental database vacuum stopped early",
+        );
+      } finally {
+        if (writerDb.inTransaction) {
+          writerDb.exec("ROLLBACK");
+        }
+        writerDb.close();
+        await checkpointer.stop();
+        db.$client.close();
+      }
+    } finally {
+      tempDatabase.cleanup();
+    }
+  });
+
+  it("returns free pages of incremental plugin databases and never converts auto_vacuum=NONE ones", async () => {
+    const tempDatabase = createTempDatabasePath();
+    try {
+      const open = (name: string, incremental: boolean) => {
+        const database = new Database(join(tempDatabase.dbPath, "..", name));
+        if (incremental) database.pragma("auto_vacuum = INCREMENTAL");
+        database.pragma("journal_mode = WAL");
+        database.exec("CREATE TABLE blobs (value BLOB NOT NULL)");
+        const insert = database.prepare("INSERT INTO blobs VALUES (?)");
+        database.transaction(() => {
+          for (let i = 0; i < 2_000; i++) insert.run(Buffer.alloc(4_096));
+        })();
+        database.exec("DELETE FROM blobs");
+        return database;
+      };
+      const incremental = open("incremental.db", true);
+      const none = open("none.db", false);
+      const walCheckpointer = startWalCheckpointer({ logger: testLogger });
+      walCheckpointer.attach(incremental);
+      try {
+        const noneFreelist = getDatabaseFreelistStats(none).freelistCount;
+        expect(
+          getDatabaseFreelistStats(incremental).freelistCount,
+        ).toBeGreaterThan(1_024);
+
+        await runPluginDatabaseMaintenanceSweep({
+          logger: testLogger,
+          walCheckpointer,
+          plugins: {
+            listOpenPluginDatabases: () => [
+              { database: incremental, pluginId: "incremental" },
+              { database: none, pluginId: "none" },
+            ],
+          },
+        });
+
+        expect(getDatabaseFreelistStats(incremental).freelistCount).toBe(0);
+        expect(getDatabaseAutoVacuumMode(none)).toBe("none");
+        expect(getDatabaseFreelistStats(none).freelistCount).toBe(noneFreelist);
+      } finally {
+        await walCheckpointer.stop();
+        incremental.close();
+        none.close();
       }
     } finally {
       tempDatabase.cleanup();

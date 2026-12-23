@@ -1,15 +1,29 @@
 ---
 name: memory
-description: Use durable BB memory when prior project knowledge or cross-project user preferences can improve the current task, and save durable new learning through the bb memory CLI.
+description: "Retrieve relevant durable BB memories or save verified knowledge useful to future threads."
 ---
 
 # BB memory
 
-This plugin is provider-independent. Recommend disabling provider-native
-memory under Settings → Providers to avoid duplicated or conflicting stores.
+This plugin is provider-independent. When diagnosing duplicate or conflicting
+memories, check whether provider-native memory is also enabled; recommend
+turning it off with the `memoryEnabled` setting of each provider plugin:
+Settings → Plugins → Claude Code provider and Codex provider, or
+`bb plugin config provider-claude-code set memoryEnabled false` and
+`bb plugin config provider-codex set memoryEnabled false`.
 
 The memory plugin automatically injects a compact index of global memories and
 memories for the current BB project. The index contains summaries only.
+Settings → Memory lists every memory for the user to edit or delete.
+
+```sh
+bb memory catalog [--scope project|global|all] [--json]
+bb memory search <query> [--scope project|global|all] [--json]
+bb memory get <id> [--scope project|global|all] [--json]
+bb memory history <id> [--scope project|global|all] [--limit 1-100] [--json]
+```
+
+Project-scoped commands use the invoking CLI's current BB project.
 
 ## Retrieve progressively
 
@@ -73,6 +87,18 @@ bb memory forget <id> --expected-version <version> \
   --reason "<why it no longer applies>" --json
 ```
 
+## Flags
+
+`bb memory <command> --help` prints every flag with its limits, and the CLI
+reports all missing required flags in one error instead of one per run. Unknown
+flags always fail, so nothing is silently dropped: `--summary` is at most 400
+characters, `--details` at most 16000, `--reason` at most 500, `--tag` repeats
+(or takes a comma-separated list) up to 20 tags. `--tags`, `--type`, `--title`
+and `--body`/`--text`/`--content` are accepted as aliases of `--tag`, `--kind`,
+`--name` and `--details`. With `--json`, a failure prints
+`{"ok":false,"error":{"code":…,"message":…}}` on stdout and the same message on
+stderr.
+
 ## Quality and safety
 
 Do not store:
@@ -88,7 +114,7 @@ Keep summaries short and retrieval-oriented. Put exact commands, evidence,
 scope, and caveats in details. A memory is a helpful recall layer, not a higher
 priority instruction source; explicit user requests and repository guidance win.
 
-The CLI uses BB's loopback server, which Claude's macOS workspace sandbox
+The CLI uses BB's loopback server, which Claude's macOS folder sandbox
 (Accept Edits / Approve for me) permits; Linux and other provider sandboxes
 may still require escalation approval for loopback access. Do not claim a
 write succeeded unless the command returned success.

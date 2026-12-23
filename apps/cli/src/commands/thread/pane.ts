@@ -1,3 +1,4 @@
+import { outputJson } from "../../command-result.js";
 import { Command } from "commander";
 import { threadPaneActionSchema } from "@bb/server-contract";
 import { action } from "../../action.js";
@@ -6,7 +7,7 @@ import {
   resolveContextThreadId,
   resolveExplicitIdFlag,
 } from "../../context-env.js";
-import { outputJson, printContextLabel, type ResolvedId } from "../helpers.js";
+import { printThreadContextLabel, type ResolvedId } from "../helpers.js";
 
 interface ThreadPaneCommandOptions {
   json?: boolean;
@@ -65,7 +66,7 @@ export function registerPaneCommand(
           ) {
             return;
           }
-          printContextLabel(target, "Thread", "BB_THREAD_ID", opts);
+          printThreadContextLabel(target);
           console.log(`Thread: ${target.id}`);
           console.log(`Pane action: ${paneAction}`);
           console.log(`Delivered: ${result.delivered}`);

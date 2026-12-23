@@ -1,13 +1,13 @@
-// The persisted-panel schema, tab constructors, and normalization live in
-// @bb/client-core (shared with the native app). This module re-exports them and
-// keeps the two web-only pieces: browser tabs (nanoid ids for the desktop
-// browser) and localStorage pruning.
 import { nanoid } from "nanoid";
 import {
   buildFixedPanelTabId,
+  EMPTY_FIXED_PANEL_TABS_STATE,
+  getFixedPanelTabsStateStorageKey,
   isFixedPanelTabsStateStorageKey,
+  parseFixedPanelTabsState,
   shouldPruneStoredFixedPanelTabsState,
   type BrowserFixedPanelTab,
+  type FixedPanelTabsState,
 } from "@bb/client-core";
 import { getLocalStorage } from "./browser-storage";
 
@@ -17,9 +17,14 @@ export {
   buildFixedPanelTabId,
   createThreadInfoFixedPanelTab,
   createGitDiffFixedPanelTab,
+  migrateLegacyFixedPanelTab,
+  migrateLegacyFixedPanelTabId,
+  createPluginFixedPanelTab,
   createPluginPageFixedPanelTab,
   createPluginPanelFixedPanelTab,
+  createPluginDetailFixedPanelTab,
   createWorkspaceFilePreviewFixedPanelTab,
+  createAttachmentFilePreviewFixedPanelTab,
   createHostFilePreviewFixedPanelTab,
   createThreadStorageFilePreviewFixedPanelTab,
   createNewTabFixedPanelTab,
@@ -34,10 +39,13 @@ export {
   areFixedPanelTabsEquivalent,
 } from "@bb/client-core";
 export type {
+  PluginFixedPanelTab,
   PluginPageFixedPanelTab,
   FixedPanelViewTab,
   PluginPanelFixedPanelTab,
+  PluginDetailFixedPanelTab,
   WorkspaceFilePreviewFixedPanelTab,
+  AttachmentFilePreviewFixedPanelTab,
   HostFilePreviewFixedPanelTab,
   ThreadStorageFilePreviewFixedPanelTab,
   BrowserFixedPanelTab,
@@ -58,11 +66,6 @@ interface PruneFixedPanelTabsStorageArgs {
   now: number;
 }
 
-/**
- * Browser tabs get a fresh unique id per instance — the URL is mutable (it
- * changes on every navigation), so it cannot serve as a stable identity the way
- * a file path does.
- */
 export function createBrowserFixedPanelTab({
   environmentId,
   url,
@@ -79,6 +82,17 @@ export function createBrowserFixedPanelTab({
     title: null,
     url,
   };
+}
+
+export function readStoredPanelTabs(threadId: string): FixedPanelTabsState {
+  return parseFixedPanelTabsState({
+    initialValue: EMPTY_FIXED_PANEL_TABS_STATE,
+    now: Date.now(),
+    storedValue:
+      getLocalStorage()?.getItem(
+        getFixedPanelTabsStateStorageKey({ threadId }),
+      ) ?? null,
+  });
 }
 
 export function pruneFixedPanelTabsStorage({

@@ -1,26 +1,18 @@
-/**
- * Shared harness for the provider-corpus gates: load one corpus thread into an
- * in-memory database, project it the way `GET /threads/:id/timeline` does, and
- * normalize the result for snapshot comparison.
- *
- * Nothing here is production code. The route options are copied from
- * `apps/server/src/routes/threads/data.ts` so that a row produced here is the
- * row a client would receive.
- */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
-  createConnection,
+  MAX_INLINE_OUTPUT_CHARS,
   createProject,
   getLatestThreadSequence,
   getThread,
-  migrate,
   noopNotifier,
   threads,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { DbConnection } from "@bb/db";
 import { defaultFeatureFlags } from "@bb/domain";
 import type { Thread } from "@bb/domain";
@@ -28,6 +20,7 @@ import type { ThreadTimelineResponse } from "@bb/server-contract";
 import type { CorpusThread } from "@bb/test-helpers";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { resolveRepoRelativeFile } from "./env-file-path.js";
 import {
   THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT,
   buildThreadTimelineWithProfile,
@@ -36,13 +29,26 @@ import {
 import type { ThreadTimelinePageRequest } from "../../src/services/threads/timeline-pagination.js";
 import { resolveProviderPlanCommand } from "../../src/services/providers/provider-plan-command.js";
 import type { ProviderRegistryService } from "../../src/services/providers/provider-registry.js";
-import { previewTimelineResponseOutputs } from "../../src/services/threads/timeline-output-preview.js";
-import {
-  DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-  truncateTimelineResponseOutputs,
-} from "../../src/services/threads/timeline-output-truncation.js";
+import { clearStoredEventDecodeCache } from "../../src/services/threads/stored-event-decode-cache.js";
+import { clearTimelineSelectionMemo } from "../../src/services/threads/timeline-selection-memo.js";
+import { clearTimelineProjectionFolds } from "../../src/services/threads/timeline-projection-fold.js";
+import { timelineWindowTag } from "../../src/services/threads/timeline-window-tag.js";
 
 export const SNAPSHOT_MODE_ENV = "BB_PROVIDER_CORPUS_SNAPSHOT";
+
+export const SNAPSHOT_ROWS_DIR_ENV = "BB_PROVIDER_CORPUS_SNAPSHOT_DIR";
+
+export const ALLOWLIST_FILE_ENV = "BB_PROVIDER_CORPUS_ALLOWLIST";
+
+export function resolveSnapshotRowsDir(
+  snapshotsDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const value = env[SNAPSHOT_ROWS_DIR_ENV];
+  return value === undefined || value === ""
+    ? path.join(snapshotsDir, "rows")
+    : path.resolve(value);
+}
 
 export type SnapshotMode = "write" | "compare";
 
@@ -61,30 +67,19 @@ export function resolveSnapshotMode(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Database loading
-// ---------------------------------------------------------------------------
-
 export interface LoadedCorpusThread {
   db: DbConnection;
   thread: Thread;
   close(): void;
 }
 
-/**
- * Inserts the corpus thread and its events with their original ids, sequences,
- * and timestamps. The thread hangs off a synthetic host/project because the
- * extractor kept only the `threads` row; it has no environment, so the
- * projection sees `workspaceRoot: null` and leaves file paths absolute.
- */
 export function loadCorpusThreadIntoDb(
   corpusThread: CorpusThread,
+  connection?: DbConnection,
 ): LoadedCorpusThread {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = connection ?? createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "provider-corpus-host",
-    type: "persistent",
   });
   const { project } = createProject(db, noopNotifier, {
     name: "provider-corpus",
@@ -95,6 +90,7 @@ export function loadCorpusThreadIntoDb(
     (tx) => {
       tx.insert(threads)
         .values({
+          createdByUserId: getOwnerUserId(tx),
           id: row.id,
           projectId: project.id,
           environmentId: null,
@@ -105,7 +101,6 @@ export function loadCorpusThreadIntoDb(
           titleFallback: null,
           sectionId: null,
           status: row.status,
-          // The parent is not part of the corpus, and the FK would reject it.
           parentThreadId: null,
           sourceThreadId: null,
           originKind: row.originKind,
@@ -143,10 +138,6 @@ export function loadCorpusThreadIntoDb(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Route-equivalent projection
-// ---------------------------------------------------------------------------
-
 export type TimelineVariant = "default" | "nested";
 
 export const TIMELINE_VARIANTS: readonly TimelineVariant[] = [
@@ -161,37 +152,37 @@ export interface BuiltTimelinePage {
 
 export interface BuildRouteTimelinePageArgs {
   db: DbConnection;
+  eventBudget?: number;
+  extensionStateKinds?: readonly string[];
+  includeDiagnosticOperations?: boolean;
+  maxSeq?: number;
   page: ThreadTimelinePageRequest;
-  /**
-   * The first-party providers as their plugins register them
-   * (`createTestProviderRegistry`), so the display name and plan command come
-   * from the same declarations and resolvers the route uses.
-   */
   registry: ProviderRegistryService;
   thread: Thread;
   variant: TimelineVariant;
 }
 
-/** One page, built and post-processed exactly as the timeline route does. */
 export function buildRouteTimelinePage(
   args: BuildRouteTimelinePageArgs,
 ): BuiltTimelinePage {
   const includeNestedRows = args.variant === "nested";
-  const maxSeq = getLatestThreadSequence(args.db, {
-    threadId: args.thread.id,
-  });
   const { profile, response } = buildThreadTimelineWithProfile(
     args.db,
     args.thread,
     {
-      eventBudget: defaultFeatureFlags.timelineWindowEventBudget,
-      // The dev server and the "show unhandled provider events" setting both
-      // turn this on. The snapshot keeps those rows so a later layer that
-      // converts an unhandled event into a typed row shows up as a diff.
-      includeProviderUnhandledOperations: true,
+      completedTurnDisplay: "collapse",
+      eventBudget:
+        args.eventBudget ?? defaultFeatureFlags.timelineWindowEventBudget,
+      extensionStateKinds: args.extensionStateKinds ?? [],
+      includeClearedContextHistory: false,
+      includeDiagnosticOperations: args.includeDiagnosticOperations ?? true,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows,
-      maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-      maxSeq,
+      maxInlineOutputChars: MAX_INLINE_OUTPUT_CHARS,
+      maxSeq:
+        args.maxSeq ??
+        getLatestThreadSequence(args.db, { threadId: args.thread.id }),
       page: args.page,
       providerDisplayName: args.registry.get(args.thread.providerId)?.info
         .displayName,
@@ -199,19 +190,29 @@ export function buildRouteTimelinePage(
         args.registry,
         args.thread.providerId,
       ),
-      summaryOnly: false,
     },
-  );
-  const truncated = truncateTimelineResponseOutputs(
-    response,
-    DEFAULT_MAX_INLINE_OUTPUT_CHARS,
   );
   return {
     profile,
-    response: includeNestedRows
-      ? truncated
-      : previewTimelineResponseOutputs(truncated),
+    response: { ...response, tag: timelineWindowTag(response) },
   };
+}
+
+export function clearCrossBuildTimelineCaches(db: DbConnection): void {
+  clearStoredEventDecodeCache(db);
+  clearTimelineSelectionMemo(db);
+  clearTimelineProjectionFolds(db);
+}
+
+export function selectionWasReused(
+  profile: ThreadTimelineBuildProfile,
+): boolean {
+  const stages = new Set(profile.stageTimings.map((timing) => timing.stage));
+  return (
+    stages.has("selection-memo-lookup") &&
+    !stages.has("group-context-query") &&
+    !stages.has("ordering-context-query")
+  );
 }
 
 export function latestTimelinePage(): ThreadTimelinePageRequest {
@@ -221,10 +222,6 @@ export function latestTimelinePage(): ThreadTimelinePageRequest {
   };
 }
 
-/**
- * Walks every page from the latest window back to the oldest, following the
- * route's own `olderCursor`, and returns them newest first.
- */
 export function buildAllRouteTimelinePages(
   args: Omit<BuildRouteTimelinePageArgs, "page">,
 ): BuiltTimelinePage[] {
@@ -234,8 +231,8 @@ export function buildAllRouteTimelinePages(
   for (;;) {
     const built = buildRouteTimelinePage({ ...args, page });
     pages.push(built);
-    const { hasOlderRows, olderCursor } = built.response.timelinePage;
-    if (!hasOlderRows || olderCursor === null) {
+    const { olderCursor } = built.response.timelinePage;
+    if (olderCursor === null) {
       return pages;
     }
     const cursorKey = `${olderCursor.anchorId}\0${olderCursor.anchorSeq}`;
@@ -253,10 +250,6 @@ export function buildAllRouteTimelinePages(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Normalization
-// ---------------------------------------------------------------------------
-
 export type JsonValue =
   | null
   | boolean
@@ -265,11 +258,6 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-/**
- * Rebuilds a JSON-serializable value with object keys sorted, so two builds
- * serialize byte-for-byte when they are structurally equal. `undefined`
- * properties drop the way `JSON.stringify` drops them.
- */
 export function normalizeJson(value: unknown): JsonValue {
   if (value === null || value === undefined) {
     return null;
@@ -298,12 +286,7 @@ export function normalizeJson(value: unknown): JsonValue {
   throw new Error(`Cannot normalize a ${typeof value} for a snapshot`);
 }
 
-// ---------------------------------------------------------------------------
-// Structural diff
-// ---------------------------------------------------------------------------
-
 export interface JsonDiff {
-  /** JSON pointer (RFC 6901) to the differing value. */
   pointer: string;
   expected: JsonValue | undefined;
   actual: JsonValue | undefined;
@@ -324,11 +307,6 @@ function isJsonObject(
   );
 }
 
-/**
- * Leaf-level differences between two normalized values. Arrays compare by
- * index; a length change reports the extra entries individually so an
- * allowlist entry can still name them by path.
- */
 export function diffJson(
   expected: JsonValue | undefined,
   actual: JsonValue | undefined,
@@ -360,11 +338,6 @@ export function diffJson(
   return out;
 }
 
-/**
- * Unified diff of two pretty-printed JSON documents via the system `diff`,
- * capped to `maxLines`. Only the first few differing threads are printed, so
- * shelling out is cheaper than carrying a diff library for a local-only tool.
- */
 export function unifiedJsonDiff(
   expected: JsonValue,
   actual: JsonValue,
@@ -403,10 +376,6 @@ export function unifiedJsonDiff(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Allowlist
-// ---------------------------------------------------------------------------
-
 const allowlistScopeSchema = z.union([
   z.object({ threadId: z.string().min(1) }),
   z.object({ provider: z.string().min(1) }),
@@ -415,7 +384,6 @@ const allowlistScopeSchema = z.union([
 
 const allowlistEntrySchema = z
   .object({
-    /** JSON pointer, or a glob over pointer segments (`*` one, `**` many). */
     path: z.string().min(1),
     pr: z.string().regex(/^#\d+$/),
     reason: z.string().min(1),
@@ -513,19 +481,31 @@ export function applyAllowlist(
   return { allowed, unallowed, usedEntryIndexes };
 }
 
-export function readAllowlist(snapshotsDir: string): AllowlistEntry[] {
-  const allowlistPath = path.join(snapshotsDir, "allowlist.json");
-  if (!fs.existsSync(allowlistPath)) {
-    return [];
-  }
+function readAllowlistFile(allowlistPath: string): AllowlistEntry[] {
   return allowlistSchema.parse(
     JSON.parse(fs.readFileSync(allowlistPath, "utf8")),
   );
 }
 
-// ---------------------------------------------------------------------------
-// Statistics
-// ---------------------------------------------------------------------------
+export function readAllowlist(
+  snapshotsDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): AllowlistEntry[] {
+  const entries: AllowlistEntry[] = [];
+  const sharedPath = path.join(snapshotsDir, "allowlist.json");
+  if (fs.existsSync(sharedPath)) {
+    entries.push(...readAllowlistFile(sharedPath));
+  }
+  const extraPath = env[ALLOWLIST_FILE_ENV];
+  if (extraPath !== undefined && extraPath !== "") {
+    entries.push(
+      ...readAllowlistFile(
+        resolveRepoRelativeFile(ALLOWLIST_FILE_ENV, extraPath),
+      ),
+    );
+  }
+  return entries;
+}
 
 export function percentile(
   values: readonly number[],

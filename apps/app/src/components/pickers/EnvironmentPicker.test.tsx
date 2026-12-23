@@ -1,22 +1,108 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { MemoryRouter } from "react-router-dom";
 import type { Host, ProjectSource } from "@bb/domain";
-import { HOST_DAEMON_PROTOCOL_VERSION } from "@bb/host-daemon-contract";
+import { makeHost } from "@bb/test-helpers/domain-fixtures";
+import type { SystemEnvironmentProvider } from "@bb/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EnvironmentPickerUI } from "./EnvironmentPicker";
+import {
+  EnvironmentPickerUI,
+  PROVIDER_INPUTS_CONTROL_MISSING_REASON,
+} from "./EnvironmentPicker";
 
-const host: Host = {
+const checkoutProvider: SystemEnvironmentProvider = {
+  machineProviderId: null,
+  id: "project-checkout",
+  displayName: "Project checkout",
+  description: "Work in this project checkout.",
+  icon: "Laptop",
+  logoUrl: null,
+  pluginId: "environment-project-checkout",
+  acceptsEmptyInputs: true,
+  machineAvailability: {},
+  availability: null,
+  requires: {
+    projectCheckout: true,
+    gitCheckout: false,
+    gitRemote: false,
+    projectless: false,
+  },
+  inputs: null,
+};
+
+const branchProvider: SystemEnvironmentProvider = {
+  machineProviderId: null,
+  id: "branchy",
+  displayName: "New branch workspace",
+  description: "Prepare a workspace for this thread.",
+  icon: "GitBranch",
+  logoUrl: null,
+  pluginId: "branchy",
+  acceptsEmptyInputs: true,
+  machineAvailability: {},
+  availability: null,
+  requires: {
+    projectCheckout: true,
+    gitCheckout: true,
+    gitRemote: false,
+    projectless: false,
+  },
+  inputs: null,
+};
+
+const sandboxProvider: SystemEnvironmentProvider = {
+  machineProviderId: null,
+  id: "container",
+  displayName: "Docker container",
+  description: "Prepare a workspace for this thread.",
+  icon: "Container",
+  logoUrl: null,
+  pluginId: "docker-sandbox",
+  acceptsEmptyInputs: false,
+  machineAvailability: {},
+  availability: null,
+  requires: {
+    projectCheckout: false,
+    gitCheckout: false,
+    gitRemote: false,
+    projectless: false,
+  },
+  inputs: {
+    type: "object",
+    properties: { image: { type: "string" } },
+    required: ["image"],
+  },
+};
+
+const optionalInputsProvider: SystemEnvironmentProvider = {
+  machineProviderId: null,
+  id: "optional-sandbox",
+  displayName: "Optional sandbox",
+  description: "Prepare a workspace for this thread.",
+  icon: "Container",
+  logoUrl: null,
+  pluginId: "optional-sandbox",
+  acceptsEmptyInputs: true,
+  machineAvailability: {},
+  availability: null,
+  requires: {
+    projectCheckout: false,
+    gitCheckout: false,
+    gitRemote: false,
+    projectless: false,
+  },
+  inputs: {
+    type: "object",
+    properties: { image: { type: "string" } },
+  },
+};
+
+const host = makeHost({
   id: "host_test",
   name: "Local host",
-  type: "persistent",
-  status: "connected",
-  lastSeenAt: null,
-  maxPermissionMode: "full",
-  lastRejectedProtocolVersion: null,
-  createdAt: 0,
-  updatedAt: 0,
-};
+});
 
 const sources: readonly ProjectSource[] = [
   {
@@ -36,34 +122,267 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+function renderPicker(ui: ReactElement) {
+  return render(<MemoryRouter>{ui}</MemoryRouter>);
+}
+
 describe("EnvironmentPickerUI", () => {
-  it("disables new worktree without disabling local work for non-git sources", () => {
-    render(
+  it("does not expose an ephemeral host through the single-machine fallback", () => {
+    const ephemeralHost: Host = {
+      ...host,
+      name: "Modal sandbox 3f9a",
+      type: "ephemeral",
+      machineProviderId: "modal-sandbox",
+    };
+    renderPicker(
       <EnvironmentPickerUI
-        value={`host:${host.id}:local`}
-        onChange={vi.fn()}
+        value="provider:project-checkout"
         sources={sources}
-        host={host}
-        isLocal
-        worktreeDisabledReason="Project source is not a git repository"
+        host={ephemeralHost}
+        isLocal={false}
+        providers={[checkoutProvider]}
+        onSelectProvider={vi.fn()}
         modal={false}
       />,
     );
 
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+    expect(screen.queryByText(ephemeralHost.name)).toBeNull();
+    expect(
+      screen.getByRole("option", { name: "No host connected" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("option", { name: /Project checkout/u }),
+    ).toBeNull();
+  });
+
+  it("omits providers absent from scoped eligibility and retains eligible rows", () => {
+    const setupProvider = {
+      ...optionalInputsProvider,
+      availability: {
+        status: "setup-required" as const,
+        message: "Configure credentials",
+      },
+    };
+    render(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[checkoutProvider, branchProvider, setupProvider]}
+        onSelectProvider={vi.fn()}
+        providersByHostId={
+          new Map([[host.id, [checkoutProvider, setupProvider]]])
+        }
+        modal={false}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+    expect(
+      screen.queryByRole("option", { name: /New branch workspace/u }),
+    ).toBeNull();
+    expect(
+      screen
+        .getByRole("option", { name: /Optional sandbox/u })
+        .getAttribute("aria-disabled"),
+    ).toBe("false");
+    expect(screen.getByText("Configure credentials")).toBeTruthy();
+  });
+  it("omits a projectless-only provider from a project picker", () => {
+    renderPicker(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[
+          checkoutProvider,
+          {
+            ...optionalInputsProvider,
+            id: "personal-workspace",
+            displayName: "Personal folder",
+            description: "Prepare a workspace for this thread.",
+            icon: "Folder",
+            requires: {
+              projectCheckout: false,
+              gitCheckout: false,
+              gitRemote: false,
+              projectless: true,
+            },
+          },
+        ]}
+        selectedProviderHostId={host.id}
+        onSelectProvider={vi.fn()}
+        modal={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+    expect(
+      screen.getByRole("option", { name: /Project checkout/u }),
+    ).toBeTruthy();
+    expect(screen.queryByText("Personal folder")).toBeNull();
+  });
+
+  it("hides an unavailable provider that is not selected and keeps unknown ones", () => {
+    render(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[
+          checkoutProvider,
+          {
+            ...branchProvider,
+            availability: {
+              status: "unavailable",
+              message: "No reflink support",
+            },
+          },
+          { ...optionalInputsProvider, availability: null },
+        ]}
+        selectedProviderHostId={host.id}
+        onSelectProvider={vi.fn()}
+        modal={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
       button: 0,
     });
 
-    const localItem = screen.getByRole("menuitem", { name: /Work locally/u });
-    const worktreeItem = screen.getByRole("menuitem", {
-      name: /New worktree/u,
+    expect(
+      screen.getByRole("option", { name: /Project checkout/u }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("option", { name: /New branch workspace/u }),
+    ).toBeNull();
+    expect(screen.queryByText("No reflink support")).toBeNull();
+    expect(
+      screen.getByRole("option", { name: /Optional sandbox/u }),
+    ).toBeTruthy();
+  });
+
+  it("selects a setup-required composed provider without navigating away", () => {
+    const onSelectProvider = vi.fn();
+    const setupRequiredProvider: SystemEnvironmentProvider = {
+      ...sandboxProvider,
+      machineProviderId: "modal-sandbox",
+      acceptsEmptyInputs: true,
+      machineAvailability: {},
+      inputs: null,
+      availability: {
+        status: "setup-required",
+        message: "Add Modal credentials",
+      },
+    };
+    renderPicker(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[setupRequiredProvider]}
+        onSelectProvider={onSelectProvider}
+        modal={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
     });
 
-    expect(localItem.getAttribute("aria-disabled")).toBeNull();
-    expect(worktreeItem.getAttribute("aria-disabled")).toBe("true");
+    const providerItem = screen.getByRole("option", {
+      name: /Docker container/u,
+    });
+    expect(providerItem.getAttribute("href")).toBeNull();
+    expect(screen.queryByText("Set it up in plugin settings")).toBeNull();
+    expect(providerItem.getAttribute("aria-disabled")).toBe("false");
+    expect(screen.getByText("Add Modal credentials")).toBeTruthy();
+    fireEvent.click(providerItem);
+    expect(onSelectProvider).toHaveBeenCalledWith(setupRequiredProvider, null);
+  });
+
+  it("disables a provider that declares inputs until its plugin registers a control", () => {
+    const onSelectProvider = vi.fn();
+    const { rerender } = render(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[sandboxProvider]}
+        onSelectProvider={onSelectProvider}
+        modal={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+    const disabledItem = screen.getByRole("option", {
+      name: /Docker container/u,
+    });
+    expect(disabledItem.getAttribute("aria-disabled")).toBe("true");
     expect(
-      screen.getByText("Project source is not a git repository"),
+      screen.getByText(PROVIDER_INPUTS_CONTROL_MISSING_REASON),
     ).toBeTruthy();
+
+    rerender(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[sandboxProvider]}
+        inputsControlProviderIds={new Set([sandboxProvider.id])}
+        onSelectProvider={onSelectProvider}
+        modal={false}
+      />,
+    );
+    const enabledItem = screen.getByRole("option", {
+      name: /Docker container/u,
+    });
+    expect(enabledItem.getAttribute("aria-disabled")).toBe("false");
+    fireEvent.click(enabledItem);
+    expect(onSelectProvider).toHaveBeenCalledWith(sandboxProvider, host.id);
+  });
+
+  it("keeps a provider whose inputs schema requires nothing selectable without a control", () => {
+    const onSelectProvider = vi.fn();
+    renderPicker(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={sources}
+        host={host}
+        isLocal
+        providers={[optionalInputsProvider]}
+        onSelectProvider={onSelectProvider}
+        modal={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+    const item = screen.getByRole("option", { name: /Optional sandbox/u });
+    expect(item.getAttribute("aria-disabled")).toBe("false");
+    expect(screen.queryByText(PROVIDER_INPUTS_CONTROL_MISSING_REASON)).toBe(
+      null,
+    );
+    fireEvent.click(item);
+    expect(onSelectProvider).toHaveBeenCalledWith(
+      optionalInputsProvider,
+      host.id,
+    );
   });
 });
 
@@ -87,6 +406,14 @@ describe("EnvironmentPickerUI multi-machine menu", () => {
     status: "disconnected",
     lastSeenAt: Date.now() - 2 * HOUR_MS,
   };
+  const manyHosts = [
+    thisMachine,
+    studio,
+    devVm,
+    makeHost({ ...host, id: "host_build", name: "Build server" }),
+    makeHost({ ...host, id: "host_office", name: "Office Mac Studio" }),
+    makeHost({ ...host, id: "host_travel", name: "Travel laptop" }),
+  ] as const;
 
   const machineSources: readonly ProjectSource[] = [
     { ...sources[0]!, id: "src_local", hostId: thisMachine.id, path: "~/bb" },
@@ -94,214 +421,278 @@ describe("EnvironmentPickerUI multi-machine menu", () => {
   ];
 
   function renderMachineMenu(overrides?: {
+    hosts?: readonly Host[];
+    host?: Host;
     value?: string;
-    onChange?: (value: string) => void;
+    selectedProviderHostId?: string | null;
+    providers?: readonly SystemEnvironmentProvider[];
+    onSelectProvider?: (
+      provider: SystemEnvironmentProvider,
+      hostId: string | null,
+    ) => void;
+    onSelectHost?: (hostId: string) => void;
   }) {
-    render(
+    renderPicker(
       <EnvironmentPickerUI
-        value={overrides?.value ?? `host:${thisMachine.id}:local`}
-        onChange={overrides?.onChange ?? vi.fn()}
+        value={overrides?.value ?? "provider:project-checkout"}
         sources={machineSources}
-        host={thisMachine}
+        host={overrides?.host ?? thisMachine}
         isLocal
         machines={{
-          hosts: [thisMachine, studio, devVm],
+          hosts: overrides?.hosts ?? [thisMachine, studio, devVm],
           localDaemonHostId: thisMachine.id,
           primaryHostId: thisMachine.id,
         }}
+        providers={overrides?.providers ?? [checkoutProvider]}
+        selectedProviderHostId={
+          overrides?.selectedProviderHostId === undefined
+            ? thisMachine.id
+            : overrides.selectedProviderHostId
+        }
+        onSelectProvider={overrides?.onSelectProvider ?? vi.fn()}
+        onSelectHost={overrides?.onSelectHost}
         modal={false}
       />,
     );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
       button: 0,
     });
   }
 
-  it("groups options per machine and encodes values with each machine's host id", () => {
-    const onChange = vi.fn();
-    renderMachineMenu({ onChange });
-
-    expect(screen.getByText("MacBook Pro")).toBeTruthy();
-    expect(screen.getByText("this machine")).toBeTruthy();
-    expect(screen.getByText("Mac Studio")).toBeTruthy();
-
-    // dev-vm has no source, so only the two set-up machines offer worktrees.
-    const worktreeItems = screen.getAllByRole("menuitem", {
-      name: /New worktree/u,
+  it("fuzzy-searches machine names and host ids while keeping hostless targets visible", () => {
+    const modalComposition: SystemEnvironmentProvider = {
+      ...sandboxProvider,
+      id: "modal-composition",
+      displayName: "Modal Sandbox",
+      machineProviderId: "modal-sandbox",
+    };
+    renderMachineMenu({
+      hosts: manyHosts,
+      providers: [checkoutProvider, modalComposition],
     });
-    expect(worktreeItems).toHaveLength(2);
-    // Section order is this-machine first, then server order.
-    fireEvent.click(worktreeItems[1]!);
-    expect(onChange).toHaveBeenCalledWith(`host:${studio.id}:worktree`);
+    const search = screen.getByRole("combobox", { name: "Search machines" });
+
+    fireEvent.change(search, { target: { value: "OMS" } });
+    expect(screen.queryByRole("option", { name: "Mac Studio" })).toBeNull();
+    expect(
+      screen.getByRole("option", { name: "Office Mac Studio" }),
+    ).toBeTruthy();
+    expect(screen.getByText("On MacBook Pro")).toBeTruthy();
+    expect(
+      screen.getByRole("option", { name: /Project checkout/u }),
+    ).toBeTruthy();
+    expect(screen.queryByText("Other environments")).toBeNull();
+    expect(screen.getByRole("option", { name: /Modal Sandbox/u })).toBeTruthy();
+
+    fireEvent.change(search, { target: { value: "host_travel" } });
+    expect(screen.getByRole("option", { name: "Travel laptop" })).toBeTruthy();
+
+    fireEvent.change(search, { target: { value: "missing" } });
+    expect(screen.getByText("No machines found")).toBeTruthy();
+    expect(screen.getByRole("option", { name: /Modal Sandbox/u })).toBeTruthy();
+  });
+
+  it("selects a host-scoped provider for the previewed machine", () => {
+    const onSelectProvider = vi.fn();
+    renderMachineMenu({
+      providers: [branchProvider],
+      onSelectProvider,
+    });
+
+    fireEvent.click(screen.getByRole("option", { name: "Mac Studio" }));
+    const providerItem = screen.getByRole("option", {
+      name: /New branch workspace/u,
+    });
+    fireEvent.click(providerItem);
+    expect(onSelectProvider).toHaveBeenCalledWith(branchProvider, studio.id);
+  });
+
+  it("hides existing ephemeral hosts and keeps their composition entry", () => {
+    const ephemeralHost: Host = {
+      ...studio,
+      id: "host_sandbox",
+      name: "Modal sandbox 3f9a",
+      type: "ephemeral",
+      machineProviderId: "modal-sandbox",
+    };
+    const modalComposition: SystemEnvironmentProvider = {
+      ...sandboxProvider,
+      id: "modal-composition",
+      displayName: "Modal Sandbox",
+      machineProviderId: "modal-sandbox",
+    };
+    renderPicker(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={machineSources}
+        host={thisMachine}
+        isLocal
+        machines={{
+          hosts: [thisMachine, studio, ephemeralHost],
+          localDaemonHostId: thisMachine.id,
+          primaryHostId: thisMachine.id,
+        }}
+        providers={[checkoutProvider, modalComposition]}
+        selectedProviderHostId={thisMachine.id}
+        onSelectProvider={vi.fn()}
+        modal={false}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+
+    expect(screen.queryByText(ephemeralHost.name)).toBeNull();
+    expect(screen.getByRole("option", { name: /Modal Sandbox/u })).toBeTruthy();
+    expect(
+      screen.getAllByRole("option", { name: /Project checkout/u }),
+    ).toHaveLength(2);
+  });
+
+  it("hides a provider on the machine that reports it unavailable", () => {
+    render(
+      <EnvironmentPickerUI
+        value="provider:project-checkout"
+        sources={machineSources}
+        host={thisMachine}
+        isLocal
+        machines={{
+          hosts: [thisMachine, studio],
+          localDaemonHostId: thisMachine.id,
+          primaryHostId: thisMachine.id,
+        }}
+        providers={[checkoutProvider]}
+        providersByHostId={
+          new Map([
+            [
+              thisMachine.id,
+              [
+                {
+                  ...checkoutProvider,
+                  availability: { status: "available" },
+                },
+              ],
+            ],
+            [
+              studio.id,
+              [
+                {
+                  ...checkoutProvider,
+                  availability: {
+                    status: "unavailable",
+                    message: "Checkout missing on Mac Studio",
+                  },
+                },
+              ],
+            ],
+          ])
+        }
+        selectedProviderHostId={thisMachine.id}
+        onSelectProvider={vi.fn()}
+        modal={false}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+      button: 0,
+    });
+
+    const checkoutItems = screen.getAllByRole("option", {
+      name: /Project checkout/u,
+    });
+    expect(checkoutItems).toHaveLength(1);
+    expect(checkoutItems[0]!.getAttribute("aria-disabled")).toBe("false");
+    expect(screen.queryByText("Checkout missing on Mac Studio")).toBeNull();
   });
 
   it("disables an offline machine's options and shows when it was last seen", () => {
-    const onChange = vi.fn();
-    renderMachineMenu({ onChange });
+    renderMachineMenu();
 
+    fireEvent.click(screen.getByRole("option", { name: "dev-vm" }));
     expect(screen.getByText(/last seen 2h ago/u)).toBeTruthy();
-    // dev-vm has no source, so its section renders the not-set-up placeholder.
-    const placeholder = screen.getByRole("menuitem", {
-      name: "Not set up for this project",
+    const checkoutItems = screen.getAllByRole("option", {
+      name: /Project checkout/u,
     });
-    expect(placeholder.getAttribute("aria-disabled")).toBe("true");
+    expect(checkoutItems).toHaveLength(1);
+    expect(checkoutItems[0]!.getAttribute("aria-disabled")).toBe("true");
   });
 
-  it("shows protocol versions instead of plain offline metadata for stale daemons", () => {
-    const staleVm: Host = {
-      ...devVm,
-      lastRejectedProtocolVersion: HOST_DAEMON_PROTOCOL_VERSION - 1,
-    };
-    render(
+  it.each(["removing", "resuming"] as const)(
+    "disables options on a machine that is %s",
+    (phase) => {
+      const unavailableStudio: Host = {
+        ...studio,
+        lifecycle: { ...studio.lifecycle, phase },
+      };
+      renderPicker(
+        <EnvironmentPickerUI
+          value="provider:project-checkout"
+          sources={machineSources}
+          host={thisMachine}
+          isLocal
+          machines={{
+            hosts: [thisMachine, unavailableStudio],
+            localDaemonHostId: thisMachine.id,
+            primaryHostId: thisMachine.id,
+          }}
+          providers={[checkoutProvider]}
+          selectedProviderHostId={thisMachine.id}
+          onSelectProvider={vi.fn()}
+          modal={false}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
+        button: 0,
+      });
+
+      const checkoutItems = screen.getAllByRole("option", {
+        name: /Project checkout/u,
+      });
+      expect(checkoutItems[1]!.getAttribute("aria-disabled")).toBe("true");
+    },
+  );
+
+  it("lists every eligible provider row under each machine", () => {
+    const onSelectProvider = vi.fn();
+    renderPicker(
       <EnvironmentPickerUI
-        value={`host:${thisMachine.id}:local`}
-        onChange={vi.fn()}
+        value="provider:project-checkout"
         sources={machineSources}
         host={thisMachine}
         isLocal
         machines={{
-          hosts: [thisMachine, staleVm],
+          hosts: [thisMachine, studio],
           localDaemonHostId: thisMachine.id,
           primaryHostId: thisMachine.id,
         }}
+        providers={[branchProvider, sandboxProvider]}
+        selectedProviderHostId={null}
+        inputsControlProviderIds={new Set([sandboxProvider.id])}
+        onSelectProvider={onSelectProvider}
         modal={false}
       />,
     );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
       button: 0,
     });
 
-    expect(
-      screen.getByText(
-        `Needs update · daemon protocol ${HOST_DAEMON_PROTOCOL_VERSION - 1} · server protocol ${HOST_DAEMON_PROTOCOL_VERSION}`,
-      ),
-    ).toBeTruthy();
-    expect(screen.queryByText(/last seen 2h ago/u)).toBeNull();
-  });
+    const providerItems = screen.getAllByRole("option", {
+      name: /New branch workspace/u,
+    });
+    expect(providerItems).toHaveLength(2);
+    fireEvent.click(providerItems[1]!);
+    expect(onSelectProvider).toHaveBeenCalledWith(branchProvider, studio.id);
 
-  it("disables options on an offline machine that has a source", () => {
-    const offlineStudio: Host = { ...studio, status: "disconnected" };
-    render(
-      <EnvironmentPickerUI
-        value={`host:${thisMachine.id}:local`}
-        onChange={vi.fn()}
-        sources={machineSources}
-        host={thisMachine}
-        isLocal
-        machines={{
-          hosts: [thisMachine, offlineStudio],
-          localDaemonHostId: thisMachine.id,
-          primaryHostId: thisMachine.id,
-        }}
-        modal={false}
-      />,
-    );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
+    fireEvent.click(screen.getByRole("button", { name: "Environment" }), {
       button: 0,
     });
-
-    const checkoutItem = screen.getByRole("menuitem", {
-      name: /Work in checkout/u,
+    const sandboxItems = screen.getAllByRole("option", {
+      name: /Docker container/u,
     });
-    expect(checkoutItem.getAttribute("aria-disabled")).toBe("true");
-  });
-
-  it("offers guided setup for a connected machine without a source", () => {
-    const onRequestMachineSetup = vi.fn();
-    const onlineVm: Host = { ...devVm, status: "connected", lastSeenAt: null };
-    render(
-      <EnvironmentPickerUI
-        value={`host:${thisMachine.id}:local`}
-        onChange={vi.fn()}
-        sources={machineSources}
-        host={thisMachine}
-        isLocal
-        machines={{
-          hosts: [thisMachine, studio, onlineVm],
-          localDaemonHostId: thisMachine.id,
-          primaryHostId: thisMachine.id,
-        }}
-        onRequestMachineSetup={onRequestMachineSetup}
-        modal={false}
-      />,
+    expect(sandboxItems).toHaveLength(2);
+    fireEvent.click(sandboxItems[0]!);
+    expect(onSelectProvider).toHaveBeenCalledWith(
+      sandboxProvider,
+      thisMachine.id,
     );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
-      button: 0,
-    });
-
-    expect(screen.queryByText("Not set up for this project")).toBeNull();
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: /Set up on dev-vm…/u }),
-    );
-    expect(onRequestMachineSetup).toHaveBeenCalledWith(onlineVm);
-  });
-
-  it("keeps the disabled not-set-up row for an offline machine", () => {
-    render(
-      <EnvironmentPickerUI
-        value={`host:${thisMachine.id}:local`}
-        onChange={vi.fn()}
-        sources={machineSources}
-        host={thisMachine}
-        isLocal
-        machines={{
-          hosts: [thisMachine, studio, devVm],
-          localDaemonHostId: thisMachine.id,
-          primaryHostId: thisMachine.id,
-        }}
-        onRequestMachineSetup={vi.fn()}
-        modal={false}
-      />,
-    );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
-      button: 0,
-    });
-
-    // dev-vm is offline: setup needs its daemon, so no enabled setup row.
-    expect(screen.queryByText(/Set up on dev-vm/u)).toBeNull();
-    const placeholder = screen.getByRole("menuitem", {
-      name: "Not set up for this project",
-    });
-    expect(placeholder.getAttribute("aria-disabled")).toBe("true");
-  });
-
-  it("names the primary machine in the trigger label when multiple machines exist", () => {
-    renderMachineMenu({ value: `host:${thisMachine.id}:worktree` });
-
-    expect(screen.getByText("MacBook Pro · New worktree")).toBeTruthy();
-    expect(screen.getByText("Worktree")).toBeTruthy();
-  });
-
-  it("names another selected machine in the trigger label", () => {
-    renderMachineMenu({ value: `host:${studio.id}:worktree` });
-
-    expect(screen.getByText("Mac Studio · New worktree")).toBeTruthy();
-    expect(screen.getByText("Worktree")).toBeTruthy();
-  });
-
-  it("keeps the single-host menu when only one host exists", () => {
-    render(
-      <EnvironmentPickerUI
-        value={`host:${thisMachine.id}:local`}
-        onChange={vi.fn()}
-        sources={machineSources}
-        host={thisMachine}
-        isLocal
-        machines={{
-          hosts: [thisMachine],
-          localDaemonHostId: thisMachine.id,
-          primaryHostId: thisMachine.id,
-        }}
-        modal={false}
-      />,
-    );
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Environment" }), {
-      button: 0,
-    });
-
-    expect(
-      screen.getByRole("menuitem", { name: /Work locally/u }),
-    ).toBeTruthy();
-    expect(screen.queryByText("MacBook Pro")).toBeNull();
   });
 });

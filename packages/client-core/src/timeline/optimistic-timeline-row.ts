@@ -1,15 +1,33 @@
-/**
- * Client-only timeline rows: the user message a send renders immediately,
- * before the server's own row for it exists.
- *
- * An optimistic row lives in the timeline query cache and is dropped from it
- * by the refetch that brings the server's row. Because its id is minted
- * locally it can never match a server row id, so any consumer that merges
- * cached snapshots has to treat it as non-durable — a retained copy would sit
- * alongside the server row instead of being replaced by it.
- */
+import type { TimelineRow } from "@bb/server-contract";
+
 export const OPTIMISTIC_TIMELINE_ROW_ID_PREFIX = "optimistic-user-";
 
 export function isOptimisticTimelineRowId(id: string): boolean {
   return id.startsWith(OPTIMISTIC_TIMELINE_ROW_ID_PREFIX);
+}
+
+function conversationText(row: TimelineRow): string | null {
+  return row.kind === "conversation" ? row.text : null;
+}
+
+export function appendPendingSteerRows(
+  rows: TimelineRow[],
+  pendingSteers: readonly TimelineRow[],
+): TimelineRow[] {
+  if (pendingSteers.length === 0) {
+    return rows;
+  }
+  const arrived = pendingSteers.map(conversationText);
+  const kept = rows.filter((row) => {
+    if (!isOptimisticTimelineRowId(row.id)) {
+      return true;
+    }
+    const index = arrived.indexOf(conversationText(row));
+    if (index === -1) {
+      return true;
+    }
+    arrived.splice(index, 1);
+    return false;
+  });
+  return [...kept, ...pendingSteers];
 }

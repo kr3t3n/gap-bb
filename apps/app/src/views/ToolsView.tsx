@@ -1,29 +1,68 @@
+import { AppPanelTabsPublisher } from "@/lib/app-panel-tabs";
+import { PluginDetailLoading } from "@/components/plugin/PluginDetailLoading";
+import { useOpenNewThread } from "@/hooks/useOpenNewThread";
+import { AppNavigationSurfaceProvider } from "@/lib/app-navigation-host";
+import {
+  useAppPanelController,
+  type AppFixedTabDestination,
+} from "@/lib/app-fixed-tab-navigation";
+import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
+import type { TerminalSession } from "@bb/server-contract";
+import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
+import { PluginSettingsPage } from "@/components/plugin/PluginSettings";
+import {
+  PLUGINS_BROWSE_PANEL_STATE_ID,
+  takeLegacyPluginWorkspaceTabs,
+} from "@/components/plugin/plugin-workspace-state";
+import { PluginDetailTabContent } from "@/components/plugin/plugin-detail-navigation";
+import {
+  NO_WORKSPACE_TAGS,
+  usePanelTabPresenter,
+} from "@/components/secondary-panel/usePanelTabPresenter";
+import { useThreadFileTabs } from "@/components/secondary-panel/useThreadFileTabs";
+import {
+  useFixedPanelTabsState,
+  useGetFixedPanelTabsState,
+  useUpdateFixedPanelTabsState,
+} from "@/lib/fixed-panel-tabs";
+import {
+  createPluginDetailFixedPanelTab,
+  type PluginDetailFixedPanelTab,
+} from "@/lib/fixed-panel-tabs-state";
+import { setSecondaryPanelTabsInState } from "@bb/client-core";
+import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
+import { getBbDesktopInfo } from "@/lib/bb-desktop";
+import { useSetPluginEnabled } from "@/components/plugin/useSetPluginEnabled";
 import {
   Suspense,
   useCallback,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
-// Route views render icons outside the shell's core set. Importing the
-// extended registry here ships it as a static dependency of this route chunk,
-// so those icons never flash blank waiting for an on-demand load.
+import { useLocation, useNavigate } from "react-router-dom";
 import "@bb/shared-ui/icon-extended";
 import { useMutation } from "@tanstack/react-query";
-import { buildPluginEditThreadPrompt } from "@bb/shared-ui/resource-edit-prompt";
+import { buildPluginEditThreadPrompt } from "@/lib/resource-edit-prompt";
+import { initialPromptSeedFromComposer } from "@/lib/initial-prompt-seed";
 import { appToast } from "@/components/ui/app-toast";
-import { OverflowFade } from "@/components/ui/overflow-fade";
-import { useScrollOverflowState } from "@/components/thread/timeline/useScrollOverflowState";
+import { OverflowFade } from "@bb/shared-ui/overflow-fade";
+import { useScrollOverflowState } from "@bb/shared-ui/use-scroll-overflow-state";
 import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+} from "@bb/shared-ui/confirm-delete-dialog";
 import { AddPluginDialog } from "@/components/plugin/management/AddPluginDialog";
+import { resolvePluginDetailKey } from "@/components/plugin/management/installed-plugin-catalog";
 import {
-  ResourceListState,
-  useResourceRouteLabel,
-} from "@bb/shared-ui/resource-list";
+  parsePluginDetailKey,
+  pluginDetailKeyFromRoute,
+  pluginDetailLocation,
+  withoutPluginListing,
+} from "@/components/plugin/plugin-detail-key";
+import { ResourceListState } from "@bb/shared-ui/resource-list";
 import { Skeleton } from "@bb/shared-ui/skeleton";
 import { PluginsOverview } from "@/components/plugin/PluginsOverview";
 import {
@@ -40,26 +79,30 @@ import {
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
 import {
-  removePlugin,
-  setPluginEnabled,
   usePluginList,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
+import { removePlugin } from "@/hooks/queries/plugin-management-queries";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
+import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import {
-  TOOLS_REGISTRY_SKILLS_ROUTE_PATH,
-  TOOLS_SKILLS_ROUTE_PATH,
-  getRootComposeRoutePath,
+  getPluginDetailRoutePath,
+  getPluginsRoutePath,
 } from "@/lib/route-paths";
-import {
-  getToolsOwnedCollectionRoutePath,
-  resolveToolsSection,
-  type ToolsSectionId,
-} from "@/components/tools/tools-navigation";
+import { getInstalledPluginsCollectionRoutePath } from "@/components/tools/tools-navigation";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { SkillsLibrary } from "@/components/tools/SkillsLibrary";
+import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
+import {
+  SecondaryPanelLayout,
+  type SecondaryPanelRenderArgs,
+} from "@/components/secondary-panel/SecondaryPanelLayout";
+import { secondaryPanelWidthPercentAtom } from "@/components/secondary-panel/threadSecondaryPanelAtoms";
+import { ThreadSecondaryPanel } from "@/components/secondary-panel/ThreadSecondaryPanel";
+import type { SecondaryPanelRenderableTab } from "@/components/secondary-panel/secondaryPanelTab";
+import type { SecondaryPanelFixedTab } from "@/components/secondary-panel/ThreadSecondaryPanel";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
 
-function ToolsBodyFallback() {
+function ResourceBodyFallback() {
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto w-full max-w-5xl px-4 pb-4 pt-2 md:px-5">
@@ -73,7 +116,7 @@ function ToolsBodyFallback() {
   );
 }
 
-function ToolsScrollPage({
+function ResourceScrollPage({
   children,
   fillViewport = false,
 }: {
@@ -88,10 +131,6 @@ function ToolsScrollPage({
     belowOverflow,
   } = useScrollOverflowState<HTMLDivElement>({ measureOverflow: true });
   if (fillViewport) {
-    // The child owns the only scrollable region (a ResourceCollectionViewport),
-    // so this page must NOT constrain its width: the scroller has to span the
-    // whole pane for the wheel to work from the gutters, and each band inside
-    // it centers itself with TOOLS_PAGE_BAND_CLASSES instead.
     return (
       <div className="box-border h-full w-full pb-4 pt-3 md:pt-4">
         {children}
@@ -126,45 +165,71 @@ function ToolsScrollPage({
   );
 }
 
-function ToolsSectionBody({
-  activeSection,
-  pluginId,
-  pathname,
+function PluginsToolView({
+  onOpenPlugin,
 }: {
-  activeSection: ToolsSectionId;
-  pluginId: string | undefined;
-  pathname: string;
+  onOpenPlugin: (pluginId: string, trigger: HTMLButtonElement) => void;
 }) {
-  if (activeSection === "skills") {
-    const isCollection =
-      pathname === TOOLS_SKILLS_ROUTE_PATH ||
-      pathname === TOOLS_REGISTRY_SKILLS_ROUTE_PATH;
-    return (
-      <ToolsScrollPage fillViewport={isCollection}>
-        <SkillsLibrary />
-      </ToolsScrollPage>
-    );
-  }
-  return <PluginsToolView pluginId={pluginId} />;
-}
-
-function PluginsToolView({ pluginId }: { pluginId: string | undefined }) {
-  return pluginId === undefined ? (
-    <ToolsScrollPage fillViewport>
-      <PluginsOverview />
-    </ToolsScrollPage>
-  ) : (
-    <PluginDetailToolView pluginId={pluginId} />
+  return (
+    <ResourceScrollPage fillViewport>
+      <PluginsOverview onOpenPlugin={onOpenPlugin} />
+    </ResourceScrollPage>
   );
 }
 
-function PluginDetailToolView({ pluginId }: { pluginId: string }) {
+function PluginDetailToolView({ detailKey }: { detailKey: string }) {
   const navigate = useNavigate();
+  const openNewThread = useOpenNewThread();
+  const location = useLocation();
+  const { pluginId: detailPluginId } = parsePluginDetailKey(detailKey);
+  const routeOwnsDetail =
+    pluginDetailKeyFromRoute(detailPluginId, location.search) === detailKey &&
+    (location.pathname ===
+      getPluginDetailRoutePath({ pluginId: detailPluginId }) ||
+      location.pathname ===
+        getSettingsTargetPath({ pluginId: detailPluginId }));
+  const [locallyConfiguredDetailKey, setLocallyConfiguredDetailKey] = useState<
+    string | null
+  >(null);
+  const configurationOpen = routeOwnsDetail
+    ? new URLSearchParams(location.search).get("configure") === detailKey
+    : locallyConfiguredDetailKey === detailKey;
+  const setConfigurationOpen = (open: boolean) => {
+    if (!routeOwnsDetail) {
+      setLocallyConfiguredDetailKey(open ? detailKey : null);
+      return;
+    }
+    const params = new URLSearchParams(location.search);
+    if (open) params.set("configure", detailKey);
+    else params.delete("configure");
+    void navigate({ pathname: location.pathname, search: params.toString() });
+  };
+  const configurationParams = new URLSearchParams(location.search);
+  configurationParams.set("configure", detailKey);
+  const configurationPath = routeOwnsDetail
+    ? `${location.pathname}?${configurationParams.toString()}`
+    : undefined;
+  useEffect(() => {
+    if (!routeOwnsDetail || location.hash !== "#configuration") return;
+    const params = new URLSearchParams(location.search);
+    params.set("configure", detailKey);
+    void navigate(
+      { pathname: location.pathname, search: params.toString() },
+      { replace: true },
+    );
+  }, [
+    location.hash,
+    location.pathname,
+    location.search,
+    navigate,
+    detailKey,
+    routeOwnsDetail,
+  ]);
   const [deleteTarget, setDeleteTarget] = useState<PluginListItem | null>(null);
   const [installTarget, setInstallTarget] =
     useState<PluginCatalogSearchEntry | null>(null);
   const listQuery = usePluginList({ enabled: true });
-  const catalogQuery = usePluginCatalogSearch(pluginId, { enabled: true });
+  const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const plugins = useMemo(
     () => listQuery.data?.plugins ?? [],
     [listQuery.data],
@@ -177,11 +242,13 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
       (plugin) => pluginIsLocalSource(plugin) && plugin.rootDir !== null,
     ),
   });
+  const setEnabled = useSetPluginEnabled();
   const pluginToggle = useMutation({
+    meta: { showErrorToast: false },
     mutationFn: async (plugin: PluginListItem) => {
       const action = plugin.enabled ? "disable" : "enable";
       try {
-        await setPluginEnabled(fetch, plugin.id, !plugin.enabled);
+        await setEnabled(plugin.id, !plugin.enabled);
       } catch {
         throw new Error(`Failed to ${action} plugin`);
       }
@@ -192,38 +259,37 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
     },
   });
   const pluginDelete = useMutation({
-    mutationFn: async (plugin: PluginListItem) => {
-      try {
-        await removePlugin(fetch, plugin.id);
-      } catch {
-        throw new Error("Failed to delete plugin");
-      }
-    },
+    meta: { showErrorToast: false },
+    mutationFn: (plugin: PluginListItem) => removePlugin(fetch, plugin.id),
     onSuccess: (_data, deletedPlugin) => {
-      appToast.success(
-        pluginIsLocalSource(deletedPlugin)
-          ? "Plugin removed from bb"
-          : "Plugin uninstalled",
+      const isLocal = pluginIsLocalSource(deletedPlugin);
+      pluginToast.success(
+        isLocal ? "Plugin removed from bb" : "Plugin uninstalled",
+        deletedPlugin,
+        "catalog",
       );
       setDeleteTarget(null);
-      navigate(getToolsOwnedCollectionRoutePath("plugins"));
+      void navigate(getInstalledPluginsCollectionRoutePath());
       return listQuery.refetch();
     },
-    onError: (error) => {
-      appToast.error(error instanceof Error ? error.message : String(error));
+    onError: (error, plugin) => {
+      const isLocal = pluginIsLocalSource(plugin);
+      pluginToast.error(
+        isLocal ? "Plugin removal failed" : "Plugin uninstall failed",
+        plugin,
+        "installed",
+        pluginAdminErrorMessage(error),
+      );
     },
   });
   const isLoading = listQuery.isFetching && listQuery.data === undefined;
-  const selectedPlugin =
-    plugins.find((plugin) => plugin.id === pluginId) ?? null;
-  const selectedCatalogEntry =
-    catalogQuery.data?.find((entry) => entry.pluginId === pluginId) ?? null;
-  useResourceRouteLabel(
-    selectedPlugin?.name ??
-      selectedPlugin?.id ??
-      selectedCatalogEntry?.displayName ??
-      null,
-  );
+  const { plugin: selectedPlugin, entry: selectedCatalogEntry } =
+    resolvePluginDetailKey(
+      detailKey,
+      plugins,
+      catalogQuery.data?.entries ?? [],
+      { allowSourceFallback: false },
+    );
   const pendingPluginId =
     pluginToggle.isPending && pluginToggle.variables
       ? pluginToggle.variables.id
@@ -232,18 +298,19 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
         : null;
   const handleEditPlugin = useCallback(
     (plugin: PluginListItem) => {
-      navigate(getRootComposeRoutePath(), {
-        state: {
-          focusPrompt: true,
-          initialPrompt: buildPluginEditThreadPrompt({
+      openNewThread({
+        focusPrompt: true,
+        initialPrompt: initialPromptSeedFromComposer(
+          buildPluginEditThreadPrompt({
             name: plugin.name ?? plugin.id,
             path: plugin.rootDir,
           }),
-          replaceInitialPrompt: true,
-        },
+          null,
+        ),
+        replaceInitialPrompt: true,
       });
     },
-    [navigate],
+    [openNewThread],
   );
   const handleOpenPluginSource = useCallback(
     (plugin: PluginListItem) => {
@@ -254,6 +321,12 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
       });
     },
     [canOpenPreferredDirectoryTarget, openPathInPreferredDirectoryTarget],
+  );
+  const handleOpenCatalogPlugin = useCallback(
+    (nextDetailKey: string) => {
+      void navigate(pluginDetailLocation(nextDetailKey, location.search));
+    },
+    [location.search, navigate],
   );
 
   let detailContent: ReactNode;
@@ -268,12 +341,12 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
       />
     );
   } else if (isLoading) {
+    detailContent = <PluginDetailLoading />;
+  } else if (selectedPlugin !== null && configurationOpen) {
     detailContent = (
-      <ResourceListState
-        state="loading"
-        message="Loading plugin"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
+      <PluginSettingsPage
+        pluginId={selectedPlugin.id}
+        onBackToDetails={() => setConfigurationOpen(false)}
       />
     );
   } else if (selectedPlugin !== null) {
@@ -287,6 +360,20 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
         onEdit={handleEditPlugin}
         onOpenSource={handleOpenPluginSource}
         onDelete={setDeleteTarget}
+        onConfigure={() => setConfigurationOpen(true)}
+        configurationPath={configurationPath}
+        catalogEntry={selectedCatalogEntry ?? undefined}
+        catalogEntries={catalogQuery.data?.entries ?? []}
+        onOpenPlugin={handleOpenCatalogPlugin}
+      />
+    );
+  } else if (selectedCatalogEntry !== null && !selectedCatalogEntry.installed) {
+    detailContent = (
+      <CatalogPluginDetail
+        entry={selectedCatalogEntry}
+        onInstall={setInstallTarget}
+        catalogEntries={catalogQuery.data?.entries ?? []}
+        onOpenPlugin={handleOpenCatalogPlugin}
       />
     );
   } else if (catalogQuery.isError) {
@@ -300,21 +387,7 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
       />
     );
   } else if (catalogQuery.isFetching && catalogQuery.data === undefined) {
-    detailContent = (
-      <ResourceListState
-        state="loading"
-        message="Loading plugin"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
-      />
-    );
-  } else if (selectedCatalogEntry !== null && !selectedCatalogEntry.installed) {
-    detailContent = (
-      <CatalogPluginDetail
-        entry={selectedCatalogEntry}
-        onInstall={setInstallTarget}
-      />
-    );
+    detailContent = <PluginDetailLoading />;
   } else if (selectedCatalogEntry?.installed) {
     detailContent = (
       <ResourceListState
@@ -337,17 +410,23 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
   }
 
   return (
-    // The priority notice sits outside the scroll page so runtime conditions
-    // and acquisition blockers share the pane-wide alignment and stay with the
-    // controls that resolve them.
     <div className="flex h-full min-h-0 flex-col">
       {selectedPlugin !== null ? (
-        <PluginDetailBanners plugin={selectedPlugin} />
+        <PluginDetailBanners
+          plugin={selectedPlugin}
+          configurationPath={configurationPath}
+          catalogEntry={selectedCatalogEntry}
+          catalogEntries={catalogQuery.data?.entries ?? []}
+          onOpenPlugin={handleOpenCatalogPlugin}
+        />
       ) : selectedCatalogEntry !== null && !selectedCatalogEntry.installed ? (
-        <CatalogPluginDetailBanner entry={selectedCatalogEntry} />
+        <CatalogPluginDetailBanner
+          entry={selectedCatalogEntry}
+          onOpenPlugin={handleOpenCatalogPlugin}
+        />
       ) : null}
       <div className="min-h-0 flex-1">
-        <ToolsScrollPage>
+        <ResourceScrollPage>
           {detailContent}
           <ConfirmDeleteDialog
             open={deleteTarget !== null}
@@ -372,49 +451,281 @@ function PluginDetailToolView({ pluginId }: { pluginId: string }) {
           </ConfirmDeleteDialog>
           <AddPluginDialog
             open={installTarget !== null}
-            initial={
-              installTarget === null
-                ? null
-                : {
-                    entryId: installTarget.entryId,
-                    marketplace: installTarget.marketplace,
-                    publisherLabel: installTarget.publisherLabel,
-                    displayName: installTarget.displayName,
-                    icon: installTarget.icon,
-                    iconUrl: installTarget.iconUrl,
-                    iconTinted: installTarget.iconTinted,
-                    source: installTarget.source,
-                  }
-            }
+            initial={installTarget}
             onOpenChange={(open) => {
               if (!open) setInstallTarget(null);
             }}
-            onInstalled={() => void listQuery.refetch()}
           />
-        </ToolsScrollPage>
+        </ResourceScrollPage>
       </div>
     </div>
   );
 }
 
-export function ToolsView() {
-  const location = useLocation();
-  const { pluginId } = useParams<{
-    pluginId?: string;
-  }>();
-  const activeSection = resolveToolsSection(location.pathname);
-
+export function PluginDetailPaneView({ pluginId }: { pluginId: string }) {
   return (
-    <div className="-mx-4 -mb-4 -mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:-mx-5 md:-mb-5 md:-mt-5">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="min-h-0 flex-1 overflow-hidden">
-        <Suspense fallback={<ToolsBodyFallback />}>
-          <ToolsSectionBody
-            activeSection={activeSection}
-            pluginId={pluginId}
-            pathname={location.pathname}
-          />
+        <Suspense fallback={<PluginDetailLoading />}>
+          <PluginDetailToolView detailKey={pluginId} />
         </Suspense>
       </div>
     </div>
+  );
+}
+
+const NO_TERMINALS: ReadonlyMap<string, TerminalSession> = new Map();
+const NO_PANEL_DESTINATIONS: readonly AppFixedTabDestination[] = [];
+const BROWSE_TAB_CONTEXT = { kind: "thread" } as const;
+const NO_FIXED_TABS: readonly SecondaryPanelFixedTab[] = [];
+
+export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const focusReturnRef = useRef<HTMLButtonElement | null>(null);
+  const [isPluginDetailFullPage, setIsPluginDetailFullPage] = useState(false);
+  const isCompact = useIsCompactViewport();
+  const panelState = useFixedPanelTabsState(
+    PLUGINS_BROWSE_PANEL_STATE_ID,
+    null,
+  );
+  const updatePanelState = useUpdateFixedPanelTabsState(
+    PLUGINS_BROWSE_PANEL_STATE_ID,
+    null,
+  );
+  const getPanelState = useGetFixedPanelTabsState(
+    PLUGINS_BROWSE_PANEL_STATE_ID,
+  );
+  const {
+    closeTab: closePanelTab,
+    openPluginDetail,
+    orderedSecondaryFileTabs,
+    renamePluginDetailTab,
+    reorderTab,
+  } = useThreadFileTabs({
+    panelStateId: PLUGINS_BROWSE_PANEL_STATE_ID,
+    syncThreadId: null,
+    environmentId: null,
+    fileOwnerThreadId: null,
+    preserveWorkspaceTabsAcrossContexts: true,
+    storageFiles: undefined,
+    terminalSessions: undefined,
+  });
+  const detailTabs = useMemo(
+    () =>
+      orderedSecondaryFileTabs.filter(
+        (tab): tab is PluginDetailFixedPanelTab => tab.kind === "plugin-detail",
+      ),
+    [orderedSecondaryFileTabs],
+  );
+  const storedActiveDetailKey = panelState.secondary.isOpen
+    ? (detailTabs.find((tab) => tab.id === panelState.secondary.activeTabId)
+        ?.detailKey ?? null)
+    : null;
+  const activePluginId = detailKey ?? storedActiveDetailKey;
+  const isPanelOpen =
+    activePluginId !== null && (!isCompact || detailKey !== undefined);
+
+  useEffect(() => {
+    const legacy = takeLegacyPluginWorkspaceTabs();
+    if (legacy === null) return;
+    updatePanelState((state) => {
+      const openIds = new Set(state.secondary.tabs.map((tab) => tab.id));
+      const legacyTabs = legacy.detailKeys
+        .map((key) =>
+          createPluginDetailFixedPanelTab({ detailKey: key, title: key }),
+        )
+        .filter((tab) => !openIds.has(tab.id));
+      const activeTab =
+        legacy.activeDetailKey === null
+          ? null
+          : createPluginDetailFixedPanelTab({
+              detailKey: legacy.activeDetailKey,
+              title: legacy.activeDetailKey,
+            });
+      return setSecondaryPanelTabsInState({
+        state,
+        tabs: [...state.secondary.tabs, ...legacyTabs],
+        activeTabId: activeTab?.id ?? state.secondary.activeTabId,
+        isOpen: activeTab !== null || state.secondary.isOpen,
+      });
+    });
+  }, [updatePanelState]);
+
+  useEffect(() => {
+    if (detailKey === undefined) return;
+    openPluginDetail({ detailKey, title: detailKey });
+  }, [detailKey, openPluginDetail]);
+
+  const selectPlugin = useCallback(
+    (nextDetailKey: string) => {
+      openPluginDetail({ detailKey: nextDetailKey, title: nextDetailKey });
+      const params = new URLSearchParams(location.search);
+      params.delete("configure");
+      void navigate(pluginDetailLocation(nextDetailKey, params.toString()));
+    },
+    [location.search, navigate, openPluginDetail],
+  );
+  const openPlugin = useCallback(
+    (nextDetailKey: string, trigger: HTMLButtonElement) => {
+      focusReturnRef.current = trigger;
+      selectPlugin(nextDetailKey);
+    },
+    [selectPlugin],
+  );
+  const restoreFocus = useCallback(() => {
+    const target = focusReturnRef.current;
+    window.requestAnimationFrame(() => {
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    });
+  }, []);
+  const closePanel = useCallback(() => {
+    setIsPluginDetailFullPage(false);
+    updatePanelState((state) => ({
+      ...state,
+      secondary: { ...state.secondary, isOpen: false },
+    }));
+    const params = new URLSearchParams(withoutPluginListing(location.search));
+    params.delete("configure");
+    void navigate({
+      pathname: getPluginsRoutePath(),
+      search: params.toString(),
+    });
+    restoreFocus();
+  }, [location.search, navigate, restoreFocus, updatePanelState]);
+  const closeTab = useCallback(
+    (closedDetailKey: string) => {
+      const openDetailTabs = () =>
+        getPanelState().secondary.tabs.filter(
+          (tab): tab is PluginDetailFixedPanelTab =>
+            tab.kind === "plugin-detail",
+        );
+      const before = openDetailTabs();
+      const closedIndex = before.findIndex(
+        (tab) => tab.detailKey === closedDetailKey,
+      );
+      const closedTab = before[closedIndex];
+      if (closedTab === undefined) return;
+      closePanelTab(closedTab.id);
+      if (activePluginId !== closedDetailKey) return;
+      const remaining = openDetailTabs();
+      const next =
+        remaining[Math.min(closedIndex, remaining.length - 1)] ?? null;
+      if (next !== null) selectPlugin(next.detailKey);
+      else closePanel();
+    },
+    [activePluginId, closePanel, closePanelTab, getPanelState, selectPlugin],
+  );
+  const closeActiveTab = useCallback(() => {
+    if (!isPanelOpen || activePluginId === null) return false;
+    closeTab(activePluginId);
+    return true;
+  }, [activePluginId, closeTab, isPanelOpen]);
+  useAppCommandHandler("panel.close", closeActiveTab);
+  useEffect(() => {
+    return getBbDesktopInfo()?.onCloseWindowRequest?.(closeActiveTab);
+  }, [closeActiveTab]);
+  const presentPanelTab = usePanelTabPresenter({
+    tabs: detailTabs,
+    terminalsById: NO_TERMINALS,
+    pluginActions: [],
+    workspaceTags: NO_WORKSPACE_TAGS,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
+  });
+  const panelTabs = useMemo<readonly SecondaryPanelRenderableTab[]>(
+    () =>
+      detailTabs.map((tab) => ({
+        ...presentPanelTab(tab),
+        tab,
+        renderContent: () => (
+          <PluginDetailTabContent detailKey={tab.detailKey} />
+        ),
+        onSelect: () => selectPlugin(tab.detailKey),
+        onClose: () => closeTab(tab.detailKey),
+      })),
+    [closeTab, detailTabs, presentPanelTab, selectPlugin],
+  );
+  const activeTab =
+    detailTabs.find((tab) => tab.detailKey === activePluginId) ?? null;
+  const paneContext = useOptionalPaneContext();
+  const panelController = useAppPanelController({
+    activeTabId: isPanelOpen ? (activeTab?.id ?? null) : null,
+    close: closePanel,
+    destinations: NO_PANEL_DESTINATIONS,
+  });
+  const navigationCapabilities = useMemo(
+    () => ({ panel: panelController }),
+    [panelController],
+  );
+  const mainContent = (
+    <div className="min-h-0 flex-1 overflow-hidden">
+      <Suspense fallback={<ResourceBodyFallback />}>
+        <PluginsToolView onOpenPlugin={openPlugin} />
+      </Suspense>
+    </div>
+  );
+  const renderPanel = useCallback(
+    ({
+      presentation,
+      isMainCollapsed,
+      onToggleMainCollapse,
+      resizablePanelId,
+    }: SecondaryPanelRenderArgs) => (
+      <ThreadSecondaryPanel
+        activeTab={activeTab}
+        tabs={panelTabs}
+        fixedTabs={[]}
+        onTabReorder={reorderTab}
+        isOpen={isPanelOpen}
+        showConversationCollapseControl
+        showNewTabButton={false}
+        onPanelFocus={() => undefined}
+        onCollapse={closePanel}
+        onClose={closePanel}
+        onOpenNewTab={() => undefined}
+        isConversationCollapsed={isMainCollapsed}
+        onToggleConversationCollapse={onToggleMainCollapse}
+        renderAsDrawer={presentation === "drawer"}
+        resizablePanelId={resizablePanelId}
+      />
+    ),
+    [activeTab, closePanel, isPanelOpen, panelTabs, reorderTab],
+  );
+
+  return (
+    <AppNavigationSurfaceProvider
+      capabilities={navigationCapabilities}
+      isFocused={paneContext?.isFocused ?? true}
+    >
+      <AppPanelTabsPublisher
+        publish={panelController.publishTabs}
+        activeTabId={activeTab?.id ?? null}
+        actionContext={BROWSE_TAB_CONTEXT}
+        fixedTabs={NO_FIXED_TABS}
+        isOpen={isPanelOpen}
+        tabs={panelTabs}
+      />
+      <div className="-mx-4 -mb-4 -mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:-mx-5 md:-mb-5 md:-mt-5">
+        <SecondaryPanelLayout
+          open={isPanelOpen}
+          onToggle={isPanelOpen ? closePanel : () => undefined}
+          onClose={closePanel}
+          panelGroupKey="extensions-plugin-details"
+          resetKey="extensions-plugin-details"
+          contentKey={activePluginId ?? "extensions-plugins"}
+          drawerLabel="Plugin details"
+          drawerFallback={<ResourceBodyFallback />}
+          mainPanelId="extensions-main-panel"
+          main={mainContent}
+          collapse={{
+            active: isPluginDetailFullPage,
+            onToggle: () => setIsPluginDetailFullPage((current) => !current),
+          }}
+          renderPanel={renderPanel}
+          composerHost={null}
+          widthPercentAtom={secondaryPanelWidthPercentAtom}
+        />
+      </div>
+    </AppNavigationSurfaceProvider>
   );
 }

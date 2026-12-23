@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { Host } from "@bb/domain";
+import { makeHost as host } from "@bb/test-helpers/domain-fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectPathDialog } from "./ProjectPathDialog";
 
@@ -33,19 +33,6 @@ vi.mock("@/components/dialogs/RemotePathBrowser", () => ({
   ),
 }));
 
-function host(overrides: Partial<Host> & Pick<Host, "id" | "name">): Host {
-  return {
-    type: "persistent",
-    status: "connected",
-    lastSeenAt: null,
-    maxPermissionMode: "full",
-    lastRejectedProtocolVersion: null,
-    createdAt: 0,
-    updatedAt: 0,
-    ...overrides,
-  };
-}
-
 const atum = host({ id: "host_atum", name: "atum" });
 const kunst = host({ id: "host_kunst", name: "Kunst" });
 const offline = host({
@@ -61,7 +48,7 @@ afterEach(() => {
 });
 
 describe("ProjectPathDialog machine selection", () => {
-  it("creates a project from a folder on the selected connected machine", () => {
+  it("creates a project from a folder on the selected connected machine", async () => {
     const onSubmit = vi.fn();
     render(
       <ProjectPathDialog
@@ -78,9 +65,11 @@ describe("ProjectPathDialog machine selection", () => {
     const trigger = screen.getByRole("button", { name: "Machine" });
     expect(trigger.textContent).toContain("atum");
     expect(
-      screen
-        .getByRole("button", { name: "Choose folder on host_atum" })
-        .getAttribute("data-allow-create-folder"),
+      (
+        await screen.findByRole("button", {
+          name: "Choose folder on host_atum",
+        })
+      ).getAttribute("data-allow-create-folder"),
     ).toBe("true");
 
     fireEvent.pointerDown(trigger, { button: 0 });
@@ -103,7 +92,7 @@ describe("ProjectPathDialog machine selection", () => {
     );
   });
 
-  it("preserves the direct single-machine folder flow", () => {
+  it("preserves the direct single-machine folder flow", async () => {
     const onSubmit = vi.fn();
     render(
       <ProjectPathDialog
@@ -119,7 +108,7 @@ describe("ProjectPathDialog machine selection", () => {
 
     expect(screen.queryByRole("button", { name: "Machine" })).toBeNull();
     fireEvent.click(
-      screen.getByRole("button", { name: "Choose folder on host_atum" }),
+      await screen.findByRole("button", { name: "Choose folder on host_atum" }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Add project" }));
 
@@ -130,9 +119,38 @@ describe("ProjectPathDialog machine selection", () => {
     );
   });
 
-  // With machines listed but none selectable there is no host to resolve a
-  // path against, so the manual-path fallback must not invite a submit that
-  // the picker hook would drop without feedback.
+  it("includes provider-made hosts in the project setup machine picker", () => {
+    render(
+      <ProjectPathDialog
+        target={{ kind: "create" }}
+        platform="linux"
+        hostId={atum.id}
+        hostName={atum.name}
+        hosts={[
+          atum,
+          kunst,
+          host({
+            id: "host_modal",
+            name: "Modal sandbox 3f9a",
+            type: "ephemeral",
+            machineProviderId: "modal",
+          }),
+        ]}
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Machine" }), {
+      button: 0,
+    });
+
+    expect(screen.getByRole("menuitem", { name: /Kunst/u })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: /Modal sandbox 3f9a/u }),
+    ).toBeTruthy();
+  });
+
   it("blocks submission when every listed machine is offline", () => {
     const onSubmit = vi.fn();
     render(

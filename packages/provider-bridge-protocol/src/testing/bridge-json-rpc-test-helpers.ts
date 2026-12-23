@@ -23,11 +23,13 @@ export interface BridgeJsonRpcOutputMessage {
 
 export interface CapturedBridgeJsonRpcOutput {
   messages: BridgeJsonRpcOutputMessage[];
+  takeMessages(): BridgeJsonRpcOutputMessage[];
   restore(): void;
 }
 
 export interface BridgeJsonRpcTestHarness {
   messages: BridgeJsonRpcOutputMessage[];
+  takeMessages(): BridgeJsonRpcOutputMessage[];
   flushWork(): Promise<void>;
   hasResponse(id: BridgeJsonRpcId): boolean;
   restore(): void;
@@ -87,11 +89,6 @@ function waitForNextBridgeTick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-/**
- * Capture everything a bridge writes to stdout as parsed JSON-RPC messages.
- * Patches `process.stdout.write` directly (no test-framework spy), so the
- * kit runs under any runner; `restore()` puts the original writer back.
- */
 export function captureBridgeJsonRpcOutput(): CapturedBridgeJsonRpcOutput {
   const messages: BridgeJsonRpcOutputMessage[] = [];
   const originalWrite = process.stdout.write;
@@ -110,8 +107,14 @@ export function captureBridgeJsonRpcOutput(): CapturedBridgeJsonRpcOutput {
     return true;
   };
   process.stdout.write = capturingWrite;
+  let drained = 0;
   return {
     messages,
+    takeMessages() {
+      const fresh = messages.slice(drained);
+      drained = messages.length;
+      return fresh;
+    },
     restore() {
       if (process.stdout.write === capturingWrite) {
         process.stdout.write = originalWrite;
@@ -134,9 +137,6 @@ function sendBridgeJsonRpcRequest(args: SendBridgeJsonRpcRequestArgs): void {
 async function waitForBridgeJsonRpcResponse(
   args: WaitForBridgeJsonRpcResponseArgs,
 ): Promise<BridgeJsonRpcOutputMessage> {
-  // Deadline-based, not tick-count-based: bridges that spawn a real child
-  // process (codex → fake app-server) need cold-start time on CI runners,
-  // while in-process bridges still resolve on the first tick.
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     const response = args.output.messages.find(
@@ -162,6 +162,7 @@ export function createBridgeJsonRpcTestHarness(
   const output = captureBridgeJsonRpcOutput();
   return {
     messages: output.messages,
+    takeMessages: output.takeMessages,
     flushWork: waitForNextBridgeTick,
     hasResponse(id: BridgeJsonRpcId): boolean {
       return bridgeJsonRpcResponseExists({ id, output });

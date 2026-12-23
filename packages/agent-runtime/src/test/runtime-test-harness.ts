@@ -1,17 +1,8 @@
-/**
- * The runtime unit suites' provider: the scripted echo bridge
- * (`tests/scripted-echo-provider`), launched exactly as the daemon launches a
- * plugin bridge — through the bridge bootstrap, the bridge-protocol adapter
- * and the delta assembler. There is no test-only adapter path; a test that
- * needs the provider to misbehave scripts it (`scripted` options on the
- * launch, or prompt directives) and a test that needs to see what reached the
- * provider reads the bridge's request record.
- */
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { JsonObject } from "@bb/domain";
+import type { JsonObject, ProviderRecoveryKind } from "@bb/domain";
 import { createAgentRuntime } from "../runtime.js";
 import type {
   AgentRuntime,
@@ -42,28 +33,29 @@ export function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * The scripted echo bridge's TypeScript entry, used as the artifact directly:
- * from source the bridge bootstrap runs under tsx, which imports `.ts`
- * modules, so no build step stands between a test and the bridge.
- */
-export const scriptedEchoBridgeModulePath = fileURLToPath(
-  new URL(
-    "../../../../tests/scripted-echo-provider/src/provider-bridge.ts",
-    import.meta.url,
-  ),
+const prebuiltTestBridgeDir = fileURLToPath(
+  new URL("../../dist/test-bridges/", import.meta.url),
 );
 
-/**
- * Scripted behaviour the bridge reads from `options.providerOptions.scripted`
- * on every session/turn command (the runtime merges a launch's
- * `providerOptions` into every command). Mirrors `ScriptedEchoOptions` in
- * tests/scripted-echo-provider; the bridge validates it.
- */
+export const scriptedEchoBridgeModulePath = join(
+  prebuiltTestBridgeDir,
+  "scripted-echo-provider.mjs",
+);
+
 export interface ScriptedEchoLaunchScript {
   startDelayMs?: number;
-  identityFromThreadId?: boolean;
+  turnStartResponseDelayMs?: number;
+  turnStartErrorAfterMs?: number;
+  steerResponseDelayMs?: number;
+  steerFindsNewTurn?: boolean;
   answerStartWithoutIdentity?: boolean;
+  identityAfterResponse?: boolean;
+  identityNotificationsBeforeTurn?: {
+    threadId: string;
+    providerThreadId: string;
+    asDelta?: boolean;
+  }[];
+  completionIdentity?: string;
   archivedSession?: boolean;
   unarchiveFails?: boolean;
   exitAfterArchivedError?: boolean;
@@ -71,50 +63,36 @@ export interface ScriptedEchoLaunchScript {
   crashOn?: string;
   exitAfter?: string;
   unsupportedMethods?: string[];
-  /**
-   * `code` is the JSON-RPC error code (default -32000); `times` bounds the
-   * failure to the first that many calls (per process).
-   */
   failMethods?: {
     method: string;
     message: string;
     code?: number;
     times?: number;
+    recovery?: { kind: ProviderRecoveryKind; retryable: boolean };
   }[];
   goalClearNotifyDelayMs?: number;
-  /** The `cleared` value `thread/goal/clear` answers (default true). */
   goalClearReportsCleared?: boolean;
   swallowTurnStart?: boolean;
   sessionRestorable?: boolean;
-  warnOnTurn?: boolean;
-  /** The bb thread id hint the bridge puts on its tool-call requests. */
   toolCallThreadIdHint?: string;
-  /** Handshake `approvalEnforcedBy`; process-level (`scriptedEchoProcessEnv`). */
+  recoveryThreadIdHint?: string;
   approvalEnforcedBy?: "runtime" | "provider";
-  /** Provider thread ids `prov-<pid>-<n>` and answers prefixed `pid:<pid>:`. */
   identifyProcess?: boolean;
-  /** Refuse `thread/stop` for these bb thread ids. */
   failStopForThreadIds?: string[];
-  /** Emit a late `thread/identity` on SIGTERM; process-level. */
   emitIdentityOnSigterm?: boolean;
+  reconfiguresSkills?: boolean;
+  acceptsHttpMcpServers?: boolean;
 }
 
 export interface CreateScriptedEchoLaunchOptions {
-  /** The plugin id the bridge runs under; scopes its data directory. */
   pluginId?: string;
-  /** A distinct digest gives the provider a distinct process key. */
   digest?: string;
   scripted?: ScriptedEchoLaunchScript;
   providerOptions?: JsonObject;
   capabilities?: Partial<AgentRuntimeBridgeLaunch["capabilities"]>;
-  /** Another bridge module to run instead of the scripted echo bridge. */
   modulePath?: string;
 }
 
-/**
- * A bridge launch for the scripted echo bridge, the way the server would
- * attach one for a plugin provider. The data dir is fresh per launch.
- */
 export function createScriptedEchoLaunch(
   options: CreateScriptedEchoLaunchOptions = {},
 ): AgentRuntimeBridgeLaunch {
@@ -128,7 +106,7 @@ export function createScriptedEchoLaunch(
       artifactPath: options.modulePath ?? scriptedEchoBridgeModulePath,
     },
     capabilities: {
-      experimental_providerInstallation: false,
+      providerInstallation: false,
       supportsServiceTier: false,
       permissionModes: ["accept-edits", "auto", "full"],
       supportsThreadArchive: true,
@@ -147,40 +125,106 @@ export function createScriptedEchoLaunch(
 }
 
 function scriptToJson(script: ScriptedEchoLaunchScript): JsonObject {
-  // The script is plain data; the round trip drops `undefined` members so
-  // the launch stays a JSON object.
   return JSON.parse(JSON.stringify(script)) as JsonObject;
 }
 
-/**
- * Process-level scripted behaviour, for the runtime's `env`: the bridge reads
- * `SCRIPTED_ECHO_OPTIONS` at startup, so this reaches commands that carry no
- * session options (archive/unarchive on a thread the process never opened,
- * a recovery unarchive after a rejected resume). Per-command `scripted`
- * options on the launch win over these.
- */
 export function scriptedEchoProcessEnv(
   script: ScriptedEchoLaunchScript,
 ): Record<string, string> {
   return { SCRIPTED_ECHO_OPTIONS: JSON.stringify(script) };
 }
 
-/**
- * Attach a bridge launch to every runtime entry point that can start a
- * provider, as the server does on every command it sends the daemon.
- */
+type SessionStartMethod =
+  | "startThread"
+  | "prepareThreadRewind"
+  | "resumeThread";
+
+type LaunchBearingMethod =
+  | "ensureProvider"
+  | "archiveThread"
+  | "unarchiveThread"
+  | "listModels"
+  | "providerHealth"
+  | "providerUsage"
+  | "providerInstallationStatus"
+  | "providerInstallationRun";
+
+type WithDefaultBridgeLaunch<TMethod extends (args: never) => unknown> = (
+  args: Omit<Parameters<TMethod>[0], "bridgeLaunch"> & {
+    bridgeLaunch?: AgentRuntimeBridgeLaunch;
+  },
+) => ReturnType<TMethod>;
+
+type WithDefaultSessionStart<TMethod extends (args: never) => unknown> = (
+  args: Omit<
+    Parameters<TMethod>[0],
+    "bridgeLaunch" | "additionalDirectories" | "additionalWorkspaceWriteRoots"
+  > & {
+    bridgeLaunch?: AgentRuntimeBridgeLaunch;
+    additionalDirectories?: readonly string[];
+    additionalWorkspaceWriteRoots?: readonly string[];
+  },
+) => ReturnType<TMethod>;
+
+export type LaunchBoundAgentRuntime = Omit<
+  AgentRuntime,
+  LaunchBearingMethod | SessionStartMethod
+> & {
+  [TMethod in LaunchBearingMethod]: WithDefaultBridgeLaunch<
+    AgentRuntime[TMethod]
+  >;
+} & {
+  [
+    TMethod in Exclude<SessionStartMethod, "resumeThread">
+  ]: WithDefaultSessionStart<AgentRuntime[TMethod]>;
+} & {
+  resumeThread: (
+    args: Omit<
+      Parameters<WithDefaultSessionStart<AgentRuntime["resumeThread"]>>[0],
+      "providerThreadPrompted"
+    > & { providerThreadPrompted?: boolean },
+  ) => ReturnType<AgentRuntime["resumeThread"]>;
+};
+
 export function withBridgeLaunch(
   runtime: AgentRuntime,
   bridgeLaunch: AgentRuntimeBridgeLaunch,
-): AgentRuntime {
+): LaunchBoundAgentRuntime {
   return {
     ...runtime,
     ensureProvider: (args) => runtime.ensureProvider({ bridgeLaunch, ...args }),
-    startThread: (args) => runtime.startThread({ bridgeLaunch, ...args }),
+    startThread: (args) =>
+      runtime.startThread({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        ...args,
+      }),
     prepareThreadRewind: (args) =>
-      runtime.prepareThreadRewind({ bridgeLaunch, ...args }),
-    resumeThread: (args) => runtime.resumeThread({ bridgeLaunch, ...args }),
+      runtime.prepareThreadRewind({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        ...args,
+      }),
+    resumeThread: (args) =>
+      runtime.resumeThread({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        providerThreadPrompted: true,
+        ...args,
+      }),
+    archiveThread: (args) => runtime.archiveThread({ bridgeLaunch, ...args }),
+    unarchiveThread: (args) =>
+      runtime.unarchiveThread({ bridgeLaunch, ...args }),
     listModels: (args) => runtime.listModels({ bridgeLaunch, ...args }),
+    providerHealth: (args) => runtime.providerHealth({ bridgeLaunch, ...args }),
+    providerUsage: (args) => runtime.providerUsage({ bridgeLaunch, ...args }),
+    providerInstallationStatus: (args) =>
+      runtime.providerInstallationStatus({ bridgeLaunch, ...args }),
+    providerInstallationRun: (args) =>
+      runtime.providerInstallationRun({ bridgeLaunch, ...args }),
   };
 }
 
@@ -190,38 +234,25 @@ export interface CreateScriptedEchoRuntimeArgs {
   launch?: CreateScriptedEchoLaunchOptions;
 }
 
-/**
- * A runtime whose every provider-launching entry point runs the scripted
- * echo bridge. Tests that want several providers build their own launches
- * with {@link createScriptedEchoLaunch} and pass them per call.
- */
 export function createScriptedEchoRuntime(
   args: CreateScriptedEchoRuntimeArgs,
-): AgentRuntime {
+): LaunchBoundAgentRuntime {
   const runtime = createAgentRuntime({
     onToolCall: async () => ({ contentItems: [], success: true }),
+    ...(args.launch?.modulePath === undefined
+      ? { bridgeBundleDir: prebuiltTestBridgeDir }
+      : {}),
     ...args.runtime,
   });
   return withBridgeLaunch(runtime, createScriptedEchoLaunch(args.launch));
 }
 
-// ---------------------------------------------------------------------------
-// The bridge's process log (SCRIPTED_ECHO_PROCESS_LOG_PATH)
-// ---------------------------------------------------------------------------
-
 export interface ScriptedEchoProcessLog {
-  /** Pass as (part of) the runtime's `env`. */
   env: Record<string, string>;
   path: string;
-  /** `spawn:<pid>`, `exit:<pid>`, `<method>:<pid>:<threadId>[:<extra>]`. */
   read(): string[];
 }
 
-/**
- * A fresh process log: the bridge appends one line per process-lifecycle step
- * (spawn, SIGTERM exit, thread start/resume, turn start, thread stop), each
- * stamped with its pid — the per-process view a request record cannot give.
- */
 export function createScriptedEchoProcessLog(): ScriptedEchoProcessLog {
   const path = join(
     mkdtempSync(join(tmpdir(), "bb-scripted-echo-process-log-")),
@@ -242,25 +273,18 @@ export function createScriptedEchoProcessLog(): ScriptedEchoProcessLog {
   };
 }
 
-// ---------------------------------------------------------------------------
-// The bridge's request record (SCRIPTED_ECHO_RECORD_PATH)
-// ---------------------------------------------------------------------------
-
 export interface RecordedBridgeRequest {
   method: string;
   params: Record<string, unknown> | null;
 }
 
 export interface ScriptedEchoRequestRecord {
-  /** Pass as the runtime's `env` so every bridge this runtime spawns records. */
   env: Record<string, string>;
   path: string;
   read(): RecordedBridgeRequest[];
-  /** The last recorded request of a method, or undefined. */
   last(method: string): RecordedBridgeRequest | undefined;
 }
 
-/** A fresh record file; the bridge appends every request it handles to it. */
 export function createScriptedEchoRequestRecord(): ScriptedEchoRequestRecord {
   const path = join(
     mkdtempSync(join(tmpdir(), "bb-scripted-echo-record-")),

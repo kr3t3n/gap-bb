@@ -6,6 +6,7 @@ import {
 type DesktopReleaseChannel = "latest" | "nightly";
 
 interface DesktopReleaseInfo {
+  appId: "dev.bb.desktop" | "dev.bb.desktop.nightly";
   applicationName: "bb" | "bb Nightly";
   channel: DesktopReleaseChannel;
   iconFileName: "icon.png" | "icon-nightly.png";
@@ -20,6 +21,7 @@ export function createDesktopReleaseInfo(
   const releaseTag = nightly ? "desktop-nightly" : "desktop-latest";
 
   return {
+    appId: nightly ? "dev.bb.desktop.nightly" : "dev.bb.desktop",
     applicationName: nightly ? "bb Nightly" : "bb",
     channel,
     iconFileName: nightly ? "icon-nightly.png" : "icon.png",
@@ -71,21 +73,11 @@ export const DESKTOP_AUTO_UPDATE_FEED_CONFIG: DesktopAutoUpdateFeedConfig = {
 };
 
 interface DesktopUpdateSupport {
-  /**
-   * electron-updater can download a replacement build and install it. Linux
-   * only qualifies inside an AppImage, which is the one Linux target that can
-   * replace its own file in place.
-   */
   autoUpdate: boolean;
-  /** The JSON version feed can be polled to tell the user a release exists. */
   versionCheck: boolean;
 }
 
 interface ResolveDesktopUpdateSupportArgs {
-  /**
-   * Whether the AppImage at this path can actually be replaced in place.
-   * Injected so the decision stays testable without touching a real file.
-   */
   canReplaceAppImage: (appImagePath: string) => boolean;
   env: NodeJS.ProcessEnv;
   platform: BbDesktopVersionFeedPlatform;
@@ -94,20 +86,15 @@ interface ResolveDesktopUpdateSupportArgs {
 export function resolveDesktopUpdateSupport(
   args: ResolveDesktopUpdateSupportArgs,
 ): DesktopUpdateSupport {
-  if (args.platform === "macos") {
+  if (args.platform === "macos" || args.platform === "windows") {
     return { autoUpdate: true, versionCheck: true };
   }
 
-  // A distro package or an extracted directory cannot rewrite itself, so those
-  // Linux installs still learn that a release exists but never self-install.
   const appImagePath = args.env.APPIMAGE?.trim() ?? "";
   if (appImagePath.length === 0) {
     return { autoUpdate: false, versionCheck: true };
   }
 
-  // electron-updater's AppImage install unlinks the running file before it
-  // moves the replacement in, so a read-only directory destroys the user's
-  // install instead of failing harmlessly. Never offer the install path there.
   return {
     autoUpdate: args.canReplaceAppImage(appImagePath),
     versionCheck: true,

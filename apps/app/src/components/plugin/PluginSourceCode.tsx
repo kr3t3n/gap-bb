@@ -1,12 +1,8 @@
+import { useMemo } from "react";
 import type { SourceCodeProps } from "@get-bb/plugin-sdk";
 import { SourceCodeHost } from "@/components/code/SourceCodeHost";
+import { useSelectionAddToChat } from "@/components/thread/SelectionAddToChatContext";
 
-/**
- * The public `experimental_SourceCode` component. It is the host boundary with
- * the host-only inputs withheld: a plugin supplies text and presentation, and
- * BB owns highlighting, gutters, the live code theme, and any active
- * `experimental_sourceCodeRenderer` replacement.
- */
 export function PluginSourceCode({
   content,
   path,
@@ -14,13 +10,22 @@ export function PluginSourceCode({
   highlightedLines,
   className,
 }: SourceCodeProps) {
+  const onSelectionAddToChat = useSelectionAddToChat();
+  const start = highlightedLines?.start;
+  const end = highlightedLines?.end;
+  const range = useMemo(
+    () => (start === undefined || end === undefined ? null : { start, end }),
+    [start, end],
+  );
   return (
     <SourceCodeHost
       content={content}
       path={path}
       overflow={overflow}
-      highlightedLines={highlightedLines ?? null}
+      highlightedLines={range}
+      scrollToHighlightedLines={range !== null}
       className={className}
+      onSelectionAddToChat={onSelectionAddToChat}
     />
   );
 }

@@ -1,13 +1,25 @@
+import {
+  findProviderEnvironmentContainingPath,
+  listPathInstalledPluginSources,
+} from "@bb/db";
+import { isHostPathWithin } from "@bb/domain";
 import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
-import { isBbManagedWorkspacePath } from "../threads/worktree-paths.js";
+import { cp, rename, rm, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { isFsErrorWithCode } from "../lib/fs-errors.js";
+import {
+  isBbManagedWorkspacePath,
+  isThreadStoragePath,
+} from "../threads/workspace-paths.js";
 import {
   getInstalledPlugin,
-  getInstalledPluginRegistration,
+  clearUserPluginChoices,
+  deletePluginSourceInstall,
   listUnnormalizedPluginRegistrations,
   normalizeInstalledPluginRegistration,
   setInstalledPluginSourceClassification,
   upsertInstalledPlugin,
+  upsertPluginSourceInstall,
   type InstalledPluginRow,
   type LegacyPluginExactResolution,
   type NormalizeLegacyInstalledPluginInput,
@@ -16,12 +28,24 @@ import {
   type PluginSourceIntent,
 } from "@bb/db";
 import {
+  BUILTIN_PLUGIN_ID_PREFIX,
   BUNDLED_PLUGINS,
   builtinPluginSource,
   type BundledPluginRegistration,
 } from "./builtin-registry.js";
-import { CURATED_MARKETPLACE_NAME } from "../plugin-catalog/marketplace-manifest.js";
-import type { PluginSourceSelection } from "@bb/server-contract";
+import { BUNDLED_MARKETPLACE_NAME } from "../plugin-catalog/marketplace-manifest.js";
+import {
+  BUILTIN_PLUGIN_SOURCE_ID,
+  BUILTIN_PLUGIN_SOURCE_NAME,
+} from "./builtin-plugin-source.js";
+import { bundledReleaseProvenance } from "./plugin-list-plan.js";
+import {
+  CURATED_PLUGIN_MARKETPLACE_NAME,
+  type InstalledPlugin,
+  ROOT_PLUGIN_SOURCE_SELECTION,
+  type PluginRuntimeStatus,
+  type PluginSourceSelection,
+} from "@bb/server-contract";
 import type { TelemetryEvent } from "../system/telemetry.js";
 import { resolveSelectedSubdirectory } from "./collection-manifest.js";
 import {
@@ -33,16 +57,16 @@ import {
 } from "./install-sources.js";
 import { gitRefNameForRow, gitSelectorForRow } from "./git-source-intent.js";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
-import { forgetMutableRoot } from "./plugin-runtime.js";
+import {
+  forgetMutableRoot,
+  type SafeModeActivationRefusalArgs,
+} from "./plugin-runtime.js";
 import type {
   InstallRegistrationIdentity,
   RegisterInstalledArgs,
 } from "./managed-plugin-artifacts.js";
-import type {
-  PluginListEntry,
-  PluginRuntimeStatus,
-  PluginServiceDeps,
-} from "./plugin-service-internal.js";
+import { commitInstall } from "./install-cancellation.js";
+import type { PluginServiceDeps } from "./plugin-service-internal.js";
 import {
   gitResolvedVersion,
   resolveGitRef,
@@ -50,23 +74,34 @@ import {
   type NpmSourceIntentForResolution,
   type PluginResolvedUpdateVersion,
 } from "./update-resolver.js";
+import type { PluginEventLog } from "./plugin-log.js";
 
-/**
- * The anonymous install event. Only public plugins report names: bundled
- * builtins and entries of the curated `bb-community` marketplace. A direct
- * install or a third-party catalog (a local `path:` or private git
- * marketplace) can name private code, so it reports only the shape of the
- * install.
- */
+const PRESERVED_SOURCE_DIRECTORY_NAME = "preserved-source";
+
+export function isPublicPluginProvenance(
+  kind: PluginProvenance["kind"],
+  marketplace: string | null,
+): boolean {
+  return (
+    kind === "builtin" ||
+    (kind === "catalog" &&
+      (marketplace === CURATED_PLUGIN_MARKETPLACE_NAME ||
+        marketplace === BUNDLED_MARKETPLACE_NAME))
+  );
+}
+
 export function pluginInstalledTelemetryEvent(
   pluginId: string,
   provenance: PluginProvenance,
   sourceIntent: PluginSourceIntent,
+  isFreshInstall: boolean,
 ): Extract<TelemetryEvent, { name: "plugin_installed" }> {
-  const isPublic =
-    provenance.kind === "builtin" ||
-    (provenance.kind === "catalog" &&
-      provenance.marketplace === CURATED_MARKETPLACE_NAME);
+  const isPublic = isPublicPluginProvenance(
+    provenance.kind,
+    provenance.kind === "catalog" ? provenance.marketplace : null,
+  );
+  const publicCatalogEntryId =
+    isPublic && provenance.kind === "catalog" ? provenance.entryId : null;
   return {
     name: "plugin_installed",
     properties: {
@@ -77,6 +112,8 @@ export function pluginInstalledTelemetryEvent(
           ? provenance.marketplace
           : null,
       source_kind: sourceIntent.kind,
+      is_fresh_install: isFreshInstall,
+      entry_id: publicCatalogEntryId,
     },
   };
 }
@@ -86,7 +123,6 @@ interface PluginRegistrationContext {
   bundledPlugins: readonly BundledPluginRegistration[];
   withLifecycleLock: <T>(id: string, fn: () => Promise<T>) => Promise<T>;
   disposeOne: (id: string) => Promise<void>;
-  /** Resolves the load problem, or null once the row's sources are loaded. */
   loadOne: (row: InstalledPluginRow) => Promise<string | null>;
   statuses: ReadonlyMap<
     string,
@@ -97,12 +133,18 @@ interface PluginRegistrationContext {
   checkPluginSdkRange: (manifest: PluginManifest) => string | undefined;
   syncCliSkill: () => Promise<void>;
   notifyPluginsChanged: () => void;
-  list: () => PluginListEntry[];
+  list: () => InstalledPlugin[];
+  runInstallHandlers: (id: string) => Promise<void>;
+  pluginLog: PluginEventLog;
+  safeModeActivationRefusal: (
+    args: SafeModeActivationRefusalArgs,
+  ) => string | null;
 }
 
 export function createPluginRegistration(context: PluginRegistrationContext) {
   const {
     deps,
+    safeModeActivationRefusal,
     bundledPlugins,
     withLifecycleLock,
     disposeOne,
@@ -114,20 +156,23 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     syncCliSkill,
     notifyPluginsChanged,
     list,
+    runInstallHandlers,
+    pluginLog,
   } = context;
   const logger = deps.logger;
 
-  /**
-   * Shared install tail: validate the materialized files (unless the caller
-   * already validated them in a staging dir), upsert the row, and (re)load.
-   */
   const bundledPluginNamesById = new Map<string, string>(
     BUNDLED_PLUGINS.map((plugin) => [plugin.pluginId, plugin.name]),
   );
 
   function refuseBuiltinShadow(pluginId: string): void {
     const bundledName = bundledPluginNamesById.get(pluginId);
-    if (bundledName === undefined) return;
+    if (bundledName === undefined) {
+      if (!pluginId.startsWith(BUILTIN_PLUGIN_ID_PREFIX)) return;
+      throw new Error(
+        `install refused: plugin ids starting with "${BUILTIN_PLUGIN_ID_PREFIX}" are reserved for plugins bundled with bb; rename the package so its id "${pluginId}" does not start with "${BUILTIN_PLUGIN_ID_PREFIX}"`,
+      );
+    }
     throw new Error(
       `install refused: plugin id "${pluginId}" is reserved by the bundled plugin "${bundledName}"; install "builtin:${bundledName}" instead`,
     );
@@ -177,8 +222,6 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     ) {
       return false;
     }
-    // The resolved tag of a range install moves with every update, so the
-    // range and its prefix are the identity, not what they point at today.
     if (selector.kind === "ref") {
       return (
         intent.selector.kind === "ref" &&
@@ -249,14 +292,6 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     });
   }
 
-  /**
-   * A direct `path:` install of an id that is already registered from a
-   * different local directory is a move, not a conflict: both trees are the
-   * operator's own, and the plugin's settings, secrets, and schedules are
-   * keyed by id. Refusing it would force `remove` + `install`, and `remove`
-   * deletes that configuration (#1766). Reinstalling the same directory is
-   * not a move: that stays the "reinstall re-enables" path.
-   */
   function pathSourceMoveFrom(
     existing: InstalledPluginRow | undefined,
     identity: InstallRegistrationIdentity,
@@ -274,11 +309,6 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     return existing;
   }
 
-  /**
-   * A moved plugin either runs, stays disabled (the move keeps the user's
-   * switch), or loaded and asked for configuration. Any other status means
-   * the new checkout did not start.
-   */
   function moveStartFailure(pluginId: string): string | null {
     const runtime = statuses.get(pluginId);
     if (runtime === undefined) return "plugin reported no status";
@@ -331,9 +361,17 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
 
   async function registerInstalled(
     args: RegisterInstalledArgs,
-  ): Promise<PluginListEntry> {
+  ): Promise<InstalledPlugin> {
     const initialManifest =
       args.preparedManifest ?? (await readPluginManifest(args.rootDir));
+    const safeModeRefusal = safeModeActivationRefusal({
+      pluginId: initialManifest.id,
+      provenance: args.provenance.kind,
+      builtinName:
+        args.sourceIntent.kind === "builtin" ? args.sourceIntent.name : null,
+      action: "install",
+    });
+    if (safeModeRefusal !== null) throw new Error(safeModeRefusal);
     assertInstallRegistrationAvailable(
       getInstalledPlugin(deps.db, initialManifest.id),
       args,
@@ -345,12 +383,6 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     ) {
       refuseBuiltinShadow(initialManifest.id);
     }
-    // Compatibility is decided here, at the one chokepoint every managed
-    // registration passes through. `validateInstallDir` runs the same checks,
-    // but a cache hit registers with `validated: true` and skips it — and a
-    // cached artifact this bb accepted before can fail its own range after a
-    // bb or SDK version change. The plugin's package.json is the only source
-    // of truth for compatibility, so read it on every path.
     if (args.refuseEngineMismatch) {
       const engineProblem =
         checkEngineRange(initialManifest) ??
@@ -364,8 +396,11 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     const manifest = args.validated
       ? initialManifest
       : await validateInstallDir(args);
+    let isFreshInstall = false;
+    commitInstall();
     await withLifecycleLock(manifest.id, async () => {
       const existing = getInstalledPlugin(deps.db, manifest.id);
+      isFreshInstall = existing === undefined;
       assertInstallRegistrationAvailable(existing, args, manifest.id);
       const movedFrom = pathSourceMoveFrom(existing, args);
       await disposeOne(manifest.id);
@@ -381,18 +416,23 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
           activeArtifactId: args.activeArtifactId ?? null,
           rootDir: args.rootDir,
           version: manifest.version,
-          // A move keeps the user's enable switch; a fresh install and a
-          // same-directory reinstall start the plugin.
           enabled: movedFrom?.enabled ?? true,
         });
+        clearUserPluginChoices(deps.db, manifest.id);
+        if (args.offeredBy === null) {
+          deletePluginSourceInstall(deps.db, manifest.id);
+        } else {
+          upsertPluginSourceInstall(deps.db, {
+            pluginId: manifest.id,
+            ...args.offeredBy,
+            updatedAt: Date.now(),
+          });
+        }
         const row = getInstalledPlugin(deps.db, manifest.id);
         if (row) {
           await loadOne(row);
         }
         if (movedFrom !== undefined) {
-          // loadOne records a failed factory as status and returns. A move
-          // replaces a working install, so a candidate that does not start
-          // must not take its place.
           const failure = moveStartFailure(manifest.id);
           if (failure !== null) {
             throw new Error(
@@ -412,9 +452,6 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
         throw error;
       }
       if (movedFrom !== undefined) {
-        // The old tree is no longer registered: stop the module resolve hook
-        // from scanning it, exactly as `remove` does. Two paths can name one
-        // directory through a symlink, and that root is still in use.
         if (!sameDirectory(movedFrom.rootDir, args.rootDir)) {
           forgetMutableRoot(movedFrom.rootDir);
         }
@@ -425,6 +462,7 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     });
     await syncCliSkill();
     notifyPluginsChanged();
+    if (isFreshInstall) await runInstallHandlers(manifest.id);
     const entry = list().find((p) => p.id === manifest.id);
     if (!entry) throw new Error(`plugin ${manifest.id} missing after install`);
     deps.telemetry.capture(
@@ -432,6 +470,7 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
         manifest.id,
         args.provenance,
         args.sourceIntent,
+        isFreshInstall,
       ),
     );
     return entry;
@@ -440,15 +479,13 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
   async function installPathSource(
     path: string,
     selection: PluginSourceSelection,
-  ): Promise<PluginListEntry> {
+  ): Promise<InstalledPlugin> {
     const checkoutDir = resolve(path);
     const subdirectory = await resolveSelectedSubdirectory({
       checkoutDir,
       selection,
       sourceLabel: checkoutDir,
     });
-    // A local repository is the author's own directory, so the selected plugin
-    // is recorded by its resolved path; symlink containment still applies.
     const rootDir =
       subdirectory === null
         ? checkoutDir
@@ -457,14 +494,8 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
             pluginRootDir(checkoutDir, subdirectory),
             "plugin subdirectory",
           );
-    if (isBbManagedWorkspacePath({ dataDir: deps.dataDir, path: rootDir })) {
-      logger.warn(
-        `plugin "${rootDir}" is installed from inside a bb-managed workspace; ` +
-          "its source will be deleted when that environment is destroyed (e.g. when the owning thread is archived). " +
-          "Reinstall from a stable path outside the managed workspace to avoid losing it.",
-      );
-    }
-    return registerInstalled({
+    const installed = await registerInstalled({
+      offeredBy: null,
       rootDir,
       source: `path:${rootDir}`,
       provenance: { kind: "direct" },
@@ -473,6 +504,82 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
       refuseEngineMismatch: false,
       validated: false,
     });
+    if (installed.sourceNotice !== null) {
+      pluginLog.warn(installed.id, installed.sourceNotice);
+    }
+    return installed;
+  }
+
+  function preservedSourcePath(pluginId: string): string {
+    return join(
+      deps.dataDir,
+      "plugins",
+      pluginId,
+      PRESERVED_SOURCE_DIRECTORY_NAME,
+    );
+  }
+
+  function pathSourceNotice(plugin: {
+    id: string;
+    rootDir: string;
+  }): string | null {
+    const copy = preservedSourcePath(plugin.id);
+    if (isThreadStoragePath({ dataDir: deps.dataDir, path: plugin.rootDir })) {
+      return `Installed from a thread's storage folder. When bb deletes that thread, it copies this plugin to ${copy} and runs it from there.`;
+    }
+    if (
+      findProviderEnvironmentContainingPath(deps.db, plugin.rootDir) !== null
+    ) {
+      return `Installed from a bb-managed folder. When bb removes that folder, it copies this plugin to ${copy} and runs it from there.`;
+    }
+    if (
+      isBbManagedWorkspacePath({ dataDir: deps.dataDir, path: plugin.rootDir })
+    ) {
+      return `Installed from inside bb's data folder, where bb can delete it. Reinstall it from a folder outside ${deps.dataDir} to keep it.`;
+    }
+    return null;
+  }
+
+  async function preservePathPluginsInside(directory: string): Promise<void> {
+    for (const plugin of listPathInstalledPluginSources(deps.db)) {
+      if (
+        !isHostPathWithin({
+          rootPath: directory,
+          candidatePath: plugin.sourcePath,
+        })
+      ) {
+        continue;
+      }
+      const exists = await stat(plugin.sourcePath).then(
+        () => true,
+        (error: unknown) => {
+          if (error instanceof Error && isFsErrorWithCode(error, "ENOENT")) {
+            return false;
+          }
+          throw error;
+        },
+      );
+      if (!exists) continue;
+      const preservedPath = preservedSourcePath(plugin.id);
+      const stagingPath = `${preservedPath}.partial`;
+      await rm(stagingPath, { recursive: true, force: true });
+      await cp(plugin.sourcePath, stagingPath, {
+        recursive: true,
+        verbatimSymlinks: true,
+      });
+      await rm(preservedPath, { recursive: true, force: true });
+      await rename(stagingPath, preservedPath);
+      try {
+        await installPathSource(preservedPath, ROOT_PLUGIN_SOURCE_SELECTION);
+        logger.info(
+          `plugin ${plugin.id} was installed from ${plugin.sourcePath}, which bb is deleting; it now runs from a copy at ${preservedPath}`,
+        );
+      } catch (error) {
+        logger.warn(
+          `plugin ${plugin.id} was installed from ${plugin.sourcePath}, which bb is deleting; its files were copied to ${preservedPath}, but moving the plugin there failed: ${error instanceof Error ? error.message : String(error)}. Run \`bb plugin install ${preservedPath}\` to run it from the copy.`,
+        );
+      }
+    }
   }
 
   function npmIntentForRow(
@@ -523,6 +630,7 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
       }
       return {
         version: row.npmResolvedVersion,
+        label: row.npmResolvedVersion,
         display: `${row.sourceNpmPackage}@${row.npmResolvedVersion}`,
       };
     }
@@ -538,18 +646,15 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
       return gitResolvedVersion({
         url: row.sourceGitUrl,
         ref,
+        tagPrefix: row.sourceGitTagPrefix ?? "",
         commit: row.gitResolvedCommit,
       });
     }
-    return { version: row.version, display: row.source };
+    return { version: row.version, label: row.version, display: row.source };
   }
 
-  /**
-   * Rows written before marketplaces were named all came from the official
-   * catalog, so a missing name reads as `bb-community` rather than as corrupt.
-   */
   function catalogMarketplaceOf(row: InstalledPluginRow): string {
-    return row.catalogMarketplaceName ?? CURATED_MARKETPLACE_NAME;
+    return row.catalogMarketplaceName ?? CURATED_PLUGIN_MARKETPLACE_NAME;
   }
 
   function provenanceForRow(row: InstalledPluginRow): PluginProvenance {
@@ -636,101 +741,31 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     return bundledPlugins.find((plugin) => plugin.name === name);
   }
 
-  function bundledPluginProvenance(
-    plugin: BundledPluginRegistration,
-  ): PluginProvenance {
-    // Auto-installed builtins are provenance "builtin"; store-only officials
-    // record the user's opt-in as a catalog install of the bundled entry.
-    return plugin.autoInstall
-      ? { kind: "builtin" }
-      : {
-          kind: "catalog",
-          marketplace: CURATED_MARKETPLACE_NAME,
-          entryId: plugin.name,
-        };
-  }
-
   async function installBuiltinSource(
     parsed: Extract<ReturnType<typeof parsePluginSource>, { kind: "builtin" }>,
-  ): Promise<PluginListEntry> {
+  ): Promise<InstalledPlugin> {
     const bundled = findBundledPlugin(parsed.name);
     if (!bundled) {
       throw new Error(`unknown builtin plugin "${parsed.name}"`);
     }
     return registerInstalled({
+      offeredBy: {
+        sourceId: BUILTIN_PLUGIN_SOURCE_ID,
+        sourceName: BUILTIN_PLUGIN_SOURCE_NAME,
+        installedBy: "user",
+      },
       rootDir: bundled.rootDir,
       source: builtinPluginSource(parsed.name),
-      provenance: bundledPluginProvenance(bundled),
+      provenance: bundledReleaseProvenance(
+        bundled.name,
+        bundled.autoInstall ? "automatic" : "manual",
+        undefined,
+      ),
       sourceIntent: { kind: "builtin", name: parsed.name },
       exactResolution: { kind: "builtin" },
       refuseEngineMismatch: false,
       validated: false,
     });
-  }
-
-  async function reconcileBundled(): Promise<void> {
-    for (const bundled of bundledPlugins) {
-      const source = builtinPluginSource(bundled.name);
-      const provenance = bundledPluginProvenance(bundled);
-      let manifest: PluginManifest;
-      try {
-        manifest = await readPluginManifest(bundled.rootDir);
-      } catch (error) {
-        logger.warn(
-          `bundled plugin ${bundled.name} is unavailable: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        continue;
-      }
-      const existing = getInstalledPluginRegistration(deps.db, manifest.id);
-      if (existing?.removedAt !== null && existing?.removedAt !== undefined) {
-        continue;
-      }
-      // Store-only plugins install on demand; reconcile only refreshes
-      // registrations the user already opted into.
-      if (!bundled.autoInstall && existing === undefined) {
-        continue;
-      }
-      const sameBundledSource =
-        existing?.sourceKind === "builtin" &&
-        existing.sourceBuiltinName === bundled.name;
-      if (
-        existing !== undefined &&
-        !sameBundledSource &&
-        !rowMatchesInstallSource(existing, provenance, {
-          kind: "builtin",
-          name: bundled.name,
-        })
-      ) {
-        logger.warn(
-          `bundled plugin ${bundled.name} resolved to id "${manifest.id}", but that id is already installed from ${existing.source}; skipping bundled reconciliation`,
-        );
-        continue;
-      }
-      if (
-        existing === undefined ||
-        !rowMatchesInstallSource(existing, provenance, {
-          kind: "builtin",
-          name: bundled.name,
-        }) ||
-        existing.version !== manifest.version ||
-        existing.rootDir !== bundled.rootDir
-      ) {
-        upsertInstalledPlugin(deps.db, {
-          id: manifest.id,
-          source,
-          provenance,
-          sourceIntent: { kind: "builtin", name: bundled.name },
-          exactResolution: { kind: "builtin" },
-          updateState: emptyPluginUpdateState(),
-          activeArtifactId: null,
-          rootDir: bundled.rootDir,
-          version: manifest.version,
-          enabled: existing?.enabled ?? bundled.defaultEnabled,
-        });
-      }
-    }
   }
 
   async function backfillNormalizedPluginRegistrations(): Promise<void> {
@@ -761,18 +796,13 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
           integrity: null,
         };
       } else {
-        // Legacy rows predate range installs: every one of them stored a
-        // literal ref spec.
         const ref =
           parsed.selector.kind === "range" ? parsed.spec : parsed.selector.ref;
         let refKind: GitRefKind | null = isCommitSha(ref) ? "commit" : null;
         try {
           const remote = await resolveGitRef({ url: parsed.url, ref });
           if (remote.outcome === "resolved") refKind = remote.refKind;
-        } catch {
-          // Preserve startup for an offline legacy install. Keep the kind
-          // unknown because guessing branch can bypass moved-tag detection.
-        }
+        } catch {}
         sourceIntent = {
           kind: "git",
           url: parsed.url,
@@ -787,10 +817,7 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
             "rev-parse",
             "HEAD",
           ]);
-        } catch {
-          // A legacy registration may point at missing files. Preserve its
-          // load behavior and retain the requested pin when it is a SHA.
-        }
+        } catch {}
         exactResolution = { kind: "git", commit };
       }
       normalizeInstalledPluginRegistration(deps.db, {
@@ -812,8 +839,9 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
     installPathSource,
     installedUpdateVersion,
     npmIntentForRow,
+    pathSourceNotice,
+    preservePathPluginsInside,
     provenanceForRow,
-    reconcileBundled,
     registerInstalled,
     registrationMatchesForActivation,
     refuseBuiltinShadow,

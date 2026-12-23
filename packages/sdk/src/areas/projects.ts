@@ -1,12 +1,18 @@
+import type { OperationResponse } from "@bb/server-contract";
 import type {
+  NewThreadExecution,
+  MachineEnvironmentReplace,
+  MachineEnvironmentSet,
+  ProjectMachineEnvironmentList,
   CommandListResponse,
   CopyProjectAttachmentsRequest,
   CreateProjectRequest,
   CreateProjectSourceRequest,
+  CreateProjectSourceFolderRequest,
+  UpdateProjectSourceFolderRequest,
   ProjectBranchesResponse,
   ProjectBranchesQuery,
   ProjectCommandsQuery,
-  ProjectFileContentQuery,
   ProjectFilesQuery,
   ProjectResponse,
   ProjectWithThreadsResponse,
@@ -19,16 +25,24 @@ import type {
   UpdateProjectRequest,
   UpdateProjectSourceRequest,
   UploadedPromptAttachment,
-  WorkspacePathListResponse,
+  WorkspaceSearchPathListResponse,
   WorkspaceFileListResponse,
 } from "@bb/server-contract";
 import { uploadedPromptAttachmentSchema } from "@bb/server-contract";
-import type { ProjectExecutionDefaults, ProjectSource } from "@bb/domain";
-import { signalRequestArgs, type CreateSdkAreaArgs } from "./common.js";
+import type {
+  ProjectExecutionDefaults,
+  ProjectSource,
+  ProjectSourceFolder,
+} from "@bb/domain";
+import {
+  booleanQueryValue,
+  decimalQueryValue,
+  signalRequestArgs,
+  type CreateSdkAreaArgs,
+} from "./common.js";
 
 export interface ProjectListArgs {
   include?: ProjectListQuery["include"];
-  /** Include the singleton personal project. Defaults to false for compatibility. */
   includePersonal?: boolean;
   signal?: AbortSignal;
 }
@@ -52,25 +66,35 @@ export interface ProjectReorderArgs extends ReorderProjectRequest {
   projectId: string;
 }
 
-export interface ProjectPromptHistoryArgs extends PromptHistoryQuery {
+export interface ProjectPromptHistoryArgs extends Omit<
+  PromptHistoryQuery,
+  "limit"
+> {
+  limit?: number | string;
   projectId: string;
   signal?: AbortSignal;
 }
 
-/** Select one project workspace source, or omit both for the primary host. */
 export type ProjectWorkspaceRoutingArgs =
   | { environmentId: string; hostId?: never }
   | { environmentId?: never; hostId: string }
   | { environmentId?: never; hostId?: never };
 
 export type ProjectFilesArgs = ProjectWorkspaceRoutingArgs &
-  Omit<ProjectFilesQuery, "environmentId" | "hostId"> & {
+  Omit<ProjectFilesQuery, "environmentId" | "hostId" | "limit"> & {
+    limit?: number | string;
     projectId: string;
     signal?: AbortSignal;
   };
 
 export type ProjectPathsArgs = ProjectWorkspaceRoutingArgs &
-  Omit<ProjectPathsQuery, "environmentId" | "hostId"> & {
+  Omit<
+    ProjectPathsQuery,
+    "environmentId" | "hostId" | "includeDirectories" | "includeFiles" | "limit"
+  > & {
+    includeDirectories: boolean | "true" | "false";
+    includeFiles: boolean | "true" | "false";
+    limit?: number | string;
     projectId: string;
     signal?: AbortSignal;
   };
@@ -81,13 +105,17 @@ export type ProjectCommandsArgs = ProjectWorkspaceRoutingArgs &
     signal?: AbortSignal;
   };
 
-export type ProjectFileContentArgs = ProjectWorkspaceRoutingArgs &
-  Omit<ProjectFileContentQuery, "environmentId" | "hostId"> & {
-    projectId: string;
-    signal?: AbortSignal;
-  };
+export type ProjectFileContentArgs = ProjectWorkspaceRoutingArgs & {
+  path: string;
+  projectId: string;
+  signal?: AbortSignal;
+};
 
-export interface ProjectBranchesArgs extends ProjectBranchesQuery {
+export interface ProjectBranchesArgs extends Omit<
+  ProjectBranchesQuery,
+  "limit"
+> {
+  limit?: number | string;
   projectId: string;
   signal?: AbortSignal;
 }
@@ -97,7 +125,22 @@ export interface ProjectDefaultExecutionOptionsArgs {
   signal?: AbortSignal;
 }
 
+export type ProjectNewThreadExecutionArgs = (
+  | { environmentId: string; hostId?: never }
+  | { environmentId?: never; hostId: string }
+  | { environmentId?: never; hostId?: never }
+) & {
+  projectId: string;
+  parentThreadId?: string;
+  providerId?: string;
+  model?: string;
+  signal?: AbortSignal;
+};
+
 export interface ProjectSidebarBootstrapArgs {
+  view?: "compact";
+  attention?: "ids";
+  limit?: number;
   signal?: AbortSignal;
 }
 
@@ -114,15 +157,10 @@ export type ProjectAttachmentUploadFile =
   | Uint8Array;
 
 interface ProjectAttachmentUploadArgsBase {
-  /** MIME override. Omit to use the File/Blob type, when available. */
   mimeType?: string;
   projectId: string;
 }
 
-/**
- * Upload bytes owned by this SDK client. A bare Blob/byte buffer needs an
- * explicit filename; File-like values can supply their own name.
- */
 export type ProjectAttachmentUploadArgs = ProjectAttachmentUploadArgsBase &
   (
     | {
@@ -159,6 +197,29 @@ export interface ProjectSourceDeleteArgs {
   sourceId: string;
 }
 
+export interface ProjectSourceFolderListArgs {
+  projectId: string;
+  sourceId: string;
+  signal?: AbortSignal;
+}
+
+export interface ProjectSourceFolderAddArgs extends CreateProjectSourceFolderRequest {
+  projectId: string;
+  sourceId: string;
+}
+
+export interface ProjectSourceFolderUpdateArgs extends UpdateProjectSourceFolderRequest {
+  folderId: string;
+  projectId: string;
+  sourceId: string;
+}
+
+export interface ProjectSourceFolderRemoveArgs {
+  folderId: string;
+  projectId: string;
+  sourceId: string;
+}
+
 export type ProjectBranchesResult = ProjectBranchesResponse;
 export interface ProjectAttachmentReadResult {
   bytes: Uint8Array;
@@ -170,9 +231,9 @@ export type ProjectCommandsResult = CommandListResponse;
 export type ProjectCreateResult = ProjectResponse;
 export type ProjectDefaultExecutionOptionsResult =
   ProjectExecutionDefaults | null;
-export type ProjectDeleteResult = { ok: true };
+export type ProjectNewThreadExecutionResult = NewThreadExecution;
+export type ProjectDeleteResult = OperationResponse;
 export interface ProjectFileContentResult {
-  /** UTF-8 text or base64, as selected by `contentEncoding`. */
   content: string;
   contentEncoding: "utf8" | "base64";
   mimeType: string;
@@ -183,23 +244,31 @@ export type ProjectGetResult = ProjectResponse;
 export type ProjectListResult =
   | ProjectResponse[]
   | ProjectWithThreadsResponse[];
-export type ProjectPathsResult = WorkspacePathListResponse;
+export type ProjectPathsResult = WorkspaceSearchPathListResponse;
 export type ProjectPromptHistoryResult = PromptHistoryResponse;
 export type ProjectReorderResult = ProjectResponse[];
 export type ProjectSidebarBootstrapResult = SidebarBootstrapResponse;
 export type ProjectSourceAddResult = ProjectSource;
-export type ProjectSourceDeleteResult = { ok: true };
+export type ProjectSourceDeleteResult = OperationResponse;
 export type ProjectSourceUpdateResult = ProjectSource;
 export type ProjectUpdateResult = ProjectResponse;
 
+export interface ProjectSourceFoldersArea {
+  add(args: ProjectSourceFolderAddArgs): Promise<ProjectSourceFolder>;
+  list(args: ProjectSourceFolderListArgs): Promise<ProjectSourceFolder[]>;
+  remove(args: ProjectSourceFolderRemoveArgs): Promise<OperationResponse>;
+  update(args: ProjectSourceFolderUpdateArgs): Promise<ProjectSourceFolder>;
+}
+
 export interface ProjectSourcesArea {
   add(args: ProjectSourceAddArgs): Promise<ProjectSourceAddResult>;
+  experimental_folders: ProjectSourceFoldersArea;
   delete(args: ProjectSourceDeleteArgs): Promise<ProjectSourceDeleteResult>;
   update(args: ProjectSourceUpdateArgs): Promise<ProjectSourceUpdateResult>;
 }
 
 export interface ProjectAttachmentsArea {
-  copy(args: ProjectAttachmentCopyArgs): Promise<void>;
+  copy(args: ProjectAttachmentCopyArgs): Promise<OperationResponse>;
   read(args: ProjectAttachmentReadArgs): Promise<ProjectAttachmentReadResult>;
   upload(
     args: ProjectAttachmentUploadArgs,
@@ -207,6 +276,19 @@ export interface ProjectAttachmentsArea {
 }
 
 export interface ProjectsArea {
+  machineEnvironment(args: {
+    projectId: string;
+  }): Promise<ProjectMachineEnvironmentList>;
+  replaceMachineEnvironment(
+    args: { projectId: string } & MachineEnvironmentReplace,
+  ): Promise<ProjectMachineEnvironmentList>;
+  setMachineEnvironmentVariable(
+    args: { projectId: string } & MachineEnvironmentSet,
+  ): Promise<ProjectMachineEnvironmentList>;
+  deleteMachineEnvironmentVariable(args: {
+    projectId: string;
+    name: string;
+  }): Promise<ProjectMachineEnvironmentList>;
   attachments: ProjectAttachmentsArea;
   branches(args: ProjectBranchesArgs): Promise<ProjectBranchesResult>;
   commands(args: ProjectCommandsArgs): Promise<ProjectCommandsResult>;
@@ -219,16 +301,21 @@ export interface ProjectsArea {
   files(args: ProjectFilesArgs): Promise<ProjectFilesResult>;
   get(args: ProjectGetArgs): Promise<ProjectGetResult>;
   list(args?: ProjectListArgs): Promise<ProjectListResult>;
+  /**
+   * The provider and model a new thread in the project would start with.
+   * Omitted `providerId` and `model` resolve the way thread creation does:
+   * the parent thread's, then the project's remembered defaults, then the
+   * user's default provider and its catalog default model on the host the
+   * thread would run on (`environmentId`, `hostId`, or the project's default).
+   */
+  newThreadExecution(
+    args: ProjectNewThreadExecutionArgs,
+  ): Promise<ProjectNewThreadExecutionResult>;
   paths(args: ProjectPathsArgs): Promise<ProjectPathsResult>;
   promptHistory(
     args: ProjectPromptHistoryArgs,
   ): Promise<ProjectPromptHistoryResult>;
   reorder(args: ProjectReorderArgs): Promise<ProjectReorderResult>;
-  /**
-   * One round-trip navigation snapshot: thread sections, every project with
-   * its live threads and resolved thread-creation defaults, and the personal
-   * project. Backs the sidebar of the web and native apps.
-   */
   sidebarBootstrap(
     args?: ProjectSidebarBootstrapArgs,
   ): Promise<ProjectSidebarBootstrapResult>;
@@ -320,6 +407,32 @@ function resolveAttachmentFilename(input: ProjectAttachmentUploadArgs): string {
   return filename;
 }
 
+function encodeProjectFilePath(path: string): string {
+  const segments = path.split("/");
+  if (
+    path.includes("\0") ||
+    path.includes("\\") ||
+    segments.some(
+      (segment) => segment === "" || segment === "." || segment === "..",
+    )
+  ) {
+    throw new Error(`Invalid file path: ${path}`);
+  }
+  return segments.map(encodeURIComponent).join("/");
+}
+
+function isUtf8FileContent(bytes: Uint8Array, mimeType: string): boolean {
+  if (mimeType.startsWith("image/") && !mimeType.startsWith("image/svg+xml")) {
+    return false;
+  }
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -345,7 +458,7 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
   const attachments: ProjectAttachmentsArea = {
     async copy(input) {
       const { projectId, ...json } = input;
-      await transport.readVoid(
+      return transport.readJson(
         transport.api.v1.projects[":id"].attachments.copy.$post({
           param: { id: projectId },
           json,
@@ -374,15 +487,9 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
       const filename = resolveAttachmentFilename(input);
       const mimeType =
         input.mimeType ?? embeddedAttachmentMimeType(input.clientFile) ?? "";
-      // A Blob/File whose type already matches streams straight into the
-      // form; copying it through arrayBuffer() first doubles the memory of a
-      // multi-megabyte photo on the main thread for nothing.
-      const file =
-        input.clientFile instanceof Blob && input.clientFile.type === mimeType
-          ? input.clientFile
-          : new Blob([await attachmentBytes(input.clientFile)], {
-              type: mimeType,
-            });
+      const file = new Blob([await attachmentBytes(input.clientFile)], {
+        type: mimeType,
+      });
       const form = new FormData();
       form.set("file", file, filename);
       const baseUrl = transport.baseUrl.replace(/\/$/u, "");
@@ -398,7 +505,53 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
       return uploadedPromptAttachmentSchema.parse(await response.json());
     },
   };
+  const folders: ProjectSourceFoldersArea = {
+    async add(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"].sources[":sourceId"].folders.$post({
+          param: { id: input.projectId, sourceId: input.sourceId },
+          json: { path: input.path },
+        }),
+      );
+    },
+    async list(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"].sources[":sourceId"].folders.$get(
+          { param: { id: input.projectId, sourceId: input.sourceId } },
+          ...signalRequestArgs(input.signal),
+        ),
+      );
+    },
+    async update(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"].sources[":sourceId"].folders[
+          ":folderId"
+        ].$patch({
+          param: {
+            id: input.projectId,
+            sourceId: input.sourceId,
+            folderId: input.folderId,
+          },
+          json: { path: input.path },
+        }),
+      );
+    },
+    async remove(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"].sources[":sourceId"].folders[
+          ":folderId"
+        ].$delete({
+          param: {
+            id: input.projectId,
+            sourceId: input.sourceId,
+            folderId: input.folderId,
+          },
+        }),
+      );
+    },
+  };
   const sources: ProjectSourcesArea = {
+    experimental_folders: folders,
     async add(input) {
       return transport.readJson(
         transport.api.v1.projects[":id"].sources.$post({
@@ -408,12 +561,11 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
       );
     },
     async delete(input) {
-      await transport.readVoid(
+      return transport.readJson(
         transport.api.v1.projects[":id"].sources[":sourceId"].$delete({
           param: { id: input.projectId, sourceId: input.sourceId },
         }),
       );
-      return { ok: true };
     },
     async update(input) {
       return transport.readJson(
@@ -428,12 +580,12 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
   return {
     attachments,
     async branches(input) {
-      const { projectId, signal, ...query } = input;
+      const { limit, projectId, signal, ...query } = input;
       return transport.readJson(
         transport.api.v1.projects[":id"].branches.$get(
           {
             param: { id: projectId },
-            query,
+            query: { ...query, limit: decimalQueryValue(limit) },
           },
           ...signalRequestArgs(signal),
         ),
@@ -459,12 +611,11 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
       );
     },
     async delete(input) {
-      await transport.readVoid(
+      return transport.readJson(
         transport.api.v1.projects[":id"].$delete({
           param: { id: input.projectId },
         }),
       );
-      return { ok: true };
     },
     async defaultExecutionOptions(input) {
       return transport.readJson(
@@ -477,45 +628,95 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
         ),
       );
     },
-    async fileContent(input) {
-      const { projectId, signal, ...query } = input;
-      const response = await transport.resolve(
-        transport.api.v1.projects[":id"].files.content.$get(
+    async newThreadExecution(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"]["new-thread-execution"].$get(
           {
-            param: { id: projectId },
-            query,
+            param: { id: input.projectId },
+            query: {
+              environmentId: input.environmentId,
+              hostId: input.hostId,
+              model: input.model,
+              parentThreadId: input.parentThreadId,
+              providerId: input.providerId,
+            },
           },
-          ...signalRequestArgs(signal),
+          ...signalRequestArgs(input.signal),
+        ),
+      );
+    },
+    async fileContent(input) {
+      const { projectId, path, signal, environmentId, hostId } = input;
+      const filePath = encodeProjectFilePath(path);
+      const routePath =
+        environmentId !== undefined
+          ? `/environments/${encodeURIComponent(environmentId)}/files/${filePath}`
+          : hostId !== undefined
+            ? `/projects/${encodeURIComponent(projectId)}/hosts/${encodeURIComponent(hostId)}/files/${filePath}`
+            : `/projects/${encodeURIComponent(projectId)}/files/${filePath}`;
+      const response = await transport.resolve(
+        transport.fetch(
+          `${transport.baseUrl.replace(/\/+$/u, "")}/api/v1${routePath}`,
+          signal === undefined ? undefined : { signal },
         ),
       );
       const bytes = new Uint8Array(await response.arrayBuffer());
-      const contentEncoding = response.headers.get("x-bb-content-encoding");
-      if (contentEncoding !== "utf8" && contentEncoding !== "base64") {
-        throw new Error(
-          "Project file response is missing its content encoding",
-        );
-      }
+      const mimeType =
+        response.headers.get("content-type") ?? "application/octet-stream";
+      const contentEncoding = isUtf8FileContent(bytes, mimeType)
+        ? "utf8"
+        : "base64";
       return {
         content:
           contentEncoding === "utf8"
             ? new TextDecoder().decode(bytes)
             : encodeBase64(bytes),
         contentEncoding,
-        mimeType:
-          response.headers.get("content-type") ?? "application/octet-stream",
+        mimeType,
         sizeBytes: bytes.byteLength,
       };
     },
     async files(input) {
-      const { projectId, signal, ...query } = input;
+      const { limit, projectId, signal, ...query } = input;
       return transport.readJson(
         transport.api.v1.projects[":id"].files.$get(
           {
             param: { id: projectId },
-            query,
+            query: { ...query, limit: decimalQueryValue(limit) },
           },
           ...signalRequestArgs(signal),
         ),
+      );
+    },
+    async machineEnvironment(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"]["machine-environment"].$get({
+          param: { id: input.projectId },
+        }),
+      );
+    },
+    async replaceMachineEnvironment(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"]["machine-environment"].$put({
+          param: { id: input.projectId },
+          json: { variables: input.variables },
+        }),
+      );
+    },
+    async setMachineEnvironmentVariable(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"]["machine-environment"].$post({
+          param: { id: input.projectId },
+          json: { name: input.name, value: input.value, note: input.note },
+        }),
+      );
+    },
+    async deleteMachineEnvironmentVariable(input) {
+      return transport.readJson(
+        transport.api.v1.projects[":id"]["machine-environment"].$delete({
+          param: { id: input.projectId },
+          json: { name: input.name },
+        }),
       );
     },
     async get(input) {
@@ -540,12 +741,24 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
       );
     },
     async paths(input) {
-      const { projectId, signal, ...query } = input;
+      const {
+        includeDirectories,
+        includeFiles,
+        limit,
+        projectId,
+        signal,
+        ...query
+      } = input;
       return transport.readJson(
         transport.api.v1.projects[":id"].paths.$get(
           {
             param: { id: projectId },
-            query,
+            query: {
+              ...query,
+              includeDirectories: booleanQueryValue(includeDirectories),
+              includeFiles: booleanQueryValue(includeFiles),
+              limit: decimalQueryValue(limit),
+            },
           },
           ...signalRequestArgs(signal),
         ),
@@ -556,7 +769,7 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
         transport.api.v1.projects[":id"]["prompt-history"].$get(
           {
             param: { id: input.projectId },
-            query: { limit: input.limit },
+            query: { limit: decimalQueryValue(input.limit) },
           },
           ...signalRequestArgs(input.signal),
         ),
@@ -576,7 +789,21 @@ export function createProjectsArea(args: CreateSdkAreaArgs): ProjectsArea {
     async sidebarBootstrap(input = {}) {
       return transport.readJson(
         transport.api.v1["sidebar-bootstrap"].$get(
-          {},
+          input.view === undefined &&
+            input.attention === undefined &&
+            input.limit === undefined
+            ? {}
+            : {
+                query: {
+                  view: "compact",
+                  ...(input.limit === undefined
+                    ? {}
+                    : { limit: String(input.limit) }),
+                  ...(input.attention === undefined
+                    ? {}
+                    : { attention: input.attention }),
+                },
+              },
           ...signalRequestArgs(input.signal),
         ),
       );

@@ -1,97 +1,73 @@
 import { describe, expect, it } from "vitest";
 import {
-  createConnection,
   createEnvironment,
   createProject,
   createThreadSection,
   deleteThreadSection,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { ApiError } from "../../src/errors.js";
-import {
-  baseBranchSpecToStoredName,
-  buildManagedBranchName,
-  createThreadRecord,
-} from "../../src/services/threads/thread-create-helpers.js";
-import { sanitizeGeneratedBranchSlug } from "../../src/services/threads/title-generation.js";
-
-describe("sanitizeGeneratedBranchSlug", () => {
-  it("normalizes spaces, punctuation, and repeated separators", () => {
-    expect(sanitizeGeneratedBranchSlug("  Fix: login -- flow!!  ")).toBe(
-      "fix-login-flow",
-    );
-  });
-
-  it("rejects empty slugs", () => {
-    expect(sanitizeGeneratedBranchSlug("!!!")).toBeNull();
-  });
-
-  it("caps slugs before branch construction", () => {
-    expect(sanitizeGeneratedBranchSlug("a".repeat(80))).toHaveLength(48);
-  });
-});
-
-describe("buildManagedBranchName", () => {
-  it("falls back to the full thread ID", () => {
-    expect(buildManagedBranchName({ threadId: "thr_abc123def456" })).toBe(
-      "bb/thr_abc123def456",
-    );
-  });
-
-  it("includes a sanitized slug before the full thread ID", () => {
-    expect(
-      buildManagedBranchName({
-        branchSlug: "Fix login flow!",
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("bb/fix-login-flow-thr_abc123def456");
-  });
-
-  it("falls back to the full thread ID when the slug is empty after sanitizing", () => {
-    expect(
-      buildManagedBranchName({
-        branchSlug: "!!!",
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("bb/thr_abc123def456");
-  });
-
-  it("produces unique names for threads with the same slug", () => {
-    const a = buildManagedBranchName({
-      branchSlug: "same task",
-      threadId: "thr_abc123def456",
-    });
-    const b = buildManagedBranchName({
-      branchSlug: "same task",
-      threadId: "thr_abc123xyz789",
-    });
-    expect(a).not.toBe(b);
-  });
-});
-
-describe("baseBranchSpecToStoredName", () => {
-  it("stores named base branches as their branch name", () => {
-    expect(
-      baseBranchSpecToStoredName({ kind: "named", name: "release/1.2" }),
-    ).toBe("release/1.2");
-  });
-
-  it("stores default base branches as null", () => {
-    expect(baseBranchSpecToStoredName({ kind: "default" })).toBeNull();
-  });
-});
+import { createThreadRecord } from "../../src/services/threads/thread-create-helpers.js";
 
 describe("createThreadRecord", () => {
+  it.each([{}, { sendAt: Date.now() + 60_000 }])(
+    "preserves placement at creation for %j",
+    (mode) => {
+      const db = createMigratedConnection();
+      try {
+        const host = upsertHost(db, noopNotifier, { name: "Test" });
+        const { project } = createProject(db, noopNotifier, {
+          name: "Test",
+          source: {
+            type: "local_path",
+            hostId: host.id,
+            path: "/tmp/placement",
+          },
+        });
+        const section = createThreadSection(db, noopNotifier, {
+          name: "Managers",
+        });
+        if (section.status !== "created") throw new Error("Expected section");
+        const thread = createThreadRecord(
+          { db, hub: noopNotifier },
+          {
+            environmentId: null,
+            request: {
+              ...mode,
+              createdByUserId: getOwnerUserId(db),
+              environment: { type: "reuse", environmentId: "env_unused" },
+              sectionId: section.section.id,
+              pinned: true,
+              input: [],
+              origin: "app",
+              pluginMetadata: null,
+              projectId: project.id,
+              providerId: "codex",
+              startedOnBehalfOf: null,
+              titleFallback: null,
+              visibility: "visible",
+              parentNotifications: "auto",
+            },
+          },
+        );
+        expect(thread.sectionId).toBe(section.section.id);
+        expect(thread.pinnedAt).not.toBeNull();
+        expect(thread.pinSortKey).not.toBeNull();
+      } finally {
+        db.$client.close();
+      }
+    },
+  );
+
   it("returns section_not_found when the section is stale by create time", () => {
-    const db = createConnection(":memory:");
+    const db = createMigratedConnection();
     try {
-      migrate(db);
       const deps = { db, hub: noopNotifier };
       const host = upsertHost(db, noopNotifier, {
         name: "Test Host",
-        type: "persistent",
       });
       const { project } = createProject(db, noopNotifier, {
         name: "Test Project",
@@ -102,11 +78,11 @@ describe("createThreadRecord", () => {
         },
       });
       const environment = createEnvironment(db, noopNotifier, {
+        providerOwnsPath: false,
         hostId: host.id,
         path: "/tmp/stale-section-create-project",
         projectId: project.id,
         status: "ready",
-        workspaceProvisionType: "managed-worktree",
       });
       const sectionResult = createThreadSection(db, noopNotifier, {
         name: "Race",
@@ -122,6 +98,7 @@ describe("createThreadRecord", () => {
         createThreadRecord(deps, {
           environmentId: environment.id,
           request: {
+            createdByUserId: getOwnerUserId(deps.db),
             environment: {
               environmentId: environment.id,
               type: "reuse",
@@ -129,11 +106,13 @@ describe("createThreadRecord", () => {
             sectionId: sectionResult.section.id,
             input: [],
             origin: "app",
+            pluginMetadata: null,
             projectId: project.id,
             providerId: "codex",
             startedOnBehalfOf: null,
             titleFallback: null,
             visibility: "visible",
+            parentNotifications: "auto",
           },
         });
         throw new Error("Expected createThreadRecord to throw");

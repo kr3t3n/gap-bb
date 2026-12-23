@@ -1,23 +1,19 @@
+import type { EventEmitter } from "node:events";
 import type {
   AppUpdater,
   UpdateCheckResult,
   UpdateDownloadedEvent,
   UpdateInfo,
 } from "electron-updater";
-import type {
-  BbDesktopInfo,
-  BbDesktopInfoChangeHandler,
-  BbDesktopInfoUnsubscribe,
-} from "@bb/desktop-contract";
-import {
-  DESKTOP_UPDATE_ACTIVE_MIN_INTERVAL_MS,
-  DESKTOP_UPDATE_CHECK_INTERVAL_MS,
-  type DesktopUpdateService,
-} from "./desktop-update-check.js";
+import type { BbDesktopInfo } from "@bb/desktop-contract";
 import {
   DESKTOP_AUTO_UPDATE_FEED_CONFIG,
   type DesktopAutoUpdateFeedConfig,
 } from "./desktop-update-provider.js";
+import {
+  createDesktopUpdateScheduler,
+  type DesktopUpdateService,
+} from "./desktop-update-scheduler.js";
 
 export interface DesktopAutoUpdateLogger {
   error(message: string): void;
@@ -47,7 +43,7 @@ export interface DesktopAutoUpdaterAdapter {
   onUpdateAvailable(handler: DesktopAutoUpdateAvailableHandler): void;
   onUpdateDownloaded(handler: DesktopAutoUpdateDownloadedHandler): void;
   onUpdateNotAvailable(handler: DesktopAutoUpdateNotAvailableHandler): void;
-  quitAndInstall(): void;
+  quitAndInstall(): Promise<void>;
   setAutoDownload(enabled: boolean): void;
   setAutoInstallOnAppQuit(enabled: boolean): void;
   setFeedURL(config: DesktopAutoUpdateFeedConfig): void;
@@ -59,7 +55,7 @@ interface CreateDesktopAutoUpdateServiceArgs {
   currentVersion: string;
   enabled: boolean;
   forceDevUpdateConfig: boolean;
-  logger?: DesktopAutoUpdateLogger;
+  logger: DesktopAutoUpdateLogger;
   now?: () => number;
   platform: BbDesktopInfo["platform"];
   updater: DesktopAutoUpdaterAdapter;
@@ -85,10 +81,8 @@ interface ApplyUpdateNotAvailableArgs {
   version: string;
 }
 
-type DesktopUpdateIntervalHandle = ReturnType<typeof setInterval>;
-
 export interface DesktopAutoUpdateService extends DesktopUpdateService {
-  installUpdate(): void;
+  installUpdate(): Promise<void>;
 }
 
 function createBaseInfo(
@@ -113,36 +107,6 @@ function formatErrorMessage(error: unknown): string {
     : String(error);
 }
 
-function createDefaultLogger(): DesktopAutoUpdateLogger {
-  return {
-    error(message) {
-      console.error(message);
-    },
-    info(message) {
-      console.info(message);
-    },
-    warn(message) {
-      console.warn(message);
-    },
-  };
-}
-
-function areDesktopInfoValuesEqual(
-  left: BbDesktopInfo,
-  right: BbDesktopInfo,
-): boolean {
-  return (
-    left.lastCheckedAt === right.lastCheckedAt &&
-    left.downloadState === right.downloadState &&
-    left.latestVersion === right.latestVersion &&
-    left.pendingVersion === right.pendingVersion &&
-    left.platform === right.platform &&
-    left.updateAvailable === right.updateAvailable &&
-    left.updateDownloaded === right.updateDownloaded &&
-    left.version === right.version
-  );
-}
-
 function formatCheckedAt(now: () => number): string {
   return new Date(now()).toISOString();
 }
@@ -155,7 +119,10 @@ export function shouldEnableDesktopAutoUpdate(
 
 export function createElectronAutoUpdaterAdapter(
   updater: AppUpdater,
+  nativeUpdater: Pick<EventEmitter, "on" | "off">,
+  appImage: { path: string; relaunch: (path: string) => void } | null,
 ): DesktopAutoUpdaterAdapter {
+  let installInFlight: Promise<void> | null = null;
   return {
     checkForUpdates() {
       return updater.checkForUpdates();
@@ -172,13 +139,65 @@ export function createElectronAutoUpdaterAdapter(
       updater.on("update-available", handler);
     },
     onUpdateDownloaded(handler) {
-      updater.on("update-downloaded", handler);
+      if (process.platform !== "darwin") {
+        updater.on("update-downloaded", handler);
+        return;
+      }
+      let pending: UpdateDownloadedEvent | null = null;
+      updater.on("update-downloaded", (event) => {
+        pending = event;
+      });
+      updater.on("error", () => {
+        pending = null;
+      });
+      nativeUpdater.on("update-downloaded", () => {
+        if (pending === null) return;
+        const event = pending;
+        pending = null;
+        handler(event);
+      });
     },
     onUpdateNotAvailable(handler) {
       updater.on("update-not-available", handler);
     },
     quitAndInstall() {
-      updater.quitAndInstall();
+      if (installInFlight !== null) return installInFlight;
+      installInFlight = new Promise<void>((resolve, reject) => {
+        let replacementPath = appImage?.path ?? null;
+        const onFilename = (path: unknown): void => {
+          if (typeof path === "string") replacementPath = path;
+        };
+        const cleanup = (): void => {
+          updater.off("error", onError);
+          updater.off("appimage-filename-updated", onFilename);
+          nativeUpdater.off("before-quit-for-update", onQuit);
+        };
+        const onError = (error: Error): void => {
+          cleanup();
+          reject(error);
+        };
+        const onQuit = (): void => {
+          cleanup();
+          if (appImage !== null && replacementPath !== null) {
+            appImage.relaunch(replacementPath);
+          }
+          resolve();
+        };
+        updater.on("error", onError);
+        if (appImage !== null)
+          updater.on("appimage-filename-updated", onFilename);
+        nativeUpdater.on("before-quit-for-update", onQuit);
+        try {
+          if (appImage === null) updater.quitAndInstall();
+          else updater.quitAndInstall(true, false);
+        } catch (error) {
+          cleanup();
+          reject(error);
+        }
+      }).finally(() => {
+        installInFlight = null;
+      });
+      return installInFlight;
     },
     setAutoDownload(enabled) {
       updater.autoDownload = enabled;
@@ -201,43 +220,33 @@ export function createElectronAutoUpdaterAdapter(
 export function createDesktopAutoUpdateService(
   args: CreateDesktopAutoUpdateServiceArgs,
 ): DesktopAutoUpdateService {
-  const logger = args.logger ?? createDefaultLogger();
   const now = args.now ?? (() => Date.now());
-
-  let currentInfo = createBaseInfo(args.currentVersion, args.platform);
-  let inflight: Promise<BbDesktopInfo> | null = null;
-  let intervalHandle: DesktopUpdateIntervalHandle | null = null;
-  let lastAttemptedAt: number | null = null;
   let downloadInFlight: Promise<Array<string>> | null = null;
-  const listeners = new Set<BbDesktopInfoChangeHandler>();
+  let downloadVersion: string | null = null;
+  const scheduler = createDesktopUpdateScheduler({
+    enabled: args.enabled,
+    initialInfo: createBaseInfo(args.currentVersion, args.platform),
+    now,
+    runCheck,
+    shouldSkipCheck,
+  });
 
-  function updateInfo(nextInfo: BbDesktopInfo): void {
-    if (areDesktopInfoValuesEqual(currentInfo, nextInfo)) {
-      return;
-    }
-    currentInfo = nextInfo;
-    for (const listener of listeners) {
-      listener(currentInfo);
-    }
+  function shouldSkipCheck(): boolean {
+    return downloadInFlight !== null;
   }
 
-  function applyUpdateAvailable(
-    applyArgs: ApplyUpdateAvailableArgs,
-  ): BbDesktopInfo {
-    updateInfo({
-      ...currentInfo,
+  function applyUpdateAvailable(applyArgs: ApplyUpdateAvailableArgs): void {
+    scheduler.updateInfo({
+      ...scheduler.getInfo(),
       lastCheckedAt: applyArgs.checkedAt,
       latestVersion: applyArgs.version,
       updateAvailable: true,
     });
-    return currentInfo;
   }
 
-  function applyUpdateDownloaded(
-    applyArgs: ApplyUpdateDownloadedArgs,
-  ): BbDesktopInfo {
-    updateInfo({
-      ...currentInfo,
+  function applyUpdateDownloaded(applyArgs: ApplyUpdateDownloadedArgs): void {
+    scheduler.updateInfo({
+      ...scheduler.getInfo(),
       downloadState: "downloaded",
       lastCheckedAt: applyArgs.checkedAt,
       latestVersion: applyArgs.version,
@@ -245,14 +254,20 @@ export function createDesktopAutoUpdateService(
       updateAvailable: true,
       updateDownloaded: true,
     });
-    return currentInfo;
   }
 
   function applyUpdateNotAvailable(
     applyArgs: ApplyUpdateNotAvailableArgs,
-  ): BbDesktopInfo {
-    updateInfo({
-      ...currentInfo,
+  ): void {
+    if (scheduler.getInfo().updateDownloaded) {
+      scheduler.updateInfo({
+        ...scheduler.getInfo(),
+        lastCheckedAt: applyArgs.checkedAt,
+      });
+      return;
+    }
+    scheduler.updateInfo({
+      ...scheduler.getInfo(),
       downloadState: "idle",
       lastCheckedAt: applyArgs.checkedAt,
       latestVersion: applyArgs.version,
@@ -260,25 +275,28 @@ export function createDesktopAutoUpdateService(
       updateAvailable: false,
       updateDownloaded: false,
     });
-    return currentInfo;
   }
 
-  function startDownload(): void {
+  function startDownload(version: string): void {
     if (downloadInFlight !== null) {
       return;
     }
-    updateInfo({
-      ...currentInfo,
+    downloadVersion = version;
+    scheduler.updateInfo({
+      ...scheduler.getInfo(),
       downloadState: "downloading",
+      pendingVersion: null,
+      updateDownloaded: false,
     });
     try {
       downloadInFlight = args.updater.downloadUpdate();
     } catch (error: unknown) {
-      updateInfo({
-        ...currentInfo,
+      downloadVersion = null;
+      scheduler.updateInfo({
+        ...scheduler.getInfo(),
         downloadState: "failed",
       });
-      logger.error(
+      args.logger.error(
         `Desktop auto-update download failed; preserving current update state: ${formatErrorMessage(
           error,
         )}`,
@@ -287,11 +305,12 @@ export function createDesktopAutoUpdateService(
     }
     void downloadInFlight
       .catch((error: unknown) => {
-        updateInfo({
-          ...currentInfo,
+        downloadVersion = null;
+        scheduler.updateInfo({
+          ...scheduler.getInfo(),
           downloadState: "failed",
         });
-        logger.error(
+        args.logger.error(
           `Desktop auto-update download failed; preserving current update state: ${formatErrorMessage(
             error,
           )}`,
@@ -302,78 +321,60 @@ export function createDesktopAutoUpdateService(
       });
   }
 
-  async function checkForUpdates(): Promise<BbDesktopInfo> {
-    if (!args.enabled) {
-      return currentInfo;
+  async function runCheck(checkedAt: string): Promise<void> {
+    let result: UpdateCheckResult | null;
+    try {
+      result = await args.updater.checkForUpdates();
+    } catch (error: unknown) {
+      args.logger.error(
+        `Desktop auto-update check failed; update installation remains disabled until a later check succeeds: ${formatErrorMessage(
+          error,
+        )}`,
+      );
+      scheduler.updateInfo({
+        ...scheduler.getInfo(),
+        lastCheckedAt: checkedAt,
+      });
+      return;
     }
-    if (inflight !== null) {
-      return inflight;
+
+    if (result === null) {
+      return;
     }
-
-    const requestPromise = (async () => {
-      lastAttemptedAt = now();
-      const checkedAt = new Date(lastAttemptedAt).toISOString();
-
-      let result: UpdateCheckResult | null;
-      try {
-        result = await args.updater.checkForUpdates();
-      } catch (error: unknown) {
-        logger.error(
-          `Desktop auto-update check failed; update installation remains disabled until a later check succeeds: ${formatErrorMessage(
-            error,
-          )}`,
-        );
-        updateInfo({
-          ...currentInfo,
-          lastCheckedAt: checkedAt,
-        });
-        return currentInfo;
-      }
-
-      if (result === null) {
-        return currentInfo;
-      }
-      if (result.isUpdateAvailable) {
-        return applyUpdateAvailable({
-          checkedAt,
-          version: result.updateInfo.version,
-        });
-      }
-      return applyUpdateNotAvailable({
+    if (result.isUpdateAvailable) {
+      applyUpdateAvailable({
         checkedAt,
         version: result.updateInfo.version,
       });
-    })();
-
-    inflight = requestPromise;
-    try {
-      return await requestPromise;
-    } finally {
-      if (inflight === requestPromise) {
-        inflight = null;
-      }
+      return;
     }
+    applyUpdateNotAvailable({
+      checkedAt,
+      version: result.updateInfo.version,
+    });
   }
 
   if (args.enabled) {
-    args.updater.setLogger(logger);
+    args.updater.setLogger(args.logger);
     args.updater.setFeedURL(DESKTOP_AUTO_UPDATE_FEED_CONFIG);
-    // The service owns the background download so downloadInFlight can guard it.
     args.updater.setAutoDownload(false);
     args.updater.setAutoInstallOnAppQuit(true);
     args.updater.setForceDevUpdateConfig(args.forceDevUpdateConfig);
     args.updater.onUpdateAvailable((info) => {
-      logger.info(
-        `Desktop auto-update available: ${info.version}; downloading in background.`,
-      );
       applyUpdateAvailable({
         checkedAt: formatCheckedAt(now),
         version: info.version,
       });
-      startDownload();
+      if (info.version === downloadVersion) {
+        return;
+      }
+      args.logger.info(
+        `Desktop auto-update available: ${info.version}; downloading in background.`,
+      );
+      startDownload(info.version);
     });
     args.updater.onUpdateDownloaded((event) => {
-      logger.info(
+      args.logger.info(
         `Desktop auto-update downloaded: ${event.version}; it will install on restart or quit.`,
       );
       applyUpdateDownloaded({
@@ -382,7 +383,7 @@ export function createDesktopAutoUpdateService(
       });
     });
     args.updater.onUpdateNotAvailable((info) => {
-      logger.info(`Desktop auto-update not available: ${info.version}.`);
+      args.logger.info(`Desktop auto-update not available: ${info.version}.`);
       applyUpdateNotAvailable({
         checkedAt: formatCheckedAt(now),
         version: info.version,
@@ -390,14 +391,15 @@ export function createDesktopAutoUpdateService(
     });
     args.updater.onError((errorArgs) => {
       const suffix = errorArgs.message === null ? "" : ` ${errorArgs.message}`;
-      logger.error(
+      args.logger.error(
         `Desktop auto-update error; preserving current update state.${suffix} ${formatErrorMessage(
           errorArgs.error,
         )}`,
       );
-      if (currentInfo.downloadState === "downloading") {
-        updateInfo({
-          ...currentInfo,
+      if (scheduler.getInfo().downloadState === "downloading") {
+        downloadVersion = null;
+        scheduler.updateInfo({
+          ...scheduler.getInfo(),
           downloadState: "failed",
         });
       }
@@ -405,53 +407,15 @@ export function createDesktopAutoUpdateService(
   }
 
   return {
-    async checkAfterActive(): Promise<BbDesktopInfo | null> {
-      if (!args.enabled) {
-        return null;
-      }
-      const currentTime = now();
-      if (
-        lastAttemptedAt !== null &&
-        currentTime - lastAttemptedAt < DESKTOP_UPDATE_ACTIVE_MIN_INTERVAL_MS
-      ) {
-        return currentInfo;
-      }
-      return checkForUpdates();
-    },
-    checkForUpdates,
-    getInfo(): BbDesktopInfo {
-      return currentInfo;
-    },
-    installUpdate(): void {
-      if (!currentInfo.updateDownloaded) {
-        logger.warn(
+    ...scheduler,
+    async installUpdate(): Promise<void> {
+      if (!scheduler.getInfo().updateDownloaded) {
+        args.logger.warn(
           "Desktop auto-update install requested before an update was downloaded; ignoring.",
         );
         return;
       }
-      args.updater.quitAndInstall();
-    },
-    start(): void {
-      if (!args.enabled || intervalHandle !== null) {
-        return;
-      }
-      void checkForUpdates();
-      intervalHandle = setInterval(() => {
-        void checkForUpdates();
-      }, DESKTOP_UPDATE_CHECK_INTERVAL_MS);
-    },
-    stop(): void {
-      if (intervalHandle === null) {
-        return;
-      }
-      clearInterval(intervalHandle);
-      intervalHandle = null;
-    },
-    subscribe(listener: BbDesktopInfoChangeHandler): BbDesktopInfoUnsubscribe {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+      await args.updater.quitAndInstall();
     },
   };
 }

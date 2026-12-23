@@ -1,25 +1,21 @@
+import {
+  collectPluginAppRegistrations,
+  definePluginApp,
+} from "./plugin-app-definition";
 // @vitest-environment jsdom
 
 import { createElement } from "react";
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   removePluginSlotRegistrations,
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-  type PluginRegistrationSet,
 } from "./plugin-slots";
 import { getProviderIconInfo } from "./provider-icon";
+import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
-const EMPTY_REGISTRATIONS: PluginRegistrationSet = {
-  homepageSections: [],
-  settingsSections: [],
-  navPanels: [],
-  threadPanelActions: [],
-  sidebarFooterActions: [],
-  fileOpeners: [],
-  messageDirectives: [],
-};
+const EMPTY_REGISTRATIONS = makePluginRegistrationSet();
 
 function PluginCodexIcon({ className }: { className?: string }) {
   return (
@@ -34,121 +30,144 @@ afterEach(() => {
 });
 
 describe("getProviderIconInfo", () => {
-  it("prefers a configured provider logo over the generic ACP icon", () => {
-    const iconInfo = getProviderIconInfo(
-      "acp-do-computer",
-      "/api/v1/system/providers/acp-do-computer/logo",
+  it("isolates same-id providers, prefers specific overrides, and restores legacy and asset fallbacks on unload", () => {
+    const kinds = ["agent", "machine", "environment"] as const;
+    const legacy = collectPluginAppRegistrations(
+      definePluginApp((app) => {
+        // @ts-expect-error legacy plugin declaration
+        app.slots.experimental_providerIcon({
+          providerId: "shared",
+          icon: () => <svg data-mark="legacy" />,
+        });
+      }),
     );
-    if (iconInfo === undefined) {
-      throw new Error("Expected configured provider logo icon info");
-    }
-    expect(
-      getProviderIconInfo(
-        "acp-do-computer",
-        "/api/v1/system/providers/acp-do-computer/logo",
-      )?.icon,
-    ).toBe(iconInfo.icon);
-
-    const view = render(
-      createElement(iconInfo.icon, { className: "size-4 shrink-0" }),
-    );
-    const logo = view.container.querySelector("img");
-    expect(logo).not.toBeNull();
-    if (logo === null) {
-      throw new Error("Expected provider logo image");
-    }
-    expect(logo.getAttribute("src")).toBe(
-      "/api/v1/system/providers/acp-do-computer/logo",
-    );
-
-    fireEvent.error(logo);
-    expect(view.container.querySelector("img")).toBeNull();
-    expect(view.container.querySelector("svg")).not.toBeNull();
-  });
-
-  it("keeps vendored theme-aware brand marks over a server logoUrl", () => {
-    // An SVG rendered through <img> is a separate document: currentColor
-    // resolves to black there, invisible on dark themes. Known ids must keep
-    // their inline React marks even when the server provides a logoUrl.
-    for (const providerId of ["codex", "claude-code", "pi", "acp-opencode"]) {
-      const iconInfo = getProviderIconInfo(
-        providerId,
-        `/api/v1/system/providers/${providerId}/logo`,
-      );
-      if (iconInfo === undefined) {
-        throw new Error(`Expected icon info for ${providerId}`);
+    setPluginSlotRegistrations("aaa-legacy", legacy);
+    const views = kinds.map((kind) => {
+      const info = getProviderIconInfo(kind, "shared", {
+        logoUrl: "/shared.svg",
+      });
+      if (!info) throw new Error("Missing icon");
+      return render(createElement(info.icon));
+    });
+    for (const view of views)
+      expect(
+        view.container.querySelector('[data-mark="legacy"]'),
+      ).not.toBeNull();
+    act(() => {
+      for (const providerKind of kinds) {
+        setPluginSlotRegistrations(
+          `zzz-${providerKind}`,
+          collectPluginAppRegistrations(
+            definePluginApp((app) => {
+              app.slots.experimental_providerIcon({
+                providerKind,
+                providerId: "shared",
+                icon: () => <svg data-mark={providerKind} />,
+              });
+            }),
+          ),
+        );
       }
-      const view = render(createElement(iconInfo.icon, {}));
-      expect(view.container.querySelector("img"), providerId).toBeNull();
-      expect(view.container.querySelector("svg"), providerId).not.toBeNull();
+    });
+    for (const [index, kind] of kinds.entries()) {
+      expect(
+        views[index]!.container.querySelector("[data-mark]")?.getAttribute(
+          "data-mark",
+        ),
+      ).toBe(kind);
+    }
+    act(() => removePluginSlotRegistrations("zzz-machine"));
+    expect(
+      views[1]!.container
+        .querySelector("[data-mark]")
+        ?.getAttribute("data-mark"),
+    ).toBe("legacy");
+    expect(
+      views[0]!.container
+        .querySelector("[data-mark]")
+        ?.getAttribute("data-mark"),
+    ).toBe("agent");
+    expect(
+      views[2]!.container
+        .querySelector("[data-mark]")
+        ?.getAttribute("data-mark"),
+    ).toBe("environment");
+    act(() => removePluginSlotRegistrations("aaa-legacy"));
+    expect(
+      views[1]!.container.querySelector("[data-provider-logo]"),
+    ).not.toBeNull();
+    for (const kind of ["agent", "environment"] as const)
+      act(() => removePluginSlotRegistrations(`zzz-${kind}`));
+    for (const view of views) {
+      expect(
+        view.container.querySelector("[data-provider-logo]"),
+      ).not.toBeNull();
       view.unmount();
     }
   });
 
-  it("lets a plugin-registered component win, and falls back when it goes away", () => {
-    const iconInfo = getProviderIconInfo(
-      "codex",
-      "/api/v1/system/providers/codex/logo",
-    );
-    if (iconInfo === undefined) {
-      throw new Error("Expected icon info for codex");
+  it("draws a declared host glyph for a provider without a logo, and keeps it below a logo", () => {
+    const glyphInfo = getProviderIconInfo("agent", "echo-agent", {
+      logoUrl: null,
+      icon: { glyph: "Zap" },
+    });
+    if (glyphInfo === undefined) {
+      throw new Error("Expected a glyph icon for echo-agent");
     }
-    const view = render(createElement(iconInfo.icon, { className: "size-4" }));
-    // Vendored mark before any plugin frontend has booted.
-    expect(view.container.querySelector("[data-testid]")).toBeNull();
-    expect(view.container.querySelector("svg")).not.toBeNull();
-
-    act(() => {
-      setPluginSlotRegistrations("provider-codex", {
-        ...EMPTY_REGISTRATIONS,
-        providerIcons: [{ providerId: "codex", icon: PluginCodexIcon }],
-      });
-    });
-
-    const pluginMark = view.container.querySelector(
-      '[data-testid="plugin-codex-icon"]',
-    );
-    expect(pluginMark).not.toBeNull();
-    // Inline SVG, not an <img>: currentColor has to reach the app theme.
-    expect(view.container.querySelector("img")).toBeNull();
-
-    // Disable / failed reload disposes the registration.
-    act(() => {
-      removePluginSlotRegistrations("provider-codex");
-    });
     expect(
-      view.container.querySelector('[data-testid="plugin-codex-icon"]'),
+      getProviderIconInfo("agent", "echo-agent", {
+        logoUrl: null,
+        icon: { glyph: "Zap" },
+      })?.icon,
+    ).toBe(glyphInfo.icon);
+    const glyphView = render(
+      createElement(glyphInfo.icon, { className: "size-4" }),
+    );
+    expect(
+      glyphView.container.querySelector("[data-provider-logo]"),
     ).toBeNull();
-    expect(view.container.querySelector("svg")).not.toBeNull();
-    view.unmount();
-  });
-
-  it("renders a plugin icon for a provider that has no vendored mark", () => {
-    setPluginSlotRegistrations("provider-thing", {
-      ...EMPTY_REGISTRATIONS,
-      providerIcons: [{ providerId: "thing", icon: PluginCodexIcon }],
-    });
-    const iconInfo = getProviderIconInfo("thing");
-    if (iconInfo === undefined) {
-      throw new Error("Expected plugin icon info for thing");
-    }
-    expect(iconInfo.ariaLabel).toBe("thing");
-    const view = render(createElement(iconInfo.icon, {}));
     expect(
-      view.container.querySelector('[data-testid="plugin-codex-icon"]'),
+      glyphView.container.querySelector('svg[data-icon="Zap"]'),
     ).not.toBeNull();
-    view.unmount();
+    glyphView.unmount();
+
+    const missingInfo = getProviderIconInfo("agent", "echo-agent", {
+      logoUrl: null,
+      icon: { glyph: "NoSuchGlyph" },
+    });
+    expect(missingInfo).toBeDefined();
+    const missingView = render(createElement(missingInfo!.icon, {}));
+    expect(
+      missingView.container.querySelector('[data-icon="Code"]'),
+    ).not.toBeNull();
+    missingView.unmount();
+
+    const bothInfo = getProviderIconInfo("agent", "echo-agent", {
+      logoUrl: "/api/v1/system/providers/echo-agent/logo",
+      icon: { glyph: "Zap" },
+    });
+    if (bothInfo === undefined) {
+      throw new Error("Expected icon info when both forms are present");
+    }
+    const bothView = render(createElement(bothInfo.icon, {}));
+    expect(
+      bothView.container.querySelector("[data-provider-logo]"),
+    ).not.toBeNull();
+    bothView.unmount();
   });
 
   it("keeps the first plugin by id when two claim one provider", () => {
     setPluginSlotRegistrations("aaa-squatter", {
       ...EMPTY_REGISTRATIONS,
-      providerIcons: [{ providerId: "codex", icon: PluginCodexIcon }],
+      providerIcons: [
+        { providerKind: "agent", providerId: "codex", icon: PluginCodexIcon },
+      ],
     });
     setPluginSlotRegistrations("provider-codex", {
       ...EMPTY_REGISTRATIONS,
       providerIcons: [
         {
+          providerKind: "agent",
           providerId: "codex",
           icon: ({ className }: { className?: string }) => (
             <svg className={className} data-testid="second-icon" />
@@ -156,7 +175,7 @@ describe("getProviderIconInfo", () => {
         },
       ],
     });
-    const iconInfo = getProviderIconInfo("codex");
+    const iconInfo = getProviderIconInfo("agent", "codex");
     if (iconInfo === undefined) {
       throw new Error("Expected icon info for codex");
     }
@@ -168,5 +187,23 @@ describe("getProviderIconInfo", () => {
       view.container.querySelector('[data-testid="second-icon"]'),
     ).toBeNull();
     view.unmount();
+  });
+
+  it("uses the declared family for the generic mark, not the id prefix", () => {
+    const byFamily = getProviderIconInfo("agent", "amp", {
+      logoUrl: null,
+      family: "acp",
+    });
+    if (byFamily === undefined) {
+      throw new Error("Expected a family-based icon");
+    }
+    const familyView = render(createElement(byFamily.icon, {}));
+    expect(familyView.container.querySelector("svg")).not.toBeNull();
+    expect(byFamily.ariaLabel).toBe("ACP provider");
+    familyView.unmount();
+
+    expect(getProviderIconInfo("agent", "acp-unregistered").ariaLabel).toBe(
+      "acp-unregistered",
+    );
   });
 });

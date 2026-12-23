@@ -12,6 +12,7 @@ import {
 const MARKDOWN_OPENER = {
   component: () => null,
   extensions: ["md"],
+  filenames: [],
   generation: 1,
   id: "markdown",
   pluginId: "docs",
@@ -50,18 +51,14 @@ const REQUESTS: readonly {
   },
 ];
 
-/**
- * Opener tabs are persisted through the thread-tabs contract, which parses
- * every branch strictly — an owner field the contract does not model fails
- * the whole sync (issue #1773), not just that tab.
- */
 describe("createFileOpenerTabForRequest thread-tabs contract", () => {
   it.each(REQUESTS.map(({ label, request }) => [label, request] as const))(
     "produces a %s tab the thread-tabs contract accepts",
     (_label, request) => {
       const tab = createFileOpenerTabForRequest({
+        boot: { bbPluginIds: new Set(), settledOnce: true },
         fileOpeners: [MARKDOWN_OPENER],
-        preference: {},
+        picks: { byExtension: {}, byFilename: {} },
         projectId: null,
         request,
         resolvedEnvironmentId: "env_docs",
@@ -75,8 +72,9 @@ describe("createFileOpenerTabForRequest thread-tabs contract", () => {
 
   it("keeps a projectless workspace opener tab contract-valid", () => {
     const tab = createFileOpenerTabForRequest({
+      boot: { bbPluginIds: new Set(), settledOnce: true },
       fileOpeners: [MARKDOWN_OPENER],
-      preference: {},
+      picks: { byExtension: {}, byFilename: {} },
       projectId: null,
       request: {
         kind: "workspace-file-preview",
@@ -102,8 +100,9 @@ describe("createFileOpenerTabForRequest thread-tabs contract", () => {
 
   it("preserves the selected host for a project-backed opener", () => {
     const tab = createFileOpenerTabForRequest({
+      boot: { bbPluginIds: new Set(), settledOnce: true },
       fileOpeners: [MARKDOWN_OPENER],
-      preference: {},
+      picks: { byExtension: {}, byFilename: {} },
       projectHostId: "host_remote",
       projectId: "proj_1",
       request: {

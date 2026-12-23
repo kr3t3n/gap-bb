@@ -3,11 +3,14 @@ import type {
   ThreadResponse,
   ThreadTimelineResponse,
 } from "@bb/server-contract";
-import type { ThreadTimelineGoal } from "@bb/domain";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createStore, Provider as JotaiProvider } from "jotai";
 import { makeThread } from "../../../.ladle/story-fixtures";
 import { conversationRow } from "@/test/fixtures/thread-timeline-rows";
+import {
+  makeThreadResponse,
+  makeThreadTimelineResponse,
+} from "@/test/fixtures/thread-responses";
 import {
   threadDetailBootstrapQueryKey,
   threadQueryKey,
@@ -29,7 +32,7 @@ const ACTIVE_THREAD_ID = "thr_split_active";
 const MENTIONED_THREAD_ID = "thr_dcwivn5n8w";
 
 function storyThread(id: string, title: string): ThreadResponse {
-  return {
+  return makeThreadResponse({
     ...makeThread({
       id,
       projectId: PROJECT_ID,
@@ -37,13 +40,9 @@ function storyThread(id: string, title: string): ThreadResponse {
       title,
       titleFallback: title,
     }),
-    runtime: {
-      displayStatus: "idle",
-      hostReconnectGraceExpiresAt: null,
-    },
-    activeBackgroundAgentCount: 0,
     canSpawnChild: false,
-  };
+    failedTurn: null,
+  });
 }
 
 const idleThread = storyThread(IDLE_THREAD_ID, "Fix Thread Drag Sync");
@@ -60,19 +59,8 @@ function storyTimeline(
   threadId: string,
   userMessage: string,
   assistantMessages: readonly string[],
-  goalObjective: string,
 ): ThreadTimelineResponse {
-  const goal: ThreadTimelineGoal = {
-    sourceSeq: assistantMessages.length + 2,
-    updatedAt: 1,
-    objective: goalObjective,
-    status: "active",
-    tokenBudget: null,
-    tokensUsed: 1_240,
-    timeUsedSeconds: 185,
-  };
-
-  return {
+  return makeThreadTimelineResponse({
     rows: [
       conversationRow({
         id: `${threadId}:user:1`,
@@ -93,22 +81,14 @@ function storyTimeline(
         }),
       ),
     ],
-    activePromptMode: null,
-    activeThinking: null,
-    activeWorkflows: [],
-    activeBackgroundCommands: [],
-    pendingTodos: null,
-    goal,
-    modelFallback: null,
-    maxSeq: goal.sourceSeq,
+    maxSeq: assistantMessages.length + 2,
     timelinePage: {
-      kind: "latest",
-      segmentLimit: 20,
       returnedSegmentCount: 1,
-      hasOlderRows: false,
       olderCursor: null,
+      historySnapshot: "snapshot-1",
+      olderRowsSourceSeqEnd: null,
     },
-  };
+  });
 }
 
 const idleTimeline = storyTimeline(
@@ -123,7 +103,6 @@ const idleTimeline = storyTimeline(
     "Type checking and the thread drag tests both pass with the fix applied.",
     "A subtle, non-interactive pane scrim marks this split as inactive without blocking it.",
   ],
-  "Keep the inactive pane readable while a single light scrim marks it as idle.",
 );
 
 const activeTimeline = storyTimeline(
@@ -138,7 +117,6 @@ const activeTimeline = storyTimeline(
     "Its native scroll container and hit area remain intact, so wheel, trackpad, touch, and keyboard scrolling behave exactly as before.",
     "This story intentionally overflows both panes so the transient scrollbar behavior can be checked alongside the divider and focus states.",
   ],
-  "Refine split focus with a restrained inactive scrim and reversible pane states.",
 );
 
 const splitLayout: SplitLayout = {

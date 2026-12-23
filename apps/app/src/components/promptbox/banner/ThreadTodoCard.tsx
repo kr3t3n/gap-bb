@@ -3,19 +3,25 @@ import type {
   ThreadTimelinePendingTodoItemStatus,
   ThreadTimelinePendingTodos,
 } from "@bb/domain";
-import { AnimatedBody } from "@/components/promptbox/banner/AnimatedBody";
 import {
+  PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
   PROMPT_STACK_CARD_ROW_HEIGHT,
   PromptStackCard,
 } from "@/components/promptbox/banner/PromptStackCard";
+import { ActivityRowIcon, ActivityRowText } from "@bb/shared-ui/activity-row";
 import {
   activityIconClass,
   activityRowClass,
-  activityTextClass,
   type ActivityRowState,
 } from "@bb/shared-ui/activity-row-styles";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
+import {
+  PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
+  PromptStackHoverChevron,
+  useDisclosureFocusHandoff,
+  AnimatedDisclosureBody,
+} from "@bb/shared-ui/prompt-stack-disclosure";
 
 const STATUS_SORT_RANK: Record<ThreadTimelinePendingTodoItemStatus, number> = {
   in_progress: 0,
@@ -42,7 +48,7 @@ const BODY_ID = "thread-todo-card-body";
 const TOGGLE_ID = "thread-todo-card-toggle";
 const TODO_HEADER_BUTTON_CLASS = activityRowClass(
   "active",
-  "flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-none px-3 py-1.5 text-xs text-foreground transition-colors hover:bg-background/80",
+  PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
 );
 const TODO_ACTIVE_ROW_CLASS = "shadow-none ring-0";
 const TODO_ACTIVE_ICON_CLASS = "text-foreground";
@@ -123,15 +129,13 @@ function TodoBody({
             )}
           >
             <TodoStatusIcon status={item.status} />
-            <span
-              className={activityTextClass(
-                activityState,
-                "min-w-0 flex-1 truncate",
-              )}
+            <ActivityRowText
+              state={activityState}
+              className="min-w-0 flex-1 truncate"
               title={item.text}
             >
               {item.text}
-            </span>
+            </ActivityRowText>
           </li>
         );
       })}
@@ -144,6 +148,8 @@ export function ThreadTodoCard({
   isExpanded,
   onToggle,
 }: ThreadTodoCardProps) {
+  const { triggerRef, collapseRef, onTriggerClick, onCollapseClick } =
+    useDisclosureFocusHandoff(isExpanded, onToggle);
   const items = pendingTodos?.items ?? [];
   if (items.length === 0) {
     return null;
@@ -162,41 +168,38 @@ export function ThreadTodoCard({
           aria-expanded={isExpanded}
           aria-controls={BODY_ID}
           aria-label={`To-do list: ${summary.aria}`}
-          onClick={onToggle}
-          className={TODO_HEADER_BUTTON_CLASS}
+          ref={triggerRef}
+          onClick={onTriggerClick}
+          className={cn(
+            TODO_HEADER_BUTTON_CLASS,
+            PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
+          )}
         >
-          <Icon
+          <ActivityRowIcon
+            state="active"
             name="ListTodo"
-            className={activityIconClass("active", "size-3.5 shrink-0")}
-            aria-hidden="true"
+            className="size-3.5 shrink-0"
           />
-          <span
-            className={activityTextClass(
-              "active",
-              "min-w-0 flex-1 truncate text-left",
-            )}
+          <ActivityRowText
+            state="active"
+            className="min-w-0 flex-1 truncate text-left"
           >
             {summary.visible}
-          </span>
-          <Icon
-            name="ChevronDown"
-            className={cn(
-              activityIconClass("active"),
-              "size-3.5 shrink-0 transition-transform duration-200",
-              isExpanded && "rotate-180",
-            )}
-            aria-hidden="true"
-          />
+          </ActivityRowText>
+          <PromptStackHoverChevron isExpanded={isExpanded} />
         </button>
       </div>
-      <AnimatedBody
+      <AnimatedDisclosureBody
         id={BODY_ID}
         labelledBy={TOGGLE_ID}
         isExpanded={isExpanded}
         collapsedBorder="none"
+        collapseLabel="Collapse to-do list"
+        collapseRef={collapseRef}
+        onCollapse={onCollapseClick}
       >
         <TodoBody items={items} />
-      </AnimatedBody>
+      </AnimatedDisclosureBody>
     </PromptStackCard>
   );
 }

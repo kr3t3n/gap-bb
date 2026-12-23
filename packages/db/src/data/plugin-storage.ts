@@ -1,6 +1,7 @@
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { DbConnection } from "../connection.js";
 import { pluginKv, pluginSettings } from "../schema.js";
+import { likePrefixPattern } from "./sql-like.js";
 
 export interface PluginKvRow {
   pluginId: string;
@@ -16,7 +17,6 @@ export interface PluginSettingRow {
   updatedAt: number;
 }
 
-// --- plugin_kv: namespaced JSON-text values (`bb.storage.kv`) ---
 
 export function getPluginKvValue(
   db: DbConnection,
@@ -46,6 +46,14 @@ export function setPluginKvValue(
     .run();
 }
 
+export function deleteAllPluginKvValues(
+  db: DbConnection,
+  pluginId: string,
+): number {
+  return db.delete(pluginKv).where(eq(pluginKv.pluginId, pluginId)).run()
+    .changes;
+}
+
 export function deletePluginKvValue(
   db: DbConnection,
   pluginId: string,
@@ -65,9 +73,9 @@ export function listPluginKvKeys(
 ): string[] {
   const conditions = [eq(pluginKv.pluginId, pluginId)];
   if (prefix !== undefined && prefix.length > 0) {
-    // Escape LIKE wildcards so the prefix matches literally.
-    const escaped = prefix.replace(/[\\%_]/g, (match) => `\\${match}`);
-    conditions.push(sql`${pluginKv.key} LIKE ${`${escaped}%`} ESCAPE '\\'`);
+    conditions.push(
+      sql`${pluginKv.key} LIKE ${likePrefixPattern(prefix)} ESCAPE '\\'`,
+    );
   }
   return db
     .select({ key: pluginKv.key })
@@ -78,7 +86,6 @@ export function listPluginKvKeys(
     .map((row) => row.key);
 }
 
-// --- plugin_settings: non-secret settings values (`bb.settings`) ---
 
 export function getPluginSettingsValues(
   db: DbConnection,
@@ -92,7 +99,6 @@ export function getPluginSettingsValues(
   return Object.fromEntries(rows.map((row) => [row.key, row.value]));
 }
 
-/** Upserts each string value; a `null` value deletes the stored row. */
 export function setPluginSettingsValues(
   db: DbConnection,
   pluginId: string,

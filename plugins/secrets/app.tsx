@@ -3,20 +3,19 @@ import {
   definePluginApp,
   type PluginPendingInteractionProps,
 } from "@get-bb/plugin-sdk/app";
-import { Button } from "@bb/shared-ui/button";
-import { Input } from "@bb/shared-ui/input";
-import { Label } from "@bb/shared-ui/label";
-import {
-  DashedLineCircleIcon,
-  ViewIcon,
-  ViewOffSlashIcon,
-} from "@hugeicons/core-free-icons";
+import { ActivityMotion } from "@/components/ui/activity-motion";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon";
+import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
+import ViewOffSlashIcon from "@hugeicons/core-free-icons/ViewOffSlashIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   SECRET_REQUEST_RENDERER_ID,
   secretRequestPayloadSchema,
   secretRequestResponseSchema,
-} from "@bb/plugin-interaction-contracts";
+} from "./src/secret-request.js";
 import { reconcileDotenv } from "./src/dotenv.js";
 
 function SecretRequestInteraction({
@@ -30,7 +29,10 @@ function SecretRequestInteraction({
   );
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<
+    "submit" | "cancel" | null
+  >(null);
+  const busy = pendingAction !== null;
   const [formError, setFormError] = useState<string | null>(null);
 
   if (!parsed.success) {
@@ -66,29 +68,25 @@ function SecretRequestInteraction({
       return;
     }
     setFormError(null);
-    setBusy(true);
+    setPendingAction("submit");
     try {
-      try {
-        await submit({ values });
-        setValues({});
-      } catch {
-        // The host renders the submission error outside this plugin form.
-      }
-    } finally {
-      setBusy(false);
+      await submit({ values });
+    } catch {
+      setPendingAction(null);
     }
   };
   const cancelRequest = async () => {
+    setPendingAction("cancel");
     try {
       await cancel();
     } catch {
-      // The host renders the cancellation error outside this plugin form.
+      setPendingAction(null);
     }
   };
 
   return (
     <form
-      className="space-y-4"
+      className="@container/secrets space-y-4"
       onSubmit={(event) => {
         event.preventDefault();
         void submitValues();
@@ -102,6 +100,11 @@ function SecretRequestInteraction({
         ) : null}
         <p className="min-w-0 text-xs text-muted-foreground">
           Secrets will be written directly to{" "}
+          {payload.destination.machine ? (
+            <>
+              <strong>{payload.destination.machine}</strong> at{" "}
+            </>
+          ) : null}
           <code className="break-all rounded bg-surface-raised px-1.5 py-0.5 font-mono text-foreground">
             {payload.destination.path}
           </code>
@@ -184,12 +187,12 @@ function SecretRequestInteraction({
         </p>
       ) : null}
 
-      <div className="flex flex-col-reverse gap-2 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-end">
+      <div className="sticky -bottom-3 z-10 -mx-3 -mb-3 flex flex-col-reverse gap-2 border-t border-border/70 bg-surface-recessed-solid px-3 pb-3 pt-4 @min-[24rem]/secrets:flex-row @min-[24rem]/secrets:items-center @min-[24rem]/secrets:justify-end">
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          className="w-full sm:w-auto"
+          className="w-full @min-[24rem]/secrets:w-auto"
           disabled={busy}
           onClick={() => void cancelRequest()}
         >
@@ -198,15 +201,13 @@ function SecretRequestInteraction({
         <Button
           type="submit"
           size="sm"
-          className="w-full sm:w-auto"
+          className="w-full @min-[24rem]/secrets:w-auto"
           disabled={busy}
         >
-          {busy ? (
-            <HugeiconsIcon
-              icon={DashedLineCircleIcon}
-              className="size-3 animate-spin"
-              aria-hidden="true"
-            />
+          {pendingAction === "submit" ? (
+            <ActivityMotion motion="spin" className="inline-flex" aria-hidden>
+              <HugeiconsIcon icon={Loading03Icon} className="size-3" />
+            </ActivityMotion>
           ) : null}
           Add secrets
         </Button>

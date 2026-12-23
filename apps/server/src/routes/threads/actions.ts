@@ -1,5 +1,10 @@
 import {
-  createQueuedThreadMessageInTransaction,
+  operationComplete,
+  operationInProgress,
+} from "../../services/lib/operation-response.js";
+import { refreshProviderRetirement } from "../../services/environments/environment-engine.js";
+import { refreshThreadOwnedRetirement } from "../../services/threads/thread-environment-providers.js";
+import {
   deleteQueuedThreadMessage,
   getEnvironment,
   getQueuedThreadMessage,
@@ -16,70 +21,86 @@ import {
   type ReorderPinnedThreadResult,
   type ReorderQueuedThreadMessageResult,
   type SetQueuedThreadMessageGroupBoundaryResult,
-  type DbQueryConnection,
 } from "@bb/db";
 import {
+  IDEMPOTENCY_KEY_HEADER,
   publicApiRoutes,
   typedRoutes,
-  type CreateQueuedMessageRequest,
+  type SendMessageResponse,
   type ThreadListResponse,
+  type ThreadOpenFile,
   type PublicApiSchema,
-  type SendMessageRequest,
 } from "@bb/server-contract";
 import type { Hono } from "hono";
 import {
-  createStandaloneBuiltinCompactCommandInput,
-  type Thread,
+  getRelativeHostPathSegments,
+  normalizeHostPath,
   type ThreadQueuedMessage,
 } from "@bb/domain";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import {
+  emitPluginMessageCancelled,
+  emitPluginMessageQueued,
+  emitPluginThreadUnarchived,
+} from "../../services/plugins/plugin-thread-events.js";
 import { toThreadQueuedMessage } from "../../services/threads/thread-queued-messages.js";
+import { retryFailedTurn } from "../../services/threads/turn-retry.js";
+import { regenerateThreadTitle } from "../../services/threads/title-generation.js";
 import {
-  requestEnvironmentCleanup,
-  requestEnvironmentCleanupAdvance,
-  wouldCleanupEnvironment,
-} from "../../services/environments/environment-cleanup-internal.js";
-import { applyLoggedEnvironmentLifecycleEvent } from "../../services/environments/lifecycle-outcome.js";
-import { requirePublicThread } from "../../services/lib/entity-lookup.js";
+  requireConnectedHostSession,
+  requirePublicThread,
+} from "../../services/lib/entity-lookup.js";
+import { resolvePromptAttachmentReferences } from "../../services/projects/attachments.js";
 import {
-  goneThreadEnvironmentDetails,
-  threadEnvironmentUnavailableDetails,
-  throwThreadEnvironmentUnavailable,
-} from "../../services/lib/lifecycle-api-errors.js";
-import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
-import { validatePromptAttachmentReferences } from "../../services/projects/attachments.js";
+  compactThreadContext,
+  threadTargetHostId,
+} from "../../services/threads/dispatch-attempt.js";
 import {
-  requestQueuedMessageAutoSendForThread,
-  sendQueuedMessage,
+  createQueuedMessageForThread,
+  holdQueuedMessageForEdit,
+  releaseQueuedMessageEditHold,
+  requestEditReleasedQueuedMessageDispatch,
+  resolveQueuedMessageExecutionChange,
+  sendQueuedMessageNow,
 } from "../../services/threads/queued-messages.js";
+import { requestQueuedMessageDispatch } from "../../services/threads/queued-message-dispatch.js";
 import {
   ensureThreadIsNotAwaitingUserInteraction,
   ensureThreadIsWritable,
-  resolveMessageSenderThreadId,
-  sendThreadMessage,
+  ensureThreadQueueIsWritable,
 } from "../../services/threads/thread-send.js";
+import { acceptThreadSendRequest } from "../../services/threads/thread-send-request.js";
 import { editThreadMessage } from "../../services/threads/thread-edit-message.js";
+import { clearThreadContextOnRequest } from "../../services/threads/thread-context-clear.js";
 import {
   buildExecutionOptions,
   dispatchThreadUnarchiveCommand,
   prepareTurnSubmitCommandPayload,
 } from "../../services/threads/thread-commands.js";
-import {
-  getLastProviderThreadId,
-  isManualCompactionActive,
-} from "../../services/threads/thread-events.js";
+import { getLastProviderThreadId } from "../../services/threads/thread-events.js";
 import { stopThreadForCurrentState } from "../../services/threads/thread-lifecycle.js";
 import {
+  buildThreadStatusChangeMetadata,
   getThreadPromptBannerActivity,
+  threadHasGoal,
   toThreadListEntryResponses,
   toThreadResponseFromThread,
 } from "../../services/threads/thread-runtime-display.js";
 import {
-  archiveThreadAndChildren,
-  archiveThreadAndHiddenSourceForks,
-  resolveArchiveThreadEnvironment,
-} from "../../services/threads/thread-archive.js";
+  resolveThreadEnvironmentRestore,
+  throwThreadEnvironmentRestoreRefusal,
+} from "../../services/threads/thread-environment-restore.js";
+import {
+  requestThreadEnvironmentRestore,
+  scheduleThreadProvisioningAdvance,
+} from "../../services/threads/thread-provisioning.js";
+import { archiveThreadAndChildren } from "../../services/threads/thread-archive.js";
+import {
+  attributeToVerifiedCaller,
+  getRequestSource,
+  getRequestUser,
+} from "../../request-context.js";
 import {
   requireThreadCommandEnvironment,
   requireThreadHostCommandEnvironment,
@@ -130,38 +151,6 @@ function toQueuedMessageOrderResponse(
         "Queued messages with different execution options cannot be grouped",
       );
   }
-}
-
-async function compactThreadContext(
-  deps: AppDeps,
-  thread: Thread,
-): Promise<void> {
-  ensureThreadIsWritable(thread);
-  if (!deps.providerRegistry.supportsManualCompaction(thread.providerId)) {
-    throw new ApiError(
-      409,
-      "invalid_request",
-      `Provider "${thread.providerId}" does not support manual context compaction`,
-    );
-  }
-  if (thread.status !== "idle" && thread.status !== "error") {
-    throw new ApiError(
-      409,
-      "invalid_request",
-      "Context can only be compacted while the thread is idle or errored",
-    );
-  }
-
-  const environment = await requireThreadCommandEnvironment(deps, { thread });
-  await sendThreadMessage(deps, {
-    environment,
-    payload: {
-      input: createStandaloneBuiltinCompactCommandInput(),
-      mode: "start",
-    },
-    thread,
-    trigger: "user",
-  });
 }
 
 function toQueuedMessageGroupBoundaryResponse(
@@ -232,136 +221,8 @@ function assertPinnedThreadOrderResult(
   }
 }
 
-interface CreateQueuedMessageForThreadArgs {
-  payload: CreateQueuedMessageRequest;
-  thread: Thread;
-}
-
-function queuedMessagePayloadFromSendRequest(
-  payload: SendMessageRequest,
-): CreateQueuedMessageRequest {
-  return {
-    input: payload.input,
-    ...(payload.model !== undefined ? { model: payload.model } : {}),
-    ...(payload.serviceTier !== undefined
-      ? { serviceTier: payload.serviceTier }
-      : {}),
-    ...(payload.reasoningLevel !== undefined
-      ? { reasoningLevel: payload.reasoningLevel }
-      : {}),
-    ...(payload.permissionMode !== undefined
-      ? { permissionMode: payload.permissionMode }
-      : {}),
-    ...(payload.executionInputSources !== undefined
-      ? { executionInputSources: payload.executionInputSources }
-      : {}),
-    ...(payload.senderThreadId !== undefined
-      ? { senderThreadId: payload.senderThreadId }
-      : {}),
-  };
-}
-
-/**
- * Admits a queued message against the current thread and environment rows.
- * Returns the provider thread id so the caller can decide on auto-send without
- * a second event-history read.
- *
- * A queued message can only drain into the thread's environment. A gone
- * environment (`destroying`/`destroyed`) is never reprovisioned, so accepting
- * the message would park it in the queue forever while the thread keeps
- * reporting `idle` (#1789). Refuse with the same 409 the direct send path
- * returns.
- *
- * A thread with no environment row is accepted while it has never run: the
- * queue is how messages wait for provisioning. Once the thread has a provider
- * thread id, a missing environment means the row was pruned after destroy, and
- * the direct send path already refuses with `never_attached`.
- */
-function admitQueuedMessage(
-  db: DbQueryConnection,
-  thread: Thread,
-): { providerThreadId: string | null } {
-  ensureThreadIsWritable(thread);
-  const providerThreadId = getLastProviderThreadId({ db }, thread.id);
-  if (thread.environmentId === null) {
-    if (providerThreadId !== null) {
-      throwThreadEnvironmentUnavailable(
-        threadEnvironmentUnavailableDetails("never_attached", null),
-      );
-    }
-    return { providerThreadId };
-  }
-  const environment = getEnvironment(db, thread.environmentId);
-  const goneDetails = environment
-    ? goneThreadEnvironmentDetails(environment)
-    : null;
-  if (goneDetails) {
-    throwThreadEnvironmentUnavailable(goneDetails);
-  }
-  return { providerThreadId };
-}
-
-async function createQueuedMessageForThread(
-  deps: AppDeps,
-  args: CreateQueuedMessageForThreadArgs,
-): Promise<ThreadQueuedMessage> {
-  const { payload, thread } = args;
-  ensureThreadIsWritable(thread);
-  await validatePromptAttachmentReferences({
-    dataDir: deps.config.dataDir,
-    input: payload.input,
-    projectId: thread.projectId,
-  });
-  const execution = await buildExecutionOptions(deps, payload, {
-    threadId: thread.id,
-  });
-  const senderThreadId = resolveMessageSenderThreadId(deps, {
-    senderThreadId: payload.senderThreadId,
-    targetThread: thread,
-  });
-  // The awaits above can interleave with an archive or environment destroy, so
-  // admit against the rows as they are at insert time, in the same immediate
-  // transaction as the insert.
-  const { currentThread, providerThreadId, queuedMessage } =
-    deps.db.transaction(
-      (tx) => {
-        const currentThread = getThread(tx, thread.id);
-        if (!currentThread) {
-          throw new ApiError(404, "thread_not_found", "Thread not found");
-        }
-        const { providerThreadId } = admitQueuedMessage(tx, currentThread);
-        const queuedMessage = createQueuedThreadMessageInTransaction(tx, {
-          threadId: thread.id,
-          content: payload.input,
-          senderThreadId,
-          model: execution.model,
-          reasoningLevel: execution.reasoningLevel,
-          permissionMode: execution.permissionMode,
-          serviceTier: execution.serviceTier,
-        });
-        return { currentThread, providerThreadId, queuedMessage };
-      },
-      { behavior: "immediate" },
-    );
-  deps.hub.notifyThread(thread.id, ["queue-changed"]);
-  if (senderThreadId === null && payload.input.length > 0) {
-    deps.telemetry.capture({
-      name: "user_message_sent",
-      properties: {
-        is_child_thread: thread.parentThreadId !== null,
-        message_source: "queued_message",
-        provider: thread.providerId,
-      },
-    });
-  }
-  if (currentThread.status === "idle" && providerThreadId !== null) {
-    requestQueuedMessageAutoSendForThread(deps, {
-      queuedMessageId: queuedMessage.id,
-      threadId: thread.id,
-    });
-  }
-  return toThreadQueuedMessage(queuedMessage);
-}
+/** Transport re-sends arrive within seconds; this only has to outlast them. */
+const SEND_REPLAY_WINDOW_MS = 60_000;
 
 export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   const { post, patch, del } = typedRoutes<PublicApiSchema>(app, {
@@ -369,30 +230,50 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   });
   const routes = publicApiRoutes.threads;
 
+  // Runs each `Idempotency-Key` once, so a re-sent request gets the first
+  // attempt's result instead of queueing a copy (#8730). A failed send is
+  // forgotten at once; a finished one after the replay window.
+  const keyedSends = new Map<string, Promise<SendMessageResponse>>();
   post(routes.send, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const shouldQueue =
-      thread.status === "active" &&
-      (payload.mode === "queue-if-active" ||
-        (payload.mode !== "start" && isManualCompactionActive(deps, thread)));
-    if (shouldQueue) {
-      ensureThreadIsNotAwaitingUserInteraction(deps, thread.id);
-      await createQueuedMessageForThread(deps, {
-        payload: queuedMessagePayloadFromSendRequest(payload),
+    const attributedPayload = {
+      ...payload,
+      ...attributeToVerifiedCaller(deps.logger, getRequestSource(context), {
+        senderThreadId: payload.senderThreadId,
+        originPluginId: payload.originPluginId,
+      }),
+    };
+    const senderUserId = getRequestUser(context);
+    const key = context.req.header(IDEMPOTENCY_KEY_HEADER);
+    if (key === undefined) {
+      return context.json(
+        await acceptThreadSendRequest(deps, {
+          payload: attributedPayload,
+          senderUserId,
+          thread,
+        }),
+      );
+    }
+    const id = `${thread.id} ${key}`;
+    let result = keyedSends.get(id);
+    if (result === undefined) {
+      result = acceptThreadSendRequest(deps, {
+        payload: attributedPayload,
+        senderUserId,
         thread,
       });
-      return context.json({ ok: true });
+      keyedSends.set(id, result);
+      result.then(
+        () => {
+          setTimeout(
+            () => keyedSends.delete(id),
+            SEND_REPLAY_WINDOW_MS,
+          ).unref();
+        },
+        () => keyedSends.delete(id),
+      );
     }
-    const environment = await requireThreadCommandEnvironment(deps, {
-      thread,
-    });
-    await sendThreadMessage(deps, {
-      environment,
-      payload,
-      thread,
-      trigger: "user",
-    });
-    return context.json({ ok: true });
+    return context.json(await result);
   });
 
   post(routes.editMessage, async (context, payload) => {
@@ -403,15 +284,29 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     const result = await editThreadMessage(deps, {
       environment,
       payload,
+      senderUserId: getRequestUser(context),
       thread,
     });
     return context.json(result);
   });
 
+  post(routes.retry, async (context, payload) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    ensureThreadIsWritable(thread);
+    const result = await retryFailedTurn(deps, { request: payload, thread });
+    return context.json(result);
+  });
+
   post(routes.createQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const { senderThreadId } = attributeToVerifiedCaller(
+      deps.logger,
+      getRequestSource(context),
+      { senderThreadId: payload.senderThreadId, originPluginId: undefined },
+    );
     const queuedMessage = await createQueuedMessageForThread(deps, {
-      payload,
+      payload: { ...payload, senderThreadId },
+      senderUserId: getRequestUser(context),
       thread,
     });
     return context.json(queuedMessage, 201);
@@ -419,19 +314,19 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.sendQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    ensureThreadIsWritable(thread);
+    ensureThreadQueueIsWritable(thread);
     ensureThreadIsNotAwaitingUserInteraction(deps, thread.id);
-    const queuedMessage = await sendQueuedMessage(deps, {
+    const result = await sendQueuedMessageNow(deps, {
       queuedMessageId: context.req.param("queuedMessageId"),
       mode: payload.mode,
       threadId: context.req.param("id"),
     });
-    return context.json({ ok: true, queuedMessage });
+    return context.json({ ok: true, ...result });
   });
 
   patch(routes.reorderQueuedMessage, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    ensureThreadIsWritable(thread);
+    ensureThreadQueueIsWritable(thread);
     return context.json(
       toQueuedMessageOrderResponse(
         reorderQueuedThreadMessage({
@@ -449,7 +344,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   patch(routes.setQueuedMessageGroupBoundary, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    ensureThreadIsWritable(thread);
+    ensureThreadQueueIsWritable(thread);
     return context.json(
       toQueuedMessageGroupBoundaryResponse(
         setQueuedThreadMessageGroupBoundary({
@@ -466,14 +361,54 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   patch(routes.updateQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    ensureThreadIsWritable(thread);
-    await validatePromptAttachmentReferences({
-      dataDir: deps.config.dataDir,
-      input: payload.input,
-      projectId: thread.projectId,
+    ensureThreadQueueIsWritable(thread);
+    if (
+      payload.sendAt !== undefined &&
+      payload.sendAt !== null &&
+      payload.sendAt <= Date.now()
+    ) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        "sendAt must be in the future; pass null to clear the send time",
+      );
+    }
+    const existingQueuedMessage = getQueuedThreadMessage(
+      deps.db,
+      context.req.param("queuedMessageId"),
+    );
+    if (
+      payload.input !== undefined &&
+      existingQueuedMessage !== null &&
+      existingQueuedMessage.systemNotice !== null
+    ) {
+      throw new ApiError(
+        409,
+        "invalid_request",
+        "bb system notices cannot be edited",
+      );
+    }
+    const content =
+      payload.input === undefined
+        ? null
+        : await resolvePromptAttachmentReferences({
+            db: deps.db,
+            dataDir: deps.config.dataDir,
+            input: payload.input,
+            projectId: thread.projectId,
+            hostId: threadTargetHostId(deps, thread),
+          });
+    const execution = await resolveQueuedMessageExecutionChange(deps, {
+      expectedUpdatedAt: payload.expectedUpdatedAt,
+      queuedMessageId: context.req.param("queuedMessageId"),
+      request: payload,
+      thread,
     });
     const result = updateQueuedThreadMessage(deps.db, deps.hub, {
-      content: payload.input,
+      content,
+      execution,
+      reschedule:
+        payload.sendAt === undefined ? null : { sendAt: payload.sendAt },
       expectedUpdatedAt: payload.expectedUpdatedAt,
       id: context.req.param("queuedMessageId"),
       threadId: thread.id,
@@ -495,7 +430,49 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         "Queued message changed since editing began",
       );
     }
-    return context.json(toThreadQueuedMessage(result.queuedMessage));
+    if (result.kind === "invalid_execution_options") {
+      throw new ApiError(
+        409,
+        "invalid_request",
+        "This queued message is grouped with messages that use different execution options; ungroup it first",
+      );
+    }
+    const queuedMessage = toThreadQueuedMessage(result.queuedMessage);
+    if (result.rescheduled) {
+      emitPluginMessageQueued(queuedMessage);
+    }
+    if (result.releasedEditHold) {
+      requestEditReleasedQueuedMessageDispatch(deps, {
+        queuedMessageId: queuedMessage.id,
+        threadId: thread.id,
+      });
+    } else if (result.rescheduled && queuedMessage.sendAt === null) {
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+    }
+    return context.json(queuedMessage);
+  });
+
+  post(routes.holdQueuedMessageForEdit, (context) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    ensureThreadQueueIsWritable(thread);
+    return context.json(
+      holdQueuedMessageForEdit(deps, {
+        queuedMessageId: context.req.param("queuedMessageId"),
+        threadId: thread.id,
+      }),
+    );
+  });
+
+  del(routes.releaseQueuedMessageEditHold, (context) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    releaseQueuedMessageEditHold(deps, {
+      queuedMessageId: context.req.param("queuedMessageId"),
+      threadId: thread.id,
+    });
+    return context.json(operationComplete());
   });
 
   del(routes.deleteQueuedMessage, (context) => {
@@ -514,7 +491,8 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     if (!deleted) {
       throw new ApiError(404, "invalid_request", "Queued message not found");
     }
-    return context.json({ ok: true });
+    emitPluginMessageCancelled(toThreadQueuedMessage(queuedMessage));
+    return context.json(operationComplete());
   });
 
   post(routes.stop, async (context) => {
@@ -524,13 +502,35 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       thread,
     });
     await stopThreadForCurrentState(deps, thread, environment);
-    return context.json({ ok: true });
+    const stopped = getThread(deps.db, thread.id);
+    if (stopped === null) {
+      throw new ApiError(404, "thread_not_found", "Thread not found");
+    }
+    if (stopped.status === "active" || stopped.status === "starting") {
+      throw new ApiError(
+        409,
+        "thread_stop_unfinished",
+        `Thread ${thread.id} is still ${stopped.status}; the stop did not finish`,
+      );
+    }
+    return context.json({
+      ...(stopped.status === "stopping"
+        ? operationInProgress()
+        : operationComplete()),
+      status: stopped.status,
+    });
   });
 
   post(routes.compact, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    await compactThreadContext(deps, thread);
-    return context.json({ ok: true });
+    await compactThreadContext(deps, thread, getRequestUser(context));
+    return context.json(operationInProgress());
+  });
+
+  post(routes.clearContext, async (context) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    await clearThreadContextOnRequest(deps, thread);
+    return context.json(operationComplete());
   });
 
   post(routes.cancelPlan, async (context) => {
@@ -570,25 +570,18 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         "The provider did not confirm that Plan mode exited",
       );
     }
-    return context.json({ ok: true });
+    return context.json(operationComplete());
   });
 
   post(routes.clearGoal, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (thread.providerId !== "codex") {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "This provider does not support active Goals",
-      );
-    }
-    const activity = getThreadPromptBannerActivity(deps, thread);
-    if (activity.activeGoalCount === 0) {
-      throw new ApiError(409, "invalid_request", "No active Goal to clear");
+    if (!threadHasGoal(deps, thread)) {
+      throw new ApiError(409, "invalid_request", "No Goal to clear");
     }
     const environment = await requireThreadCommandEnvironment(deps, {
       thread,
     });
+    requireConnectedHostSession(deps, environment.hostId);
     const execution = await buildExecutionOptions(
       deps,
       {},
@@ -599,7 +592,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       execution,
       input: [],
       permissionEscalation: "deny",
-      target: { mode: "auto", expectedTurnId: null },
+      target: { mode: "auto", expectedTurnId: null, interrupt: true },
       thread,
     });
     const result = await runLiveHostCommand(deps, {
@@ -609,41 +602,31 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         threadId: thread.id,
         options: preparedRuntimeCommand.options,
         resumeContext: preparedRuntimeCommand.resumeContext,
-        ...(preparedRuntimeCommand.acpLaunchSpec !== undefined
-          ? { acpLaunchSpec: preparedRuntimeCommand.acpLaunchSpec }
-          : {}),
         bridgeLaunch: preparedRuntimeCommand.bridgeLaunch,
       },
       hostId: environment.hostId,
       timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
     });
     const updatedThread = requirePublicThread(deps.db, thread.id);
-    const updatedActivity = getThreadPromptBannerActivity(deps, updatedThread);
-    if (updatedActivity.activeGoalCount > 0 && !result.cleared) {
+    if (threadHasGoal(deps, updatedThread)) {
       throw new ApiError(
         409,
         "invalid_request",
-        "The provider did not clear the active Goal",
+        result.cleared
+          ? "The provider did not confirm that the Goal was cleared"
+          : "The provider did not clear the Goal",
       );
     }
-    if (updatedActivity.activeGoalCount > 0) {
-      throw new ApiError(
-        409,
-        "invalid_request",
-        "The provider did not confirm that the active Goal was cleared",
-      );
-    }
-    return context.json({ ok: true });
+    return context.json(operationComplete());
   });
 
   post(routes.open, (context, payload) => {
     const publicThread = requirePublicThread(deps.db, context.req.param("id"));
-    if (payload.file !== null) {
-      parseSafeRelativeRoutePath(payload.file.path);
-    }
+    const file =
+      payload.file === null ? null : normalizeThreadOpenFile(payload.file);
     const delivered = deps.hub.notifyThreadOpen(
       { projectId: publicThread.projectId, threadId: publicThread.id },
-      { split: payload.split ?? "replace", file: payload.file },
+      { split: payload.split ?? "replace", file },
     );
     return context.json({ delivered });
   });
@@ -679,6 +662,13 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     return context.json(toThreadResponseFromThread(deps, { thread }));
   });
 
+  post(routes.regenerateTitle, async (context) => {
+    const thread = await regenerateThreadTitle(deps, {
+      thread: requirePublicThread(deps.db, context.req.param("id")),
+    });
+    return context.json(toThreadResponseFromThread(deps, { thread }));
+  });
+
   patch(routes.pinOrder, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     assertPinnedThreadOrderResult(
@@ -693,68 +683,59 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     return context.json(buildActivePinnedThreadRootListResponse(deps));
   });
 
-  post(routes.archive, async (context) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
-    if (thread.archivedAt !== null) {
-      deps.terminalSessions.closeArchivedThreadTerminals({
-        threadId: thread.id,
-      });
-      return context.json({ ok: true });
-    }
-    const shouldRequestCleanup = wouldCleanupEnvironment(deps, {
-      environmentId: thread.environmentId,
-      excludeThreadId: thread.id,
-    });
-    const environment = resolveArchiveThreadEnvironment(deps, { thread });
-    const archiveResult = archiveThreadAndHiddenSourceForks(deps, {
-      environment,
-      thread,
-    });
-    if (!archiveResult) {
-      throw new ApiError(404, "thread_not_found", "Thread not found");
-    }
-    if (shouldRequestCleanup) {
-      requestEnvironmentCleanup(deps, {
-        environmentId: thread.environmentId,
-      });
-      requestEnvironmentCleanupAdvance(deps, {
-        environmentId: thread.environmentId,
-      });
-    }
-    return context.json({ ok: true });
-  });
-
   post(routes.archiveAll, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const archivedThreadIds = archiveThreadAndChildren(deps, {
       parentThread: thread,
     });
+    deps.logger.info(
+      {
+        threadId: thread.id,
+        alreadyArchivedAt: thread.archivedAt,
+        archivedThreadIds,
+        source: getRequestSource(context),
+      },
+      thread.archivedAt === null
+        ? "Thread archived"
+        : "Archive requested for an already-archived thread",
+    );
     return context.json({
       ok: true,
       archivedThreadIds,
     });
   });
 
-  // Un-archive clears archivedAt. When the thread's managed environment is still
-  // inside its archive grace window (`retiring`), un-archiving revives it via the
-  // existing `retire.cancelled` event so the intact worktree is restored — the
-  // lossless undo of an accidental archive. If the grace window already elapsed
-  // and the environment was destroyed, `retire.cancelled` is a no-op (illegal
-  // from destroying/destroyed) and the thread remains read-only. The user can
-  // hand its context and surviving branch off to a new thread instead.
   post(routes.unarchive, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (thread.archivedAt === null) return context.json(operationComplete());
     const providerThreadId = getLastProviderThreadId(deps, thread.id);
-    unarchiveThread(deps.db, deps.hub, thread.id);
+    if (!unarchiveThread(deps.db, deps.hub, thread.id)) {
+      if (getThread(deps.db, thread.id)?.archivedAt === null)
+        return context.json(operationComplete());
+      throw new ApiError(
+        409,
+        "invalid_request",
+        "Lifecycle owner must be unarchived first",
+      );
+    }
+    deps.logger.info(
+      {
+        threadId: thread.id,
+        archivedAt: thread.archivedAt,
+        source: getRequestSource(context),
+      },
+      "Thread unarchived",
+    );
+    const unarchivedThread = getThread(deps.db, thread.id);
+    if (unarchivedThread !== null) {
+      if (unarchivedThread.environmentId !== null)
+        refreshProviderRetirement(deps, unarchivedThread.environmentId);
+      refreshThreadOwnedRetirement(deps, unarchivedThread.id);
+      emitPluginThreadUnarchived(unarchivedThread);
+    }
     const environment = thread.environmentId
       ? getEnvironment(deps.db, thread.environmentId)
       : null;
-    if (environment?.status === "retiring") {
-      applyLoggedEnvironmentLifecycleEvent(deps, {
-        environmentId: environment.id,
-        event: { type: "retire.cancelled" },
-      });
-    }
     if (providerThreadId && environment) {
       dispatchThreadUnarchiveCommand(deps, {
         environment,
@@ -762,7 +743,41 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         thread,
       });
     }
-    return context.json({ ok: true });
+    return context.json(operationComplete());
+  });
+
+  post(routes.restoreEnvironment, (context) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    ensureThreadIsWritable(thread);
+    const resolution = resolveThreadEnvironmentRestore(deps, { thread });
+    if (!resolution.restorable) {
+      throwThreadEnvironmentRestoreRefusal(resolution.refusal, thread);
+    }
+    const started = requestThreadEnvironmentRestore(deps, {
+      environment: resolution.target.environment,
+      provider: {
+        environmentProviderId: resolution.target.environmentProviderId,
+        selection: resolution.target.selection,
+      },
+      thread,
+    });
+    if (started === null) {
+      throw new ApiError(
+        409,
+        "invalid_request",
+        "Thread is no longer idle, so its environment cannot be restored",
+      );
+    }
+    const restoringThread = requirePublicThread(deps.db, thread.id);
+    deps.hub.notifyThread(
+      thread.id,
+      ["status-changed"],
+      buildThreadStatusChangeMetadata(deps, restoringThread),
+    );
+    scheduleThreadProvisioningAdvance(deps, thread.id);
+    return context.json(
+      toThreadResponseFromThread(deps, { thread: restoringThread }),
+    );
   });
 
   post(routes.read, (context) => {
@@ -786,4 +801,18 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     }
     return context.json(toThreadResponseFromThread(deps, { thread }));
   });
+}
+
+function normalizeThreadOpenFile(file: ThreadOpenFile): ThreadOpenFile {
+  if (file.source === "host") {
+    const path = normalizeHostPath(file.path);
+    if (path === null) {
+      throw new ApiError(400, "invalid_path", "Invalid file path");
+    }
+    return { ...file, path };
+  }
+  if (getRelativeHostPathSegments(file.path) === null) {
+    throw new ApiError(400, "invalid_path", "Invalid file path");
+  }
+  return file;
 }

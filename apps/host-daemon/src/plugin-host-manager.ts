@@ -1,4 +1,11 @@
-import { fork, type ChildProcess } from "node:child_process";
+import {
+  forkHostProcess as fork,
+  createPluginProcessTempDir,
+  ensurePluginProcessDataDir,
+  sanitizeInheritedChildProcessEnv,
+} from "@bb/process-utils";
+import { operationEnvironment } from "./operation-environment.js";
+import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -11,13 +18,12 @@ import type {
 } from "@bb/host-daemon-contract";
 import type { HostPathWatchChange, HostWatcher } from "@bb/host-watcher";
 import { jsonValueSchema, type JsonValue } from "@bb/domain";
-import {
-  createPluginProcessTempDir,
-  ensurePluginProcessDataDir,
-  sanitizeInheritedChildProcessEnv,
-} from "@bb/process-utils";
 import type { HostDaemonLogger } from "./logger.js";
-import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
+import {
+  ensureCachedPluginHostArtifact,
+  type FetchPluginHostArtifact,
+} from "./plugin-host-artifact-cache.js";
+import { runInSerialLane } from "./serial-lane.js";
 
 type PluginHostCallCommand = Extract<
   HostDaemonOnlineRpcCommand,
@@ -49,8 +55,7 @@ interface WorkerState {
   readyAtMs: number | null;
   child: ChildProcess;
   closed: Promise<void>;
-  dataDir: string;
-  tempDir: string;
+  cleanup: Promise<void>;
   pending: Map<string, PendingCall>;
   ready: Promise<void>;
   resolveReady: () => void;
@@ -91,29 +96,29 @@ interface ActiveCallAdmission {
 interface PluginHostManagerOptions {
   dataDir: string;
   logger: Pick<HostDaemonLogger, "debug" | "info" | "warn">;
-  fetchArtifact: (args: {
+  fetchArtifact: FetchPluginHostArtifact;
+  onWorkerExit?: (args: {
     pluginId: string;
-    digest: string;
-    expectedByteLength: number;
-  }) => Promise<Uint8Array>;
-  onWorkerExit?: (args: { pluginId: string; generation: string }) => void;
+    generation: string;
+    reason: string;
+  }) => void;
+  onWorkerOutput?: (args: {
+    pluginId: string;
+    generation: string;
+    stream: "stdout" | "stderr";
+    line: string;
+  }) => void;
   onSignal?: (args: {
     pluginId: string;
     generation: string;
     signal: string;
     payload: JsonValue;
   }) => void;
-  /** User shell additions used for executable discovery by host plugins. */
   shellEnv?: () => NodeJS.ProcessEnv;
-  /** Native path observation shared by core and host plugins. */
   hostWatcher?: Pick<HostWatcher, "watchPathRoot">;
-  /** Test override for the daemon-owned worker idle timeout. */
   workerIdleTimeoutMs?: number;
-  /** Test override for the grace period before force-killing a worker. */
   workerStopGraceMs?: number;
-  /** Test override for the per-plugin active-call admission count. */
   maxActiveCallsPerPlugin?: number;
-  /** Test override for the per-plugin active-call input-byte budget. */
   maxActiveCallInputBytesPerPlugin?: number;
 }
 
@@ -153,11 +158,6 @@ function workerLogContext(worker: WorkerState): Record<string, unknown> {
   };
 }
 
-// Resolve the worker entry relative to this module's runtime location. In the
-// packaged app this file is bundled into daemon-bundle.mjs, so the emitted
-// worker bundle (bb-plugin-host-worker.mjs, see scripts/bundle-manifest.mjs)
-// sits beside it in dist/. Built-but-unbundled output has the `.js` sibling,
-// and dev runs from the `.ts` source (forked children inherit `--import tsx`).
 function defaultWorkerEntryPath(): string {
   const candidates = [
     "./bb-plugin-host-worker.mjs",
@@ -177,8 +177,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function observeBoundedStderr(
+function observeBoundedLines(
   source: Readable,
+  stream: "stdout" | "stderr",
   onLine: (line: string) => void,
 ): void {
   let tail = Buffer.alloc(0);
@@ -201,7 +202,7 @@ function observeBoundedStderr(
     if (truncated || tail.length === 0) return;
     if (emittedLines >= HOST_DIAGNOSTIC_MAX_LINES) {
       truncated = true;
-      onLine("[host plugin stderr truncated]");
+      onLine(`[host plugin ${stream} truncated]`);
       tail = Buffer.alloc(0);
       return;
     }
@@ -226,7 +227,6 @@ function observeBoundedStderr(
   source.on("end", emit);
 }
 
-/** Keep an expected teardown race from becoming an unhandled IPC error. */
 function sendToWorker(child: ChildProcess, message: object): boolean {
   if (!child.connected) return false;
   try {
@@ -308,6 +308,10 @@ export class PluginHostManager {
             callId: command.callId,
             method: command.method,
             input: command.input,
+            envVars: operationEnvironment(
+              command.contributedEnv,
+              this.options.shellEnv?.() ?? {},
+            ),
           })
         ) {
           worker.pending.delete(command.callId);
@@ -377,7 +381,6 @@ export class PluginHostManager {
     );
   }
 
-  /** Retire workers missing from the server's authoritative reconnect snapshot. */
   async reconcileGenerations(
     activeGenerations: readonly {
       pluginId: string;
@@ -465,13 +468,11 @@ export class PluginHostManager {
         defaultWorkerEntryPath(),
         [artifactPath, command.pluginId, command.generation, dataDir, tempDir],
         {
-          // Same answer every daemon-spawned child gets, plus the user's
-          // login-shell PATH so a host plugin can find their executables.
           env: sanitizeInheritedChildProcessEnv({
             env: process.env,
             ...(shellPath !== undefined ? { shellPath } : {}),
           }),
-          stdio: ["ignore", "ignore", "pipe", "ipc"],
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
         },
       );
     } catch (error) {
@@ -488,14 +489,15 @@ export class PluginHostManager {
       throw error;
     }
     const closed = new Promise<void>((resolve) => child.once("close", resolve));
-    void closed
-      .then(() => rm(tempDir, { recursive: true, force: true }))
-      .catch((error) => {
-        this.options.logger.warn(
-          { pluginId: command.pluginId, err: error },
-          "Failed to remove host plugin temporary directory",
-        );
-      });
+    const cleanup = closed.then(() =>
+      rm(tempDir, { recursive: true, force: true }),
+    );
+    void cleanup.catch((error) => {
+      this.options.logger.warn(
+        { pluginId: command.pluginId, err: error },
+        "Failed to remove host plugin temporary directory",
+      );
+    });
     let resolveReady!: () => void;
     let rejectReady!: (error: Error) => void;
     const ready = new Promise<void>((resolve, reject) => {
@@ -510,8 +512,7 @@ export class PluginHostManager {
       readyAtMs: null,
       child,
       closed,
-      dataDir,
-      tempDir,
+      cleanup,
       pending: new Map(),
       ready,
       resolveReady,
@@ -539,6 +540,7 @@ export class PluginHostManager {
         this.options.onWorkerExit?.({
           pluginId: worker.pluginId,
           generation: worker.generation,
+          reason,
         });
       }
       worker.rejectReady(new Error(reason));
@@ -555,12 +557,29 @@ export class PluginHostManager {
       child.kill("SIGKILL");
     }, START_TIMEOUT_MS);
     startTimer.unref?.();
+    const forwardOutput = (stream: "stdout" | "stderr", line: string) =>
+      this.options.onWorkerOutput?.({
+        pluginId: worker.pluginId,
+        generation: worker.generation,
+        stream,
+        line,
+      });
+    if (child.stdout !== null) {
+      observeBoundedLines(child.stdout, "stdout", (line) =>
+        forwardOutput("stdout", line),
+      );
+    }
     if (child.stderr !== null) {
-      observeBoundedStderr(child.stderr, (line) => {
+      observeBoundedLines(child.stderr, "stderr", (line) => {
         this.options.logger.warn(
-          { pluginId: worker.pluginId, origin: "host", stderr: line },
+          {
+            pluginId: worker.pluginId,
+            origin: "host",
+            stderr: line,
+          },
           "Host plugin stderr",
         );
+        forwardOutput("stderr", line);
       });
     }
     child.once("error", (error) => {
@@ -976,7 +995,7 @@ export class PluginHostManager {
   }
 
   private async stopWorker(worker: WorkerState, reason: string): Promise<void> {
-    if (worker.disposing) return worker.closed;
+    if (worker.disposing) return worker.cleanup;
     worker.disposing = true;
     this.cancelWorkerIdleTimer(worker);
     if (this.workers.get(worker.pluginId) === worker) {
@@ -1008,7 +1027,7 @@ export class PluginHostManager {
       "Host plugin worker stopped",
     );
     this.rejectPendingCalls(worker, reason);
-    await rm(worker.tempDir, { recursive: true, force: true });
+    await worker.cleanup;
   }
 
   private cancelWorkerIdleTimer(worker: WorkerState): void {
@@ -1149,20 +1168,7 @@ export class PluginHostManager {
     pluginId: string,
     work: () => Promise<T>,
   ): Promise<T> {
-    const previous =
-      this.workerMutationTails.get(pluginId) ?? Promise.resolve();
-    const next = previous.then(work, work);
-    const tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.workerMutationTails.set(pluginId, tail);
-    void tail.then(() => {
-      if (this.workerMutationTails.get(pluginId) === tail) {
-        this.workerMutationTails.delete(pluginId);
-      }
-    });
-    return next;
+    return runInSerialLane(this.workerMutationTails, pluginId, work);
   }
 
   private retireGeneration(pluginId: string, generation: string): void {
@@ -1186,7 +1192,23 @@ export class PluginHostManager {
     pending.cancellationError ??= error;
     if (pending.forceTimer === null) {
       pending.forceTimer = setTimeout(() => {
-        if (worker.pending.has(callId)) worker.child.kill("SIGKILL");
+        if (!worker.pending.has(callId)) return;
+        if (
+          worker.activeCallCount > 1 ||
+          worker.watches.size > 0 ||
+          worker.retainedLeaseIds.size > 0
+        ) {
+          this.options.logger.warn(
+            { ...workerLogContext(worker), callId },
+            "Abandoning host plugin call that ignored cancellation; the worker has other work",
+          );
+          worker.pending.delete(callId);
+          clearTimeout(pending.deadlineTimer);
+          sendToWorker(worker.child, { type: "abandon", callId });
+          pending.reject(pending.cancellationError ?? error);
+          return;
+        }
+        worker.child.kill("SIGKILL");
       }, CANCEL_GRACE_MS);
       pending.forceTimer.unref?.();
     }

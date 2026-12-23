@@ -2,21 +2,20 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { BRIDGE_JSON_RPC_ERRORS } from "../errors.js";
+import { runBridgeRequest } from "./bridge-harness.js";
 import {
   getJsonRpcStringParam,
+  JsonRpcRequestTimeoutError,
   JsonRpcResponseError,
   type PendingJsonRpcRequest,
   parseJsonRpcLine,
-  ProviderRequestDecodeError,
   ProviderResponseEncodeError,
-  sendJsonRpc,
   sendJsonRpcError,
   sendJsonRpcRequest,
   sendJsonRpcResult,
-  sendProviderRequestDecodeErrorIfKnown,
   sendProviderResponseEncodeErrorIfKnown,
   settleJsonRpcResponse,
-  toJsonRpcMessage,
 } from "./runtime-json-rpc.js";
 
 const EPIPE_PAYLOAD_SIZE = 1024 * 1024;
@@ -133,30 +132,6 @@ describe("runtime JSON-RPC parsing", () => {
     ).toBeUndefined();
     expect(getJsonRpcStringParam({ params: null }, "cwd")).toBeUndefined();
   });
-
-  it("preserves JSON-RPC messages and converts provider command plans", () => {
-    const rpcMessage = {
-      jsonrpc: "2.0" as const,
-      id: 4,
-      method: "already-rpc",
-    };
-    expect(toJsonRpcMessage(rpcMessage)).toBe(rpcMessage);
-    expect(
-      toJsonRpcMessage({
-        kind: "request",
-        method: "provider-command",
-        params: { enabled: true },
-      }),
-    ).toEqual({
-      jsonrpc: "2.0",
-      method: "provider-command",
-      params: { enabled: true },
-    });
-    expect(toJsonRpcMessage({ kind: "request", method: "no-params" })).toEqual({
-      jsonrpc: "2.0",
-      method: "no-params",
-    });
-  });
 });
 
 describe("runtime JSON-RPC response settlement", () => {
@@ -221,6 +196,46 @@ describe("runtime JSON-RPC transport", () => {
         child.kill("SIGKILL");
       }
       await waitForChildExit(child);
+    }
+  });
+
+  it("never sends a lone surrogate to the provider process", async () => {
+    const child = spawnEchoChild();
+    const linesPromise = readChildStdoutLines(child, 2);
+    const emoji = "\u{1F600}";
+    const cutEmoji = `cut ${emoji.slice(0, 1)}`;
+    const pending = new Map<string | number, PendingJsonRpcRequest>();
+    try {
+      const request = sendJsonRpcRequest({
+        child,
+        getNextId: () => 1,
+        message: {
+          kind: "request",
+          method: "turn/start",
+          params: { input: [{ type: "text", text: `${cutEmoji} ${emoji}` }] },
+        },
+        pending,
+        resultSchema: z.unknown(),
+      });
+      sendJsonRpcResult({ child, id: 2, result: { output: cutEmoji } });
+
+      const lines = await linesPromise;
+      for (const line of lines) {
+        expect(line).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/iu);
+      }
+      expect(lines.map((line) => JSON.parse(line))).toEqual([
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "turn/start",
+          params: { input: [{ type: "text", text: `cut \uFFFD ${emoji}` }] },
+        },
+        { jsonrpc: "2.0", id: 2, result: { output: "cut \uFFFD" } },
+      ]);
+      settleJsonRpcResponse({ id: 1, pending, response: { result: null } });
+      await expect(request).resolves.toBeNull();
+    } finally {
+      await stopChild(child);
     }
   });
 
@@ -305,7 +320,7 @@ describe("runtime JSON-RPC transport", () => {
 
   it("encodes protocol errors and only handles known boundary errors", async () => {
     const child = spawnEchoChild();
-    const linesPromise = readChildStdoutLines(child, 3);
+    const linesPromise = readChildStdoutLines(child, 2);
     try {
       sendJsonRpcError({
         child,
@@ -314,13 +329,6 @@ describe("runtime JSON-RPC transport", () => {
         message: "explicit failure",
       });
       expect(
-        sendProviderRequestDecodeErrorIfKnown({
-          child,
-          id: 2,
-          error: new ProviderRequestDecodeError("bad request"),
-        }),
-      ).toBe(true);
-      expect(
         sendProviderResponseEncodeErrorIfKnown({
           child,
           id: 3,
@@ -328,7 +336,7 @@ describe("runtime JSON-RPC transport", () => {
         }),
       ).toBe(true);
       expect(
-        sendProviderRequestDecodeErrorIfKnown({
+        sendProviderResponseEncodeErrorIfKnown({
           child,
           id: 4,
           error: new Error("unrelated"),
@@ -344,11 +352,6 @@ describe("runtime JSON-RPC transport", () => {
         },
         {
           jsonrpc: "2.0",
-          id: 2,
-          error: { code: -32602, message: "bad request" },
-        },
-        {
-          jsonrpc: "2.0",
           id: 3,
           error: { code: -32602, message: "bad response" },
         },
@@ -358,20 +361,26 @@ describe("runtime JSON-RPC transport", () => {
     }
   });
 
-  it("writes notifications without inventing request ids", async () => {
-    const child = spawnEchoChild();
-    const linesPromise = readChildStdoutLines(child, 1);
-    try {
-      sendJsonRpc(child, {
-        kind: "request",
-        method: "turn/progress",
-        params: { amount: 1 },
-      });
-      await expect(linesPromise).resolves.toEqual([
-        '{"jsonrpc":"2.0","method":"turn/progress","params":{"amount":1}}',
-      ]);
-    } finally {
-      await stopChild(child);
-    }
+  it("assigns PROVIDER_TIMEOUT to JsonRpcRequestTimeoutError and forwards it in runBridgeRequest", async () => {
+    const timeoutError = new JsonRpcRequestTimeoutError("thread/start");
+    expect(timeoutError.code).toBe(BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT);
+
+    const sendError = vi.fn();
+    runBridgeRequest({
+      request: { id: 42 },
+      handleRequest: async () => {
+        throw Object.assign(new Error("timed out"), {
+          code: BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT,
+        });
+      },
+      sendError,
+    });
+    await vi.waitFor(() => {
+      expect(sendError).toHaveBeenCalledWith(
+        42,
+        BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT,
+        "timed out",
+      );
+    });
   });
 });

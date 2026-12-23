@@ -1,141 +1,50 @@
-import { lazy, Suspense, type ComponentProps, type ReactNode } from "react";
+import { defineSplit, SplitLoadFailure } from "@/lib/define-split";
+import {
+  useContext,
+  useEffect,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { useAtomValue } from "jotai";
 import { Panel } from "react-resizable-panels";
-import { Skeleton } from "@bb/shared-ui/skeleton";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { PANEL_COLLAPSE_TRANSITION_CLASS } from "./panelTransitionTokens";
+import { preloadTerminalModules } from "@/components/thread/terminal/terminal-modules";
+import { CHROME_ROW_HEIGHT_CLASS } from "@/lib/bb-desktop";
+import { CORE_PLUGIN_ID } from "@bb/domain";
+import type { ExperimentalThreadTabProps } from "@get-bb/plugin-sdk";
+import { FilePreviewLoading } from "./FilePreviewChrome";
+import { ThreadInfo, ThreadInfoSkeleton } from "./info/ThreadInfo";
+import { SecondaryPanelContentSkeleton } from "./SecondaryPanelContentSkeleton";
+import {
+  getPanelCollapseTransitionClass,
+  usePanelCollapseTransitionsReadyContext,
+} from "./panelTransitionTokens";
 import {
   CONVERSATION_COLLAPSED_PANEL_SIZE_PERCENT,
-  THREAD_SECONDARY_PANEL_MAX_SIZE_PERCENT,
-  THREAD_SECONDARY_PANEL_MIN_SIZE_PERCENT,
+  useSecondaryPanelMinimum,
 } from "./secondaryPanelSizing";
-import { secondaryPanelWidthPercentAtom } from "./threadSecondaryPanelAtoms";
+import { SecondaryPanelWidthPercentAtomContext } from "./threadSecondaryPanelAtoms";
 
-/**
- * Lazy entry points for the secondary-panel surfaces (the panel shell, the
- * terminal, the browser deck, the new-tab page and the file previews).
- *
- * The thread route renders none of these before a user opens the panel on a
- * phone, yet their static imports (xterm, `@pierre/diffs`, Shiki, the
- * markdown renderer, ...) used to sit in the SplitWorkspaceRoute closure that
- * every thread open must download and parse. Each wrapper carries its own
- * Suspense boundary, so a chunk that is still loading shows a local
- * placeholder instead of collapsing the whole route to App's `null` fallback.
- * `bundle-budget.json` ratchets the route closure; keep new panel surfaces
- * behind these wrappers.
- *
- * Only `typeof import(...)` types reference the heavy modules here: type-only
- * imports create no static edge for the bundler.
- */
 type ThreadSecondaryPanelModule = typeof import("./ThreadSecondaryPanel");
-type ThreadSecondaryPanelTabContentModule =
-  typeof import("./ThreadSecondaryPanelTabContent");
-type ThreadTerminalPanelModule =
-  typeof import("@/components/thread/terminal/ThreadTerminalPanel");
-type BrowserTabDeckModule = typeof import("./BrowserTabDeck");
-type NewTabPageModule = typeof import("./NewTabPage");
-type FilePreviewModule = typeof import("./FilePreview");
-type ThreadStorageFileTreeModule = typeof import("./ThreadStorageFileTree");
-
-const ThreadSecondaryPanelChunk = lazy(() =>
-  import("./ThreadSecondaryPanel").then(({ ThreadSecondaryPanel }) => ({
-    default: ThreadSecondaryPanel,
-  })),
-);
-const ThreadTerminalPanelChunk = lazy(() =>
-  import("@/components/thread/terminal/ThreadTerminalPanel").then(
-    ({ ThreadTerminalPanel }) => ({ default: ThreadTerminalPanel }),
-  ),
-);
-const BrowserTabDeckChunk = lazy(() =>
-  import("./BrowserTabDeck").then(({ BrowserTabDeck }) => ({
-    default: BrowserTabDeck,
-  })),
-);
-const NewTabPageChunk = lazy(() =>
-  import("./NewTabPage").then(({ NewTabPage }) => ({ default: NewTabPage })),
-);
-const FilePreviewChunk = lazy(() =>
-  import("./FilePreview").then(({ FilePreview }) => ({
-    default: FilePreview,
-  })),
-);
-const ThreadStorageFileTreeChunk = lazy(() =>
-  import("./ThreadStorageFileTree").then(({ ThreadStorageFileTree }) => ({
-    default: ThreadStorageFileTree,
-  })),
-);
-const WorkspaceFilePreviewTabContentChunk = lazy(() =>
-  import("./ThreadSecondaryPanelTabContent").then(
-    ({ WorkspaceFilePreviewTabContent }) => ({
-      default: WorkspaceFilePreviewTabContent,
-    }),
-  ),
-);
-const HostFilePreviewTabContentChunk = lazy(() =>
-  import("./ThreadSecondaryPanelTabContent").then(
-    ({ HostFilePreviewTabContent }) => ({
-      default: HostFilePreviewTabContent,
-    }),
-  ),
-);
-const HostScopedFilePreviewTabContentChunk = lazy(() =>
-  import("./ThreadSecondaryPanelTabContent").then(
-    ({ HostScopedFilePreviewTabContent }) => ({
-      default: HostScopedFilePreviewTabContent,
-    }),
-  ),
-);
-const ProjectFilePreviewTabContentChunk = lazy(() =>
-  import("./ThreadSecondaryPanelTabContent").then(
-    ({ ProjectFilePreviewTabContent }) => ({
-      default: ProjectFilePreviewTabContent,
-    }),
-  ),
-);
-const ThreadStorageFilePreviewTabContentChunk = lazy(() =>
-  import("./ThreadSecondaryPanelTabContent").then(
-    ({ ThreadStorageFilePreviewTabContent }) => ({
-      default: ThreadStorageFilePreviewTabContent,
-    }),
-  ),
-);
-
-/** Generic "content is on its way" body for a panel tab. */
-function SecondaryPanelContentSkeleton() {
-  return (
-    <div
-      className="space-y-2 px-4 py-4"
-      data-testid="secondary-panel-content-skeleton"
-    >
-      <Skeleton className="h-3 w-3/4 rounded-sm" />
-      <Skeleton className="h-3 w-full rounded-sm" />
-      <Skeleton className="h-3 w-5/6 rounded-sm" />
-      <Skeleton className="h-3 w-2/3 rounded-sm" />
-    </div>
-  );
-}
 
 interface ThreadSecondaryPanelInlinePlaceholderProps {
   isOpen: boolean;
   isConversationCollapsed: boolean;
   resizablePanelId: string | undefined;
+  children?: ReactNode;
 }
 
-/**
- * Stands in for the inline secondary panel while its chunk loads.
- *
- * It registers a `Panel` with the same id, order, default size and bounds as
- * the real one, so the panel group lays the timeline out at its final width
- * from the first frame; when the real panel replaces it, the group derives
- * the same layout and nothing shifts or animates.
- */
 function ThreadSecondaryPanelInlinePlaceholder({
   isOpen,
   isConversationCollapsed,
   resizablePanelId,
+  children,
 }: ThreadSecondaryPanelInlinePlaceholderProps) {
-  const persistedWidthPercent = useAtomValue(secondaryPanelWidthPercentAtom);
+  const transitionsReady = usePanelCollapseTransitionsReadyContext();
+  const minimumSize = useSecondaryPanelMinimum();
+  const persistedWidthPercent = useAtomValue(
+    useContext(SecondaryPanelWidthPercentAtomContext),
+  );
   return (
     <Panel
       id={resizablePanelId}
@@ -148,174 +57,286 @@ function ThreadSecondaryPanelInlinePlaceholder({
             : persistedWidthPercent
           : 0
       }
-      minSize={THREAD_SECONDARY_PANEL_MIN_SIZE_PERCENT}
-      maxSize={
-        isConversationCollapsed
-          ? CONVERSATION_COLLAPSED_PANEL_SIZE_PERCENT
-          : THREAD_SECONDARY_PANEL_MAX_SIZE_PERCENT
-      }
+      minSize={(1 - minimumSize.max) * 100}
+      maxSize={isConversationCollapsed ? 100 : (1 - minimumSize.min) * 100}
       order={2}
+      style={{ overflow: "clip" }}
       className={cn(
-        "min-w-0 overflow-clip",
-        `relative transition-[flex-grow,flex-basis] ${PANEL_COLLAPSE_TRANSITION_CLASS}`,
+        "relative min-w-0 transition-[flex-grow,flex-basis]",
+        getPanelCollapseTransitionClass(transitionsReady),
+        isOpen && !isConversationCollapsed && "border-l border-border-seam",
       )}
       data-testid="thread-secondary-panel-placeholder"
     >
       {isOpen ? (
         <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background pt-12">
-          <SecondaryPanelContentSkeleton />
+          {children ?? <SecondaryPanelContentSkeleton />}
         </div>
       ) : null}
     </Panel>
   );
 }
 
+function ThreadSecondaryPanelPlaceholderContent({
+  activeTab,
+  threadInfo,
+}: Pick<LazyThreadSecondaryPanelProps, "activeTab" | "threadInfo">) {
+  const showsThreadInfo =
+    activeTab?.kind === "thread-info" ||
+    (activeTab?.kind === "plugin-fixed" &&
+      activeTab.pluginId === CORE_PLUGIN_ID &&
+      activeTab.tabId === "info");
+  if (showsThreadInfo) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {threadInfo === null ? (
+          <ThreadInfoSkeleton />
+        ) : (
+          <ThreadInfo {...threadInfo} />
+        )}
+      </div>
+    );
+  }
+  switch (activeTab?.kind) {
+    case "workspace-file-preview":
+    case "host-file-preview":
+    case "thread-storage-file-preview":
+      return <FilePreviewLoading path={activeTab.path} copyPath={null} />;
+    case "git-diff":
+    case "plugin-fixed":
+    case "plugin-page-fixed":
+    case "plugin-panel":
+    case "plugin-detail":
+      return null;
+    default:
+      return <SecondaryPanelContentSkeleton />;
+  }
+}
+
+export function ThreadSecondaryPanelDrawerPlaceholder({
+  activeTab,
+  threadInfo,
+}: Pick<LazyThreadSecondaryPanelProps, "activeTab" | "threadInfo">) {
+  return (
+    <div
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-sidebar"
+      data-testid="thread-secondary-panel-drawer-placeholder"
+    >
+      <div aria-hidden className={cn("shrink-0", CHROME_ROW_HEIGHT_CLASS)} />
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <ThreadSecondaryPanelPlaceholderContent
+          activeTab={activeTab}
+          threadInfo={threadInfo}
+        />
+      </div>
+    </div>
+  );
+}
+
 type LazyThreadSecondaryPanelProps = ComponentProps<
   ThreadSecondaryPanelModule["ThreadSecondaryPanel"]
 > & {
-  /**
-   * What to show while the panel chunk loads in a drawer. Inline hosts get
-   * the placeholder `Panel` above; drawers pass their own skeleton so the
-   * body matches the surrounding content.
-   */
   drawerFallback: ReactNode;
+  threadInfo: ExperimentalThreadTabProps | null;
 };
 
-export function LazyThreadSecondaryPanel({
-  drawerFallback,
-  ...props
-}: LazyThreadSecondaryPanelProps) {
-  const fallback = props.renderAsDrawer ? (
-    drawerFallback
-  ) : (
-    <ThreadSecondaryPanelInlinePlaceholder
-      isOpen={props.isOpen}
-      isConversationCollapsed={props.isConversationCollapsed}
-      resizablePanelId={props.resizablePanelId}
+const ThreadSecondaryPanelSplit = defineSplit<LazyThreadSecondaryPanelProps>({
+  id: "thread-secondary-panel",
+  load: () =>
+    import("./ThreadSecondaryPanel").then(
+      (module) => module.ThreadSecondaryPanel,
+    ),
+  loading: ({ drawerFallback, ...props }) =>
+    props.renderAsDrawer ? (
+      drawerFallback
+    ) : (
+      <ThreadSecondaryPanelInlinePlaceholder
+        isOpen={props.isOpen}
+        isConversationCollapsed={props.isConversationCollapsed}
+        resizablePanelId={props.resizablePanelId}
+      >
+        <ThreadSecondaryPanelPlaceholderContent
+          activeTab={props.activeTab}
+          threadInfo={props.threadInfo}
+        />
+      </ThreadSecondaryPanelInlinePlaceholder>
+    ),
+  error: (props) =>
+    props.renderAsDrawer ? (
+      <SplitLoadFailure retry={props.retry} />
+    ) : (
+      <ThreadSecondaryPanelInlinePlaceholder
+        isOpen={props.isOpen}
+        isConversationCollapsed={props.isConversationCollapsed}
+        resizablePanelId={props.resizablePanelId}
+      >
+        <SplitLoadFailure retry={props.retry} />
+      </ThreadSecondaryPanelInlinePlaceholder>
+    ),
+  unmounted: (props) =>
+    props.renderAsDrawer ? null : (
+      <ThreadSecondaryPanelInlinePlaceholder
+        isOpen={false}
+        isConversationCollapsed={props.isConversationCollapsed}
+        resizablePanelId={props.resizablePanelId}
+      />
+    ),
+  mountWhen: (props) => props.isOpen,
+  keepMounted: true,
+  tier: "preload",
+});
+
+export const LazyThreadSecondaryPanel = Object.assign(
+  function ThreadSecondaryPanelWithTabWarmup(
+    props: LazyThreadSecondaryPanelProps,
+  ) {
+    useEffect(() => {
+      if (props.isOpen) {
+        for (const split of panelContentSplits) void split.preload();
+      }
+    }, [props.isOpen]);
+    return <ThreadSecondaryPanelSplit {...props} />;
+  },
+  ThreadSecondaryPanelSplit,
+);
+
+export function preloadThreadSecondaryPanel(): void {
+  void LazyThreadSecondaryPanel.preload();
+}
+
+export const LazyThreadTerminalPanel = defineSplit({
+  id: "thread-terminal-panel",
+  load: () => {
+    preloadTerminalModules();
+    return import("@/components/thread/terminal/ThreadTerminalPanel").then(
+      (module) => module.ThreadTerminalPanel,
+    );
+  },
+  loading: () => (
+    <div role="status" aria-label="Loading terminal">
+      <SecondaryPanelContentSkeleton />
+    </div>
+  ),
+  tier: "intent",
+});
+
+export const LazyBrowserTabDeck = defineSplit({
+  id: "browser-tab-deck",
+  load: () =>
+    import("./BrowserTabDeck").then((module) => module.BrowserTabDeck),
+  loading: () => null,
+  error: (props) =>
+    props.activeBrowserTabId === null ? null : (
+      <SplitLoadFailure retry={props.retry} />
+    ),
+  mountWhen: (props) => props.activeBrowserTabId !== null,
+  keepMounted: true,
+  tier: "intent",
+});
+
+export const LazyNewTabPage = defineSplit({
+  id: "new-tab-page",
+  load: () => import("./NewTabPage").then((module) => module.NewTabPage),
+  loading: () => (
+    <div role="status" aria-label="Loading new tab">
+      <SecondaryPanelContentSkeleton />
+    </div>
+  ),
+  tier: "intent",
+});
+
+export const LazyFilePreview = defineSplit({
+  id: "file-preview",
+  load: () => import("./FilePreview").then((module) => module.FilePreview),
+  loading: ({ path, copyPath, headerMode }) => (
+    <FilePreviewLoading
+      path={path}
+      copyPath={copyPath ?? null}
+      showHeader={(headerMode ?? "file") === "file"}
     />
-  );
-  return (
-    <Suspense fallback={fallback}>
-      <ThreadSecondaryPanelChunk {...props} />
-    </Suspense>
-  );
-}
+  ),
+  tier: "intent",
+});
 
-export function LazyThreadTerminalPanel(
-  props: ComponentProps<ThreadTerminalPanelModule["ThreadTerminalPanel"]>,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <ThreadTerminalPanelChunk {...props} />
-    </Suspense>
-  );
-}
+export const LazyWorkspaceFilePreviewTabContent = defineSplit({
+  id: "workspace-file-preview-tab",
+  load: () =>
+    import("./ThreadSecondaryPanelTabContent").then(
+      (module) => module.WorkspaceFilePreviewTabContent,
+    ),
+  loading: ({ activePath, copyPath }) => (
+    <FilePreviewLoading path={activePath} copyPath={copyPath ?? null} />
+  ),
+  tier: "preload",
+});
 
-export function LazyBrowserTabDeck(
-  props: ComponentProps<BrowserTabDeckModule["BrowserTabDeck"]>,
-) {
-  return (
-    <Suspense fallback={null}>
-      <BrowserTabDeckChunk {...props} />
-    </Suspense>
-  );
-}
+export const LazyHostFilePreviewTabContent = defineSplit({
+  id: "host-file-preview-tab",
+  load: () =>
+    import("./ThreadSecondaryPanelTabContent").then(
+      (module) => module.HostFilePreviewTabContent,
+    ),
+  loading: ({ activePath, copyPath }) => (
+    <FilePreviewLoading path={activePath} copyPath={copyPath ?? null} />
+  ),
+  tier: "preload",
+});
 
-export function LazyNewTabPage(
-  props: ComponentProps<NewTabPageModule["NewTabPage"]>,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <NewTabPageChunk {...props} />
-    </Suspense>
-  );
-}
+export const LazyHostScopedFilePreviewTabContent = defineSplit({
+  id: "host-scoped-file-preview-tab",
+  load: () =>
+    import("./ThreadSecondaryPanelTabContent").then(
+      (module) => module.HostScopedFilePreviewTabContent,
+    ),
+  loading: ({ activePath }) => (
+    <FilePreviewLoading path={activePath} copyPath={activePath} />
+  ),
+  tier: "preload",
+});
 
-export function LazyFilePreview(
-  props: ComponentProps<FilePreviewModule["FilePreview"]>,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <FilePreviewChunk {...props} />
-    </Suspense>
-  );
-}
+export const LazyProjectFilePreviewTabContent = defineSplit({
+  id: "project-file-preview-tab",
+  load: () =>
+    import("./ThreadSecondaryPanelTabContent").then(
+      (module) => module.ProjectFilePreviewTabContent,
+    ),
+  loading: ({ activePath, copyPath }) => (
+    <FilePreviewLoading path={activePath} copyPath={copyPath ?? null} />
+  ),
+  tier: "preload",
+});
 
-/**
- * The storage browser's `@pierre/trees` tree. Its model comes from the same
- * chunk (`useThreadStorageBrowser` imports it to build the model), so by the
- * time a caller has a model to render the chunk is already loaded and the
- * fallback shows for at most one commit.
- */
-export function LazyThreadStorageFileTree({
-  fallback,
-  ...props
-}: ComponentProps<ThreadStorageFileTreeModule["ThreadStorageFileTree"]> & {
-  fallback: ReactNode;
-}) {
-  return (
-    <Suspense fallback={fallback}>
-      <ThreadStorageFileTreeChunk {...props} />
-    </Suspense>
-  );
-}
+export const LazyThreadStorageFilePreviewTabContent = defineSplit({
+  id: "thread-storage-file-preview-tab",
+  load: () =>
+    import("./ThreadSecondaryPanelTabContent").then(
+      (module) => module.ThreadStorageFilePreviewTabContent,
+    ),
+  loading: ({ activePath, copyPath }) => (
+    <FilePreviewLoading path={activePath} copyPath={copyPath ?? null} />
+  ),
+  tier: "preload",
+});
 
-export function LazyWorkspaceFilePreviewTabContent(
-  props: ComponentProps<
-    ThreadSecondaryPanelTabContentModule["WorkspaceFilePreviewTabContent"]
-  >,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <WorkspaceFilePreviewTabContentChunk {...props} />
-    </Suspense>
-  );
-}
+export const LazyAttachmentFilePreviewTabContent = defineSplit({
+  id: "attachment-file-preview-tab",
+  load: () =>
+    import("./ThreadSecondaryPanelTabContent").then(
+      (module) => module.AttachmentFilePreviewTabContent,
+    ),
+  loading: ({ name }) => <FilePreviewLoading path={name} copyPath={null} />,
+  tier: "intent",
+});
 
-export function LazyHostFilePreviewTabContent(
-  props: ComponentProps<
-    ThreadSecondaryPanelTabContentModule["HostFilePreviewTabContent"]
-  >,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <HostFilePreviewTabContentChunk {...props} />
-    </Suspense>
-  );
-}
-
-export function LazyHostScopedFilePreviewTabContent(
-  props: ComponentProps<
-    ThreadSecondaryPanelTabContentModule["HostScopedFilePreviewTabContent"]
-  >,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <HostScopedFilePreviewTabContentChunk {...props} />
-    </Suspense>
-  );
-}
-
-export function LazyProjectFilePreviewTabContent(
-  props: ComponentProps<
-    ThreadSecondaryPanelTabContentModule["ProjectFilePreviewTabContent"]
-  >,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <ProjectFilePreviewTabContentChunk {...props} />
-    </Suspense>
-  );
-}
-
-export function LazyThreadStorageFilePreviewTabContent(
-  props: ComponentProps<
-    ThreadSecondaryPanelTabContentModule["ThreadStorageFilePreviewTabContent"]
-  >,
-) {
-  return (
-    <Suspense fallback={<SecondaryPanelContentSkeleton />}>
-      <ThreadStorageFilePreviewTabContentChunk {...props} />
-    </Suspense>
-  );
-}
+const panelContentSplits = [
+  LazyBrowserTabDeck,
+  LazyThreadTerminalPanel,
+  LazyNewTabPage,
+  LazyFilePreview,
+  LazyWorkspaceFilePreviewTabContent,
+  LazyHostFilePreviewTabContent,
+  LazyHostScopedFilePreviewTabContent,
+  LazyProjectFilePreviewTabContent,
+  LazyThreadStorageFilePreviewTabContent,
+  LazyAttachmentFilePreviewTabContent,
+];

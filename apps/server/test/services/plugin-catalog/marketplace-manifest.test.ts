@@ -1,17 +1,25 @@
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  catalogRangeForInstalledSource,
+  entryOverview,
+  entryScreenshotUrls,
+  resolveEntryScreenshots,
   entryRepositoryUrl,
   entrySourceDisplay,
+  marketplaceEntryCategory,
+  marketplaceEntryCollections,
+  marketplaceCollections,
   parseMarketplaceManifest,
   resolveEntryIcon,
   resolvedEntrySource,
   type MarketplaceEntry,
 } from "../../../src/services/plugin-catalog/marketplace-manifest.js";
-import { BUNDLED_CURATED_MARKETPLACE } from "../../../src/services/plugin-catalog/curated-marketplace.js";
 
 const MANIFEST_URL = "https://getbb.app/marketplace/v1/marketplace.json";
+const MANIFEST_V2_URL = "https://getbb.app/marketplace/v2/marketplace.json";
 
 const publishedSchemaShape = z.object({
   $defs: z.object({
@@ -65,6 +73,19 @@ function manifest(plugins: unknown[]): unknown {
   };
 }
 
+function manifestV2(
+  plugins: unknown[],
+  overrides: Record<string, unknown> = {},
+): unknown {
+  return {
+    schemaVersion: 2,
+    name: "bb-community",
+    displayName: "BB Community",
+    plugins,
+    ...overrides,
+  };
+}
+
 function parse(plugins: unknown[]) {
   return parseMarketplaceManifest(manifest(plugins), "manifest");
 }
@@ -76,8 +97,8 @@ function firstEntry(plugins: unknown[]): MarketplaceEntry {
 }
 
 describe("marketplace manifest schema", () => {
-  it("accepts a fully populated entry", () => {
-    const parsed = parse([
+  it("parses a fully populated v1 fixture without changes", () => {
+    const fixture = manifest([
       entry({
         icon: { url: "./icons/widgets.svg" },
         tags: ["interface", "threads"],
@@ -88,16 +109,226 @@ describe("marketplace manifest schema", () => {
         },
       }),
     ]);
-    expect(parsed.plugins).toHaveLength(1);
+    expect(parseMarketplaceManifest(fixture, "manifest")).toEqual(fixture);
   });
 
   it("rejects a schemaVersion it does not implement", () => {
     expect(() =>
       parseMarketplaceManifest(
-        { ...(manifest([entry()]) as object), schemaVersion: 2 },
+        { ...(manifest([entry()]) as object), schemaVersion: 3 },
         "manifest",
       ),
-    ).toThrow(/unknown schemaVersion 2/);
+    ).toThrow(/unknown schemaVersion 3/);
+  });
+
+  describe("version 2", () => {
+    it("parses all discovery fields", () => {
+      const parsed = parseMarketplaceManifest(
+        manifestV2(
+          [
+            entry({
+              category: "thread-content",
+              screenshots: ["./screenshots/widgets/widgets.png"],
+              publishedAt: "2026-08-20T11:47:04-07:00",
+              updatedAt: "2026-08-27T16:12:00Z",
+            }),
+          ],
+          {
+            categories: [
+              {
+                id: "thread-content",
+                displayName: "Document thread tools",
+                description: "Tools for an open thread.",
+              },
+            ],
+            collections: [
+              {
+                id: "new-and-notable",
+                displayName: "New & notable",
+                pluginIds: ["missing-plugin", "widgets"],
+              },
+            ],
+          },
+        ),
+        "manifest",
+      );
+      const parsedEntry = parsed.plugins[0];
+      if (parsedEntry === undefined) throw new Error("entry missing");
+      expect(marketplaceEntryCategory(parsed, parsedEntry)).toMatchObject({
+        id: "thread-content",
+        displayName: "Document thread tools",
+      });
+      expect(marketplaceEntryCollections(parsed, parsedEntry.id)).toEqual([
+        { id: "new-and-notable", rank: 0 },
+      ]);
+      expect(marketplaceEntryCollections(parsed, "missing-plugin")).toEqual([]);
+      expect(marketplaceCollections(parsed)).toEqual([
+        {
+          id: "new-and-notable",
+          displayName: "New & notable",
+          pluginIds: ["widgets"],
+        },
+      ]);
+      expect(
+        entryScreenshotUrls(parsedEntry, {
+          kind: "url",
+          manifestUrl: MANIFEST_V2_URL,
+        }),
+      ).toEqual([
+        "https://getbb.app/marketplace/v2/screenshots/widgets/widgets.png",
+      ]);
+    });
+
+    it("keeps an overview text at the cap and drops a longer one with a warning", () => {
+      const warnings: string[] = [];
+      const atCap = `${"é".repeat(4000)}\n`;
+      const parsed = parseMarketplaceManifest(
+        manifestV2([
+          entry({ overview: atCap }),
+          entry({ id: "long", overview: `${"a".repeat(4001)}\n` }),
+        ]),
+        "manifest",
+      );
+      const [capped, long] = parsed.plugins;
+      if (capped === undefined || long === undefined) {
+        throw new Error("entries missing");
+      }
+      expect(entryOverview(capped, (message) => warnings.push(message))).toBe(
+        atCap,
+      );
+      expect(entryOverview(long, (message) => warnings.push(message))).toBe(
+        undefined,
+      );
+      expect(warnings).toEqual([
+        expect.stringContaining('entry "long" overview text was skipped'),
+      ]);
+    });
+
+    it("accepts omitted discovery fields and ignores unknown keys", () => {
+      const parsed = parseMarketplaceManifest(
+        manifestV2(
+          [
+            entry({
+              futureEntryField: true,
+              icon: { url: "./icons/widgets.svg", futureIconField: true },
+              author: { name: "Acme", futureAuthorField: true },
+            }),
+          ],
+          { futureManifestField: true },
+        ),
+        "manifest",
+      );
+      expect(parsed).not.toHaveProperty("futureManifestField");
+      expect(parsed).not.toHaveProperty("categories");
+      expect(parsed).not.toHaveProperty("collections");
+      expect(parsed.plugins[0]).not.toHaveProperty("futureEntryField");
+      expect(parsed.plugins[0]?.icon).toEqual({ url: "./icons/widgets.svg" });
+      expect(parsed.plugins[0]?.author).toEqual({ name: "Acme" });
+    });
+
+    it("skips an invalid semver entry with a warning", () => {
+      const warnings: string[] = [];
+      const parsed = parseMarketplaceManifest(
+        manifestV2([
+          entry({
+            id: "invalid-range",
+            source: {
+              npm: { package: "bb-plugin-invalid", range: "not-semver" },
+            },
+          }),
+          entry(),
+        ]),
+        "manifest",
+        (message) => warnings.push(message),
+      );
+
+      expect(parsed.plugins.map((plugin) => plugin.id)).toEqual(["widgets"]);
+      expect(warnings).toEqual([
+        expect.stringContaining('entry "invalid-range" was skipped'),
+      ]);
+    });
+
+    it("serves a git or path marketplace's relative screenshot from the stored copy", () => {
+      const parsed = parseMarketplaceManifest(
+        manifestV2([
+          entry({
+            screenshots: [
+              "./screenshots/widgets/widgets.png",
+              "./screenshots/widgets/settings.png",
+              "https://example.com/widgets/remote.png",
+            ],
+          }),
+        ]),
+        "manifest",
+      );
+      const parsedEntry = parsed.plugins[0];
+      if (parsedEntry === undefined) throw new Error("entry missing");
+      const base = {
+        kind: "dir",
+        root: "/tmp/marketplace",
+        marketplaceName: "acme",
+      } as const;
+
+      expect(resolveEntryScreenshots(parsedEntry, base)).toEqual([
+        {
+          kind: "local",
+          position: 0,
+          path: join(
+            "/tmp/marketplace",
+            "screenshots",
+            "widgets",
+            "widgets.png",
+          ),
+          relativePath: "screenshots/widgets/widgets.png",
+        },
+        {
+          kind: "local",
+          position: 1,
+          path: join(
+            "/tmp/marketplace",
+            "screenshots",
+            "widgets",
+            "settings.png",
+          ),
+          relativePath: "screenshots/widgets/settings.png",
+        },
+        {
+          kind: "remote",
+          position: 2,
+          url: "https://example.com/widgets/remote.png",
+        },
+      ]);
+
+      expect(entryScreenshotUrls(parsedEntry, base)).toEqual([
+        "https://example.com/widgets/remote.png",
+      ]);
+
+      expect(
+        entryScreenshotUrls(
+          parsedEntry,
+          base,
+          new Map([[1, { contentHash: "abc123" }]]),
+        ),
+      ).toEqual([
+        "/api/v1/plugin-catalog/screenshots/acme/widgets/1?h=abc123",
+        "https://example.com/widgets/remote.png",
+      ]);
+    });
+    it("rejects a relative screenshot that leaves the marketplace", () => {
+      const parsed = parseMarketplaceManifest(
+        manifestV2([entry({ screenshots: ["./screenshots/widgets/a.png"] })]),
+        "manifest",
+      );
+      const parsedEntry = parsed.plugins[0];
+      if (parsedEntry === undefined) throw new Error("entry missing");
+
+      expect(() =>
+        resolveEntryScreenshots(
+          { ...parsedEntry, screenshots: ["./screenshots/x/..%2F..%2Fetc"] },
+          { kind: "dir", root: "/tmp/marketplace", marketplaceName: "acme" },
+        ),
+      ).toThrow();
+    });
   });
 
   it("rejects unknown fields anywhere in the document", () => {
@@ -166,20 +397,19 @@ describe("marketplace manifest schema", () => {
       expect(
         resolveEntryIcon(
           firstEntry([entry({ icon: { url: "./icons/widgets.svg" } })]),
-          { kind: "dir", root: "/checkout" },
+          { kind: "dir", root: "/checkout", marketplaceName: "acme" },
         ),
       ).toEqual({
         kind: "local",
-        path: "/checkout/icons/widgets.svg",
+        path: join("/checkout", "icons", "widgets.svg"),
         relativePath: "icons/widgets.svg",
       });
-      // An absolute icon URL stays remote even for a local marketplace.
       expect(
         resolveEntryIcon(
           firstEntry([
             entry({ icon: { url: "https://cdn.example/widgets.svg" } }),
           ]),
-          { kind: "dir", root: "/checkout" },
+          { kind: "dir", root: "/checkout", marketplaceName: "acme" },
         ),
       ).toEqual({ kind: "remote", url: "https://cdn.example/widgets.svg" });
     });
@@ -277,6 +507,41 @@ describe("marketplace manifest schema", () => {
       }
     });
 
+    it("follows a catalog range only for the installed repository, subdirectory, and tag prefix", () => {
+      const ranged = firstEntry([
+        entry({
+          source: {
+            git: {
+              url: "https://github.com/acme/plugins.git",
+              range: ">=0.2.0 <0.4.0",
+              tagPrefix: "widgets/",
+              subdir: "./plugins/widgets",
+            },
+          },
+        }),
+      ]);
+      const installed = {
+        sourceKind: "git" as const,
+        sourceNpmPackage: null,
+        sourceGitUrl: "https://github.com/acme/plugins.git",
+        sourceGitSubdirectory: "plugins/widgets",
+        sourceGitTagPrefix: "widgets/",
+      };
+
+      expect(catalogRangeForInstalledSource(ranged, installed)).toBe(
+        ">=0.2.0 <0.4.0",
+      );
+      for (const moved of [
+        { sourceGitUrl: "https://github.com/someone-else/plugins.git" },
+        { sourceGitSubdirectory: "plugins/other" },
+        { sourceGitTagPrefix: "" },
+      ]) {
+        expect(
+          catalogRangeForInstalledSource(ranged, { ...installed, ...moved }),
+        ).toBeNull();
+      }
+    });
+
     it("accepts a git range entry and rejects one that also names a ref", () => {
       const ranged = firstEntry([
         entry({
@@ -299,8 +564,6 @@ describe("marketplace manifest schema", () => {
         "git:https://github.com/acme/plugins.git@^1.0.0#plugins/widgets (tags widgets/vX.Y.Z)",
       );
 
-      // ref and range are mutually exclusive, and a range entry still needs
-      // one of them.
       for (const git of [
         {
           url: "https://github.com/acme/plugins.git",
@@ -377,12 +640,6 @@ describe("marketplace manifest schema", () => {
   });
 
   describe("repository url", () => {
-    it("links a git repository without its .git suffix", () => {
-      expect(entryRepositoryUrl(firstEntry([entry()]))).toBe(
-        "https://github.com/acme/plugins",
-      );
-    });
-
     it("links a GitHub subdirectory to its tree, other hosts to the root", () => {
       const github = firstEntry([
         entry({
@@ -412,8 +669,6 @@ describe("marketplace manifest schema", () => {
       expect(entryRepositoryUrl(gitlab)).toBe(
         "https://gitlab.com/acme/plugins",
       );
-      // `#` and `?` pass the subdirectory check; raw they would change the
-      // URL's meaning.
       const reserved = firstEntry([
         entry({
           source: {
@@ -455,10 +710,6 @@ describe("marketplace manifest schema", () => {
   });
 
   describe("engines policy", () => {
-    // A listing no longer declares compatibility: the ranges live in the
-    // plugin's own package.json and the install pipeline enforces them there.
-    // The entry schema is strict, so a stale listing fails loudly rather than
-    // carrying a range bb would silently ignore.
     it("refuses an entry that declares engine ranges", () => {
       for (const engines of [
         { bb: ">=1.0.0" },
@@ -468,11 +719,5 @@ describe("marketplace manifest schema", () => {
         expect(() => parse([entry({ engines })])).toThrow(/engines/u);
       }
     });
-  });
-
-  it("validates the bundled seed snapshot", () => {
-    expect(() =>
-      parseMarketplaceManifest(BUNDLED_CURATED_MARKETPLACE, "bundled snapshot"),
-    ).not.toThrow();
   });
 });

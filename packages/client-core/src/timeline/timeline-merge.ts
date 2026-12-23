@@ -8,14 +8,16 @@ import { isOptimisticTimelineRowId } from "./optimistic-timeline-row.js";
 type NullableTimelinePaginationCursor = TimelinePaginationCursor | null;
 
 export interface LoadedTimelineState {
-  /** Inclusive end of the latest server window already merged into `rows`. */
+  historySnapshot: string | null;
   latestWindowEndSequence: number | null;
   olderCursor: NullableTimelinePaginationCursor;
   rows: TimelineRow[];
+  scrollbackRowIds: ReadonlySet<string>;
   surfaceKey: string;
 }
 
 interface BuildLoadedTimelineStateArgs {
+  historySnapshot: string | null;
   latestWindowEndSequence: number | null;
   latestRows: TimelineRow[];
   olderCursor: NullableTimelinePaginationCursor;
@@ -27,25 +29,22 @@ interface AreTimelinePaginationCursorsEqualArgs {
   right: NullableTimelinePaginationCursor;
 }
 
-interface MergeLatestTimelineRowsArgs {
+interface MergeRetainedTimelineRowsArgs {
   latestRows: readonly TimelineRow[];
-  latestWindowStartSequence: number;
-  loadedRows: TimelineRow[];
+  loadedRowCount: number;
+  rowsToRetain: readonly TimelineRow[];
+  sharedLoadedRowsById: ReadonlyMap<string, TimelineRow>;
 }
 
-interface MergeLatestTimelineRowsResult {
+interface TimelineRowsMergeResult {
   canMerge: boolean;
+  droppedLoadedRows: boolean;
   rows: TimelineRow[];
-}
-
-interface TimelineRowIdentityEntry {
-  row: TimelineRow;
-  signature: string;
 }
 
 interface PreserveTimelineRowIdentityArgs {
   nextRows: readonly TimelineRow[];
-  previousRows: readonly TimelineRow[];
+  previousRowsById: ReadonlyMap<string, TimelineRow>;
 }
 
 interface AreTimelineRowReferencesEqualArgs {
@@ -64,22 +63,49 @@ interface MergeLoadedTimelineWithLatestArgs {
   surfaceKey: string;
 }
 
+interface MergeLatestIntoLoadedRowsArgs {
+  current: LoadedTimelineState;
+  latestRows: readonly TimelineRow[];
+  latestTimeline: ThreadTimelineResponse;
+}
+
 interface RecoverLoadedTimelineAfterStaleCursorArgs {
   current: LoadedTimelineState;
   latestTimeline: ThreadTimelineResponse;
   surfaceKey: string;
 }
 
+export function resolveLoadedTimelineSurfaceKey(
+  baseSurfaceKey: string,
+  latestTimeline:
+    | Pick<
+        ThreadTimelineResponse,
+        "completedTurnDisplay" | "contextBoundarySeq"
+      >
+    | undefined,
+): string {
+  if (latestTimeline === undefined) {
+    return baseSurfaceKey;
+  }
+  const displaySurfaceKey = `${baseSurfaceKey}:completed-turns:${latestTimeline.completedTurnDisplay}`;
+  return latestTimeline.contextBoundarySeq === null
+    ? displaySurfaceKey
+    : `${displaySurfaceKey}:context-boundary:${latestTimeline.contextBoundarySeq}`;
+}
+
 export function buildLoadedTimelineState({
+  historySnapshot,
   latestWindowEndSequence,
   latestRows,
   olderCursor,
   surfaceKey,
 }: BuildLoadedTimelineStateArgs): LoadedTimelineState {
   return {
+    historySnapshot,
     latestWindowEndSequence,
     olderCursor,
     rows: latestRows,
+    scrollbackRowIds: new Set(),
     surfaceKey,
   };
 }
@@ -120,39 +146,33 @@ function timelineRowIdentitySignature(row: TimelineRow): string {
     row.sourceSeqEnd,
     row.startedAt,
     row.createdAt,
-    // Acceptance is projected onto the original message row without extending
-    // its source sequence range. Include the request fields so a refetch swaps
-    // a pending row for the accepted one instead of preserving stale identity.
     turnRequest?.isGrouped,
     turnRequest?.kind,
     turnRequest?.status,
   ].join("\u001f");
 }
 
-function buildTimelineRowIdentityMap(
-  rows: readonly TimelineRow[],
-): ReadonlyMap<string, TimelineRowIdentityEntry> {
-  const rowsById = new Map<string, TimelineRowIdentityEntry>();
-  for (const row of rows) {
-    rowsById.set(row.id, {
-      row,
-      signature: timelineRowIdentitySignature(row),
-    });
-  }
-  return rowsById;
-}
+const equivalentRowCopies = new WeakMap<TimelineRow, WeakSet<TimelineRow>>();
 
 function preserveTimelineRowIdentity({
   nextRows,
-  previousRows,
+  previousRowsById,
 }: PreserveTimelineRowIdentityArgs): TimelineRow[] {
-  const previousRowsById = buildTimelineRowIdentityMap(previousRows);
   return nextRows.map((row) => {
     const previous = previousRowsById.get(row.id);
-    if (previous && previous.signature === timelineRowIdentitySignature(row)) {
-      return previous.row;
+    if (previous === undefined || previous === row) return row;
+    const copies = equivalentRowCopies.get(previous);
+    if (copies?.has(row)) return previous;
+    if (
+      timelineRowIdentitySignature(previous) !==
+        timelineRowIdentitySignature(row) ||
+      JSON.stringify(previous) !== JSON.stringify(row)
+    ) {
+      return row;
     }
-    return row;
+    if (copies) copies.add(row);
+    else equivalentRowCopies.set(previous, new WeakSet([row]));
+    return previous;
   });
 }
 
@@ -164,81 +184,152 @@ function areTimelineRowReferencesEqual({
   return left.every((row, index) => row === right[index]);
 }
 
+const selfJoinedTimelineRows = new WeakSet<TimelineRow>();
+
+function joinOlderTimelineRowChildren(
+  older: TimelineRow,
+  loaded: TimelineRow,
+): TimelineRow {
+  if (older === loaded && selfJoinedTimelineRows.has(loaded)) {
+    return loaded;
+  }
+  let joined = loaded;
+  if (
+    older.kind === "turn" &&
+    loaded.kind === "turn" &&
+    older.children !== null &&
+    loaded.children !== null
+  ) {
+    const children = prependOlderTimelineRows({
+      olderRows: older.children,
+      loadedRows: loaded.children,
+    });
+    if (
+      !areTimelineRowReferencesEqual({
+        left: children,
+        right: loaded.children,
+      })
+    ) {
+      joined = {
+        ...loaded,
+        children,
+      };
+    }
+  } else if (
+    older.kind === "work" &&
+    older.workKind === "delegation" &&
+    loaded.kind === "work" &&
+    loaded.workKind === "delegation" &&
+    older.childRows !== null &&
+    loaded.childRows !== null
+  ) {
+    const childRows = prependOlderTimelineRows({
+      olderRows: older.childRows,
+      loadedRows: loaded.childRows,
+    });
+    if (
+      !areTimelineRowReferencesEqual({
+        left: childRows,
+        right: loaded.childRows,
+      })
+    ) {
+      joined = {
+        ...loaded,
+        childRows,
+      };
+    }
+  }
+  if (older === loaded) {
+    selfJoinedTimelineRows.add(joined);
+  }
+  return joined;
+}
+
 export function prependOlderTimelineRows({
   loadedRows,
   olderRows,
 }: PrependOlderTimelineRowsArgs): TimelineRow[] {
+  const uniqueLoadedRows: TimelineRow[] = [];
+  appendTimelineRowsPreservingOrder(uniqueLoadedRows, loadedRows);
+  const loadedIds = new Set(uniqueLoadedRows.map((row) => row.id));
+  const olderById = new Map<string, TimelineRow>();
   const rows: TimelineRow[] = [];
-  appendTimelineRowsPreservingOrder(rows, olderRows);
-  appendTimelineRowsPreservingOrder(rows, loadedRows);
+  for (const row of olderRows) {
+    if (olderById.has(row.id)) {
+      continue;
+    }
+    olderById.set(row.id, row);
+    if (!loadedIds.has(row.id)) {
+      rows.push(row);
+    }
+  }
+  for (const loaded of uniqueLoadedRows) {
+    const older = olderById.get(loaded.id);
+    rows.push(
+      older === undefined
+        ? loaded
+        : joinOlderTimelineRowChildren(older, loaded),
+    );
+  }
   return rows;
 }
 
-export function mergeLatestTimelineRows({
-  latestRows,
-  latestWindowStartSequence,
-  loadedRows: retainedRows,
-}: MergeLatestTimelineRowsArgs): MergeLatestTimelineRowsResult {
-  // Optimistic rows are carried by `latestRows` (they are written into the
-  // timeline cache) and disappear from it once the server's real row lands.
-  // Retaining a copy here would survive that swap: an id minted client-side
-  // never overlaps a server id, so the no-overlap branch below would append
-  // the server row *after* the stale optimistic one and the message would
-  // render twice. This is only observable when nothing else overlaps — a
-  // thread whose first message is being sent, e.g. a fresh side chat.
-  const loadedRows = retainedRows.some((row) =>
-    isOptimisticTimelineRowId(row.id),
-  )
-    ? retainedRows.filter((row) => !isOptimisticTimelineRowId(row.id))
-    : retainedRows;
+interface PrependLoadedTimelinePageArgs {
+  current: LoadedTimelineState;
+  olderCursor: NullableTimelinePaginationCursor;
+  olderRows: readonly TimelineRow[];
+}
 
+export function prependLoadedTimelinePage({
+  current,
+  olderCursor,
+  olderRows,
+}: PrependLoadedTimelinePageArgs): LoadedTimelineState {
+  const loadedIds = new Set(current.rows.map((row) => row.id));
+  const scrollbackRowIds = new Set(current.scrollbackRowIds);
+  for (const row of olderRows) {
+    if (!loadedIds.has(row.id)) scrollbackRowIds.add(row.id);
+  }
+  return {
+    ...current,
+    olderCursor,
+    rows: prependOlderTimelineRows({ loadedRows: current.rows, olderRows }),
+    scrollbackRowIds,
+  };
+}
+
+function mergeRetainedTimelineRows({
+  latestRows,
+  loadedRowCount,
+  rowsToRetain,
+  sharedLoadedRowsById,
+}: MergeRetainedTimelineRowsArgs): TimelineRowsMergeResult {
   const identityPreservedLatestRows = preserveTimelineRowIdentity({
     nextRows: latestRows,
-    previousRows: loadedRows,
+    previousRowsById: sharedLoadedRowsById,
   });
-
-  if (loadedRows.length === 0) {
+  const latestRowsById = new Map(
+    identityPreservedLatestRows.map((row) => [row.id, row]),
+  );
+  const loadedSharedIds = [...sharedLoadedRowsById.keys()];
+  const latestSharedIds = identityPreservedLatestRows.flatMap((row) =>
+    sharedLoadedRowsById.has(row.id) ? [row.id] : [],
+  );
+  if (
+    loadedSharedIds.length !== latestSharedIds.length ||
+    loadedSharedIds.some((id, index) => id !== latestSharedIds[index])
+  ) {
     return {
-      canMerge: true,
+      canMerge: false,
+      droppedLoadedRows: true,
       rows: identityPreservedLatestRows,
     };
   }
 
-  const latestRowsById = new Map(
-    identityPreservedLatestRows.map((row) => [row.id, row]),
-  );
-  // The latest response is authoritative only from its raw sequence boundary
-  // onward. Keep every older row regardless of its kind. A row crossing the
-  // boundary is kept only when the new projection carries the same identity,
-  // in which case its value is replaced in place below.
-  const rowsToRetain = loadedRows.filter(
-    (row) =>
-      row.sourceSeqEnd < latestWindowStartSequence ||
-      latestRowsById.has(row.id),
-  );
-  const retainedRowIds = new Set(rowsToRetain.map((row) => row.id));
-  const loadedCommonIds = rowsToRetain.flatMap((row) =>
-    latestRowsById.has(row.id) ? [row.id] : [],
-  );
-  const latestCommonIds = identityPreservedLatestRows.flatMap((row) =>
-    retainedRowIds.has(row.id) ? [row.id] : [],
-  );
-  if (
-    loadedCommonIds.length !== latestCommonIds.length ||
-    loadedCommonIds.some((id, index) => id !== latestCommonIds[index])
-  ) {
-    // The two projections disagree about row order. There is no unambiguous
-    // splice, so the caller must rebuild from the authoritative latest page.
-    return { canMerge: false, rows: identityPreservedLatestRows };
-  }
-
-  // New latest rows belong immediately before their next shared row. This
-  // preserves the old position of a straddling row (and therefore older rows
-  // around it), while still honoring server order for newly projected rows.
   const rowsBeforeSharedId = new Map<string, TimelineRow[]>();
   let pendingRows: TimelineRow[] = [];
   for (const row of identityPreservedLatestRows) {
-    if (!retainedRowIds.has(row.id)) {
+    if (!sharedLoadedRowsById.has(row.id)) {
       pendingRows.push(row);
       continue;
     }
@@ -257,51 +348,17 @@ export function mergeLatestTimelineRows({
     rows.push(latestRowsById.get(row.id) ?? row);
   }
   rows.push(...pendingRows);
-  if (areTimelineRowReferencesEqual({ left: loadedRows, right: rows })) {
-    return {
-      canMerge: true,
-      rows: loadedRows,
-    };
-  }
-
   return {
     canMerge: true,
+    droppedLoadedRows: rowsToRetain.length < loadedRowCount,
     rows,
   };
 }
 
-/**
- * First event sequence a window covers. Every pagination cursor names the first
- * sequence the page that issued it covered — that is what makes older pages
- * chain — so the cursor is the exact lower bound of the window it arrived with.
- * No cursor means the page reached the start of the thread.
- */
 function timelineWindowStartSequence(timeline: ThreadTimelineResponse): number {
   return timeline.timelinePage.olderCursor?.anchorSeq ?? 0;
 }
 
-/**
- * Whether the fresh window continues the loaded one, in raw event sequences.
- *
- * Rows cannot answer this, in three separate ways:
- *
- * - Most events never become a row — `turn/completed`, token-usage and
- *   rate-limit updates — so the distance from the last loaded row to the next
- *   window is routinely non-zero while the history is in fact continuous. A
- *   follow-up submitted on a budgeted thread lands exactly here: the prompt
- *   opens the next window one sequence past a `turn/completed` that is not a
- *   row.
- * - Rows are ordered by where they start, not where they end, so the last row
- *   is not the one that reaches furthest. A turn summary spans its whole turn
- *   while shorter rows that begin later sort after it.
- * - A window's first row can start *below* the window, because the projection
- *   backfills a turn's `turn/started` row from under the cut.
- *
- * Each shape reports a break that is not there, and the caller answers a break
- * by dropping every loaded page — the timeline visibly truncates to the newest
- * window and refills as auto-load pages it back. The sequences the server
- * states outright have none of these failure modes.
- */
 function timelineWindowsAreContiguous(
   current: LoadedTimelineState,
   latestTimeline: ThreadTimelineResponse,
@@ -321,7 +378,108 @@ function mergeLoadedTimelineOlderCursor(
   if (current === null || latest === null) {
     return null;
   }
-  return latest.anchorSeq <= current.anchorSeq ? latest : current;
+  return latest.anchorSeq < current.anchorSeq ? latest : current;
+}
+
+function applyOlderRowUpdates(
+  rows: TimelineRow[],
+  updates: readonly TimelineRow[] | undefined,
+): TimelineRow[] {
+  if (updates === undefined) {
+    return rows;
+  }
+  const updatesById = new Map(updates.map((row) => [row.id, row]));
+  return rows.map((row) => {
+    const update = updatesById.get(row.id);
+    return update === undefined
+      ? row
+      : joinOlderTimelineRowChildren(row, update);
+  });
+}
+
+function mergeLatestIntoLoadedRows({
+  current,
+  latestRows,
+  latestTimeline,
+}: MergeLatestIntoLoadedRowsArgs): TimelineRowsMergeResult {
+  const { olderCursor, olderRowUpdates, olderRowsSourceSeqEnd } =
+    latestTimeline.timelinePage;
+  const loadedEnd = current.latestWindowEndSequence ?? 0;
+  if (olderRowsSourceSeqEnd !== null && olderRowsSourceSeqEnd > loadedEnd) {
+    return { canMerge: false, droppedLoadedRows: true, rows: [...latestRows] };
+  }
+  const loadedRows = applyOlderRowUpdates(current.rows, olderRowUpdates).filter(
+    (row) => !isOptimisticTimelineRowId(row.id),
+  );
+  const windowStart = timelineWindowStartSequence(latestTimeline);
+  const latestRowIds = new Set(latestRows.map((row) => row.id));
+  const updatedRowIds = new Set(olderRowUpdates?.map((row) => row.id));
+  const isOlderThanWindow = (row: TimelineRow) =>
+    olderCursor !== null &&
+    (row.sourceSeqEnd < windowStart ||
+      (olderRowsSourceSeqEnd !== null &&
+        row.sourceSeqEnd <= olderRowsSourceSeqEnd) ||
+      updatedRowIds.has(row.id));
+  const rowsToRetain: TimelineRow[] = [];
+  const sharedLoadedRowsById = new Map<string, TimelineRow>();
+  for (const row of loadedRows) {
+    if (latestRowIds.has(row.id)) {
+      sharedLoadedRowsById.set(row.id, row);
+      rowsToRetain.push(row);
+    } else if (isOlderThanWindow(row)) {
+      rowsToRetain.push(row);
+    }
+  }
+  if (sharedLoadedRowsById.size === 0) {
+    return windowStart > loadedEnd
+      ? {
+          canMerge: true,
+          droppedLoadedRows: false,
+          rows: [...loadedRows, ...latestRows],
+        }
+      : { canMerge: false, droppedLoadedRows: true, rows: [...latestRows] };
+  }
+  const merge = mergeRetainedTimelineRows({
+    latestRows,
+    loadedRowCount: loadedRows.length,
+    rowsToRetain,
+    sharedLoadedRowsById,
+  });
+  return merge.canMerge &&
+    areTimelineRowReferencesEqual({ left: current.rows, right: merge.rows })
+    ? { ...merge, rows: current.rows }
+    : merge;
+}
+
+function loadedTimelineStateFromLatest(
+  latestTimeline: ThreadTimelineResponse,
+  surfaceKey: string,
+): LoadedTimelineState {
+  return buildLoadedTimelineState({
+    historySnapshot: latestTimeline.timelinePage.historySnapshot,
+    latestWindowEndSequence: latestTimeline.maxSeq,
+    olderCursor: latestTimeline.timelinePage.olderCursor,
+    latestRows: latestTimeline.rows,
+    surfaceKey,
+  });
+}
+
+function retainScrollbackRowIds(
+  current: ReadonlySet<string>,
+  latestRows: readonly TimelineRow[],
+  merge: TimelineRowsMergeResult,
+): ReadonlySet<string> {
+  if (
+    current.size === 0 ||
+    (!merge.droppedLoadedRows && !latestRows.some((row) => current.has(row.id)))
+  ) {
+    return current;
+  }
+  const retained = new Set(current);
+  for (const row of latestRows) retained.delete(row.id);
+  return merge.droppedLoadedRows
+    ? new Set(merge.rows.flatMap(({ id }) => (retained.has(id) ? [id] : [])))
+    : retained;
 }
 
 export function mergeLoadedTimelineWithLatest({
@@ -329,41 +487,74 @@ export function mergeLoadedTimelineWithLatest({
   latestTimeline,
   surfaceKey,
 }: MergeLoadedTimelineWithLatestArgs): LoadedTimelineState {
+  const latestHistorySnapshot = latestTimeline.timelinePage.historySnapshot;
   if (
     current.surfaceKey !== surfaceKey ||
     !timelineWindowsAreContiguous(current, latestTimeline)
   ) {
-    return buildLoadedTimelineState({
-      latestWindowEndSequence: latestTimeline.maxSeq,
-      latestRows: latestTimeline.rows,
-      olderCursor: latestTimeline.timelinePage.olderCursor,
-      surfaceKey,
-    });
+    return loadedTimelineStateFromLatest(latestTimeline, surfaceKey);
   }
 
-  const latestMerge = mergeLatestTimelineRows({
-    latestRows: latestTimeline.rows,
-    latestWindowStartSequence: timelineWindowStartSequence(latestTimeline),
-    loadedRows: current.rows,
+  const currentRowsById = new Map(current.rows.map((row) => [row.id, row]));
+  const latestRows = latestTimeline.rows.map((row) => {
+    const loaded = currentRowsById.get(row.id);
+    return loaded === undefined
+      ? row
+      : joinOlderTimelineRowChildren(loaded, row);
+  });
+  const latestMerge = mergeLatestIntoLoadedRows({
+    current,
+    latestRows,
+    latestTimeline,
   });
   if (!latestMerge.canMerge) {
-    return buildLoadedTimelineState({
-      latestWindowEndSequence: latestTimeline.maxSeq,
-      latestRows: latestTimeline.rows,
-      olderCursor: latestTimeline.timelinePage.olderCursor,
-      surfaceKey,
-    });
+    return loadedTimelineStateFromLatest(latestTimeline, surfaceKey);
   }
 
   return {
     ...current,
+    historySnapshot: latestHistorySnapshot,
     latestWindowEndSequence: latestTimeline.maxSeq,
-    olderCursor: mergeLoadedTimelineOlderCursor(
-      current.olderCursor,
-      latestTimeline.timelinePage.olderCursor,
-    ),
+    olderCursor: latestMerge.droppedLoadedRows
+      ? latestTimeline.timelinePage.olderCursor
+      : mergeLoadedTimelineOlderCursor(
+          current.olderCursor,
+          latestTimeline.timelinePage.olderCursor,
+        ),
     rows: latestMerge.rows,
+    scrollbackRowIds: retainScrollbackRowIds(
+      current.scrollbackRowIds,
+      latestRows,
+      latestMerge,
+    ),
   };
+}
+
+export const MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW = 200;
+
+interface ReleaseLoadedRowsAboveLatestWindowArgs {
+  current: LoadedTimelineState;
+  latestTimeline: ThreadTimelineResponse;
+  surfaceKey: string;
+}
+
+export function releaseLoadedRowsAboveLatestWindow({
+  current,
+  latestTimeline,
+  surfaceKey,
+}: ReleaseLoadedRowsAboveLatestWindowArgs): LoadedTimelineState {
+  const liveBacklog =
+    current.rows.length -
+    current.scrollbackRowIds.size -
+    latestTimeline.rows.length;
+  if (
+    current.surfaceKey !== surfaceKey ||
+    current.latestWindowEndSequence !== latestTimeline.maxSeq ||
+    liveBacklog <= MAX_LOADED_ROWS_ABOVE_LATEST_WINDOW
+  ) {
+    return current;
+  }
+  return loadedTimelineStateFromLatest(latestTimeline, surfaceKey);
 }
 
 export function recoverLoadedTimelineAfterStaleCursor({
@@ -371,33 +562,11 @@ export function recoverLoadedTimelineAfterStaleCursor({
   latestTimeline,
   surfaceKey,
 }: RecoverLoadedTimelineAfterStaleCursorArgs): LoadedTimelineState {
-  if (current.surfaceKey !== surfaceKey) {
-    return buildLoadedTimelineState({
-      latestWindowEndSequence: latestTimeline.maxSeq,
-      latestRows: latestTimeline.rows,
-      olderCursor: latestTimeline.timelinePage.olderCursor,
-      surfaceKey,
-    });
+  if (current.historySnapshot !== latestTimeline.timelinePage.historySnapshot) {
+    return loadedTimelineStateFromLatest(latestTimeline, surfaceKey);
   }
-
-  const latestMerge = mergeLatestTimelineRows({
-    latestRows: latestTimeline.rows,
-    latestWindowStartSequence: timelineWindowStartSequence(latestTimeline),
-    loadedRows: current.rows,
-  });
-  if (!latestMerge.canMerge) {
-    return buildLoadedTimelineState({
-      latestWindowEndSequence: latestTimeline.maxSeq,
-      latestRows: latestTimeline.rows,
-      olderCursor: latestTimeline.timelinePage.olderCursor,
-      surfaceKey,
-    });
-  }
-
   return {
-    latestWindowEndSequence: latestTimeline.maxSeq,
+    ...mergeLoadedTimelineWithLatest({ current, latestTimeline, surfaceKey }),
     olderCursor: latestTimeline.timelinePage.olderCursor,
-    rows: latestMerge.rows,
-    surfaceKey,
   };
 }

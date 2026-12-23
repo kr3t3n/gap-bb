@@ -6,15 +6,16 @@ import {
   rmSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
+  ApprovalPendingInteractionPayload,
   ClientTurnRequestId,
   PendingInteractionCreate,
   PendingInteractionResolution,
   ReasoningLevel,
+  UserQuestionPendingInteractionPayload,
   ThreadEvent,
   ToolCallRequest,
   ToolCallResponse,
@@ -26,15 +27,17 @@ import {
 } from "@bb/domain";
 import { resolvePreferredTestModel } from "@bb/test-helpers";
 import { createAgentRuntime } from "../runtime.js";
-import { PI_BRIDGE_SESSION_DIR_ENV } from "../pi/bridge/session-paths.js";
 import type {
-  AgentRuntime,
-  AgentRuntimeBridgeLaunch,
   AgentRuntimeExecutionOptions,
   AgentRuntimeSkillRoot,
 } from "../types.js";
 import { resolveIntegrationBridgeLaunch } from "./integration-provider-bridges.js";
 import {
+  withBridgeLaunch,
+  type LaunchBoundAgentRuntime,
+} from "./runtime-test-harness.js";
+import {
+  formatRuntimeErrorEvent,
   waitForRuntimeConditionUnsafe,
   waitForThreadTurnCompleted as waitForSharedThreadTurnCompleted,
   waitForThreadTurnStarted as waitForSharedThreadTurnStarted,
@@ -159,6 +162,13 @@ const runtimeOptionsTemplates = {
 
 const INTEGRATION_REASONING_LEVEL = "low" satisfies ReasoningLevel;
 const PI_CODING_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
+const PI_BRIDGE_SESSION_DIR_ENV = "BB_PI_BRIDGE_SESSION_DIR";
+
+function piAgentDir(): string {
+  return (
+    process.env[PI_CODING_AGENT_DIR_ENV] ?? join(homedir(), ".pi", "agent")
+  );
+}
 const resolvedIntegrationModelPromises = new Map<string, Promise<string>>();
 
 export function turnCompletedCount(events: ThreadEvent[]): number {
@@ -404,15 +414,13 @@ function findLatestErrorEvent(events: ThreadEvent[]): ErrorThreadEvent | null {
   return null;
 }
 
-function formatErrorEvent(event: ErrorThreadEvent): string {
-  const detail = event.detail ? ` detail=${event.detail}` : "";
-  return `${event.type}: ${event.message}${detail}`;
-}
-
 function formatInteractiveRequest(request: PendingInteractionCreate): string {
   if (isUserQuestionPendingInteractionPayload(request.payload)) {
     const firstQuestion = request.payload.questions[0];
     return `user_question:${previewText(firstQuestion?.prompt ?? "empty")}`;
+  }
+  if (!isApprovalPendingInteractionPayload(request.payload)) {
+    return `${request.payload.kind}:${previewText(request.payload.title)}`;
   }
 
   const { subject } = request.payload;
@@ -455,7 +463,7 @@ export function describeRuntimeDiagnostics(
 
   return [
     `Diagnostics: threadId=${args.threadId ?? "all"} events=${events.length} turnStarted=${turnStartedCount(events)} turnCompleted=${turnCompletedCount(events)}`,
-    `latestError=${latestError ? formatErrorEvent(latestError) : "none"}`,
+    `latestError=${latestError ? formatRuntimeErrorEvent(latestError) : "none"}`,
     `toolCalls=[${toolCalls || "none"}]`,
     `interactiveRequests=[${interactiveRequests || "none"}]`,
     `agentText=${JSON.stringify(agentText)}`,
@@ -472,7 +480,7 @@ function failOnRuntimeError(args: RuntimeDiagnosticsArgs): string | null {
   if (!latestError) {
     return null;
   }
-  return `${formatErrorEvent(latestError)}\n${describeRuntimeDiagnostics(args)}`;
+  return `${formatRuntimeErrorEvent(latestError)}\n${describeRuntimeDiagnostics(args)}`;
 }
 
 export function waitForRuntimeCondition(
@@ -660,7 +668,10 @@ async function resolveDefaultModelUncached(
   providerId: string,
   ctx: TestContext,
 ): Promise<string> {
-  const { models } = await ctx.runtime.listModels({ providerId });
+  const { models } = await ctx.runtime.listModels({
+    providerId,
+    contributedEnv: [],
+  });
   const model = resolvePreferredTestModel({
     models,
     providerId,
@@ -701,60 +712,44 @@ export function createTempFileName(prefix: string): string {
 }
 
 function expectSemanticApprovalRequest(
-  request: PendingInteractionCreate,
+  payload: ApprovalPendingInteractionPayload,
 ): void {
-  if (!isApprovalPendingInteractionPayload(request.payload)) {
-    throw new Error(
-      `Expected approval interactive request, got ${formatInteractiveRequest(
-        request,
-      )}`,
-    );
-  }
-
   expect(["command", "file_change", "permission_grant", "plan"]).toContain(
-    request.payload.subject.kind,
+    payload.subject.kind,
   );
-  switch (request.payload.subject.kind) {
+  switch (payload.subject.kind) {
     case "command":
-      expect(Array.isArray(request.payload.subject.actions)).toBe(true);
-      expect(request.payload.subject.sessionGrant).not.toBeUndefined();
+      expect(Array.isArray(payload.subject.actions)).toBe(true);
+      expect(payload.subject.sessionGrant).not.toBeUndefined();
       break;
     case "file_change":
-      expect(request.payload.subject.writeScope).not.toBeUndefined();
-      expect(request.payload.subject.sessionGrant).not.toBeUndefined();
+      expect(payload.subject.writeScope).not.toBeUndefined();
+      expect(payload.subject.sessionGrant).not.toBeUndefined();
       break;
     case "permission_grant":
-      expect(request.payload.subject.permissions).toBeDefined();
+      expect(payload.subject.permissions).toBeDefined();
       break;
     case "plan":
-      expect(request.payload.subject.plan.length).toBeGreaterThan(0);
+      expect(payload.subject.plan.length).toBeGreaterThan(0);
       break;
     case "tool_use":
-      expect(request.payload.subject.tool.length).toBeGreaterThan(0);
-      expect(
-        request.payload.subject.presentation.label.pending.length,
-      ).toBeGreaterThan(0);
+      expect(payload.subject.tool.length).toBeGreaterThan(0);
+      expect(payload.subject.presentation.label.pending.length).toBeGreaterThan(
+        0,
+      );
       break;
   }
-  expect(request.payload.availableDecisions.length).toBeGreaterThan(0);
-  for (const decision of request.payload.availableDecisions) {
+  expect(payload.availableDecisions.length).toBeGreaterThan(0);
+  for (const decision of payload.availableDecisions) {
     expect(["allow_once", "allow_for_session", "deny"]).toContain(decision);
   }
 }
 
 function expectSemanticUserQuestionRequest(
-  request: PendingInteractionCreate,
+  payload: UserQuestionPendingInteractionPayload,
 ): void {
-  if (!isUserQuestionPendingInteractionPayload(request.payload)) {
-    throw new Error(
-      `Expected user-question interactive request, got ${formatInteractiveRequest(
-        request,
-      )}`,
-    );
-  }
-
-  expect(request.payload.questions.length).toBeGreaterThan(0);
-  for (const question of request.payload.questions) {
+  expect(payload.questions.length).toBeGreaterThan(0);
+  for (const question of payload.questions) {
     expect(question.id.length).toBeGreaterThan(0);
     expect(question.prompt.length).toBeGreaterThan(0);
   }
@@ -763,16 +758,22 @@ function expectSemanticUserQuestionRequest(
 function expectSemanticInteractiveRequest(
   request: PendingInteractionCreate,
 ): void {
-  if (isApprovalPendingInteractionPayload(request.payload)) {
-    expectSemanticApprovalRequest(request);
-    return;
+  const { payload } = request;
+  switch (payload.kind) {
+    case "approval":
+      expectSemanticApprovalRequest(payload);
+      return;
+    case "user_question":
+      expectSemanticUserQuestionRequest(payload);
+      return;
+    default:
+      expect(payload.title.length).toBeGreaterThan(0);
+      return;
   }
-
-  expectSemanticUserQuestionRequest(request);
 }
 
 interface TestContext {
-  runtime: AgentRuntime;
+  runtime: LaunchBoundAgentRuntime;
   events: ThreadEvent[];
   toolCalls: ToolCallRequest[];
   interactiveRequests: PendingInteractionCreate[];
@@ -821,9 +822,7 @@ function preparePiAgentDir(args: PreparePiAgentDirArgs): string {
   const targetAgentDir = join(args.tmpDir, ".bb-pi-agent");
   mkdirSync(targetAgentDir, { recursive: true });
 
-  const sourceAgentDir = getAgentDir();
-  // Keep credentials/custom model metadata available while isolating mutable
-  // Pi prompts, extensions, settings, and session files per concurrent test.
+  const sourceAgentDir = piAgentDir();
   for (const fileName of ["auth.json", "models.json"]) {
     copyPiAgentFileIfPresent({
       fileName,
@@ -847,29 +846,6 @@ function createRuntimeProcessEnv(
   return {
     [PI_BRIDGE_SESSION_DIR_ENV]: sessionDir,
     [PI_CODING_AGENT_DIR_ENV]: preparePiAgentDir({ tmpDir: args.tmpDir }),
-  };
-}
-
-/**
- * The daemon receives a provider's `bridgeLaunch` on every command that can
- * start its process; the server attaches it. Tests call the runtime directly,
- * so the harness plays the server's part: each entry point that can launch a
- * provider gets the artifact this provider's plugin built, unless the caller
- * passed one explicitly. Without it a graduated provider has no bridge and
- * every call fails with "Unsupported provider".
- */
-function withBridgeLaunch(
-  runtime: AgentRuntime,
-  bridgeLaunch: AgentRuntimeBridgeLaunch,
-): AgentRuntime {
-  return {
-    ...runtime,
-    ensureProvider: (args) => runtime.ensureProvider({ bridgeLaunch, ...args }),
-    startThread: (args) => runtime.startThread({ bridgeLaunch, ...args }),
-    prepareThreadRewind: (args) =>
-      runtime.prepareThreadRewind({ bridgeLaunch, ...args }),
-    resumeThread: (args) => runtime.resumeThread({ bridgeLaunch, ...args }),
-    listModels: (args) => runtime.listModels({ bridgeLaunch, ...args }),
   };
 }
 
@@ -913,7 +889,6 @@ export function createTestRuntime(
     onStderr: () => {},
   });
 
-  // Every provider has a launch now, so every command carries one.
   return {
     runtime: withBridgeLaunch(
       runtime,
@@ -936,26 +911,39 @@ export function cleanup(ctx: TestContext): void {
 export async function createApprovalResolution(
   request: PendingInteractionCreate,
 ): Promise<PendingInteractionResolution> {
-  if (!isApprovalPendingInteractionPayload(request.payload)) {
-    throw new Error(
-      `Expected approval interactive request, got ${formatInteractiveRequest(
-        request,
-      )}`,
-    );
+  const { payload } = request;
+  switch (payload.kind) {
+    case "approval":
+      return {
+        decision: payload.availableDecisions.includes("allow_for_session")
+          ? "allow_for_session"
+          : "allow_once",
+        grantedPermissions:
+          payload.subject.kind === "permission_grant"
+            ? payload.subject.permissions
+            : payload.subject.kind === "command" ||
+                payload.subject.kind === "file_change"
+              ? payload.subject.sessionGrant
+              : null,
+      };
+    case "user_question":
+      return {
+        kind: "user_answer",
+        answers: Object.fromEntries(
+          payload.questions.map((question) => {
+            const first = question.options?.[0];
+            return [
+              question.id,
+              first === undefined
+                ? { selected: [], freeText: "ok" }
+                : { selected: [first.value] },
+            ];
+          }),
+        ),
+      };
+    default:
+      return { kind: "request_answer", value: { answered: true } };
   }
-
-  return {
-    decision: request.payload.availableDecisions.includes("allow_for_session")
-      ? "allow_for_session"
-      : "allow_once",
-    grantedPermissions:
-      request.payload.subject.kind === "permission_grant"
-        ? request.payload.subject.permissions
-        : request.payload.subject.kind === "command" ||
-            request.payload.subject.kind === "file_change"
-          ? request.payload.subject.sessionGrant
-          : null,
-  };
 }
 
 function isWriteApprovalRequest(request: PendingInteractionCreate): boolean {

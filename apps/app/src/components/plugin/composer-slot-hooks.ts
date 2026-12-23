@@ -1,72 +1,67 @@
-import { useMemo, useSyncExternalStore } from "react";
+import { useMemo } from "react";
 import type { PluginComposerScope } from "@get-bb/plugin-sdk";
 import {
   resolveComposerActions,
+  resolveComposerPopups,
   resolveComposerBanners,
   resolveComposerDraftObservers,
   resolveComposerEditorEffects,
   resolveComposerPlusMenuItems,
+  resolveComposerSendMenuItems,
 } from "@/lib/plugin-slot-resolvers";
 import {
-  EMPTY_PLUGIN_SLOT_SNAPSHOT,
-  getPluginSlotSnapshot,
-  subscribePluginSlots,
+  usePluginSlotKind,
+  type PluginComposerCustomizationSlot,
 } from "@/lib/plugin-slots";
 
 type ComposerScopeKind = PluginComposerScope["kind"] | null;
 
-/** The only Composer-layer hook that knows registrations live in the store. */
-function useComposerCustomizationRegistrations() {
-  return useSyncExternalStore(
-    subscribePluginSlots,
-    () => getPluginSlotSnapshot().composerCustomizations,
-    () => EMPTY_PLUGIN_SLOT_SNAPSHOT.composerCustomizations,
+type ComposerRegistrations = readonly PluginComposerCustomizationSlot[];
+
+function useResolvedComposerSlot<T>(
+  scopeKind: ComposerScopeKind,
+  resolve: (
+    registrations: ComposerRegistrations,
+    kind: PluginComposerScope["kind"],
+  ) => T,
+  empty: () => T,
+): T {
+  const registrations = usePluginSlotKind("composerCustomizations");
+  return useMemo(
+    () => (scopeKind === null ? empty() : resolve(registrations, scopeKind)),
+    [empty, registrations, resolve, scopeKind],
   );
 }
 
+const emptyList = () => [];
+
 export function useResolvedComposerActions(scopeKind: ComposerScopeKind) {
-  const registrations = useComposerCustomizationRegistrations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? []
-        : resolveComposerActions(registrations, scopeKind),
-    [registrations, scopeKind],
-  );
+  return useResolvedComposerSlot(scopeKind, resolveComposerActions, emptyList);
 }
 
 export function useResolvedComposerBanners(scopeKind: ComposerScopeKind) {
-  const registrations = useComposerCustomizationRegistrations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? []
-        : resolveComposerBanners(registrations, scopeKind),
-    [registrations, scopeKind],
-  );
+  return useResolvedComposerSlot(scopeKind, resolveComposerBanners, emptyList);
 }
 
-export function useResolvedComposerPlusMenuItems(scopeKind: ComposerScopeKind) {
-  const registrations = useComposerCustomizationRegistrations();
+export function useResolvedComposerContributions(
+  scopeKind: PluginComposerScope["kind"],
+  mountsScopedContributions: boolean,
+) {
+  const registrations = usePluginSlotKind("composerCustomizations");
   return useMemo(
-    () =>
-      scopeKind === null
-        ? []
-        : resolveComposerPlusMenuItems(registrations, scopeKind),
-    [registrations, scopeKind],
-  );
-}
-
-export function useResolvedComposerEditor(scopeKind: ComposerScopeKind) {
-  const registrations = useComposerCustomizationRegistrations();
-  return useMemo(
-    () =>
-      scopeKind === null
-        ? { effects: [], observers: [] }
-        : {
-            effects: resolveComposerEditorEffects(registrations, scopeKind),
-            observers: resolveComposerDraftObservers(registrations, scopeKind),
-          },
-    [registrations, scopeKind],
+    () => ({
+      plusMenuItems: resolveComposerPlusMenuItems(registrations, scopeKind),
+      popups: resolveComposerPopups(registrations, scopeKind),
+      sendMenuItems: mountsScopedContributions
+        ? resolveComposerSendMenuItems(registrations, scopeKind)
+        : [],
+      effects: mountsScopedContributions
+        ? resolveComposerEditorEffects(registrations, scopeKind)
+        : [],
+      observers: mountsScopedContributions
+        ? resolveComposerDraftObservers(registrations, scopeKind)
+        : [],
+    }),
+    [mountsScopedContributions, registrations, scopeKind],
   );
 }

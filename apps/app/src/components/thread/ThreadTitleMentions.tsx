@@ -1,20 +1,33 @@
 import {
   createContext,
+  use,
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
+  type ComponentPropsWithoutRef,
+  type Dispatch,
   type ReactNode,
+  type Ref,
+  type SetStateAction,
 } from "react";
 import {
   isRawThreadId,
+  PERSONAL_PROJECT_ID,
   RAW_THREAD_ID_PATTERN_SOURCE,
   type PromptMentionResource,
+  type PromptTextMention,
   type ThreadListEntry,
 } from "@bb/domain";
-import { QueryClientContext } from "@tanstack/react-query";
+import {
+  hashKey,
+  QueryClientContext,
+  type QueryClient,
+} from "@tanstack/react-query";
 import {
   THREAD_MENTION_RESOLVE_MAX_IDS,
   type ThreadResponse,
@@ -23,9 +36,10 @@ import { PromptMentionPill } from "@/components/thread/timeline/ConversationMess
 import { useThread } from "@/hooks/queries/thread-queries";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
 import { sdk } from "@/lib/sdk";
+import { getThreadLocationPath, pathMentionResource } from "@bb/client-core";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
+import { cn } from "@bb/shared-ui/lib/utils";
 
-/** The slice of a thread a title mention needs: its label and route. */
 type ThreadTitleMentionThread = Pick<
   ThreadListEntry,
   "id" | "projectId" | "title" | "titleFallback"
@@ -46,9 +60,25 @@ export const EMPTY_TITLE_MENTION_RESOURCES: ThreadTitleMentionResources = {
 const ThreadTitleMentionResourcesContext =
   createContext<ThreadTitleMentionResources>(EMPTY_TITLE_MENTION_RESOURCES);
 
-/** The resources of the nearest {@link ThreadTitleMentionResourcesProvider}. */
 export function useThreadTitleMentionResources(): ThreadTitleMentionResources {
   return useContext(ThreadTitleMentionResourcesContext);
+}
+
+export function useThreadRoutePath(): (
+  threadId: string,
+  projectId: string | undefined,
+  messageSeq: number | null,
+) => string {
+  const { threadById } = useThreadTitleMentionResources();
+  return (threadId, projectId, messageSeq) => {
+    const resolvedProjectId =
+      projectId ?? threadById.get(threadId)?.projectId ?? PERSONAL_PROJECT_ID;
+    return getThreadLocationPath({
+      projectId: resolvedProjectId,
+      threadId,
+      ...(messageSeq === null ? {} : { messageSeq }),
+    });
+  };
 }
 
 function areStringMapsEqual(
@@ -81,7 +111,6 @@ function areThreadTitleMentionThreadsEqual(
   );
 }
 
-/** The part of the sidebar bootstrap payload title mentions read. */
 export interface ThreadTitleMentionNavigationSource {
   sections: readonly { id: string; name: string }[];
   projects: readonly {
@@ -96,14 +125,6 @@ export interface ThreadTitleMentionNavigationSource {
   };
 }
 
-/**
- * Build the sidebar-derived mention resources, reusing the previous maps and
- * per-thread entries whenever their values are unchanged. Sidebar refetches
- * land every turn boundary with a new payload identity, but titles, project
- * names and section names rarely change; without retention every refetch
- * gave the context a new value and re-rendered every ThreadRow, mention pill
- * and markdown link that reads it.
- */
 export function buildThreadTitleMentionResources(
   navigation: ThreadTitleMentionNavigationSource | undefined,
   previous: ThreadTitleMentionResources,
@@ -170,46 +191,31 @@ export function buildThreadTitleMentionResources(
     : next;
 }
 
-/**
- * Sidebar-derived mention resources with value retention (see
- * {@link buildThreadTitleMentionResources}); the returned object only changes
- * identity when a section name, project name or thread title/route changed.
- */
 export function useSidebarThreadTitleMentionResources(
   navigation: ThreadTitleMentionNavigationSource | undefined,
 ): ThreadTitleMentionResources {
-  // Render-time cache keyed on the payload identity. The previous resources
-  // are the input to the next build, and a state-based "adjust during render"
-  // would loop if a caller ever handed in a fresh payload object per render,
-  // so this deliberately reads and writes a ref during render (the hook is
-  // small; the compiler bailout is confined to it).
-  const cacheRef = useRef<{
-    navigation: ThreadTitleMentionNavigationSource | undefined;
-    resources: ThreadTitleMentionResources;
-  } | null>(null);
-  /* oxlint-disable react/refs -- render-time cache, see above */
-  const cached = cacheRef.current;
-  if (cached !== null && cached.navigation === navigation) {
-    return cached.resources;
-  }
-  const resources = buildThreadTitleMentionResources(
-    navigation,
-    cached?.resources ?? EMPTY_TITLE_MENTION_RESOURCES,
+  const [resources, setResources] = useState(() =>
+    buildThreadTitleMentionResources(navigation, EMPTY_TITLE_MENTION_RESOURCES),
   );
-  cacheRef.current = { navigation, resources };
-  /* oxlint-enable react/refs */
+  const next = buildThreadTitleMentionResources(navigation, resources);
+  if (next !== resources) {
+    setResources(next);
+    return next;
+  }
   return resources;
 }
 
 interface RawThreadMentionResolverContextValue {
   register: (threadId: string) => void;
   resourceById: ReadonlyMap<string, PromptMentionResource>;
+  unavailableIds: ReadonlySet<string>;
 }
 
 const EMPTY_RAW_THREAD_MENTION_RESOLVER: RawThreadMentionResolverContextValue =
   {
     register: () => {},
     resourceById: new Map(),
+    unavailableIds: new Set(),
   };
 
 const RawThreadMentionResolverContext =
@@ -217,96 +223,145 @@ const RawThreadMentionResolverContext =
     EMPTY_RAW_THREAD_MENTION_RESOLVER,
   );
 
+interface RawThreadMentionQueue {
+  scheduledOrResolvedIds: Set<string>;
+  retriedIds: Set<string>;
+  pendingIds: Set<string>;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  activeControllers: Set<AbortController>;
+}
+
+function createRawThreadMentionQueue(): RawThreadMentionQueue {
+  return {
+    scheduledOrResolvedIds: new Set(),
+    retriedIds: new Set(),
+    pendingIds: new Set(),
+    flushTimer: null,
+    activeControllers: new Set(),
+  };
+}
+
+function flushRawThreadMentionQueue(
+  queue: RawThreadMentionQueue,
+  setResourceById: Dispatch<
+    SetStateAction<ReadonlyMap<string, PromptMentionResource>>
+  >,
+  setUnavailableIds: Dispatch<SetStateAction<ReadonlySet<string>>>,
+): void {
+  const threadIds = [...queue.pendingIds].slice(
+    0,
+    THREAD_MENTION_RESOLVE_MAX_IDS,
+  );
+  for (const threadId of threadIds) {
+    queue.pendingIds.delete(threadId);
+  }
+  queue.flushTimer = null;
+  if (threadIds.length === 0) return;
+
+  const controller = new AbortController();
+  queue.activeControllers.add(controller);
+  void sdk.threads
+    .resolveMentions({ threadIds, signal: controller.signal })
+    .then((resolutions) => {
+      if (controller.signal.aborted) return;
+      const resolvedIds = new Set(
+        resolutions.map((resolution) => resolution.threadId),
+      );
+      setResourceById((current) => {
+        const next = new Map(current);
+        for (const resolution of resolutions) {
+          next.set(resolution.threadId, {
+            kind: "thread",
+            threadId: resolution.threadId,
+            projectId: resolution.projectId,
+            label: resolution.label,
+          });
+        }
+        return next;
+      });
+      setUnavailableIds((current) => {
+        const next = new Set(current);
+        for (const threadId of threadIds) {
+          if (resolvedIds.has(threadId)) next.delete(threadId);
+          else next.add(threadId);
+        }
+        return next;
+      });
+    })
+    .catch(() => {
+      if (controller.signal.aborted) return;
+      for (const threadId of threadIds) {
+        if (queue.retriedIds.has(threadId)) continue;
+        queue.retriedIds.add(threadId);
+        queue.pendingIds.add(threadId);
+      }
+    })
+    .finally(() => {
+      queue.activeControllers.delete(controller);
+      if (queue.pendingIds.size > 0 && queue.flushTimer === null) {
+        queue.flushTimer = setTimeout(
+          () =>
+            flushRawThreadMentionQueue(
+              queue,
+              setResourceById,
+              setUnavailableIds,
+            ),
+          25,
+        );
+      }
+    });
+}
+
 function RawThreadMentionResolverProvider({
   children,
 }: {
   children: ReactNode;
 }) {
-  const scheduledOrResolvedIdsRef = useRef(new Set<string>());
-  const pendingIdsRef = useRef(new Set<string>());
-  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const flushPendingRef = useRef<() => void>(() => {});
-  const activeControllersRef = useRef(new Set<AbortController>());
+  const queueRef = useRef<RawThreadMentionQueue>(createRawThreadMentionQueue());
   const [resourceById, setResourceById] = useState<
     ReadonlyMap<string, PromptMentionResource>
   >(new Map());
-
-  flushPendingRef.current = () => {
-    const threadIds = [...pendingIdsRef.current].slice(
-      0,
-      THREAD_MENTION_RESOLVE_MAX_IDS,
-    );
-    for (const threadId of threadIds) {
-      pendingIdsRef.current.delete(threadId);
-    }
-    flushTimerRef.current = null;
-    if (threadIds.length === 0) return;
-
-    const controller = new AbortController();
-    activeControllersRef.current.add(controller);
-    void sdk.threads
-      .resolveMentions({ threadIds, signal: controller.signal })
-      .then((resolutions) => {
-        if (controller.signal.aborted) return;
-        setResourceById((current) => {
-          const next = new Map(current);
-          for (const resolution of resolutions) {
-            next.set(resolution.threadId, {
-              kind: "thread",
-              threadId: resolution.threadId,
-              projectId: resolution.projectId,
-              label: resolution.label,
-            });
-          }
-          return next;
-        });
-      })
-      .catch(() => {
-        for (const threadId of threadIds) {
-          scheduledOrResolvedIdsRef.current.delete(threadId);
-        }
-      })
-      .finally(() => {
-        activeControllersRef.current.delete(controller);
-        if (pendingIdsRef.current.size > 0 && flushTimerRef.current === null) {
-          flushTimerRef.current = setTimeout(
-            () => flushPendingRef.current(),
-            25,
-          );
-        }
-      });
-  };
+  const [unavailableIds, setUnavailableIds] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
 
   const register = useCallback((threadId: string): void => {
-    if (scheduledOrResolvedIdsRef.current.has(threadId)) {
+    const queue = queueRef.current;
+    if (queue.scheduledOrResolvedIds.has(threadId)) {
       return;
     }
 
-    scheduledOrResolvedIdsRef.current.add(threadId);
-    pendingIdsRef.current.add(threadId);
-    if (flushTimerRef.current !== null) {
-      clearTimeout(flushTimerRef.current);
+    queue.scheduledOrResolvedIds.add(threadId);
+    queue.pendingIds.add(threadId);
+    if (queue.flushTimer !== null) {
+      clearTimeout(queue.flushTimer);
     }
-    flushTimerRef.current = setTimeout(() => flushPendingRef.current(), 25);
+    queue.flushTimer = setTimeout(
+      () =>
+        flushRawThreadMentionQueue(queue, setResourceById, setUnavailableIds),
+      25,
+    );
   }, []);
 
   const value = useMemo(
-    () => ({ register, resourceById }),
-    [register, resourceById],
+    () => ({ register, resourceById, unavailableIds }),
+    [register, resourceById, unavailableIds],
   );
 
   useEffect(
     () => () => {
-      if (flushTimerRef.current !== null) {
-        clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
+      const queue = queueRef.current;
+      if (queue.flushTimer !== null) {
+        clearTimeout(queue.flushTimer);
+        queue.flushTimer = null;
       }
-      pendingIdsRef.current.clear();
-      scheduledOrResolvedIdsRef.current.clear();
-      for (const controller of activeControllersRef.current) {
+      queue.pendingIds.clear();
+      queue.scheduledOrResolvedIds.clear();
+      queue.retriedIds.clear();
+      for (const controller of queue.activeControllers) {
         controller.abort();
       }
-      activeControllersRef.current.clear();
+      queue.activeControllers.clear();
     },
     [],
   );
@@ -321,6 +376,7 @@ function RawThreadMentionResolverProvider({
 const EMPTY_RAW_THREAD_MENTION_BATCH: RawThreadMentionResolverContextValue = {
   register: () => {},
   resourceById: new Map(),
+  unavailableIds: new Set(),
 };
 
 const RawThreadMentionBatchContext =
@@ -341,8 +397,12 @@ function RawThreadMentionBatchScope({ children }: { children: ReactNode }) {
     [resolver],
   );
   const value = useMemo(
-    () => ({ register, resourceById: resolver.resourceById }),
-    [register, resolver.resourceById],
+    () => ({
+      register,
+      resourceById: resolver.resourceById,
+      unavailableIds: resolver.unavailableIds,
+    }),
+    [register, resolver.resourceById, resolver.unavailableIds],
   );
   useEffect(
     () => () => {
@@ -357,7 +417,6 @@ function RawThreadMentionBatchScope({ children }: { children: ReactNode }) {
   );
 }
 
-/** Caps one title/message at 32 unique lookups and reuses the nearest resolver. */
 export function RawThreadMentionBatchProvider({
   children,
 }: {
@@ -386,6 +445,14 @@ export interface ThreadTitleMentionResourcesProviderProps {
   threadById: ReadonlyMap<string, ThreadTitleMentionThread>;
 }
 
+const ThreadTitleMentionResourcesGetterContext = createContext<
+  () => ThreadTitleMentionResources
+>(() => EMPTY_TITLE_MENTION_RESOURCES);
+
+export function useThreadTitleMentionResourcesGetter(): () => ThreadTitleMentionResources {
+  return useContext(ThreadTitleMentionResourcesGetterContext);
+}
+
 export function ThreadTitleMentionResourcesProvider({
   children,
   sectionNamesById,
@@ -397,11 +464,18 @@ export function ThreadTitleMentionResourcesProvider({
     () => ({ sectionNamesById, projectNamesById, threadById }),
     [sectionNamesById, projectNamesById, threadById],
   );
+  const latestValue = useRef(value);
+  useLayoutEffect(() => {
+    latestValue.current = value;
+  }, [value]);
+  const getValue = useCallback(() => latestValue.current, []);
 
   const content = (
-    <ThreadTitleMentionResourcesContext.Provider value={value}>
-      {children}
-    </ThreadTitleMentionResourcesContext.Provider>
+    <ThreadTitleMentionResourcesGetterContext.Provider value={getValue}>
+      <ThreadTitleMentionResourcesContext.Provider value={value}>
+        {children}
+      </ThreadTitleMentionResourcesContext.Provider>
+    </ThreadTitleMentionResourcesGetterContext.Provider>
   );
   return resolver === EMPTY_RAW_THREAD_MENTION_RESOLVER ? (
     <RawThreadMentionResolverProvider>
@@ -448,7 +522,7 @@ function isPathMentionToken(token: string): boolean {
   return !/^@(?:thread|project|section|folder):/u.test(token);
 }
 
-function pathMentionResource(token: string): PromptMentionResource {
+function pathMentionResourceFromToken(token: string): PromptMentionResource {
   const serializedPath = token.slice(1);
   const source = serializedPath.startsWith("thread-storage:")
     ? "thread-storage"
@@ -457,16 +531,22 @@ function pathMentionResource(token: string): PromptMentionResource {
     source === "thread-storage"
       ? serializedPath.slice("thread-storage:".length)
       : serializedPath;
-  const isDirectory = path.endsWith("/");
-  const normalizedPath = isDirectory ? path.slice(0, -1) : path;
-  const lastSlash = normalizedPath.lastIndexOf("/");
-
-  return {
-    kind: "path",
+  return pathMentionResource({
+    path,
     source,
-    entryKind: isDirectory ? "directory" : "file",
-    path: normalizedPath,
-    label: normalizedPath.slice(lastSlash + 1) || normalizedPath,
+    entryKind: path.endsWith("/") ? "directory" : "file",
+  });
+}
+
+function threadResourceFromThread(
+  threadId: string,
+  thread: ThreadTitleMentionThread,
+): PromptMentionResource {
+  return {
+    kind: "thread",
+    threadId,
+    projectId: thread.projectId,
+    label: getThreadDisplayTitle(thread),
   };
 }
 
@@ -478,50 +558,65 @@ function threadMentionResource(
   if (!thread) {
     return null;
   }
+  return threadResourceFromThread(threadId, thread);
+}
+
+const UNRESOLVED_THREAD_MENTION_LABEL = "Thread";
+const UNAVAILABLE_THREAD_MENTION_LABEL = "Unavailable thread";
+const SECTION_MENTION_PREFIXES = ["section:", "folder:"] as const;
+
+function projectMentionResource(
+  projectId: string,
+  resources: ThreadTitleMentionResources,
+): PromptMentionResource | null {
+  const label = resources.projectNamesById.get(projectId);
+  return label === undefined ? null : { kind: "project", projectId, label };
+}
+
+export function unresolvedProjectMentionResource(
+  projectId: string,
+): PromptMentionResource {
+  return { kind: "project", projectId, label: projectId };
+}
+
+function unresolvedThreadMentionResource(
+  threadId: string,
+  label = UNRESOLVED_THREAD_MENTION_LABEL,
+): PromptMentionResource {
   return {
     kind: "thread",
     threadId,
-    projectId: thread.projectId,
-    label: getThreadDisplayTitle(thread),
+    label,
   };
 }
 
 function resolveTitleMentionResource(
   token: string,
   resources: ThreadTitleMentionResources,
-): PromptMentionResource {
+): PromptMentionResource | null {
   const serializedValue = token.slice(1);
   if (serializedValue.startsWith("thread:")) {
     const threadId = serializedValue.slice("thread:".length);
-    return (
-      threadMentionResource(threadId, resources) ?? {
-        kind: "thread",
-        threadId,
-        label: threadId,
-      }
-    );
+    const resource = threadMentionResource(threadId, resources);
+    if (resource !== null || isRawThreadId(threadId)) {
+      return resource;
+    }
+    return { kind: "thread", threadId, label: threadId };
   }
 
   if (serializedValue.startsWith("project:")) {
     const projectId = serializedValue.slice("project:".length);
-    return {
-      kind: "project",
-      projectId,
-      label: resources.projectNamesById.get(projectId) ?? projectId,
-    };
+    return (
+      projectMentionResource(projectId, resources) ??
+      unresolvedProjectMentionResource(projectId)
+    );
   }
 
-  if (serializedValue.startsWith("section:")) {
-    const sectionId = serializedValue.slice("section:".length);
-    return {
-      kind: "section",
-      sectionId,
-      label: resources.sectionNamesById.get(sectionId) ?? sectionId,
-    };
-  }
-
-  if (serializedValue.startsWith("folder:")) {
-    const sectionId = serializedValue.slice("folder:".length);
+  const sectionPrefix = SECTION_MENTION_PREFIXES.find((prefix) =>
+    serializedValue.startsWith(prefix),
+  );
+  if (sectionPrefix !== undefined) {
+    const sectionId = serializedValue.slice(sectionPrefix.length);
     return {
       kind: "section",
       sectionId,
@@ -529,14 +624,26 @@ function resolveTitleMentionResource(
     };
   }
 
-  return pathMentionResource(token);
+  return pathMentionResourceFromToken(token);
 }
 
 interface ThreadTitleTextSegment {
-  rawThreadId: string | null;
+  unresolvedThreadId: string | null;
   resource: PromptMentionResource | null;
   serializedText: string | null;
   text: string;
+}
+
+function serializedThreadMentionId(token: string): string | null {
+  const prefix = "@thread:";
+  return token.startsWith(prefix) ? token.slice(prefix.length) : null;
+}
+
+function mayContainTitleMention(title: string): boolean {
+  TITLE_MENTION_PATTERN.lastIndex = 0;
+  const found = TITLE_MENTION_PATTERN.test(title);
+  TITLE_MENTION_PATTERN.lastIndex = 0;
+  return found;
 }
 
 function threadTitleTextSegments(
@@ -567,21 +674,28 @@ function threadTitleTextSegments(
     }
     if (match.index > cursor) {
       segments.push({
-        rawThreadId: null,
+        unresolvedThreadId: null,
         resource: null,
         serializedText: null,
         text: title.slice(cursor, match.index),
       });
     }
+    const serializedThreadId =
+      rawThreadId === null ? serializedThreadMentionId(token) : null;
     const resource =
       rawThreadId === null
         ? resolveTitleMentionResource(token, resources)
         : threadMentionResource(rawThreadId, resources);
+    const unresolvedThreadId =
+      resource === null ? (rawThreadId ?? serializedThreadId) : null;
     segments.push({
-      rawThreadId: resource === null ? rawThreadId : null,
+      unresolvedThreadId,
       resource,
-      serializedText: resource === null ? null : token,
-      text: resource?.label ?? token,
+      serializedText:
+        resource === null && unresolvedThreadId === null ? null : token,
+      text:
+        resource?.label ??
+        (serializedThreadId === null ? token : UNRESOLVED_THREAD_MENTION_LABEL),
     });
     cursor = matchEnd;
   }
@@ -589,7 +703,7 @@ function threadTitleTextSegments(
   if (segments.length === 0) {
     return [
       {
-        rawThreadId: null,
+        unresolvedThreadId: null,
         resource: null,
         serializedText: null,
         text: title,
@@ -598,7 +712,7 @@ function threadTitleTextSegments(
   }
   if (cursor < title.length) {
     segments.push({
-      rawThreadId: null,
+      unresolvedThreadId: null,
       resource: null,
       serializedText: null,
       text: title.slice(cursor),
@@ -607,7 +721,28 @@ function threadTitleTextSegments(
   return segments;
 }
 
-/** Resolves serialized mentions in a thread title without requiring React context. */
+export function resolveSerializedPromptMentions(
+  text: string,
+  resources: ThreadTitleMentionResources,
+): PromptTextMention[] {
+  const mentions: PromptTextMention[] = [];
+  let cursor = 0;
+  for (const segment of threadTitleTextSegments(text, resources)) {
+    const token = segment.serializedText ?? segment.text;
+    const end = cursor + token.length;
+    if (/^@(?:thread|project|section):/u.test(token)) {
+      const resource =
+        segment.resource ??
+        (segment.unresolvedThreadId === null
+          ? null
+          : unresolvedThreadMentionResource(segment.unresolvedThreadId));
+      if (resource !== null) mentions.push({ start: cursor, end, resource });
+    }
+    cursor = end;
+  }
+  return mentions;
+}
+
 export function resolveThreadTitleDisplayText(
   title: string,
   resources: ThreadTitleMentionResources,
@@ -617,29 +752,63 @@ export function resolveThreadTitleDisplayText(
     .join("");
 }
 
-/** Resolves serialized mentions in a thread title to one plain display label. */
-export function useThreadTitleDisplayText(title: string): string {
+export function useResolveThreadTitle(): (title: string) => string {
   const resources = useContext(ThreadTitleMentionResourcesContext);
-  return useMemo(
-    () => resolveThreadTitleDisplayText(title, resources),
-    [resources, title],
+  return useCallback(
+    (title: string) => resolveThreadTitleDisplayText(title, resources),
+    [resources],
   );
 }
 
-/**
- * Looks up a project name from the sidebar's already-loaded metadata. Returns
- * undefined outside the provider or for an unknown project.
- */
-export function useSidebarProjectName(
-  projectId: string | null,
-): string | undefined {
-  const resources = useContext(ThreadTitleMentionResourcesContext);
-  return projectId === null
-    ? undefined
-    : resources.projectNamesById.get(projectId);
+function useUnavailableRawThreadMentionIds(): ReadonlySet<string> {
+  const batch = useContext(RawThreadMentionBatchContext);
+  const resolver = useContext(RawThreadMentionResolverContext);
+  return batch === EMPTY_RAW_THREAD_MENTION_BATCH
+    ? resolver.unavailableIds
+    : batch.unavailableIds;
 }
 
-/** Resolves a thread mention from the sidebar's already-loaded metadata. */
+export function useThreadTitleDisplayText(title: string): string {
+  const resources = useContext(ThreadTitleMentionResourcesContext);
+  const unavailableThreadIds = useUnavailableRawThreadMentionIds();
+  const segments = useMemo(
+    () => threadTitleTextSegments(title, resources),
+    [resources, title],
+  );
+  const unresolvedThreadIds = useMemo(() => {
+    const threadIds = new Set<string>();
+    for (const segment of segments) {
+      if (segment.unresolvedThreadId !== null) {
+        threadIds.add(segment.unresolvedThreadId);
+      }
+    }
+    return [...threadIds];
+  }, [segments]);
+  const resolvedThreadsById = useRawThreadMentionResources(unresolvedThreadIds);
+  return useMemo(
+    () =>
+      segments
+        .map((segment) =>
+          segment.unresolvedThreadId === null
+            ? segment.text
+            : (resolvedThreadsById.get(segment.unresolvedThreadId)?.label ??
+              (segment.serializedText?.startsWith("@thread:") === true &&
+              unavailableThreadIds.has(segment.unresolvedThreadId)
+                ? UNAVAILABLE_THREAD_MENTION_LABEL
+                : segment.text)),
+        )
+        .join(""),
+    [resolvedThreadsById, segments, unavailableThreadIds],
+  );
+}
+
+export function useProjectMentionResource(
+  projectId: string,
+): PromptMentionResource | null {
+  const resources = useContext(ThreadTitleMentionResourcesContext);
+  return projectMentionResource(projectId, resources);
+}
+
 export function useSidebarThreadMentionResource(
   threadId: string,
 ): PromptMentionResource | null {
@@ -650,7 +819,6 @@ export function useSidebarThreadMentionResource(
   );
 }
 
-/** Resolves a thread mention from sidebar metadata, then the thread query. */
 export function useThreadMentionResource(
   threadId: string,
 ): PromptMentionResource | null {
@@ -666,25 +834,75 @@ export function useThreadMentionResource(
     if (threadQuery.data === undefined) {
       return null;
     }
-    return {
-      kind: "thread",
-      threadId,
-      projectId: threadQuery.data.projectId,
-      label: getThreadDisplayTitle(threadQuery.data),
-    };
+    return threadResourceFromThread(threadId, threadQuery.data);
   }, [sidebarResource, threadId, threadQuery.data]);
 }
 
-/** Resolves a raw thread id from sidebar metadata or the enclosing batch. */
+type CachedThreads = readonly (ThreadResponse | undefined)[];
+
+const NO_CACHED_THREADS: CachedThreads = [];
+
+function subscribeToNothing(): () => void {
+  return () => {};
+}
+
+function getNoCachedThreads(): CachedThreads {
+  return NO_CACHED_THREADS;
+}
+
+function createCachedThreadsStore(
+  queryClient: QueryClient,
+  threadIds: readonly string[],
+) {
+  const queryKeys = threadIds.map((threadId) => threadQueryKey(threadId));
+  const queryHashes = new Set(queryKeys.map((queryKey) => hashKey(queryKey)));
+  let snapshot: CachedThreads = NO_CACHED_THREADS;
+  return {
+    getSnapshot(): CachedThreads {
+      const next = queryKeys.map((queryKey) =>
+        queryClient.getQueryData<ThreadResponse>(queryKey),
+      );
+      if (
+        next.length === snapshot.length &&
+        next.every((thread, index) => thread === snapshot[index])
+      ) {
+        return snapshot;
+      }
+      snapshot = next;
+      return snapshot;
+    },
+    subscribe(onChange: () => void): () => void {
+      return queryClient.getQueryCache().subscribe((event) => {
+        if (queryHashes.has(event.query.queryHash)) {
+          onChange();
+        }
+      });
+    },
+  };
+}
+
+function useCachedThreads(threadIds: readonly string[]): CachedThreads {
+  const queryClient = useContext(QueryClientContext);
+  const store = useMemo(
+    () =>
+      queryClient === undefined || threadIds.length === 0
+        ? null
+        : createCachedThreadsStore(queryClient, threadIds),
+    [queryClient, threadIds],
+  );
+  return useSyncExternalStore(
+    store?.subscribe ?? subscribeToNothing,
+    store?.getSnapshot ?? getNoCachedThreads,
+  );
+}
+
 export function useRawThreadMentionResource(
   threadId: string,
 ): PromptMentionResource | null {
   const sidebarResource = useSidebarThreadMentionResource(threadId);
-  const queryClient = useContext(QueryClientContext);
+  const threadIds = useMemo(() => [threadId], [threadId]);
   const batch = useContext(RawThreadMentionBatchContext);
-  const cachedThread = queryClient?.getQueryData<ThreadResponse>(
-    threadQueryKey(threadId),
-  );
+  const [cachedThread] = useCachedThreads(threadIds);
   useEffect(() => {
     if (sidebarResource === null && cachedThread === undefined) {
       batch.register(threadId);
@@ -694,105 +912,219 @@ export function useRawThreadMentionResource(
     return sidebarResource;
   }
   if (cachedThread !== undefined) {
-    return {
-      kind: "thread",
-      threadId,
-      projectId: cachedThread.projectId,
-      label: getThreadDisplayTitle(cachedThread),
-    };
+    return threadResourceFromThread(threadId, cachedThread);
   }
   return batch.resourceById.get(threadId) ?? null;
 }
 
-/** Resolves several raw ids without creating one hook/subscription per label. */
 export function useRawThreadMentionResources(
   threadIds: readonly string[],
 ): ReadonlyMap<string, PromptMentionResource> {
   const resources = useContext(ThreadTitleMentionResourcesContext);
-  const queryClient = useContext(QueryClientContext);
   const batch = useContext(RawThreadMentionBatchContext);
+  const resolver = useContext(RawThreadMentionResolverContext);
+  const resolutionContext =
+    batch === EMPTY_RAW_THREAD_MENTION_BATCH ? resolver : batch;
+  const cachedThreads = useCachedThreads(threadIds);
   useEffect(() => {
-    for (const threadId of threadIds) {
+    let registeredCount = 0;
+    for (const [index, threadId] of threadIds.entries()) {
       const sidebarResource = threadMentionResource(threadId, resources);
-      const cachedThread = queryClient?.getQueryData<ThreadResponse>(
-        threadQueryKey(threadId),
-      );
-      if (sidebarResource === null && cachedThread === undefined) {
-        batch.register(threadId);
+      const cachedThread = cachedThreads[index];
+      if (
+        sidebarResource === null &&
+        cachedThread === undefined &&
+        registeredCount < THREAD_MENTION_RESOLVE_MAX_IDS
+      ) {
+        resolutionContext.register(threadId);
+        registeredCount += 1;
       }
     }
-  }, [batch, queryClient, resources, threadIds]);
+  }, [cachedThreads, resolutionContext, resources, threadIds]);
 
   return useMemo(() => {
     const resourceById = new Map<string, PromptMentionResource>();
-    for (const threadId of threadIds) {
+    for (const [index, threadId] of threadIds.entries()) {
       const sidebarResource = threadMentionResource(threadId, resources);
       if (sidebarResource !== null) {
         resourceById.set(threadId, sidebarResource);
         continue;
       }
-      const cachedThread = queryClient?.getQueryData<ThreadResponse>(
-        threadQueryKey(threadId),
-      );
+      const cachedThread = cachedThreads[index];
       if (cachedThread !== undefined) {
-        resourceById.set(threadId, {
-          kind: "thread",
+        resourceById.set(
           threadId,
-          projectId: cachedThread.projectId,
-          label: getThreadDisplayTitle(cachedThread),
-        });
+          threadResourceFromThread(threadId, cachedThread),
+        );
         continue;
       }
-      const batchResource = batch.resourceById.get(threadId);
+      const batchResource = resolutionContext.resourceById.get(threadId);
       if (batchResource !== undefined) {
         resourceById.set(threadId, batchResource);
       }
     }
     return resourceById;
-  }, [batch.resourceById, queryClient, resources, threadIds]);
+  }, [cachedThreads, resolutionContext.resourceById, resources, threadIds]);
 }
 
-function RawThreadTitleMention({ threadId }: { threadId: string }) {
+interface ResolvingThreadTitleMentionProps {
+  renderFallbackPill: boolean;
+  serializedText: string;
+  threadId: string;
+}
+
+function ResolvingThreadTitleMention({
+  renderFallbackPill,
+  serializedText,
+  threadId,
+}: ResolvingThreadTitleMentionProps) {
   const resource = useRawThreadMentionResource(threadId);
+  const unavailableIds = useUnavailableRawThreadMentionIds();
   if (resource === null) {
-    return threadId;
+    return renderFallbackPill ? (
+      <PromptMentionPill
+        interactive={false}
+        resource={unresolvedThreadMentionResource(
+          threadId,
+          unavailableIds.has(threadId)
+            ? UNAVAILABLE_THREAD_MENTION_LABEL
+            : UNRESOLVED_THREAD_MENTION_LABEL,
+        )}
+        serializedText={serializedText}
+      />
+    ) : (
+      <span className="truncate">{threadId}</span>
+    );
   }
   return (
     <PromptMentionPill
       interactive={false}
       resource={resource}
-      serializedText={threadId}
+      serializedText={serializedText}
     />
   );
 }
 
-function ThreadTitleMentionsContent({ title }: { title: string }) {
-  const resources = useContext(ThreadTitleMentionResourcesContext);
-  return threadTitleTextSegments(title, resources).map((segment, index) =>
-    segment.rawThreadId !== null ? (
-      <RawThreadTitleMention
-        key={`${index}:${segment.rawThreadId}`}
-        threadId={segment.rawThreadId}
+interface ThreadTitleHighlightRange {
+  start: number;
+  end: number;
+}
+
+const THREAD_TITLE_HIGHLIGHT_CLASS =
+  "rounded-sm bg-[var(--sidebar-search-match)] py-px text-foreground";
+
+export function highlightedText(
+  text: string,
+  offset: number,
+  ranges: readonly ThreadTitleHighlightRange[],
+): ReactNode {
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    const start = Math.max(cursor, Math.min(range.start - offset, text.length));
+    const end = Math.max(start, Math.min(range.end - offset, text.length));
+    if (end <= start) continue;
+    if (start > cursor) nodes.push(text.slice(cursor, start));
+    nodes.push(
+      <mark key={`${start}:${end}`} className={THREAD_TITLE_HIGHLIGHT_CLASS}>
+        {text.slice(start, end)}
+      </mark>,
+    );
+    cursor = end;
+  }
+  if (nodes.length === 0) return text;
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
+}
+
+interface ThreadTitleMentionsProps {
+  title: string;
+  highlightRanges?: readonly ThreadTitleHighlightRange[];
+}
+
+function ThreadTitleMentionsContent({
+  title,
+  highlightRanges = [],
+}: ThreadTitleMentionsProps) {
+  const resources = mayContainTitleMention(title)
+    ? use(ThreadTitleMentionResourcesContext)
+    : EMPTY_TITLE_MENTION_RESOURCES;
+  const segments = threadTitleTextSegments(title, resources);
+  const segmentOffsets: number[] = [];
+  let offset = 0;
+  for (const segment of segments) {
+    segmentOffsets.push(offset);
+    offset += (segment.serializedText ?? segment.text).length;
+  }
+  return segments.map((segment, index) => {
+    const segmentOffset = segmentOffsets[index] ?? 0;
+    return segment.unresolvedThreadId !== null &&
+      segment.serializedText !== null ? (
+      <ResolvingThreadTitleMention
+        key={`${index}:${segment.unresolvedThreadId}`}
+        renderFallbackPill={segment.serializedText.startsWith("@thread:")}
+        serializedText={segment.serializedText}
+        threadId={segment.unresolvedThreadId}
       />
     ) : segment.resource === null || segment.serializedText === null ? (
-      segment.text
-    ) : (
-      <span key={`${index}:${segment.serializedText}`}>
-        <PromptMentionPill
-          interactive={false}
-          resource={segment.resource}
-          serializedText={segment.serializedText}
-        />
+      <span
+        key={`${index}:text`}
+        className="overflow-hidden text-ellipsis whitespace-pre"
+      >
+        {highlightedText(segment.text, segmentOffset, highlightRanges)}
       </span>
-    ),
+    ) : (
+      <PromptMentionPill
+        key={`${index}:${segment.serializedText}`}
+        interactive={false}
+        resource={segment.resource}
+        serializedText={segment.serializedText}
+      />
+    );
+  });
+}
+
+export function ThreadTitleMentions({
+  title,
+  highlightRanges,
+}: ThreadTitleMentionsProps) {
+  return (
+    <RawThreadMentionBatchProvider>
+      <ThreadTitleMentionsContent
+        title={title}
+        highlightRanges={highlightRanges}
+      />
+    </RawThreadMentionBatchProvider>
   );
 }
 
-/** Renders serialized prompt mentions persisted in thread title fallbacks. */
-export function ThreadTitleMentions({ title }: { title: string }) {
+interface ThreadTitleProps extends Omit<
+  ComponentPropsWithoutRef<"span">,
+  "children" | "title"
+> {
+  title: string;
+  inline?: boolean;
+  tooltip?: boolean;
+  highlightRanges?: readonly ThreadTitleHighlightRange[];
+  ref?: Ref<HTMLSpanElement>;
+}
+
+export function ThreadTitle({
+  title,
+  inline = false,
+  tooltip = false,
+  highlightRanges,
+  className,
+  ...spanProps
+}: ThreadTitleProps) {
+  const displayTitle = useThreadTitleDisplayText(title);
   return (
-    <RawThreadMentionBatchProvider>
-      <ThreadTitleMentionsContent title={title} />
-    </RawThreadMentionBatchProvider>
+    <span
+      {...spanProps}
+      className={cn(!inline && "bb-thread-title", className)}
+      title={tooltip ? displayTitle : undefined}
+    >
+      <ThreadTitleMentions title={title} highlightRanges={highlightRanges} />
+    </span>
   );
 }

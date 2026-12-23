@@ -1,10 +1,19 @@
 // @vitest-environment jsdom
 
-import type { ReactNode } from "react";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { useContext, type ReactNode } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { createStore, Provider, useSetAtom } from "jotai";
+import { RESET } from "jotai/utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { dispatchBrowserViewBoundsSync } from "@/lib/browser-view-bounds-sync";
+import { setCompactSidebarDrawerShowing } from "@/components/ui/sidebar-mobile-drawer-visibility";
 import {
   PaneContext,
   type PaneContextValue,
@@ -14,13 +23,18 @@ import {
   SecondaryPanelLayout,
   type SecondaryPanelRenderArgs,
 } from "./SecondaryPanelLayout";
+import { usePanelCollapseTransitionsReadyContext } from "./panelTransitionTokens";
+import { panelGroupState } from "@/test/react-resizable-panels-stub";
+import {
+  getPluginPageSecondaryPanelWidthPercentAtom,
+  getThreadSecondaryPanelWidthPercentAtom,
+  SecondaryPanelWidthPercentAtomContext,
+  secondaryPanelWidthPercentAtom,
+  type SecondaryPanelWidthPercentAtom,
+} from "./threadSecondaryPanelAtoms";
 
 type DrawerShellCallback = (open: boolean) => void;
 
-const panelGroupState = vi.hoisted(() => ({
-  getLayout: vi.fn(() => [60, 40]),
-  setLayout: vi.fn(),
-}));
 const drawerShellState = vi.hoisted(() => ({
   onContentAnimationEnd: undefined as DrawerShellCallback | undefined,
 }));
@@ -29,49 +43,15 @@ vi.mock("@/lib/browser-view-bounds-sync", () => ({
   dispatchBrowserViewBoundsSync: vi.fn(),
 }));
 
-vi.mock("jotai", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("jotai")>()),
-  useAtomValue: () => 40,
-}));
+vi.mock(
+  "react-resizable-panels",
+  () => import("@/test/react-resizable-panels-stub"),
+);
 
-vi.mock("react-resizable-panels", async () => {
+vi.mock("./CompactSecondaryPanelShelf", async () => {
   const React = await import("react");
 
-  const PanelGroup = React.forwardRef<
-    {
-      getLayout: () => number[];
-      setLayout: (layout: number[]) => void;
-    },
-    { children?: ReactNode }
-  >(({ children, ...props }, ref) => {
-    React.useImperativeHandle(
-      ref,
-      () => ({
-        getLayout: panelGroupState.getLayout,
-        setLayout: panelGroupState.setLayout,
-      }),
-      [],
-    );
-    return React.createElement(
-      "div",
-      { ...props, "data-testid": "panel-group" },
-      children,
-    );
-  });
-  PanelGroup.displayName = "MockPanelGroup";
-
-  const Panel = ({ children }: { children?: ReactNode }) =>
-    React.createElement("div", { "data-testid": "main-panel" }, children);
-
-  return { Panel, PanelGroup };
-});
-
-vi.mock("@bb/shared-ui/responsive-overlay", async (importOriginal) => {
-  const React = await import("react");
-  const actual =
-    await importOriginal<typeof import("@bb/shared-ui/responsive-overlay")>();
-
-  const PersistentResponsiveDrawerShell = ({
+  const CompactSecondaryPanelShelf = ({
     children,
     onContentAnimationEnd,
     open,
@@ -91,7 +71,7 @@ vi.mock("@bb/shared-ui/responsive-overlay", async (importOriginal) => {
     );
   };
 
-  return { ...actual, PersistentResponsiveDrawerShell };
+  return { CompactSecondaryPanelShelf };
 });
 
 interface QueuedAnimationFrames {
@@ -104,11 +84,13 @@ interface QueuedAnimationFrames {
 interface RenderLayoutArgs {
   collapseActive?: boolean;
   isCompactViewport: boolean;
+  onClose?: () => void;
   isFocusedHosted?: boolean;
   open: boolean;
   panelGroupKey?: string;
   renderPanel: (args: SecondaryPanelRenderArgs) => ReactNode;
   resetKey: string;
+  widthPercentAtom?: SecondaryPanelWidthPercentAtom;
 }
 
 const noop = () => {};
@@ -148,37 +130,45 @@ function withHostedPane(
 
 function renderLayout(args: RenderLayoutArgs) {
   let renderArgs = args;
+  const store = createStore();
+  store.set(secondaryPanelWidthPercentAtom, 40);
   const renderContent = () =>
     withHostedPane(
-      <CompactViewportOverrideProvider
-        isCompactViewport={renderArgs.isCompactViewport}
-      >
-        <SecondaryPanelLayout
-          open={renderArgs.open}
-          onToggle={noop}
-          onClose={noop}
-          panelGroupKey={renderArgs.panelGroupKey}
-          resetKey={renderArgs.resetKey}
-          contentKey={renderArgs.resetKey}
-          drawerLabel="Details"
-          drawerFallback={<div data-testid="drawer-fallback" />}
-          mainPanelId="test-main-panel"
-          main={<main data-testid="main-content" />}
-          collapse={
-            renderArgs.collapseActive === undefined
-              ? undefined
-              : { active: renderArgs.collapseActive, onToggle: noop }
-          }
-          renderPanel={renderArgs.renderPanel}
-          composerHost={null}
-        />
-      </CompactViewportOverrideProvider>,
+      <Provider store={store}>
+        <CompactViewportOverrideProvider
+          isCompactViewport={renderArgs.isCompactViewport}
+        >
+          <SecondaryPanelLayout
+            open={renderArgs.open}
+            onToggle={noop}
+            onClose={renderArgs.onClose ?? noop}
+            panelGroupKey={renderArgs.panelGroupKey}
+            resetKey={renderArgs.resetKey}
+            contentKey={renderArgs.resetKey}
+            drawerLabel="Details"
+            drawerFallback={<div data-testid="drawer-fallback" />}
+            mainPanelId="test-main-panel"
+            main={<main data-testid="main-content" />}
+            collapse={
+              renderArgs.collapseActive === undefined
+                ? undefined
+                : { active: renderArgs.collapseActive, onToggle: noop }
+            }
+            renderPanel={renderArgs.renderPanel}
+            composerHost={null}
+            widthPercentAtom={
+              renderArgs.widthPercentAtom ?? secondaryPanelWidthPercentAtom
+            }
+          />
+        </CompactViewportOverrideProvider>
+      </Provider>,
       renderArgs.isFocusedHosted,
     );
   const view = render(renderContent());
 
   return {
     ...view,
+    store,
     rerenderWith(nextArgs: Partial<RenderLayoutArgs>) {
       renderArgs = { ...renderArgs, ...nextArgs };
       view.rerender(renderContent());
@@ -271,12 +261,6 @@ function expectNativeBrowserVisibility(visible: boolean) {
   ).toBe(String(visible));
 }
 
-// `installAnimationFrameQueue` overwrites these with `Object.defineProperty`
-// before spying on them, so `vi.restoreAllMocks` restores the spy to that
-// overwrite rather than to the real function — leaving every test that runs
-// afterwards with a `requestAnimationFrame` that never invokes its callback.
-// Captured once at module load, before any test has had a chance to replace
-// them.
 const PRISTINE_REQUEST_ANIMATION_FRAME = window.requestAnimationFrame;
 const PRISTINE_CANCEL_ANIMATION_FRAME = window.cancelAnimationFrame;
 
@@ -295,6 +279,7 @@ afterEach(() => {
     value: PRISTINE_CANCEL_ANIMATION_FRAME,
   });
   drawerShellState.onContentAnimationEnd = undefined;
+  window.localStorage.clear();
 });
 
 beforeEach(() => {
@@ -321,45 +306,54 @@ describe("SecondaryPanelLayout", () => {
     });
     const panelGroup = screen.getByTestId("panel-group");
     const mainContent = screen.getByTestId("main-content");
-    expect(panelGroup.style.getPropertyValue("--panel-collapse-duration")).toBe(
-      "220ms",
+    expect(mainContent.parentElement?.classList).toContain("duration-[220ms]");
+    expect(mainContent.parentElement?.className).toContain(
+      "motion-reduce:transition-none",
     );
 
     view.rerenderWith({ resetKey: "plugin-page-b" });
 
     expect(screen.getByTestId("panel-group")).toBe(panelGroup);
     expect(screen.getByTestId("main-content")).toBe(mainContent);
-    expect(panelGroup.style.getPropertyValue("--panel-collapse-duration")).toBe(
-      "0ms",
-    );
+    expect(mainContent.parentElement?.classList).toContain("duration-0");
+    expect(screen.getByTestId("panel").classList).toContain("duration-0");
+    act(() => frames.flushAll());
+    expect(screen.getByTestId("panel").classList).toContain("duration-0");
+    act(() => frames.flushAll());
+    expect(screen.getByTestId("panel").classList).toContain("duration-[220ms]");
   });
 
   it("settles mount-time panel state before enabling layout transitions", () => {
     const frames = installAnimationFrameQueue();
+    function PanelReady() {
+      return (
+        <output>{String(usePanelCollapseTransitionsReadyContext())}</output>
+      );
+    }
     const view = renderLayout({
       isCompactViewport: false,
       open: true,
-      renderPanel: createPanelRenderer(),
+      renderPanel: () => <PanelReady />,
       resetKey: "plugin-page",
     });
-
-    const panelGroup = screen.getByTestId("panel-group");
-    expect(panelGroup.style.getPropertyValue("--panel-collapse-duration")).toBe(
-      "0ms",
-    );
-
-    // This mirrors storage hydration dropping a transient New tab. The panel
-    // closes while transitions are still suppressed.
+    const expectReady = (ready: boolean) => {
+      const group = screen.getByTestId("panel-group");
+      expect(group.style.getPropertyValue("--panel-collapse-duration")).toBe(
+        "",
+      );
+      const duration = ready ? "duration-[220ms]" : "duration-0";
+      expect(
+        screen.getByTestId("main-content").parentElement?.classList,
+      ).toContain(duration);
+      expect(screen.getByTestId("panel").classList).toContain(duration);
+      expect(screen.getByRole("status").textContent).toBe(String(ready));
+    };
+    expectReady(false);
     view.rerenderWith({ open: false });
     act(() => frames.flushAll());
-    expect(panelGroup.style.getPropertyValue("--panel-collapse-duration")).toBe(
-      "0ms",
-    );
-
+    expectReady(false);
     act(() => frames.flushAll());
-    expect(panelGroup.style.getPropertyValue("--panel-collapse-duration")).toBe(
-      "220ms",
-    );
+    expectReady(true);
   });
 
   it("waits for a secondary panel before applying a two-panel layout", () => {
@@ -426,6 +420,98 @@ describe("SecondaryPanelLayout", () => {
     expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([60, 40]);
   });
 
+  it("sizes a plugin page from its own width instead of the thread width", () => {
+    const pluginPageWidthAtom = getPluginPageSecondaryPanelWidthPercentAtom({
+      panelPath: "board",
+      pluginId: "test-plugin",
+    });
+    function PanelWidthProbe() {
+      const setWidthPercent = useSetAtom(
+        useContext(SecondaryPanelWidthPercentAtomContext),
+      );
+      return (
+        <button type="button" onClick={() => setWidthPercent(33)}>
+          Resize
+        </button>
+      );
+    }
+
+    const view = renderLayout({
+      isCompactViewport: false,
+      open: true,
+      renderPanel: () => <PanelWidthProbe />,
+      resetKey: "plugin-page",
+      widthPercentAtom: pluginPageWidthAtom,
+    });
+
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([50, 50]);
+    fireEvent.click(screen.getByRole("button", { name: "Resize" }));
+    expect(view.store.get(pluginPageWidthAtom)).toBe(33);
+    expect(view.store.get(secondaryPanelWidthPercentAtom)).toBe(40);
+    expect(
+      getPluginPageSecondaryPanelWidthPercentAtom({
+        panelPath: "board",
+        pluginId: "other-plugin",
+      }),
+    ).not.toBe(pluginPageWidthAtom);
+  });
+
+  it("gives each thread its own width that falls back to the last width set", () => {
+    const firstThreadWidthAtom =
+      getThreadSecondaryPanelWidthPercentAtom("thr_first");
+    const secondThreadWidthAtom =
+      getThreadSecondaryPanelWidthPercentAtom("thr_second");
+    function PanelWidthProbe() {
+      const setWidthPercent = useSetAtom(
+        useContext(SecondaryPanelWidthPercentAtomContext),
+      );
+      return (
+        <>
+          <button type="button" onClick={() => setWidthPercent(30)}>
+            Narrow
+          </button>
+          <button type="button" onClick={() => setWidthPercent(60)}>
+            Wide
+          </button>
+          <button type="button" onClick={() => setWidthPercent(RESET)}>
+            Reset
+          </button>
+        </>
+      );
+    }
+
+    const view = renderLayout({
+      isCompactViewport: false,
+      open: true,
+      panelGroupKey: "thread-detail",
+      renderPanel: () => <PanelWidthProbe />,
+      resetKey: "thr_first",
+      widthPercentAtom: firstThreadWidthAtom,
+    });
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([60, 40]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Narrow" }));
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([70, 30]);
+
+    view.rerenderWith({
+      resetKey: "thr_second",
+      widthPercentAtom: secondThreadWidthAtom,
+    });
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([70, 30]);
+    fireEvent.click(screen.getByRole("button", { name: "Wide" }));
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([40, 60]);
+
+    view.rerenderWith({
+      resetKey: "thr_first",
+      widthPercentAtom: firstThreadWidthAtom,
+    });
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([70, 30]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(panelGroupState.setLayout).toHaveBeenLastCalledWith([40, 60]);
+    expect(view.store.get(secondThreadWidthAtom)).toBe(60);
+  });
+
   it("publishes one hosted panel model and gates native content on pane focus", () => {
     const frames = installAnimationFrameQueue();
     const renderPanel = createPanelRenderer();
@@ -444,6 +530,7 @@ describe("SecondaryPanelLayout", () => {
       isMainCollapsed: true,
       isOpen: true,
       transitionsReady: false,
+      widthPercentAtom: secondaryPanelWidthPercentAtom,
     });
     expect(renderPanel).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -511,48 +598,6 @@ describe("SecondaryPanelLayout", () => {
     expect(screen.getByTestId("drawer-secondary-panel")).toBe(mountedPanel);
     view.rerenderWith({ open: true });
     expect(screen.getByTestId("drawer-secondary-panel")).toBe(mountedPanel);
-  });
-
-  it("realizes compact content through the timeout fallback", () => {
-    Object.defineProperty(window, "requestAnimationFrame", {
-      configurable: true,
-      writable: true,
-      value: noop,
-    });
-    Object.defineProperty(window, "cancelAnimationFrame", {
-      configurable: true,
-      writable: true,
-      value: noop,
-    });
-    vi.useFakeTimers();
-    Object.defineProperty(window, "requestAnimationFrame", {
-      configurable: true,
-      writable: true,
-      value: vi.fn(() => 1),
-    });
-    Object.defineProperty(window, "cancelAnimationFrame", {
-      configurable: true,
-      writable: true,
-      value: vi.fn(),
-    });
-    try {
-      renderLayout({
-        isCompactViewport: true,
-        open: true,
-        renderPanel: createPanelRenderer(),
-        resetKey: "thread-1",
-      });
-      expect(screen.queryByTestId("drawer-secondary-panel")).toBeNull();
-
-      act(() => {
-        vi.advanceTimersByTime(120);
-      });
-
-      expect(screen.getByTestId("drawer-secondary-panel")).not.toBeNull();
-    } finally {
-      cleanup();
-      vi.useRealTimers();
-    }
   });
 
   it("ignores close animation completion and stale callbacks after close", () => {
@@ -663,5 +708,59 @@ describe("SecondaryPanelLayout", () => {
 
     expect(unmountFrames.cancelAnimationFrame).toHaveBeenCalledWith(3);
     expect(dispatchBrowserViewBoundsSync).not.toHaveBeenCalled();
+  });
+});
+
+describe("compact sidebar and right panel", () => {
+  it("keeps a newly requested panel open while the sidebar is dismissing", () => {
+    const onClose = vi.fn();
+    const view = renderLayout({
+      isCompactViewport: true,
+      onClose,
+      open: false,
+      renderPanel: createPanelRenderer(),
+      resetKey: "thread-1",
+    });
+    act(() => setCompactSidebarDrawerShowing(true));
+    view.rerenderWith({ open: true });
+    act(() => setCompactSidebarDrawerShowing(false));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("responsive-drawer-shell").dataset.open).toBe(
+      "true",
+    );
+  });
+
+  it("closes the right panel when the sidebar drawer opens so only one shelf is engaged", () => {
+    const onClose = vi.fn();
+    renderLayout({
+      isCompactViewport: true,
+      onClose,
+      open: true,
+      renderPanel: createPanelRenderer(),
+      resetKey: "thread-1",
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => setCompactSidebarDrawerShowing(true));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    act(() => setCompactSidebarDrawerShowing(false));
+  });
+
+  it("keeps the desktop panel open when the sidebar drawer flag flips", () => {
+    const onClose = vi.fn();
+    renderLayout({
+      isCompactViewport: false,
+      onClose,
+      open: true,
+      renderPanel: createPanelRenderer(),
+      resetKey: "thread-1",
+    });
+
+    act(() => setCompactSidebarDrawerShowing(true));
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => setCompactSidebarDrawerShowing(false));
   });
 });

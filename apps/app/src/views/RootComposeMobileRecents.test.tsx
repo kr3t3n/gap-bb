@@ -1,30 +1,90 @@
 // @vitest-environment jsdom
 
 import type { ThreadListEntry } from "@bb/domain";
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useState, type ReactNode } from "react";
+import { Provider, createStore } from "jotai";
+import { mobileRecentsCollapsedThreadIdsAtom } from "./mobile-recents-collapse";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { RootComposeMobileRecents } from "./RootComposeMobileRecents";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
+import { CORE_THREAD_ACTIONS } from "@/lib/thread-actions/core-thread-actions";
+import { ThreadActionCollectors } from "@/lib/thread-actions/thread-action-registry";
+import { holdSidebarThreads } from "@/test/fixtures/related-threads";
+
+const threadActions = vi.hoisted(() => ({
+  requestArchive: vi.fn(),
+  requestDelete: vi.fn(),
+  requestRename: vi.fn(),
+  togglePin: vi.fn(),
+  toggleRead: vi.fn(),
+  unarchiveThread: vi.fn(),
+}));
+
+vi.mock("@/components/thread/ThreadActionsProvider", () => ({
+  useThreadActions: () => threadActions,
+}));
+
+const sdkThreads = vi.hoisted(() => ({
+  pin: vi.fn(async ({ threadId }: { threadId: string }) => ({
+    id: threadId,
+  })),
+}));
+
+vi.mock("@/lib/sdk", () => ({ sdk: { threads: sdkThreads } }));
+
+function TestProviders({
+  children,
+  store = createStore(),
+  threads = [],
+}: {
+  children: ReactNode;
+  store?: ReturnType<typeof createStore>;
+  threads?: readonly ThreadListEntry[];
+}) {
+  const [queryClient] = useState(() => {
+    const client = new QueryClient();
+    holdSidebarThreads(client, threads);
+    return client;
+  });
+  return (
+    <Provider store={store}>
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <ThreadActionCollectors
+            coreRegistrations={CORE_THREAD_ACTIONS}
+            requestRename={() => {}}
+          />
+          {children}
+        </MemoryRouter>
+      </QueryClientProvider>
+    </Provider>
+  );
+}
+
+function storeWithCollapsedThreads(threadIds: string[]) {
+  const store = createStore();
+  void store.set(mobileRecentsCollapsedThreadIdsAtom, threadIds);
+  return store;
+}
 
 function makeThread(overrides: Partial<ThreadListEntry> = {}): ThreadListEntry {
-  return {
+  return makeThreadListEntry({
     id: "thr_mobile",
     projectId: "proj_mobile",
-    environmentId: null,
-    providerId: "codex",
     title: "Mobile activity",
     titleFallback: "Mobile activity",
-    sectionId: null,
     status: "active",
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    archivedAt: null,
-    pinnedAt: null,
-    pinSortKey: null,
-    deletedAt: null,
     lastReadAt: 1,
     latestAttentionAt: 2,
     createdAt: 1,
@@ -34,154 +94,408 @@ function makeThread(overrides: Partial<ThreadListEntry> = {}): ThreadListEntry {
       activeBackgroundAgentCount: 0,
       activeBackgroundCommandCount: 0,
       activePlanModeCount: 1,
-      activeGoalCount: 1,
     },
-    hasPendingInteraction: false,
-    environmentHostId: null,
-    environmentName: null,
-    environmentBranchName: null,
-    environmentWorkspaceDisplayKind: "other",
     runtime: {
       displayStatus: "active",
-      hostReconnectGraceExpiresAt: null,
     },
     ...overrides,
-  };
+  });
+}
+
+const IDLE_ACTIVITY: ThreadListEntry["activity"] = {
+  activeWorkflowCount: 0,
+  activeBackgroundAgentCount: 0,
+  activeBackgroundCommandCount: 0,
+  activePlanModeCount: 0,
+};
+
+function makeIdleThread(
+  overrides: Partial<ThreadListEntry> = {},
+): ThreadListEntry {
+  return makeThread({
+    status: "idle",
+    runtime: {
+      displayStatus: "idle",
+    },
+    activity: IDLE_ACTIVITY,
+    ...overrides,
+  });
 }
 
 afterEach(() => {
   cleanup();
   window.localStorage.clear();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  vi.clearAllMocks();
 });
 
 describe("RootComposeMobileRecents", () => {
   it("orders rows by latest attention even when an older row is highlighted", () => {
     render(
-      <MemoryRouter>
+      <TestProviders>
         <RootComposeMobileRecents
           highlightedThreadId="thr_old"
           projectNamesById={new Map()}
+          providersById={new Map()}
           showCreatingRow={false}
           threads={[
-            makeThread({ id: "thr_old", title: "Older", latestAttentionAt: 2 }),
-            makeThread({ id: "thr_new", title: "Newer", latestAttentionAt: 3 }),
+            makeIdleThread({
+              id: "thr_old",
+              title: "Older",
+              titleFallback: "Older",
+              latestAttentionAt: 2,
+            }),
+            makeIdleThread({
+              id: "thr_new",
+              title: "Newer",
+              titleFallback: "Newer",
+              latestAttentionAt: 3,
+            }),
           ]}
         />
-      </MemoryRouter>,
+      </TestProviders>,
     );
 
-    expect(screen.getAllByRole("link").map((link) => link.textContent)).toEqual(
-      ["Newer", "Older"],
-    );
     expect(
-      screen.getByRole("link", { name: /^Open Older/ }).className,
+      screen.getAllByRole("link").map((link) => link.getAttribute("aria-label")),
+    ).toEqual(["Open Newer", "Open Older"]);
+    expect(
+      screen.getByRole("link", { name: /^Open Older/ }).closest("li")
+        ?.className,
     ).toContain("bg-surface-selected");
   });
+});
 
-  it("shows concurrent Plan activity before the runtime spinner", () => {
-    render(
-      <MemoryRouter>
-        <RootComposeMobileRecents
-          highlightedThreadId={null}
-          projectNamesById={new Map()}
-          showCreatingRow={false}
-          threads={[makeThread()]}
-        />
-      </MemoryRouter>,
+describe("mobile recents pagination", () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
     );
-
-    expect(screen.getByLabelText("Plan mode active")).not.toBeNull();
-    expect(screen.queryByLabelText("Thread working")).toBeNull();
-    expect(screen.queryByLabelText("Goal active")).toBeNull();
   });
 
-  it("shows runtime activity before concurrent workflow activity", () => {
-    render(
-      <MemoryRouter>
+  function renderRecents(highlightedThreadId: string | null = null) {
+    const threads = Array.from({ length: 120 }, (_, index) =>
+      makeIdleThread({
+        id: `thr_recent_${index + 1}`,
+        title: `Recent thread ${index + 1}`,
+        latestAttentionAt: 120 - index,
+      }),
+    );
+    return render(
+      <TestProviders threads={threads}>
+        <div data-page-scroll-viewport="">
+          <RootComposeMobileRecents
+            highlightedThreadId={highlightedThreadId}
+            projectNamesById={new Map()}
+            providersById={new Map()}
+            showCreatingRow={false}
+            threads={threads}
+          />
+        </div>
+      </TestProviders>,
+    );
+  }
+
+  it("keeps the initial window bounded after effects and timers flush", async () => {
+    vi.useFakeTimers();
+    renderRecents();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+
+    expect(screen.getAllByRole("link")).toHaveLength(30);
+    expect(
+      screen.queryByRole("link", { name: /^Open Recent thread 120\b/ }),
+    ).toBeNull();
+  });
+
+  it("loads 40 more rows per sentinel intersection and disconnects at the end", () => {
+    const callbacks: ((entries: { isIntersecting: boolean }[]) => void)[] = [];
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    const observerOptions = vi.fn();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(
+          callback: (entries: { isIntersecting: boolean }[]) => void,
+          options: IntersectionObserverInit,
+        ) {
+          callbacks.push(callback);
+          observerOptions(options);
+        }
+
+        observe = observe;
+        disconnect = disconnect;
+      },
+    );
+    const { container } = renderRecents();
+    const sentinel = container.querySelector("[data-mobile-recents-sentinel]");
+    expect(sentinel).not.toBeNull();
+    expect(observe).toHaveBeenCalledWith(sentinel);
+    expect(observerOptions).toHaveBeenCalledWith({
+      root: container.querySelector("[data-page-scroll-viewport]"),
+      rootMargin: "300px 0px",
+    });
+
+    act(() => callbacks[0]?.([{ isIntersecting: false }]));
+    expect(screen.getAllByRole("link")).toHaveLength(30);
+
+    for (const [index, rowCount] of [70, 110, 120].entries()) {
+      act(() => callbacks[index]?.([{ isIntersecting: true }]));
+      expect(screen.getAllByRole("link")).toHaveLength(rowCount);
+    }
+    expect(
+      container.querySelector("[data-mobile-recents-sentinel]"),
+    ).toBeNull();
+    expect(observe).toHaveBeenCalledTimes(3);
+    expect(disconnect).toHaveBeenCalledTimes(3);
+  });
+
+  it("includes a highlighted thread beyond the initial window", () => {
+    renderRecents("thr_recent_85");
+
+    expect(screen.getAllByRole("link")).toHaveLength(85);
+    expect(
+      screen.getByRole("link", { name: /^Open Recent thread 85\b/ }),
+    ).not.toBeNull();
+  });
+});
+
+describe("mobile recents hierarchy interaction", () => {
+  function renderTree() {
+    return render(
+      <TestProviders>
         <RootComposeMobileRecents
           highlightedThreadId={null}
           projectNamesById={new Map()}
+          providersById={new Map()}
           showCreatingRow={false}
           threads={[
             makeThread({
-              activity: {
-                activeWorkflowCount: 1,
-                activeBackgroundAgentCount: 1,
-                activeBackgroundCommandCount: 1,
-                activePlanModeCount: 0,
-                activeGoalCount: 0,
-              },
+              id: "thr_parent",
+              title: "Rework folder model",
+              titleFallback: "Rework folder model",
+              latestAttentionAt: 10,
+            }),
+            makeThread({
+              id: "thr_child",
+              title: "Audit folder query paths",
+              titleFallback: "Audit folder query paths",
+              parentThreadId: "thr_parent",
+              latestAttentionAt: 9,
             }),
           ]}
         />
-      </MemoryRouter>,
+      </TestProviders>,
     );
+  }
 
-    expect(screen.getByLabelText("Thread working")).not.toBeNull();
-    expect(screen.queryByLabelText("Workflow running")).toBeNull();
+  it("collapses and expands children from the provider tile and caret", () => {
+    const { container } = renderTree();
+
+    expect(container.querySelector("a button")).toBeNull();
+
+    expect(screen.getByText("Audit folder query paths")).not.toBeNull();
+    const collapse = screen.getByRole("button", {
+      name: "Hide threads under Rework folder model",
+    });
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+
+    const providerTile = collapse.querySelector("span.size-7");
+    if (!(providerTile instanceof HTMLElement)) {
+      throw new Error("Expected provider tile inside the disclosure button");
+    }
+    fireEvent.click(providerTile);
+
+    expect(screen.queryByText("Audit folder query paths")).toBeNull();
+    const expand = screen.getByRole("button", {
+      name: "Show threads under Rework folder model",
+    });
+    expect(expand.getAttribute("aria-expanded")).toBe("false");
+
+    const caret = expand.querySelector("svg");
+    if (caret === null) {
+      throw new Error("Expected disclosure caret");
+    }
+    fireEvent.click(caret);
+    expect(screen.getByText("Audit folder query paths")).not.toBeNull();
   });
 
-  it("keeps the mobile working draft state ahead of runtime activity", () => {
-    window.localStorage.setItem(
-      "bb.promptbox.contents-proj_mobile-thr_mobile-3",
-      JSON.stringify({ text: "Keep editing", attachments: [] }),
-    );
+  it.each([
+    {
+      label: "Thread needs user input",
+      child: makeIdleThread({
+        id: "thr_child",
+        parentThreadId: "thr_parent",
+        hasPendingInteraction: true,
+      }),
+    },
+    {
+      label: "Plan mode active",
+      child: makeIdleThread({
+        id: "thr_child",
+        parentThreadId: "thr_parent",
+        activity: {
+          ...IDLE_ACTIVITY,
+          activePlanModeCount: 1,
+        },
+      }),
+    },
+    {
+      label: "Thread working",
+      child: makeThread({
+        id: "thr_child",
+        parentThreadId: "thr_parent",
+        activity: IDLE_ACTIVITY,
+      }),
+    },
+  ])(
+    "renders child-only $label state on a collapsed parent",
+    ({ child, label }) => {
+      render(
+        <TestProviders store={storeWithCollapsedThreads(["thr_parent"])}>
+          <RootComposeMobileRecents
+            highlightedThreadId={null}
+            projectNamesById={new Map()}
+            providersById={new Map()}
+            showCreatingRow={false}
+            threads={[
+              makeIdleThread({
+                id: "thr_parent",
+                lastReadAt: 10,
+                latestAttentionAt: 5,
+              }),
+              child,
+            ]}
+          />
+        </TestProviders>,
+      );
 
+      expect(screen.getByLabelText(label)).not.toBeNull();
+      expect(
+        screen.getByRole("link", {
+          name: `Open Mobile activity — ${label}`,
+        }),
+      ).not.toBeNull();
+    },
+  );
+
+  it("renders a child-only draft state on a collapsed parent", () => {
+    window.localStorage.setItem(
+      "bb.promptbox.contents-proj_mobile-thr_child-3",
+      JSON.stringify({ text: "Continue child work", attachments: [] }),
+    );
     render(
-      <MemoryRouter>
+      <TestProviders store={storeWithCollapsedThreads(["thr_parent"])}>
         <RootComposeMobileRecents
           highlightedThreadId={null}
           projectNamesById={new Map()}
+          providersById={new Map()}
           showCreatingRow={false}
-          threads={[makeThread()]}
+          threads={[
+            makeIdleThread({
+              id: "thr_parent",
+              lastReadAt: 10,
+              latestAttentionAt: 5,
+            }),
+            makeIdleThread({
+              id: "thr_child",
+              parentThreadId: "thr_parent",
+            }),
+          ]}
         />
-      </MemoryRouter>,
+      </TestProviders>,
     );
 
     expect(
-      screen.getByLabelText("Thread working with unsubmitted draft"),
+      screen.getByLabelText("Thread has unsubmitted draft"),
     ).not.toBeNull();
-    expect(screen.queryByLabelText("Thread working")).toBeNull();
-    expect(screen.queryByLabelText("Plan mode active")).toBeNull();
-  });
-
-  it("includes only the resolved idle draft indicator in the link label", () => {
-    window.localStorage.setItem(
-      "bb.promptbox.contents-proj_mobile-thr_mobile-3",
-      JSON.stringify({ text: "Keep editing", attachments: [] }),
-    );
-
-    render(
-      <MemoryRouter>
-        <RootComposeMobileRecents
-          highlightedThreadId={null}
-          projectNamesById={new Map()}
-          showCreatingRow={false}
-          threads={[
-            makeThread({
-              status: "idle",
-              activity: {
-                activeWorkflowCount: 0,
-                activeBackgroundAgentCount: 0,
-                activeBackgroundCommandCount: 0,
-                activePlanModeCount: 0,
-                activeGoalCount: 0,
-              },
-              runtime: {
-                displayStatus: "idle",
-                hostReconnectGraceExpiresAt: null,
-              },
-            }),
-          ]}
-        />
-      </MemoryRouter>,
-    );
-
     expect(
       screen.getByRole("link", {
         name: "Open Mobile activity — Thread has unsubmitted draft",
       }),
     ).not.toBeNull();
-    expect(screen.queryByLabelText("Plan mode active")).toBeNull();
+  });
+
+  it("reveals a highlighted thread whose parent is collapsed", () => {
+    const store = storeWithCollapsedThreads(["thr_parent"]);
+    render(
+      <TestProviders store={store}>
+        <RootComposeMobileRecents
+          highlightedThreadId="thr_child"
+          projectNamesById={new Map()}
+          providersById={new Map()}
+          showCreatingRow={false}
+          threads={[
+            makeThread({
+              id: "thr_parent",
+              title: "Rework folder model",
+              titleFallback: "Rework folder model",
+            }),
+            makeThread({
+              id: "thr_child",
+              title: "Audit folder query paths",
+              titleFallback: "Audit folder query paths",
+              parentThreadId: "thr_parent",
+            }),
+          ]}
+        />
+      </TestProviders>,
+    );
+
+    expect(screen.getByText("Audit folder query paths")).not.toBeNull();
+    expect(store.get(mobileRecentsCollapsedThreadIdsAtom)).toEqual([]);
+  });
+});
+
+describe("RootComposeMobileRecents", () => {
+  it("opens thread actions on a long press without following the thread link", async () => {
+    vi.useFakeTimers();
+    const thread = makeThread();
+    render(
+      <TestProviders threads={[thread]}>
+        <CompactViewportOverrideProvider isCompactViewport>
+          <RootComposeMobileRecents
+            highlightedThreadId={null}
+            projectNamesById={new Map()}
+            providersById={new Map()}
+            showCreatingRow={false}
+            threads={[thread]}
+          />
+        </CompactViewportOverrideProvider>
+      </TestProviders>,
+    );
+    const link = screen.getByRole("link");
+    fireEvent.pointerDown(link, {
+      pointerId: 1,
+      pointerType: "touch",
+      isPrimary: true,
+      clientX: 100,
+      clientY: 100,
+    });
+    act(() => {
+      vi.advanceTimersByTime(700);
+    });
+    fireEvent.pointerUp(link, { pointerId: 1, pointerType: "touch" });
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    fireEvent(link, click);
+    expect(click.defaultPrevented).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    const pin = screen.getByRole("menuitem", { name: "Pin" });
+    fireEvent.pointerDown(pin, { pointerType: "touch" });
+    fireEvent.click(pin);
+    vi.useRealTimers();
+    await waitFor(() =>
+      expect(sdkThreads.pin).toHaveBeenCalledWith({ threadId: thread.id }),
+    );
   });
 });

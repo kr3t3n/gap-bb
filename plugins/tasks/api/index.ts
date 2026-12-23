@@ -1,4 +1,5 @@
 import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import {
   createTasksStore,
   type Attachment as StoredAttachment,
@@ -12,20 +13,33 @@ import {
   removeAttachmentBlobs,
 } from "../attachments";
 import { deliverCommentToLatestAgent } from "../steer";
+import { displayName } from "../shared/display-name";
+import { errorMessage } from "../shared/errors";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import {
   tasksRpcContract,
   type Attachment as AttachmentMetadata,
-  type ProjectsChangedEvent,
   type SidebarProjectSummary,
   type Task,
   type TaskPullRequest,
-  type TasksChangedEvent,
   type TasksDomainError,
-  type TaskStatus,
-  type CommentsChangedEvent,
   type CommentProvider,
 } from "../shared/contract";
+import {
+  FOLDERS_TAG,
+  PRESETS_TAG,
+  PROJECTS_TAG,
+  commentsTag,
+  labelsTag,
+  projectTag,
+  projectTasksChangedTags,
+  projectTasksTag,
+  pullRequestsTag,
+  taskChangedTags,
+  threadsChangedTags,
+  ALL_TASKS_TAG,
+  TASK_META_TAG,
+} from "../shared/tags";
 
 interface TaskLabelIdRow {
   task_id: string;
@@ -47,6 +61,21 @@ interface SummaryRow {
 }
 
 const MAX_THREAD_SEARCH_RESULTS = 10;
+const ACTIVE_PULL_REQUEST_REFRESH_MS = 60_000;
+const activePullRequestTasks = new WeakMap<TasksApiStore, Set<string>>();
+
+function tasksWithActivePullRequests(store: TasksApiStore): Set<string> {
+  let tasks = activePullRequestTasks.get(store);
+  if (tasks === undefined) {
+    tasks = new Set();
+    activePullRequestTasks.set(store, tasks);
+  }
+  return tasks;
+}
+
+function isActivePullRequest(pullRequest: TaskPullRequest): boolean {
+  return pullRequest.state === "open" || pullRequest.state === "draft";
+}
 
 export interface TasksApiStore {
   readonly tasks: TasksStore;
@@ -93,10 +122,9 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
     projectTaskCount(projectId: string): number {
       return (
         database
-          .prepare<
-            [string],
-            CountRow
-          >("SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?")
+          .prepare<[string], CountRow>(
+            "SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?",
+          )
           .get(projectId)?.count ?? 0
       );
     },
@@ -170,44 +198,44 @@ function taskFailure(error: TasksDomainFailure) {
   return { ok: false as const, error: error.detail };
 }
 
-function statusName(status: TaskStatus): string {
-  return status
-    .split("_")
-    .map((part) => part[0]?.toUpperCase() + part.slice(1))
-    .join(" ");
+function invalidate(bb: BbPluginApi, tags: readonly string[]): void {
+  bb.rpc.experimental_invalidate([...new Set(tags)]);
 }
 
-function priorityName(priority: StoredTask["priority"]): string {
-  return priority[0]?.toUpperCase() + priority.slice(1);
-}
-
-export function publishTasksChanged(
+export function invalidateTaskChanged(
   bb: BbPluginApi,
-  taskId: string,
+  task: { id: string; projectId: string },
+): void {
+  invalidate(bb, taskChangedTags(task));
+}
+
+export function invalidateComments(bb: BbPluginApi, taskId: string): void {
+  invalidate(bb, [commentsTag(taskId)]);
+}
+
+export function invalidateThreads(bb: BbPluginApi, taskId: string): void {
+  invalidate(bb, threadsChangedTags(taskId));
+}
+
+export function invalidateProjects(bb: BbPluginApi): void {
+  invalidate(bb, [PROJECTS_TAG]);
+}
+
+export function invalidateFolders(
+  bb: BbPluginApi,
+  options: { projectsMoved: boolean },
+): void {
+  invalidate(bb, [
+    FOLDERS_TAG,
+    ...(options.projectsMoved ? [PROJECTS_TAG] : []),
+  ]);
+}
+
+export function invalidateProjectTasks(
+  bb: BbPluginApi,
   projectId: string,
 ): void {
-  const payload: TasksChangedEvent = { taskId, projectId };
-  bb.realtime.publish("tasks:changed", payload);
-}
-
-export function publishProjectsChanged(
-  bb: BbPluginApi,
-  projectId: string | null,
-): void {
-  const payload: ProjectsChangedEvent = { projectId };
-  bb.realtime.publish("projects:changed", payload);
-}
-
-export function publishCommentsChanged(
-  bb: BbPluginApi,
-  taskId: string,
-  notifiedCount?: number,
-): void {
-  const payload: CommentsChangedEvent = {
-    taskId,
-    ...(notifiedCount === undefined ? {} : { notifiedCount }),
-  };
-  bb.realtime.publish("comments:changed", payload);
+  invalidate(bb, projectTasksChangedTags(projectId));
 }
 
 function apiTask(store: TasksApiStore, task: StoredTask): Task {
@@ -326,7 +354,6 @@ function writeSystemComments(
       kind: "system",
       authorName,
       body,
-      notifiedCount: 0,
     });
   }
 }
@@ -356,27 +383,11 @@ function attachmentsForTasks(
   ]);
 }
 
-/**
- * Live display facts about an agent thread that authored a comment.
- *   - `title`: the current human title for the byline link, or null when it
- *     must be suppressed — a side chat (an internal conversation that must not
- *     surface a title/link) or a thread with only a blank/whitespace title.
- *   - `providerId`: the thread's live provider id, always present when the
- *     thread resolves (including side chats — a brand logo exposes no link).
- * A thread contributes no entry at all when it is deleted, hidden, or otherwise
- * inaccessible (the SDK read rejects), so callers fall back to `authorName`
- * with no link and no provider logo.
- */
 interface AgentThreadInfo {
   title: string | null;
   providerId: string;
 }
 
-/**
- * Resolve {@link AgentThreadInfo} for each distinct agent thread that authored
- * one of `comments`, keyed by thread id, reading each thread once from the live
- * SDK so renames are reflected.
- */
 async function resolveAgentThreadInfo(
   bb: BbPluginApi,
   comments: readonly StoredComment[],
@@ -393,9 +404,6 @@ async function resolveAgentThreadInfo(
       try {
         const thread = await bb.sdk.threads.get({ threadId });
         const isSideChat = isSideChatShapedThread(thread);
-        // Prefer the first non-blank candidate: a whitespace-only primary
-        // title must not suppress a useful fallback. Side chats never surface
-        // a title/link, but still expose their provider.
         const title = isSideChat
           ? undefined
           : [thread.title, thread.titleFallback].find(
@@ -405,22 +413,12 @@ async function resolveAgentThreadInfo(
           title: title ?? null,
           providerId: thread.providerId,
         });
-      } catch {
-        // Deleted, hidden, or inaccessible threads leave no entry.
-      }
+      } catch {}
     }),
   );
   return infos;
 }
 
-/**
- * Resolve a display badge ({@link CommentProvider}) for each provider id that
- * appears in `threadInfo`, keyed by provider id. `name`/`logoUrl` come from the
- * live host provider list (one call, only when at least one provider is
- * needed). A provider that is no longer installed — or a provider list that
- * fails to load — leaves no entry, and callers fall back to a badge carrying
- * the raw provider id so the UI can still render a brand glyph by id.
- */
 async function resolveProviderBadges(
   bb: BbPluginApi,
   threadInfo: ReadonlyMap<string, AgentThreadInfo>,
@@ -434,7 +432,6 @@ async function resolveProviderBadges(
   try {
     providers = await bb.sdk.providers.list();
   } catch {
-    // Host provider list unavailable: callers fall back to raw-id badges.
     return badges;
   }
   for (const provider of providers) {
@@ -443,6 +440,8 @@ async function resolveProviderBadges(
         id: provider.id,
         name: provider.displayName,
         logoUrl: provider.logoUrl,
+        icon: provider.icon ?? null,
+        strings: { iconTint: provider.strings?.iconTint ?? null },
       });
     }
   }
@@ -457,6 +456,7 @@ interface CreateCommentInput {
   threadId: string | null;
   body: string;
   notify: boolean;
+  awaitDelivery: boolean;
 }
 
 export async function createComment(
@@ -464,7 +464,7 @@ export async function createComment(
   store: TasksApiStore,
   input: CreateCommentInput,
 ): Promise<StoredComment> {
-  let comment = store.transaction(() =>
+  const comment = store.transaction(() =>
     store.tasks.createComment({
       taskId: input.taskId,
       kind: input.kind,
@@ -472,25 +472,32 @@ export async function createComment(
       presetName: input.presetName,
       threadId: input.threadId,
       body: input.body,
-      notifiedCount: 0,
     }),
   );
 
-  if (input.notify) {
-    const delivery = await deliverCommentToLatestAgent(bb, store.tasks, {
+  invalidateComments(bb, input.taskId);
+  if (!input.notify) return comment;
+
+  const deliver = async (): Promise<StoredComment> => {
+    const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
       taskId: comment.taskId,
       commentId: comment.id,
       body: comment.body,
       authorName: comment.authorName,
     });
-    comment = store.transaction(() =>
-      store.tasks.updateComment(comment.id, {
-        notifiedCount: delivery.notifiedCount,
-      }),
+    const updated = store.transaction(() =>
+      store.tasks.updateComment(comment.id, { notifiedCount }),
     );
-  }
+    invalidateComments(bb, input.taskId);
+    return updated;
+  };
 
-  publishCommentsChanged(bb, input.taskId, comment.notifiedCount);
+  if (input.awaitDelivery) return deliver();
+  void deliver().catch((error) => {
+    bb.log.warn(
+      `failed to update comment notification ${comment.id}: ${errorMessage(error)}`,
+    );
+  });
   return comment;
 }
 
@@ -499,46 +506,59 @@ interface TaskPullRequestsResult {
   unavailableThreadIds: string[];
 }
 
-/** Cap on simultaneous environment PR lookups — each one may shell out to
- *  `gh` on the host, so a task with many worktrees must not stampede it. */
-const PULL_REQUEST_LOOKUP_CONCURRENCY = 4;
+const GITHUB_PR_STATUS_PLUGIN_ID = "bb--github-pr-status";
+const PULL_REQUEST_KEYS_PER_READ = 200;
 
-/**
- * Run `work` over every item with at most `limit` invocations in flight.
- * Results keep item order. Rejections propagate to the caller.
- */
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  work: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workers = Array.from(
-    { length: Math.min(limit, items.length) },
-    async () => {
-      while (nextIndex < items.length) {
-        const index = nextIndex;
-        nextIndex += 1;
-        results[index] = await work(items[index]!);
-      }
-    },
-  );
-  await Promise.all(workers);
-  return results;
+const environmentPullRequestsSchema = z.record(
+  z.string(),
+  z.discriminatedUnion("outcome", [
+    z.object({
+      outcome: z.literal("available"),
+      pullRequest: z.object({
+        url: z.string().url(),
+        number: z.number().int().positive(),
+        title: z.string(),
+        state: z.enum(["open", "draft", "merged", "closed"]),
+        updatedAt: z.string(),
+      }),
+    }),
+    z.object({ outcome: z.literal("absent") }),
+    z.object({ outcome: z.literal("unavailable"), message: z.string() }),
+  ]),
+);
+type EnvironmentPullRequests = z.infer<typeof environmentPullRequestsSchema>;
+
+async function readEnvironmentPullRequests(
+  bb: BbPluginApi,
+  environmentIds: readonly string[],
+): Promise<EnvironmentPullRequests> {
+  const rows: EnvironmentPullRequests = {};
+  for (
+    let start = 0;
+    start < environmentIds.length;
+    start += PULL_REQUEST_KEYS_PER_READ
+  ) {
+    const keys = environmentIds.slice(
+      start,
+      start + PULL_REQUEST_KEYS_PER_READ,
+    );
+    try {
+      Object.assign(
+        rows,
+        await bb.sdk.plugins.callRpc({
+          pluginId: GITHUB_PR_STATUS_PLUGIN_ID,
+          method: "pullRequests",
+          input: { keys },
+          outputSchema: environmentPullRequestsSchema,
+        }),
+      );
+    } catch (error) {
+      bb.log.debug(`pull request lookup failed: ${errorMessage(error)}`);
+    }
+  }
+  return rows;
 }
 
-/**
- * Resolve the pull requests reachable from a task's attached threads: each
- * thread's environment PR (the branch its agent pushed), deduplicated by URL.
- * Thread metadata resolves concurrently, then threads are grouped by
- * environment so each distinct environment costs exactly one lookup, and
- * those lookups run with bounded concurrency. A thread lands in
- * `unavailableThreadIds` when its metadata cannot be read (deleted thread) or
- * its environment lookup reports/throws "unavailable" (gh missing, not
- * authenticated, unreachable workspace); threads with no environment or a
- * genuinely absent PR simply produce nothing.
- */
 async function listTaskPullRequests(
   bb: BbPluginApi,
   store: TasksApiStore,
@@ -554,10 +574,14 @@ async function listTaskPullRequests(
         const thread = await bb.sdk.threads.get({
           threadId: taskThread.threadId,
         });
-        if (!thread.environmentId) return;
-        const group = threadIdsByEnvironment.get(thread.environmentId) ?? [];
-        group.push(taskThread.threadId);
-        threadIdsByEnvironment.set(thread.environmentId, group);
+        const environmentIds = thread.environmentId
+          ? [thread.environmentId]
+          : thread.workEnvironmentIds;
+        for (const environmentId of environmentIds) {
+          const group = threadIdsByEnvironment.get(environmentId) ?? [];
+          group.push(taskThread.threadId);
+          threadIdsByEnvironment.set(environmentId, group);
+        }
       } catch {
         unavailable.add(taskThread.threadId);
       }
@@ -565,57 +589,30 @@ async function listTaskPullRequests(
   );
 
   const byUrl = new Map<string, TaskPullRequest>();
-  await mapWithConcurrency(
-    [...threadIdsByEnvironment.entries()],
-    PULL_REQUEST_LOOKUP_CONCURRENCY,
-    async ([environmentId, threadIds]) => {
-      let result: Awaited<
-        ReturnType<BbPluginApi["sdk"]["environments"]["pullRequest"]>
-      >;
-      try {
-        result = await bb.sdk.environments.pullRequest({ environmentId });
-      } catch {
-        for (const threadId of threadIds) unavailable.add(threadId);
-        return;
-      }
-      if (result.outcome === "unavailable") {
-        for (const threadId of threadIds) unavailable.add(threadId);
-        return;
-      }
-      if (result.outcome === "absent") return;
-      const { pullRequest } = result;
-      const existing = byUrl.get(pullRequest.url);
-      if (!existing) {
-        byUrl.set(pullRequest.url, {
-          url: pullRequest.url,
-          number: pullRequest.number,
-          title: pullRequest.title,
-          state: pullRequest.state,
-          updatedAt: pullRequest.updatedAt,
-          threadIds: [...threadIds],
-        });
-        return;
-      }
-      // Two environments can surface the same PR (e.g. two worktrees on the
-      // same branch). Union the threads and keep the freshest payload so a
-      // stale duplicate never masks a newer state.
-      const threadIdUnion = [...existing.threadIds, ...threadIds];
-      if (pullRequest.updatedAt.localeCompare(existing.updatedAt) > 0) {
-        byUrl.set(pullRequest.url, {
-          url: pullRequest.url,
-          number: pullRequest.number,
-          title: pullRequest.title,
-          state: pullRequest.state,
-          updatedAt: pullRequest.updatedAt,
-          threadIds: threadIdUnion,
-        });
-      } else {
-        existing.threadIds = threadIdUnion;
-      }
-    },
-  );
+  const rows = await readEnvironmentPullRequests(bb, [
+    ...threadIdsByEnvironment.keys(),
+  ]);
+  for (const [environmentId, threadIds] of threadIdsByEnvironment) {
+    const result = rows[environmentId];
+    if (result === undefined || result.outcome === "unavailable") {
+      for (const threadId of threadIds) unavailable.add(threadId);
+      continue;
+    }
+    if (result.outcome === "absent") continue;
+    const { pullRequest } = result;
+    const existing = byUrl.get(pullRequest.url);
+    if (!existing) {
+      byUrl.set(pullRequest.url, { ...pullRequest, threadIds: [...threadIds] });
+      continue;
+    }
+    const threadIdUnion = [...new Set([...existing.threadIds, ...threadIds])];
+    if (pullRequest.updatedAt.localeCompare(existing.updatedAt) > 0) {
+      byUrl.set(pullRequest.url, { ...pullRequest, threadIds: threadIdUnion });
+    } else {
+      existing.threadIds = threadIdUnion;
+    }
+  }
 
-  // Keep both lists in stable task-thread order regardless of lookup timing.
   const threadOrder = new Map(
     taskThreads.map((taskThread, index) => [taskThread.threadId, index]),
   );
@@ -629,8 +626,6 @@ async function listTaskPullRequests(
   }));
 
   return {
-    // Most recently updated first, matching how the threads list surfaces
-    // the freshest work.
     pullRequests: pullRequests.sort((left, right) =>
       right.updatedAt.localeCompare(left.updatedAt),
     ),
@@ -647,26 +642,26 @@ export function registerHandlers(
   return {
     createFolder(input) {
       const folder = store.tasks.createFolder(input);
-      publishProjectsChanged(bb, null);
+      invalidateFolders(bb, { projectsMoved: false });
       return { folder };
     },
     renameFolder(input) {
       const folder = store.tasks.updateFolder(input.folderId, {
         name: input.name,
       });
-      publishProjectsChanged(bb, null);
+      invalidateFolders(bb, { projectsMoved: false });
       return { folder };
     },
     moveFolder(input) {
       const folder = store.tasks.updateFolder(input.folderId, {
         parentFolderId: input.parentFolderId,
       });
-      publishProjectsChanged(bb, null);
+      invalidateFolders(bb, { projectsMoved: false });
       return { folder };
     },
     deleteFolder(input) {
       const result = store.tasks.deleteFolder(input.folderId);
-      if (result.deleted) publishProjectsChanged(bb, null);
+      if (result.deleted) invalidateFolders(bb, { projectsMoved: true });
       return result;
     },
     listFolders() {
@@ -674,13 +669,13 @@ export function registerHandlers(
     },
     createProject(input) {
       const project = store.tasks.createProject(input);
-      publishProjectsChanged(bb, project.id);
+      invalidateProjects(bb);
       return { project };
     },
     updateProject(input) {
       const { projectId, ...changes } = input;
       const project = store.tasks.updateProject(projectId, changes);
-      publishProjectsChanged(bb, project.id);
+      invalidateProjects(bb);
       return { project };
     },
     renameProjectPrefix(input) {
@@ -694,7 +689,7 @@ export function registerHandlers(
         const project = store.tasks.updateProject(input.projectId, {
           prefix: input.prefix,
         });
-        publishProjectsChanged(bb, project.id);
+        invalidateProjectTasks(bb, project.id);
         return { ok: true, project };
       } catch (error) {
         if (error instanceof TasksDomainFailure) return taskFailure(error);
@@ -716,7 +711,7 @@ export function registerHandlers(
         const deleted = store.tasks.deleteProject(input.projectId);
         if (deleted) {
           await removeAttachmentBlobs(bb, store.tasks, attachments);
-          publishProjectsChanged(bb, input.projectId);
+          invalidateProjectTasks(bb, input.projectId);
         }
         return { ok: true, deleted };
       } catch (error) {
@@ -744,7 +739,7 @@ export function registerHandlers(
           replaceTaskLabels(store, created.id, input.labelIds);
           return apiTask(store, created);
         });
-        publishTasksChanged(bb, task.id, task.projectId);
+        invalidateTaskChanged(bb, task);
         return { ok: true, task };
       } catch (error) {
         if (error instanceof TasksDomainFailure) return taskFailure(error);
@@ -791,12 +786,12 @@ export function registerHandlers(
           const bodies: string[] = [];
           if (updated.status !== current.status) {
             bodies.push(
-              `Status changed to ${statusName(updated.status)} by ${input.authorName}`,
+              `Status changed to ${displayName(updated.status)} by ${input.authorName}`,
             );
           }
           if (updated.priority !== current.priority) {
             bodies.push(
-              `Priority changed to ${priorityName(updated.priority)} by ${input.authorName}`,
+              `Priority changed to ${displayName(updated.priority)} by ${input.authorName}`,
             );
           }
           if (updated.dueDate !== current.dueDate) {
@@ -816,10 +811,15 @@ export function registerHandlers(
           };
         });
 
-        publishTasksChanged(bb, result.task.id, result.task.projectId);
-        if (result.systemCommentsWritten > 0) {
-          publishCommentsChanged(bb, result.task.id);
-        }
+        invalidate(bb, [
+          ...taskChangedTags(result.task),
+          ...(result.task.parentTaskId === current.parentTaskId
+            ? []
+            : [TASK_META_TAG]),
+          ...(result.systemCommentsWritten > 0
+            ? [commentsTag(result.task.id)]
+            : []),
+        ]);
         return { ok: true, task: result.task };
       } catch (error) {
         if (error instanceof TasksDomainFailure) return taskFailure(error);
@@ -828,11 +828,16 @@ export function registerHandlers(
     },
     async deleteTask(input) {
       const task = store.tasks.getTask(input.taskId);
+      const subtasks = task ? store.tasks.listSubtasks(task.id) : [];
       const attachments = attachmentsForTasks(store.tasks, [input.taskId]);
       const deleted = store.tasks.deleteTask(input.taskId);
       if (deleted && task) {
         await removeAttachmentBlobs(bb, store.tasks, attachments);
-        publishTasksChanged(bb, task.id, task.projectId);
+        invalidate(bb, [
+          ...taskChangedTags(task),
+          ...subtasks.flatMap(taskChangedTags),
+          ...(subtasks.length > 0 ? [TASK_META_TAG] : []),
+        ]);
       }
       return { deleted };
     },
@@ -854,6 +859,23 @@ export function registerHandlers(
         nextCursor: page.nextCursor,
       };
     },
+    listAllTasks(input) {
+      return {
+        tasks: apiTasks(
+          store,
+          store.tasks.listTasks({
+            projectId: input.projectId,
+            statuses: input.statuses,
+            priorities: input.priorities,
+            labelIds: input.labelIds,
+            activeOnly: input.activeOnly,
+            parentTaskId: input.parentTaskId,
+            search: input.search,
+            sort: input.sort,
+          }),
+        ),
+      };
+    },
     boardMove(input) {
       const current = store.tasks.getTask(input.taskId);
       if (!current) throw new Error(`Task not found: ${input.taskId}`);
@@ -866,18 +888,46 @@ export function registerHandlers(
         const statusChanged = moved.status !== current.status;
         if (statusChanged) {
           writeSystemComments(store, current.id, input.authorName, [
-            `Status changed to ${statusName(moved.status)} by ${input.authorName}`,
+            `Status changed to ${displayName(moved.status)} by ${input.authorName}`,
           ]);
         }
         return { task: apiTask(store, moved), statusChanged };
       });
-      publishTasksChanged(bb, result.task.id, result.task.projectId);
-      if (result.statusChanged) publishCommentsChanged(bb, result.task.id);
+      invalidateTaskChanged(bb, result.task);
+      if (result.statusChanged) invalidateComments(bb, result.task.id);
+      return { ok: true, task: result.task };
+    },
+    moveTaskToProject(input) {
+      const current = store.tasks.getTask(input.taskId);
+      if (!current) throw new Error(`Task not found: ${input.taskId}`);
+      const result = store.transaction(() => {
+        const outcome = store.tasks.moveTaskToProject(
+          current.id,
+          input.projectId,
+        );
+        for (const { previousKey, task } of outcome.moved) {
+          writeSystemComments(store, task.id, input.authorName, [
+            `Moved from ${previousKey} to ${task.key} by ${input.authorName}`,
+          ]);
+        }
+        return { task: apiTask(store, outcome.task), moved: outcome.moved };
+      });
+      if (result.moved.length > 0) {
+        invalidate(bb, [
+          PROJECTS_TAG,
+          TASK_META_TAG,
+          ...taskChangedTags(current),
+          ...result.moved.flatMap(({ task }) => [
+            ...taskChangedTags(task),
+            commentsTag(task.id),
+          ]),
+        ]);
+      }
       return { ok: true, task: result.task };
     },
     createLabel(input) {
       const label = store.tasks.createLabel(input);
-      publishProjectsChanged(bb, label.projectId);
+      invalidate(bb, [labelsTag(label.projectId)]);
       return { label };
     },
     updateLabel(input) {
@@ -885,17 +935,32 @@ export function registerHandlers(
         name: input.name,
         color: input.color,
       });
-      publishProjectsChanged(bb, label.projectId);
+      invalidate(bb, [labelsTag(label.projectId)]);
       return { label };
     },
     deleteLabel(input) {
       const label = store.tasks.getLabel(input.labelId);
       const deleted = store.tasks.deleteLabel(input.labelId);
-      if (deleted && label) publishProjectsChanged(bb, label.projectId);
+      if (deleted && label) {
+        invalidate(bb, [
+          labelsTag(label.projectId),
+          projectTag(label.projectId),
+          ALL_TASKS_TAG,
+          projectTasksTag(label.projectId),
+        ]);
+      }
       return { deleted };
     },
     listLabels(input) {
       return { labels: store.tasks.listLabels(input.projectId) };
+    },
+    labelsByProject(input) {
+      return Object.fromEntries(
+        input.keys.map((projectId) => [
+          projectId,
+          store.tasks.listLabels(projectId),
+        ]),
+      );
     },
     async createComment(input) {
       const comment = await createComment(bb, store, {
@@ -906,6 +971,7 @@ export function registerHandlers(
         threadId: null,
         body: input.body,
         notify: input.notify,
+        awaitDelivery: false,
       });
       return { comment };
     },
@@ -929,6 +995,8 @@ export function registerHandlers(
                     id: info.providerId,
                     name: info.providerId,
                     logoUrl: null,
+                    icon: null,
+                    strings: { iconTint: null },
                   }),
           };
         }),
@@ -938,7 +1006,11 @@ export function registerHandlers(
       const attachments =
         "taskId" in input
           ? store.tasks.listAttachmentsForTask(input.taskId)
-          : store.tasks.listAttachmentsForComment(input.commentId);
+          : "commentId" in input
+            ? store.tasks.listAttachmentsForComment(input.commentId)
+            : store.tasks.listAttachmentsForTaskComments(
+                input.commentsOfTaskId,
+              );
       return {
         attachments: attachments.map(attachmentMetadata),
       };
@@ -976,12 +1048,19 @@ export function registerHandlers(
     listTaskThreads(input) {
       return { taskThreads: store.tasks.listTaskThreads(input.taskId) };
     },
+    listTaskCardMeta(input) {
+      return { cards: store.tasks.listTaskCardMeta(input.projectId ?? null) };
+    },
     async listTaskPullRequests(input) {
-      return listTaskPullRequests(bb, store, input.taskId);
+      const result = await listTaskPullRequests(bb, store, input.taskId);
+      if (result.pullRequests.some(isActivePullRequest))
+        tasksWithActivePullRequests(store).add(input.taskId);
+      else tasksWithActivePullRequests(store).delete(input.taskId);
+      return result;
     },
     createPreset(input) {
       const preset = store.tasks.createPreset({ ...input, builtin: false });
-      publishProjectsChanged(bb, null);
+      invalidate(bb, [PRESETS_TAG]);
       return { preset };
     },
     updatePreset(input) {
@@ -992,12 +1071,12 @@ export function registerHandlers(
           ? { ...changes, baseBranch: null, machineId: null }
           : changes,
       );
-      publishProjectsChanged(bb, null);
+      invalidate(bb, [PRESETS_TAG]);
       return { preset };
     },
     deletePreset(input) {
       const deleted = store.tasks.deletePreset(input.presetId);
-      if (deleted) publishProjectsChanged(bb, null);
+      if (deleted) invalidate(bb, [PRESETS_TAG]);
       return { deleted };
     },
     listPresets() {
@@ -1068,4 +1147,17 @@ export function registerHandlers(
 
 export function registerTasksApi(bb: BbPluginApi, store: TasksApiStore): void {
   bb.rpc.register(tasksRpcContract, registerHandlers(bb, store));
+  bb.rpc.experimental_whileWatched("listTaskPullRequests", (read, signal) => {
+    if (!("input" in read)) return;
+    const { taskId } = tasksRpcContract.listTaskPullRequests.input.parse(
+      read.input,
+    );
+    const timer = setInterval(() => {
+      if (tasksWithActivePullRequests(store).has(taskId))
+        invalidate(bb, [pullRequestsTag(taskId)]);
+    }, ACTIVE_PULL_REQUEST_REFRESH_MS);
+    signal.addEventListener("abort", () => clearInterval(timer), {
+      once: true,
+    });
+  });
 }

@@ -1,5 +1,7 @@
+import { outputJson } from "../../command-result.js";
 import path from "node:path";
 import { Command } from "commander";
+import { isRawThreadId } from "@bb/domain";
 import {
   threadOpenSplitSchema,
   type PanelFileSource,
@@ -7,11 +9,8 @@ import {
 } from "@bb/server-contract";
 import { action } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
-import {
-  resolveContextThreadId,
-  resolveExplicitIdFlag,
-} from "../../context-env.js";
-import { outputJson, printContextLabel, type ResolvedId } from "../helpers.js";
+import { requireThreadId, resolveContextThreadId } from "../../context-env.js";
+import { printThreadContextLabel, type ResolvedId } from "../helpers.js";
 
 interface ThreadOpenCommandOptions {
   line?: string;
@@ -40,8 +39,14 @@ export function registerOpenCommand(
     .command("open")
     .description("Open a BB thread, optionally with a file in its panel")
     .usage("[id] [path] [options]")
-    .argument("[id]", "Thread ID. Omit inside a BB thread.")
-    .argument("[path]", "Thread-relative or absolute file path to open")
+    .argument(
+      "[id]",
+      "Thread ID. Inside a BB thread, omit it to target the current thread; a lone argument that is not a thread ID opens that file in the current thread",
+    )
+    .argument(
+      "[path]",
+      "Thread-relative or absolute file path to open; absolute paths outside the thread's folder open from the thread's host",
+    )
     .option("--line <number>", "Line number to focus")
     .option(
       "--split <placement>",
@@ -55,11 +60,7 @@ export function registerOpenCommand(
           second: string | undefined,
           opts: ThreadOpenCommandOptions,
         ) => {
-          const target = resolveThreadOpenTarget(
-            first,
-            second,
-            opts.split !== undefined,
-          );
+          const target = resolveThreadOpenTarget(first, second);
           const lineNumber = parseLineNumber(opts.line);
           const requestedSplit =
             opts.split === undefined
@@ -99,7 +100,7 @@ export function registerOpenCommand(
             return;
           }
 
-          printContextLabel(target.resolved, "Thread", "BB_THREAD_ID", opts);
+          printThreadContextLabel(target.resolved);
           console.log(`Thread: ${target.threadId}`);
           console.log(`Split: ${split}`);
           if (file !== null) {
@@ -118,81 +119,29 @@ export function registerOpenCommand(
 function resolveThreadOpenTarget(
   first: string | undefined,
   second: string | undefined,
-  allowsExplicitThreadTarget: boolean,
 ): ThreadOpenTarget {
   const contextThreadId = resolveContextThreadId();
-  if (contextThreadId) {
-    if (first === undefined) {
-      return {
-        threadId: contextThreadId,
-        inputPath: null,
-        resolved: { id: contextThreadId, source: "env" },
-      };
-    }
-
-    if (second !== undefined) {
-      const explicitThreadId = resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: first,
-      });
-      if (!explicitThreadId) {
-        throw new Error("Missing thread ID. Pass <threadId>.");
-      }
-      if (explicitThreadId !== contextThreadId && !allowsExplicitThreadTarget) {
-        throw new Error(
-          "BB_THREAD_ID is set, so bb thread open targets the current thread. Omit the thread ID.",
-        );
-      }
-      return {
-        threadId: allowsExplicitThreadTarget
-          ? explicitThreadId
-          : contextThreadId,
-        inputPath: second,
-        resolved: allowsExplicitThreadTarget
-          ? { id: explicitThreadId, source: "arg" }
-          : { id: contextThreadId, source: "env" },
-      };
-    }
-
-    if (allowsExplicitThreadTarget) {
-      const threadId = resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: first,
-      });
-      if (!threadId) {
-        throw new Error("Missing thread ID. Pass <threadId>.");
-      }
-      return {
-        threadId,
-        inputPath: null,
-        resolved: { id: threadId, source: "arg" },
-      };
-    }
-
+  if (
+    first !== undefined &&
+    (second !== undefined || !contextThreadId || isRawThreadId(first))
+  ) {
+    const threadId = requireThreadId(first);
     return {
-      threadId: contextThreadId,
-      inputPath: first,
-      resolved: { id: contextThreadId, source: "env" },
+      threadId,
+      inputPath: second ?? null,
+      resolved: { id: threadId, source: "arg" },
     };
   }
 
-  if (first === undefined) {
+  if (!contextThreadId) {
     throw new Error(
       "Missing thread ID. Pass <threadId> [path], or run inside a BB thread.",
     );
   }
-
-  const threadId = resolveExplicitIdFlag({
-    flagName: "<threadId> argument",
-    value: first,
-  });
-  if (!threadId) {
-    throw new Error("Missing thread ID. Pass <threadId>.");
-  }
   return {
-    threadId,
-    inputPath: second ?? null,
-    resolved: { id: threadId, source: "arg" },
+    threadId: contextThreadId,
+    inputPath: first ?? null,
+    resolved: { id: contextThreadId, source: "env" },
   };
 }
 
@@ -249,10 +198,7 @@ async function resolveThreadOpenFileRequest(args: {
     };
   }
 
-  const acceptedRoots = threadStorageRoot
-    ? "the target thread workspace or BB_THREAD_STORAGE"
-    : "the target thread workspace";
-  throw new Error(`Absolute path must be inside ${acceptedRoots}.`);
+  return { source: "host", path: inputPath };
 }
 
 async function resolveThreadWorkspaceRoot(
@@ -261,13 +207,13 @@ async function resolveThreadWorkspaceRoot(
 ): Promise<string> {
   const thread = await sdk.threads.get({ threadId });
   if (thread.environmentId === null) {
-    throw new Error(`Thread ${threadId} does not have an attached workspace.`);
+    throw new Error(`Thread ${threadId} does not have an attached folder.`);
   }
   const environment = await sdk.environments.get({
     environmentId: thread.environmentId,
   });
   if (environment.path === null) {
-    throw new Error(`Thread ${threadId} does not have a local workspace path.`);
+    throw new Error(`Thread ${threadId} does not have a local folder path.`);
   }
   return path.resolve(environment.path);
 }

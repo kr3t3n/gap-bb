@@ -1,8 +1,25 @@
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
-import { getCall, getRunRequired, migrations } from "./data.js";
-import plugin from "./server.js";
+import type { PluginThreadSettledEvent } from "@get-bb/plugin-sdk";
+import {
+  createFakePluginHost,
+  makePluginAgentConfigurationContext,
+  makeQueueEntry,
+  makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
+import Ajv from "ajv";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createRun,
+  getCall,
+  getCallByChildThread,
+  getRunRequired,
+  migrations,
+  startCall,
+} from "./data.js";
+import { testFactory } from "@get-bb/plugin-sdk/next";
+import entry from "./server.js";
+const plugin = testFactory(entry);
 import { createWorkflowService } from "./service.js";
+import { DEFAULT_WORKFLOW_SETTINGS } from "./settings.js";
 
 async function eventually(
   assertion: () => void | Promise<void>,
@@ -47,7 +64,7 @@ describe("workflows plugin", () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "workflows",
       agentSkillIds: ["workflows"],
-      settings: { maxActiveRuns: "not-a-number" },
+      settings: { maxActiveRuns: 0 },
     });
     hosts.push(harness);
     await expect(plugin(bb)).resolves.toBeUndefined();
@@ -58,7 +75,7 @@ describe("workflows plugin", () => {
     expect(
       harness.registrations.services.map((service) => service.name),
     ).toEqual(["workflow-worker"]);
-    await harness.setSettings({ maxActiveRuns: "5" });
+    await harness.setSettings({ maxActiveRuns: 5 });
   });
 
   it("registers tool schemas without recursive $refs", async () => {
@@ -73,8 +90,6 @@ describe("workflows plugin", () => {
     expect(tools.map((tool) => tool.name)).toEqual(
       expect.arrayContaining(["bb_workflow_run", "bb_workflow_result"]),
     );
-    // A self-referential $ref makes some providers reject the whole tool list
-    // before the turn starts, so no tool may ship one.
     for (const tool of tools) {
       const schema = JSON.stringify(tool.inputSchema);
       expect(schema, `tool ${tool.name}`).not.toContain("$ref");
@@ -87,76 +102,164 @@ describe("workflows plugin", () => {
     ).toMatchObject({ ok: true });
   });
 
-  it("runs a structured workflow asynchronously and notifies its origin", async () => {
-    let childCount = 0;
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "workflows",
-      agentSkillIds: ["workflows"],
-      sdk: {
-        threads: {
-          get: async () =>
-            ({
-              id: "thread-test",
-              environmentId: "environment-1",
-              providerId: "codex",
-            }) as never,
-          defaultExecutionOptions: async () => ({
-            model: "gpt-test",
-            reasoningLevel: "medium",
-            permissionMode: "full",
-            serviceTier: "default",
-            source: "default",
-          }),
-          spawn: async () => {
-            childCount += 1;
-            return { id: `child-${childCount}` } as never;
-          },
-          send: async () => ({ ok: true }),
-          stop: async () => ({ ok: true }),
-        },
-        providers: {
-          list: async () => [
-            {
-              id: "codex",
-              displayName: "Codex",
-              logoUrl: null,
-              available: true,
-              capabilities: {
-                supportsThreadArchive: true,
-                supportsThreadRename: true,
-                supportsServiceTier: true,
-                supportsNativeUserQuestion: false,
-                supportsFork: true,
-                permissionModes: ["full"],
-              },
-              composerActions: [],
-            },
-          ],
-          models: async () => ({
-            providers: [],
-            selectedOnlyModels: [],
-            modelLoadError: null,
-            models: [
-              {
-                id: "gpt-test",
-                model: "gpt-test",
-                displayName: "GPT Test",
-                description: "test",
-                supportedReasoningEfforts: [
-                  { reasoningEffort: "medium", description: "test" },
-                ],
-                defaultReasoningEffort: "medium",
-                isDefault: true,
-              },
-            ],
-          }),
-        },
-      },
-    });
+  it("builds run views without compiling stored or source schemas", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "workflows" });
     hosts.push(harness);
     await plugin(bb);
+    const db = bb.storage.database();
+    const schema = {
+      type: "object",
+      required: ["answer"],
+      properties: { answer: { type: "number" } },
+    };
+    const run = createRun(db, {
+      projectId: "project-test",
+      originThreadId: "thread-test",
+      environmentId: "environment-1",
+      originProvider: "codex",
+      originModel: "gpt-test",
+      originReasoningLevel: "medium",
+      originPermissionMode: "full",
+      name: "schema-view",
+      source: `export const meta = {
+      name: "schema-view",
+      description: "Schema view test",
+      phases: [{ title: "Solve" }],
+      outputSchema: ${JSON.stringify(schema)},
+    };
+    phase("Solve");
+    return await agent("Find the answer", {
+      title: "Solve",
+      outputSchema: ${JSON.stringify(schema)},
+    });`,
+      sourceHash: "hash",
+      argsJson: "null",
+      settingsJson: JSON.stringify(DEFAULT_WORKFLOW_SETTINGS),
+      resumedFromRunId: null,
+    });
+    db.prepare("UPDATE workflow_runs SET status = 'running' WHERE id = ?").run(
+      run.id,
+    );
+    for (let callIndex = 0; callIndex < 50; callIndex += 1) {
+      startCall(db, {
+        runId: run.id,
+        callIndex,
+        cacheKey: `cache-${callIndex}`,
+        prompt: "Find the answer",
+        options: {
+          selection: null,
+          outputSchema: schema,
+          title: `Solve ${callIndex}`,
+          phase: "Solve",
+        },
+        selection: {
+          providerId: "codex",
+          model: "gpt-test",
+          reasoningLevel: "medium",
+          permissionMode: "full",
+        },
+        replay: null,
+      });
+    }
 
-    const source = `export const meta = {
+    const compile = vi.spyOn(Ajv.prototype, "compile");
+    try {
+      const view = await harness.callRpc("workflowRunView", {
+        threadId: "thread-test",
+        runId: run.id,
+      });
+      const active = await harness.callRpc("workflowActiveRuns", {
+        threadId: "thread-test",
+      });
+      expect(compile).not.toHaveBeenCalled();
+      expect(view).toMatchObject({
+        run: {
+          description: "Schema view test",
+          phases: [{ title: "Solve", detail: null }],
+        },
+      });
+      expect(
+        (view as { run: { phases: Array<{ calls: unknown[] }> } }).run.phases[0]
+          ?.calls,
+      ).toHaveLength(50);
+      expect(active).toMatchObject({ runs: [{ id: run.id }] });
+    } finally {
+      compile.mockRestore();
+    }
+  });
+
+  it(
+    "runs a structured workflow asynchronously and notifies its origin",
+    async () => {
+      let childCount = 0;
+      const { bb, harness } = createFakePluginHost({
+        pluginId: "workflows",
+        agentSkillIds: ["workflows"],
+        sdk: {
+          threads: {
+            get: async () =>
+              ({
+                id: "thread-test",
+                environmentId: "environment-1",
+                providerId: "codex",
+              }) as never,
+            defaultExecutionOptions: async () => ({
+              model: "gpt-test",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "default",
+            }),
+            spawn: async () => {
+              childCount += 1;
+              return { id: `child-${childCount}` } as never;
+            },
+            send: async () => ({ ok: true }),
+            stop: async () => ({ ok: true }),
+          },
+          providers: {
+            list: async () => [
+              {
+                id: "codex",
+                displayName: "Codex",
+                logoUrl: null,
+                available: true,
+                capabilities: {
+                  supportsThreadArchive: true,
+                  supportsThreadRename: true,
+                  supportsServiceTier: true,
+                  supportsNativeUserQuestion: false,
+                  supportsFork: true,
+                  permissionModes: ["full"],
+                },
+                composerActions: [],
+              },
+            ],
+            models: async () => ({
+              providers: [],
+              selectedOnlyModels: [],
+              modelLoadError: null,
+              models: [
+                {
+                  id: "gpt-test",
+                  model: "gpt-test",
+                  displayName: "GPT Test",
+                  description: "test",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "medium", description: "test" },
+                  ],
+                  defaultReasoningEffort: "medium",
+                  isDefault: true,
+                },
+              ],
+            }),
+          },
+        },
+      });
+      hosts.push(harness);
+      await plugin(bb);
+
+      const source = `export const meta = {
       name: "structured-test",
       description: "Structured workflow test",
       phases: [{ title: "Solve", detail: "Ask a structured worker." }],
@@ -167,597 +270,777 @@ describe("workflows plugin", () => {
       title: "Solve the question",
       outputSchema: { type: "object", required: ["answer"], properties: { answer: { type: "number" } } },
     });`;
-    const startedText = await harness.callAgentTool("bb_workflow_run", {
-      source,
-    });
-    expect(typeof startedText).toBe("string");
-    const started = JSON.parse(startedText as string) as {
-      runId: string;
-      previewDirective: string;
-    };
-    expect(started.previewDirective).toBe(
-      `::workflow-preview{run="${started.runId}"}`,
-    );
-    await expect(
-      harness.callRpc("workflowRunView", {
-        threadId: "other-thread",
-        runId: started.runId,
-      }),
-    ).rejects.toThrow(/not available in this thread/i);
-    await expect(
-      harness.callRpc("workflowRunView", {
-        threadId: "thread-test",
-        runId: null,
-      }),
-    ).resolves.toMatchObject({ run: { id: started.runId } });
-    await expect(
-      harness.callRpc("workflowActiveRuns", { threadId: "thread-test" }),
-    ).resolves.toMatchObject({ runs: [{ id: started.runId }] });
-    await expect(
-      harness.callRpc("workflowActiveRuns", { threadId: "other-thread" }),
-    ).resolves.toEqual({ runs: [] });
-    await expect(
-      harness.callRpc("workflowRunView", {
-        threadId: "thread-test",
-        runId: started.runId,
-        unexpected: true,
-      }),
-    ).rejects.toMatchObject({ code: "invalid_input" });
+      const startedText = await harness.callAgentTool("bb_workflow_run", {
+        source,
+      });
+      expect(typeof startedText).toBe("string");
+      const started = JSON.parse(startedText as string) as {
+        runId: string;
+        previewDirective: string;
+      };
+      expect(started.previewDirective).toBe(
+        `::workflow-preview{run="${started.runId}"}`,
+      );
+      expect(harness.experimental_rpcInvalidations).toEqual([
+        ["runs:thread-test"],
+      ]);
+      await expect(
+        harness.callRpc("workflowStopRun", {
+          threadId: "other-thread",
+          runId: started.runId,
+        }),
+      ).rejects.toThrow(/not available in this thread/i);
+      expect(harness.experimental_rpcInvalidations).toHaveLength(1);
+      await expect(
+        harness.callRpc("workflowRunView", {
+          threadId: "other-thread",
+          runId: started.runId,
+        }),
+      ).rejects.toThrow(/not available in this thread/i);
+      await expect(
+        harness.callRpc("workflowRunView", {
+          threadId: "thread-test",
+          runId: null,
+        }),
+      ).resolves.toMatchObject({ run: { id: started.runId } });
+      await expect(
+        harness.callRpc("workflowActiveRuns", { threadId: "thread-test" }),
+      ).resolves.toMatchObject({ runs: [{ id: started.runId }] });
+      await expect(
+        harness.callRpc("workflowActiveRuns", { threadId: "other-thread" }),
+      ).resolves.toEqual({ runs: [] });
+      await expect(
+        harness.callRpc("workflowRunView", {
+          threadId: "thread-test",
+          runId: started.runId,
+          unexpected: true,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_input" });
 
-    const worker = harness.runService("workflow-worker");
-    await eventually(() => {
-      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
-    });
-    expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).not.toHaveProperty(
-      "parentThreadId",
-    );
-    expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).not.toHaveProperty(
-      "sectionId",
-    );
-    expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).toMatchObject({
-      visibility: "hidden",
-      prompt: expect.stringContaining(
-        "Use bb_workflow_result to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response",
-      ),
-    });
-    await expect(
-      harness.callRpc("workflowRunView", {
-        threadId: "thread-test",
-        runId: started.runId,
-      }),
-    ).resolves.toMatchObject({
-      run: {
-        id: started.runId,
-        name: "structured-test",
-        currentPhase: "Solve",
-        phases: [
+      const worker = harness.runService("workflow-worker");
+      await eventually(() => {
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      });
+      expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).not.toHaveProperty(
+        "parentThreadId",
+      );
+      expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).not.toHaveProperty(
+        "sectionId",
+      );
+      expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).toMatchObject({
+        visibility: "hidden",
+        prompt: expect.stringContaining(
+          "Use bb_workflow_result to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response",
+        ),
+      });
+      await expect(
+        harness.callRpc("workflowRunView", {
+          threadId: "thread-test",
+          runId: started.runId,
+        }),
+      ).resolves.toMatchObject({
+        run: {
+          id: started.runId,
+          name: "structured-test",
+          currentPhase: "Solve",
+          phases: [
+            {
+              title: "Solve",
+              detail: "Ask a structured worker.",
+              calls: [
+                { label: "Solve the question", childThreadId: "child-1" },
+              ],
+            },
+          ],
+        },
+      });
+
+      const workerConfig = await harness.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext({
+          thread: {
+            id: "child-1",
+            parentThreadId: "thread-test",
+          },
+          origin: { pluginId: "workflows" },
+        }),
+      );
+      expect(workerConfig.tools.map((tool) => tool.name)).toEqual([
+        "bb_workflow_result",
+      ]);
+      expect(workerConfig.tools[0]?.inputSchema).toEqual({
+        type: "object",
+        properties: {
+          value: {
+            type: "object",
+            required: ["answer"],
+            properties: { answer: { type: "number" } },
+          },
+        },
+        required: ["value"],
+        additionalProperties: false,
+      });
+
+      const authorConfig = await harness.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext(),
+      );
+      expect(authorConfig.tools.map((tool) => tool.name)).toEqual([
+        "bb_workflow_run",
+      ]);
+      expect(authorConfig.skills).toEqual(["workflows"]);
+      expect(authorConfig.instructions).toContain(
+        "copy its previewDirective into your response exactly once as a standalone line",
+      );
+
+      await expect(
+        harness.callAgentTool(
+          "bb_workflow_result",
+          { value: { wrong: true } },
+          { threadId: "child-1", projectId: "project-test" },
+        ),
+      ).resolves.toMatchObject({ isError: true });
+      await expect(
+        harness.callAgentTool(
+          "bb_workflow_result",
+          { value: { answer: 42 } },
+          { threadId: "child-1", projectId: "project-test" },
+        ),
+      ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
+      expect
+        .soft(
+          harness.sdk
+            .callsTo("threads.stop")
+            .some(
+              ([input]) =>
+                (input as { threadId: string }).threadId === "child-1",
+            ),
+        )
+        .toBe(false);
+      await expect(
+        harness.callAgentTool(
+          "bb_workflow_result",
+          { value: { answer: 42 } },
+          { threadId: "child-1", projectId: "project-test" },
+        ),
+      ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      expect.soft(harness.sdk.callsTo("threads.stop")).toHaveLength(0);
+      expect.soft(harness.sdk.callsTo("threads.archive")).toHaveLength(0);
+      await expect(
+        harness.callAgentTool(
+          "bb_workflow_result",
+          { value: { answer: 43 } },
+          { threadId: "child-1", projectId: "project-test" },
+        ),
+      ).resolves.toMatchObject({
+        isError: true,
+        content: [
           {
-            title: "Solve",
-            detail: "Ask a structured worker.",
-            calls: [{ label: "Solve the question", childThreadId: "child-1" }],
+            text: "A different structured result was already accepted for this workflow call",
           },
         ],
-      },
-    });
+      });
 
-    const workerConfig = await harness.resolveAgentConfiguration({
-      thread: {
-        id: "child-1",
-        title: null,
-        parentThreadId: "thread-test",
-        sourceThreadId: null,
-      },
-      project: {
-        id: "project-test",
-        kind: "standard",
-        name: "test",
-        gitRemoteUrl: null,
-      },
-      environment: {
-        id: "environment-1",
-        name: null,
-        path: "/tmp/test",
-        workspaceProvisionType: "unmanaged",
-        branchName: null,
-      },
-      host: { id: "host-1", name: "host" },
-      provider: {
-      id: "codex",
-      model: "gpt-test",
-      capabilities: { supportsNativeUserQuestion: false },
-    },
-      origin: { kind: null, pluginId: "workflows" },
-    });
-    expect(workerConfig.tools.map((tool) => tool.name)).toEqual([
-      "bb_workflow_result",
-    ]);
-    expect(workerConfig.tools[0]?.inputSchema).toEqual({
-      type: "object",
-      properties: {
-        value: {
-          type: "object",
-          required: ["answer"],
-          properties: { answer: { type: "number" } },
-        },
-      },
-      required: ["value"],
-      additionalProperties: false,
-    });
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
+        thread: { id: "child-1" } as never,
+        lastAssistantText: "done",
+      });
+      await eventually(() => {
+        expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+        expect(harness.sdk.callsTo("threads.archive")).toHaveLength(1);
+      });
+      expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+        threadId: "thread-test",
+        mode: "steer-if-active",
+        input: [
+          {
+            type: "text",
+            text: expect.stringContaining(
+              `[BB workflow finished · ${started.runId}]`,
+            ),
+            visibility: "agent-only",
+          },
+        ],
+      });
 
-    const authorConfig = await harness.resolveAgentConfiguration({
-      thread: {
-        id: "thread-test",
-        title: null,
-        parentThreadId: null,
-        sourceThreadId: null,
-      },
-      project: {
-        id: "project-test",
-        kind: "standard",
-        name: "test",
-        gitRemoteUrl: null,
-      },
-      environment: {
-        id: "environment-1",
-        name: null,
-        path: "/tmp/test",
-        workspaceProvisionType: "unmanaged",
-        branchName: null,
-      },
-      host: { id: "host-1", name: "host" },
-      provider: {
-      id: "codex",
-      model: "gpt-test",
-      capabilities: { supportsNativeUserQuestion: false },
-    },
-      origin: { kind: null, pluginId: null },
-    });
-    expect(authorConfig.tools.map((tool) => tool.name)).toEqual([
-      "bb_workflow_run",
-    ]);
-    expect(authorConfig.skills).toEqual(["workflows"]);
-    expect(authorConfig.instructions).toContain(
-      "copy its previewDirective into your response exactly once as a standalone line",
-    );
-
-    await expect(
-      harness.callAgentTool(
-        "bb_workflow_result",
-        { value: { wrong: true } },
-        { threadId: "child-1", projectId: "project-test" },
-      ),
-    ).resolves.toMatchObject({ isError: true });
-    await expect(
-      harness.callAgentTool(
-        "bb_workflow_result",
-        { value: { answer: 42 } },
-        { threadId: "child-1", projectId: "project-test" },
-      ),
-    ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
-    expect(
-      harness.sdk
-        .callsTo("threads.stop")
-        .some(
-          ([input]) => (input as { threadId: string }).threadId === "child-1",
-        ),
-    ).toBe(true);
-    await expect(
-      harness.callAgentTool(
-        "bb_workflow_result",
-        { value: { answer: 42 } },
-        { threadId: "child-1", projectId: "project-test" },
-      ),
-    ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
-    await expect(
-      harness.callAgentTool(
-        "bb_workflow_result",
-        { value: { answer: 43 } },
-        { threadId: "child-1", projectId: "project-test" },
-      ),
-    ).resolves.toMatchObject({
-      isError: true,
-      content: [
-        {
-          text: "A different structured result was already accepted for this workflow call",
-        },
-      ],
-    });
-
-    await harness.emitThreadEvent("thread.idle", {
-      thread: { id: "child-1" } as never,
-      lastAssistantText: "done",
-    });
-    await eventually(() => {
-      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
-    });
-    expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
-      threadId: "thread-test",
-      mode: "steer-if-active",
-      input: [
-        {
-          type: "text",
-          text: expect.stringContaining(
-            `[BB workflow finished · ${started.runId}]`,
-          ),
-          visibility: "agent-only",
-        },
-      ],
-    });
-
-    await expect(workflowStatus(harness, started.runId)).resolves.toMatchObject(
-      {
+      await expect(
+        workflowStatus(harness, started.runId),
+      ).resolves.toMatchObject({
         id: started.runId,
         status: "succeeded",
         result: { answer: 42 },
         resultAvailable: true,
         calls: { total: 1, succeeded: 1 },
-      },
-    );
-    await expect(
-      harness.runCli(["status", started.runId], {
+      });
+      await expect(
+        harness.runCli(["status", started.runId], {
+          threadId: "thread-test",
+          projectId: "project-test",
+        }),
+      ).resolves.toMatchObject({ exitCode: 0 });
+      const listResult = await harness.runCli(["list", "--limit", "1"], {
         threadId: "thread-test",
         projectId: "project-test",
-      }),
-    ).resolves.toMatchObject({ exitCode: 0 });
-    const listResult = await harness.runCli(["list", "--limit", "1"], {
-      threadId: "thread-test",
-      projectId: "project-test",
-    });
-    expect(listResult).toMatchObject({ exitCode: 0 });
-    const listed = JSON.parse(listResult.stdout!) as Array<
-      Record<string, unknown>
-    >;
-    expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({
-      id: started.runId,
-      status: "succeeded",
-      resultAvailable: true,
-    });
-    expect(listed[0]).not.toHaveProperty("source");
-    expect(listed[0]).not.toHaveProperty("resultJson");
-    const historyResult = await harness.runCli(
-      ["history", started.runId, "--cursor", "0", "--limit", "1"],
-      { threadId: "thread-test", projectId: "project-test" },
-    );
-    expect(historyResult).toMatchObject({ exitCode: 0 });
-    const records = historyResult
-      .stdout!.trimEnd()
-      .split("\n")
-      .map((line) => JSON.parse(line)) as Array<Record<string, unknown>>;
-    expect(records).toHaveLength(3);
-    expect(records[0]).toMatchObject({
-      type: "run",
-      logVersion: 1,
-      id: started.runId,
-      result: { answer: 42 },
-    });
-    expect(records[1]).toMatchObject({
-      type: "call",
-      runId: started.runId,
-      callIndex: 0,
-      label: "Solve the question",
-      phase: "Solve",
-      status: "succeeded",
-      result: { answer: 42 },
-    });
-    expect(records[2]).toMatchObject({
-      type: "page",
-      runId: started.runId,
-      cursor: 0,
-      limit: 1,
-      returned: 1,
-      totalCalls: 1,
-      hasMore: false,
-      nextCursor: null,
-    });
-
-    const oversizedPhase = "🌌".repeat(500_000);
-    const oversizedProvider = "🛰".repeat(500_000);
-    const oversizedModel = "🚀".repeat(500_000);
-    let deeplyNestedResult: unknown = Array.from({ length: 1_200 }, () => 0);
-    for (let depth = 0; depth < 128; depth += 1) {
-      deeplyNestedResult = [deeplyNestedResult];
-    }
-    const deeplyNestedResultJson = JSON.stringify(deeplyNestedResult);
-    expect(Buffer.byteLength(deeplyNestedResultJson, "utf8")).toBeLessThan(
-      8 * 1_024,
-    );
-    bb.storage
-      .database()
-      .prepare(
-        `UPDATE workflow_runs SET phase = ?, origin_provider = ?,
-         origin_model = ?, result_json = ? WHERE id = ?`,
-      )
-      .run(
-        oversizedPhase,
-        oversizedProvider,
-        oversizedModel,
-        deeplyNestedResultJson,
-        started.runId,
+      });
+      expect(listResult).toMatchObject({ exitCode: 0 });
+      const listed = JSON.parse(listResult.stdout!) as Array<
+        Record<string, unknown>
+      >;
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        id: started.runId,
+        status: "succeeded",
+        resultAvailable: true,
+      });
+      expect(listed[0]).not.toHaveProperty("source");
+      expect(listed[0]).not.toHaveProperty("resultJson");
+      const historyResult = await harness.runCli(
+        ["history", started.runId, "--cursor", "0", "--limit", "1"],
+        { threadId: "thread-test", projectId: "project-test" },
       );
-    const boundedStatus = await harness.runCli(["status", started.runId], {
-      threadId: "thread-test",
-      projectId: "project-test",
-    });
-    expect(boundedStatus).toMatchObject({ exitCode: 0 });
-    expect(Buffer.byteLength(boundedStatus.stdout!, "utf8")).toBeLessThan(
-      24 * 1_024,
-    );
-    const boundedStatusValue = JSON.parse(boundedStatus.stdout!) as {
-      originProvider: string;
-      originProviderTruncated: boolean;
-      originModel: string;
-      originModelTruncated: boolean;
-      phase: string;
-      phaseTruncated: boolean;
-      resultAvailable: boolean;
-      resultOmitted: boolean;
-    };
-    expect(boundedStatusValue).toMatchObject({
-      phaseTruncated: true,
-      originProviderTruncated: true,
-      originModelTruncated: true,
-      resultAvailable: true,
-      resultOmitted: false,
-    });
-    expect(
-      Buffer.byteLength(boundedStatusValue.phase, "utf8"),
-    ).toBeLessThanOrEqual(1_024);
-    expect(
-      Buffer.byteLength(boundedStatusValue.originProvider, "utf8"),
-    ).toBeLessThanOrEqual(1_024);
-    expect(
-      Buffer.byteLength(boundedStatusValue.originModel, "utf8"),
-    ).toBeLessThanOrEqual(1_024);
+      expect(historyResult).toMatchObject({ exitCode: 0 });
+      const records = historyResult
+        .stdout!.trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line)) as Array<Record<string, unknown>>;
+      expect(records).toHaveLength(3);
+      expect(records[0]).toMatchObject({
+        type: "run",
+        logVersion: 1,
+        id: started.runId,
+        result: { answer: 42 },
+      });
+      expect(records[1]).toMatchObject({
+        type: "call",
+        runId: started.runId,
+        callIndex: 0,
+        label: "Solve the question",
+        phase: "Solve",
+        status: "succeeded",
+        result: { answer: 42 },
+      });
+      expect(records[2]).toMatchObject({
+        type: "page",
+        runId: started.runId,
+        cursor: 0,
+        limit: 1,
+        returned: 1,
+        totalCalls: 1,
+        hasMore: false,
+        nextCursor: null,
+      });
 
-    const boundedList = await harness.runCli(["list", "--limit", "1"], {
-      threadId: "thread-test",
-      projectId: "project-test",
-    });
-    expect(boundedList).toMatchObject({ exitCode: 0 });
-    expect(Buffer.byteLength(boundedList.stdout!, "utf8")).toBeLessThan(
-      4 * 1_024,
-    );
-    const boundedListValue = JSON.parse(boundedList.stdout!) as Array<{
-      id: string;
-      phase: string;
-      phaseTruncated: boolean;
-    }>;
-    expect(boundedListValue).toMatchObject([
-      { id: started.runId, phaseTruncated: true },
-    ]);
-    expect(
-      Buffer.byteLength(boundedListValue[0]!.phase, "utf8"),
-    ).toBeLessThanOrEqual(128);
-    bb.storage
-      .database()
-      .prepare(
-        `UPDATE workflow_runs SET phase = NULL, origin_provider = 'codex',
+      const oversizedPhase = "🌌".repeat(500_000);
+      const oversizedProvider = "🛰".repeat(500_000);
+      const oversizedModel = "🚀".repeat(500_000);
+      let deeplyNestedResult: unknown = Array.from({ length: 1_200 }, () => 0);
+      for (let depth = 0; depth < 128; depth += 1) {
+        deeplyNestedResult = [deeplyNestedResult];
+      }
+      const deeplyNestedResultJson = JSON.stringify(deeplyNestedResult);
+      expect(Buffer.byteLength(deeplyNestedResultJson, "utf8")).toBeLessThan(
+        8 * 1_024,
+      );
+      bb.storage
+        .database()
+        .prepare(
+          `UPDATE workflow_runs SET phase = ?, origin_provider = ?,
+         origin_model = ?, result_json = ? WHERE id = ?`,
+        )
+        .run(
+          oversizedPhase,
+          oversizedProvider,
+          oversizedModel,
+          deeplyNestedResultJson,
+          started.runId,
+        );
+      const boundedStatus = await harness.runCli(["status", started.runId], {
+        threadId: "thread-test",
+        projectId: "project-test",
+      });
+      expect(boundedStatus).toMatchObject({ exitCode: 0 });
+      expect(Buffer.byteLength(boundedStatus.stdout!, "utf8")).toBeLessThan(
+        24 * 1_024,
+      );
+      const boundedStatusValue = JSON.parse(boundedStatus.stdout!) as {
+        originProvider: string;
+        originProviderTruncated: boolean;
+        originModel: string;
+        originModelTruncated: boolean;
+        phase: string;
+        phaseTruncated: boolean;
+        resultAvailable: boolean;
+        resultOmitted: boolean;
+      };
+      expect(boundedStatusValue).toMatchObject({
+        phaseTruncated: true,
+        originProviderTruncated: true,
+        originModelTruncated: true,
+        resultAvailable: true,
+        resultOmitted: false,
+      });
+      expect(
+        Buffer.byteLength(boundedStatusValue.phase, "utf8"),
+      ).toBeLessThanOrEqual(1_024);
+      expect(
+        Buffer.byteLength(boundedStatusValue.originProvider, "utf8"),
+      ).toBeLessThanOrEqual(1_024);
+      expect(
+        Buffer.byteLength(boundedStatusValue.originModel, "utf8"),
+      ).toBeLessThanOrEqual(1_024);
+
+      const boundedList = await harness.runCli(["list", "--limit", "1"], {
+        threadId: "thread-test",
+        projectId: "project-test",
+      });
+      expect(boundedList).toMatchObject({ exitCode: 0 });
+      expect(Buffer.byteLength(boundedList.stdout!, "utf8")).toBeLessThan(
+        4 * 1_024,
+      );
+      const boundedListValue = JSON.parse(boundedList.stdout!) as Array<{
+        id: string;
+        phase: string;
+        phaseTruncated: boolean;
+      }>;
+      expect(boundedListValue).toMatchObject([
+        { id: started.runId, phaseTruncated: true },
+      ]);
+      expect(
+        Buffer.byteLength(boundedListValue[0]!.phase, "utf8"),
+      ).toBeLessThanOrEqual(128);
+      bb.storage
+        .database()
+        .prepare(
+          `UPDATE workflow_runs SET phase = NULL, origin_provider = 'codex',
          origin_model = 'gpt-test', result_json = '{"answer":42}' WHERE id = ?`,
-      )
-      .run(started.runId);
+        )
+        .run(started.runId);
 
-    const failedText = await harness.callAgentTool("bb_workflow_run", {
-      source,
-    });
-    const failed = JSON.parse(failedText as string) as { runId: string };
-    await eventually(() => {
-      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
-    });
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const failedText = await harness.callAgentTool("bb_workflow_run", {
+        source,
+      });
+      const failed = JSON.parse(failedText as string) as { runId: string };
+      await eventually(() => {
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+      });
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(
+          harness.callAgentTool(
+            "bb_workflow_result",
+            { value: { wrong: attempt } },
+            { threadId: "child-2", projectId: "project-test" },
+          ),
+        ).resolves.toMatchObject({ isError: true });
+      }
+      expect(harness.sdk.callsTo("threads.stop")).not.toContainEqual([
+        { threadId: "child-2" },
+      ]);
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
+        thread: { id: "child-2" } as never,
+        lastAssistantText: null,
+      });
+      await eventually(() => {
+        expect(
+          harness.sdk
+            .callsTo("threads.stop")
+            .filter(
+              ([args]) =>
+                (args as { threadId?: string }).threadId === "child-2",
+            ).length,
+        ).toBeGreaterThanOrEqual(1);
+        expect(harness.sdk.callsTo("threads.send")).toHaveLength(2);
+      });
+      await expect(
+        workflowStatus(harness, failed.runId),
+      ).resolves.toMatchObject({
+        status: "failed",
+      });
+
+      const sharedBudgetText = await harness.callAgentTool("bb_workflow_run", {
+        source,
+      });
+      const sharedBudget = JSON.parse(sharedBudgetText as string) as {
+        runId: string;
+      };
+      await eventually(() => {
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(3);
+      });
       await expect(
         harness.callAgentTool(
           "bb_workflow_result",
-          { value: { wrong: attempt } },
-          { threadId: "child-2", projectId: "project-test" },
+          { value: { wrong: "initial tool failure" } },
+          { threadId: "child-3", projectId: "project-test" },
         ),
       ).resolves.toMatchObject({ isError: true });
-    }
-    await eventually(() => {
-      expect(
-        harness.sdk
-          .callsTo("threads.stop")
-          .filter(
-            ([args]) => (args as { threadId?: string }).threadId === "child-2",
-          ).length,
-      ).toBeGreaterThanOrEqual(1);
-      expect(harness.sdk.callsTo("threads.send")).toHaveLength(2);
-    });
-    await expect(workflowStatus(harness, failed.runId)).resolves.toMatchObject({
-      status: "failed",
-    });
-
-    const sharedBudgetText = await harness.callAgentTool("bb_workflow_run", {
-      source,
-    });
-    const sharedBudget = JSON.parse(sharedBudgetText as string) as {
-      runId: string;
-    };
-    await eventually(() => {
-      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(3);
-    });
-    await expect(
-      harness.callAgentTool(
-        "bb_workflow_result",
-        { value: { wrong: "initial tool failure" } },
-        { threadId: "child-3", projectId: "project-test" },
-      ),
-    ).resolves.toMatchObject({ isError: true });
-    await harness.emitThreadEvent("thread.idle", {
-      thread: { id: "child-3" } as never,
-      lastAssistantText: null,
-    });
-    await eventually(() => {
-      const correctionCalls = harness.sdk
-        .callsTo("threads.send")
-        .filter(
-          ([args]) => (args as { threadId?: string }).threadId === "child-3",
-        );
-      expect(correctionCalls).toHaveLength(1);
-      expect(correctionCalls[0]?.[0]).toMatchObject({
-        threadId: "child-3",
-        mode: "auto",
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
+        thread: { id: "child-3" } as never,
+        lastAssistantText: null,
       });
-    });
-    await harness.emitThreadEvent("thread.idle", {
-      thread: { id: "child-3" } as never,
-      lastAssistantText: "still not JSON",
-    });
-    await eventually(() => {
-      expect(
-        harness.sdk
-          .callsTo("threads.stop")
+      await eventually(() => {
+        const correctionCalls = harness.sdk
+          .callsTo("threads.send")
           .filter(
             ([args]) => (args as { threadId?: string }).threadId === "child-3",
-          ),
-      ).toHaveLength(1);
-    });
-    await eventually(async () => {
-      const row = await workflowStatus(harness, sharedBudget.runId);
-      expect(row).toMatchObject({ status: "failed" });
-    });
+          );
+        expect(correctionCalls).toHaveLength(1);
+        expect(correctionCalls[0]?.[0]).toMatchObject({
+          threadId: "child-3",
+          mode: "auto",
+        });
+      });
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
+        thread: { id: "child-3" } as never,
+        lastAssistantText: "still not JSON",
+      });
+      await eventually(() => {
+        expect(
+          harness.sdk
+            .callsTo("threads.stop")
+            .filter(
+              ([args]) =>
+                (args as { threadId?: string }).threadId === "child-3",
+            ),
+        ).toHaveLength(1);
+      });
+      await eventually(async () => {
+        const row = await workflowStatus(harness, sharedBudget.runId);
+        expect(row).toMatchObject({ status: "failed" });
+      });
 
-    const idleOnlyText = await harness.callAgentTool("bb_workflow_run", {
-      source,
-    });
-    const idleOnly = JSON.parse(idleOnlyText as string) as { runId: string };
-    await eventually(() => {
-      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(4);
-    });
-    for (let failure = 1; failure <= 2; failure += 1) {
-      await harness.emitThreadEvent("thread.idle", {
+      const idleOnlyText = await harness.callAgentTool("bb_workflow_run", {
+        source,
+      });
+      const idleOnly = JSON.parse(idleOnlyText as string) as { runId: string };
+      await eventually(() => {
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(4);
+      });
+      for (let failure = 1; failure <= 2; failure += 1) {
+        await harness.emitThreadEvent("experimental_thread.settled", {
+          outcome: "completed",
+          thread: { id: "child-4" } as never,
+          lastAssistantText: null,
+        });
+        await eventually(() => {
+          expect(
+            harness.sdk
+              .callsTo("threads.send")
+              .filter(
+                ([args]) =>
+                  (args as { threadId?: string }).threadId === "child-4",
+              ),
+          ).toHaveLength(failure);
+        });
+      }
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
         thread: { id: "child-4" } as never,
         lastAssistantText: null,
       });
       await eventually(() => {
         expect(
           harness.sdk
-            .callsTo("threads.send")
+            .callsTo("threads.stop")
             .filter(
               ([args]) =>
                 (args as { threadId?: string }).threadId === "child-4",
-            ),
-        ).toHaveLength(failure);
+            ).length,
+        ).toBeGreaterThanOrEqual(1);
       });
-    }
-    await harness.emitThreadEvent("thread.idle", {
-      thread: { id: "child-4" } as never,
-      lastAssistantText: null,
-    });
-    await eventually(() => {
-      expect(
-        harness.sdk
-          .callsTo("threads.stop")
-          .filter(
-            ([args]) => (args as { threadId?: string }).threadId === "child-4",
-          ).length,
-      ).toBeGreaterThanOrEqual(1);
-    });
-    await eventually(async () => {
-      await expect(
-        workflowStatus(harness, idleOnly.runId),
-      ).resolves.toMatchObject({
-        status: "failed",
+      await eventually(async () => {
+        await expect(
+          workflowStatus(harness, idleOnly.runId),
+        ).resolves.toMatchObject({
+          status: "failed",
+        });
       });
-    });
 
-    const nullSource = `export const meta = {
+      const nullSource = `export const meta = {
       name: "null-test",
       description: "Null workflow test",
       outputSchema: { type: "null" },
     };
     return await agent("Return null", { outputSchema: { type: "null" } });`;
-    const nullRunText = await harness.callAgentTool("bb_workflow_run", {
-      source: nullSource,
-    });
-    const nullRun = JSON.parse(nullRunText as string) as { runId: string };
-    await eventually(() => {
-      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(5);
-    });
-    await expect(
-      harness.callAgentTool(
-        "bb_workflow_result",
-        { value: null },
-        { threadId: "child-5", projectId: "project-test" },
-      ),
-    ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
-    await eventually(() => {
-      expect(
-        harness.sdk
-          .callsTo("threads.send")
-          .filter(
-            ([args]) =>
-              (args as { threadId?: string }).threadId === "thread-test",
-          ).length,
-      ).toBeGreaterThanOrEqual(5);
-    });
-    await expect(workflowStatus(harness, nullRun.runId)).resolves.toMatchObject(
-      {
+      const nullRunText = await harness.callAgentTool("bb_workflow_run", {
+        source: nullSource,
+      });
+      const nullRun = JSON.parse(nullRunText as string) as { runId: string };
+      await eventually(() => {
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(5);
+      });
+      await expect(
+        harness.callAgentTool(
+          "bb_workflow_result",
+          { value: null },
+          { threadId: "child-5", projectId: "project-test" },
+        ),
+      ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
+      await eventually(() => {
+        expect(
+          harness.sdk
+            .callsTo("threads.send")
+            .filter(
+              ([args]) =>
+                (args as { threadId?: string }).threadId === "thread-test",
+            ).length,
+        ).toBeGreaterThanOrEqual(5);
+      });
+      await expect(
+        workflowStatus(harness, nullRun.runId),
+      ).resolves.toMatchObject({
         status: "succeeded",
         result: null,
         resultAvailable: true,
         resultOmitted: false,
-      },
-    );
+      });
 
-    const oversizedProperties = Object.fromEntries(
-      Array.from({ length: 4_100 }, (_, index) => [
-        `p${index}`,
-        { type: "number" },
-      ]),
-    );
-    const oversizedSource = `export const meta = ${JSON.stringify({
-      name: "oversized-schema",
-      description: "Oversized schema test",
-      outputSchema: { type: "object", properties: oversizedProperties },
-    })}; return null;`;
-    await expect(
-      harness.callAgentTool("bb_workflow_run", { source: oversizedSource }),
-    ).resolves.toMatchObject({
-      isError: true,
-      content: [{ text: expect.stringContaining("node limit") }],
-    });
+      const oversizedProperties = Object.fromEntries(
+        Array.from({ length: 4_100 }, (_, index) => [
+          `p${index}`,
+          { type: "number" },
+        ]),
+      );
+      const oversizedSource = `export const meta = ${JSON.stringify({
+        name: "oversized-schema",
+        description: "Oversized schema test",
+        outputSchema: { type: "object", properties: oversizedProperties },
+      })}; return null;`;
+      await expect(
+        harness.callAgentTool("bb_workflow_run", { source: oversizedSource }),
+      ).resolves.toMatchObject({
+        isError: true,
+        content: [{ text: expect.stringContaining("node limit") }],
+      });
 
-    const oversizedBytesSource = `export const meta = ${JSON.stringify({
-      name: "oversized-schema-bytes",
-      description: "Oversized schema byte test",
-      outputSchema: { type: "string", $comment: "x".repeat(65_536) },
-    })}; return null;`;
-    await expect(
-      harness.callAgentTool("bb_workflow_run", {
-        source: oversizedBytesSource,
-      }),
-    ).resolves.toMatchObject({
-      isError: true,
-      content: [{ text: expect.stringContaining("byte limit") }],
-    });
+      const oversizedBytesSource = `export const meta = ${JSON.stringify({
+        name: "oversized-schema-bytes",
+        description: "Oversized schema byte test",
+        outputSchema: { type: "string", $comment: "x".repeat(65_536) },
+      })}; return null;`;
+      await expect(
+        harness.callAgentTool("bb_workflow_run", {
+          source: oversizedBytesSource,
+        }),
+      ).resolves.toMatchObject({
+        isError: true,
+        content: [{ text: expect.stringContaining("byte limit") }],
+      });
 
-    let deepSchema: object = { type: "null" };
-    for (let depth = 0; depth < 40; depth += 1) {
-      deepSchema = { allOf: [deepSchema] };
+      let deepSchema: object = { type: "null" };
+      for (let depth = 0; depth < 40; depth += 1) {
+        deepSchema = { allOf: [deepSchema] };
+      }
+      const deepSource = `export const meta = ${JSON.stringify({
+        name: "deep-schema",
+        description: "Deep schema test",
+        outputSchema: deepSchema,
+      })}; return null;`;
+      await expect(
+        harness.callAgentTool("bb_workflow_run", { source: deepSource }),
+      ).resolves.toMatchObject({
+        isError: true,
+        content: [{ text: expect.stringContaining("maximum depth") }],
+      });
+
+      worker.controller.abort();
+      await worker.done;
+    },
+    STRUCTURED_WORKFLOW_TEST_TIMEOUT_MS,
+  );
+
+  const SETTLED_CALLS: Record<
+    PluginThreadSettledEvent["outcome"],
+    {
+      event: (
+        thread: PluginThreadSettledEvent["thread"],
+      ) => PluginThreadSettledEvent;
+      call: Record<string, unknown>;
+      run: "succeeded" | "failed";
     }
-    const deepSource = `export const meta = ${JSON.stringify({
-      name: "deep-schema",
-      description: "Deep schema test",
-      outputSchema: deepSchema,
-    })}; return null;`;
-    await expect(
-      harness.callAgentTool("bb_workflow_run", { source: deepSource }),
-    ).resolves.toMatchObject({
-      isError: true,
-      content: [{ text: expect.stringContaining("maximum depth") }],
-    });
+  > = {
+    completed: {
+      event: (thread) => ({
+        outcome: "completed",
+        thread,
+        lastAssistantText: "worker output",
+      }),
+      call: { status: "succeeded", resultJson: '"worker output"' },
+      run: "succeeded",
+    },
+    failed: {
+      event: (thread) => ({
+        outcome: "failed",
+        thread,
+        error: "HTTP 400: stub failure",
+      }),
+      call: { status: "failed", error: "HTTP 400: stub failure" },
+      run: "failed",
+    },
+    cancelled: {
+      event: (thread) => ({
+        outcome: "cancelled",
+        thread,
+        entry: makeQueueEntry({
+          threadId: thread.id,
+          originPluginId: "workflows",
+        }),
+      }),
+      call: {
+        status: "failed",
+        error: "The workflow worker's message was deleted before it ran",
+      },
+      run: "failed",
+    },
+    archived: {
+      event: (thread) => ({ outcome: "archived", thread }),
+      call: { status: "failed", error: "Workflow worker was archived" },
+      run: "failed",
+    },
+    deleted: {
+      event: (thread) => ({ outcome: "deleted", thread }),
+      call: { status: "failed", error: "Workflow worker was deleted" },
+      run: "failed",
+    },
+  };
 
-    worker.controller.abort();
-    await worker.done;
-  }, STRUCTURED_WORKFLOW_TEST_TIMEOUT_MS);
+  it.each(
+    Object.entries(SETTLED_CALLS).flatMap(([outcome, expected]) =>
+      (["before", "after"] as const).map((timing) => ({
+        outcome,
+        timing,
+        expected,
+      })),
+    ),
+  )(
+    "settles a call whose worker settles as $outcome $timing spawn returns",
+    async ({ timing, expected }) => {
+      let worker = makeThreadResponse({ id: "child-settled" });
+      const { bb, harness } = createFakePluginHost({
+        pluginId: "workflows",
+        sdk: {
+          threads: {
+            get: async () =>
+              ({
+                id: "thread-test",
+                environmentId: "environment-1",
+                providerId: "codex",
+              }) as never,
+            defaultExecutionOptions: async () => ({
+              model: "gpt-test",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "default",
+            }),
+            spawn: async () => {
+              worker = makeThreadResponse({
+                id: "child-settled",
+                createdAt: Date.now(),
+              });
+              if (timing === "before") {
+                void harness.emitThreadEvent(
+                  "experimental_thread.settled",
+                  expected.event(worker),
+                );
+                await new Promise((resolve) => setImmediate(resolve));
+              }
+              return worker;
+            },
+            send: async () => ({ ok: true }),
+            stop: async () => ({ ok: true }),
+            archive: async () => ({ ok: true }),
+          },
+          providers: {
+            list: async () => [
+              {
+                id: "codex",
+                displayName: "Codex",
+                logoUrl: null,
+                available: true,
+                capabilities: {
+                  supportsThreadArchive: true,
+                  supportsThreadRename: true,
+                  supportsServiceTier: true,
+                  supportsNativeUserQuestion: false,
+                  supportsFork: true,
+                  permissionModes: ["full"],
+                },
+                composerActions: [],
+              },
+            ],
+            models: async () => ({
+              providers: [],
+              selectedOnlyModels: [],
+              modelLoadError: null,
+              models: [
+                {
+                  id: "gpt-test",
+                  model: "gpt-test",
+                  displayName: "GPT Test",
+                  description: "test",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "medium", description: "test" },
+                  ],
+                  defaultReasoningEffort: "medium",
+                  isDefault: true,
+                },
+              ],
+            }),
+          },
+        },
+      });
+      hosts.push(harness);
+      await plugin(bb);
+      const started = JSON.parse(
+        (await harness.callAgentTool("bb_workflow_run", {
+          source: `export const meta = { name: "settled-worker", description: "One worker" };
+    return await agent("Finish at once");`,
+        })) as string,
+      ) as { runId: string };
+
+      const service = harness.runService("workflow-worker");
+      try {
+        const db = bb.storage.database();
+        await eventually(() => {
+          expect(getCall(db, started.runId, 0)?.childThreadId).toBe(
+            "child-settled",
+          );
+        });
+        if (timing === "after") {
+          await harness.emitThreadEvent(
+            "experimental_thread.settled",
+            expected.event(worker),
+          );
+        }
+        await eventually(() => {
+          expect(getCall(db, started.runId, 0)).toMatchObject(expected.call);
+          expect(getRunRequired(db, started.runId).status).toBe(expected.run);
+        });
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      } finally {
+        service.controller.abort();
+        await service.done;
+      }
+    },
+  );
 
   it("rejects cyclic and unsafe host values before persistence", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "workflows" });
     hosts.push(harness);
     const db = bb.storage.database();
     bb.storage.migrate(db, migrations);
-    const service = createWorkflowService(bb, db);
+    const service = createWorkflowService(
+      {
+        legacy: bb,
+        refresh: () => {},
+        pluginId: bb.pluginId,
+        readDecision: async () => "absent" as const,
+        providers: bb.sdk.providers,
+      },
+      db,
+    );
     const source = `export const meta = {
       name: "host-value-test",
       description: "Host value test",
@@ -873,7 +1156,14 @@ describe("workflow resume cache integration", () => {
     hosts.push(harness);
     const db = bb.storage.database();
     bb.storage.migrate(db, migrations);
-    const service = createWorkflowService(bb, db);
+    const context = {
+      legacy: bb,
+      refresh: () => {},
+      pluginId: bb.pluginId,
+      readDecision: async () => "absent" as const,
+      providers: bb.sdk.providers,
+    };
+    const service = createWorkflowService(context, db);
 
     async function start(source: string, resumedFromRunId: string | null) {
       return service.start({
@@ -886,11 +1176,15 @@ describe("workflow resume cache integration", () => {
     }
 
     async function finish(threadId: string, output: string): Promise<void> {
+      await eventually(() =>
+        expect(getCallByChildThread(db, threadId)).not.toBeNull(),
+      );
       service.onThreadIdle(threadId, output);
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     return {
+      context,
       bb,
       db,
       service,
@@ -1103,7 +1397,6 @@ describe("workflow resume cache integration", () => {
       expect(getRunRequired(test.db, original.id)).toMatchObject({
         status: "succeeded",
         replaySafetyVersion: 1,
-        replayBarrierIndex: null,
       }),
     );
 
@@ -1111,7 +1404,6 @@ describe("workflow resume cache integration", () => {
     await eventually(() =>
       expect(getRunRequired(test.db, resumed.id)).toMatchObject({
         status: "succeeded",
-        replayBarrierIndex: null,
         resultJson:
           '["prefix-value",["left-value","right-value"],"after-value"]',
       }),
@@ -1174,7 +1466,6 @@ describe("workflow resume cache integration", () => {
     await eventually(() =>
       expect(getRunRequired(test.db, original.id)).toMatchObject({
         status: "succeeded",
-        replayBarrierIndex: null,
       }),
     );
 
@@ -1191,7 +1482,6 @@ describe("workflow resume cache integration", () => {
     await eventually(() =>
       expect(getRunRequired(test.db, resumed.id)).toMatchObject({
         status: "succeeded",
-        replayBarrierIndex: null,
         resultJson: '["prefix-old",["left-old","right-old"]]',
       }),
     );
@@ -1236,7 +1526,6 @@ describe("workflow resume cache integration", () => {
     await eventually(() =>
       expect(getRunRequired(test.db, original.id)).toMatchObject({
         status: "succeeded",
-        replayBarrierIndex: null,
         resultJson: '["prefix",["zero-final","one-final"]]',
       }),
     );
@@ -1285,8 +1574,7 @@ describe("workflow resume cache integration", () => {
     );
     test.db
       .prepare(
-        `UPDATE workflow_runs SET replay_safety_version = 0,
-         replay_barrier_index = NULL WHERE id = ?`,
+        "UPDATE workflow_runs SET replay_safety_version = 0 WHERE id = ?",
       )
       .run(original.id);
 
@@ -1362,7 +1650,7 @@ describe("workflow resume cache integration", () => {
     await worker;
   });
 
-  it("reruns null and failed calls and restricts selected-only models to inherited capture", async () => {
+  it("reruns null and failed calls and accepts selected-only models", async () => {
     const test = setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
@@ -1409,21 +1697,24 @@ describe("workflow resume cache integration", () => {
       });`),
       null,
     );
+    await eventually(() => expect(test.childCount()).toBe(5));
+    await test.finish("cache-child-5", "explicit");
     await eventually(() =>
-      expect(getRunRequired(test.db, explicitRetired.id).status).toBe("failed"),
+      expect(getRunRequired(test.db, explicitRetired.id).status).toBe(
+        "succeeded",
+      ),
     );
-    expect(getRunRequired(test.db, explicitRetired.id).error).toContain(
-      "not available",
+    expect(getCall(test.db, explicitRetired.id, 0)?.resolvedModel).toBe(
+      "retired-model",
     );
-    expect(test.childCount()).toBe(4);
 
     test.execution.model = "retired-model";
     const inheritedRetired = await test.start(
       workflowSource(`return await agent("retired");`),
       null,
     );
-    await eventually(() => expect(test.childCount()).toBe(5));
-    await test.finish("cache-child-5", "preserved");
+    await eventually(() => expect(test.childCount()).toBe(6));
+    await test.finish("cache-child-6", "preserved");
     await eventually(() =>
       expect(getRunRequired(test.db, inheritedRetired.id).status).toBe(
         "succeeded",
@@ -1452,7 +1743,7 @@ describe("workflow resume cache integration", () => {
     firstController.abort();
     await firstWorker;
 
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const secondController = new AbortController();
     const secondWorker = restarted.runWorker(secondController.signal);
     await eventually(() => expect(test.childCount()).toBe(3));
@@ -1489,11 +1780,10 @@ describe("workflow resume cache integration", () => {
     await eventually(() => expect(test.childCount()).toBe(1));
     await test.finish("cache-child-1", "prefix");
     await eventually(() => expect(test.childCount()).toBe(3));
-    expect(getRunRequired(test.db, run.id).replayBarrierIndex).toBeNull();
     firstController.abort();
     await firstWorker;
 
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const secondController = new AbortController();
     const secondWorker = restarted.runWorker(secondController.signal);
     await eventually(() => expect(test.childCount()).toBe(5));

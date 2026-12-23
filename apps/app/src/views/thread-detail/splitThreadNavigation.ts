@@ -5,6 +5,7 @@ import {
   findPane,
   findPaneByContent,
   findPaneByThread,
+  isSamePaneContent,
   MAX_PANES,
   replacePaneContent,
   setFocus,
@@ -12,13 +13,21 @@ import {
 } from "@/lib/split-layout";
 import { decideThreadDrop, type SplitZone } from "@/lib/split-drag";
 import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+import { matchPath } from "react-router-dom";
+import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import {
-  getPluginPanelRoutePath,
+  APP_ROOT_ROUTE_PATH,
+  getPluginDetailRoutePath,
+  getPluginPanelRoutePathFromUrlSubPath,
   getRootComposeRoutePath,
-  getThreadRoutePath,
+  getThreadLocationPath,
+  PLUGIN_DETAIL_ROUTE_PATH,
+  PLUGIN_PANEL_ROUTE_PATH,
 } from "@/lib/route-paths";
 
 const FIRST_PANE_ID = "pane-1";
+const SPLITTABLE_THREAD_ROUTE_PATH = "/projects/:projectId/threads/:threadId";
+const SPLITTABLE_PERSONAL_THREAD_ROUTE_PATH = "/threads/:threadId";
 
 export function threadPaneContent(thread: ThreadRoutePathArgs): PaneContent {
   return {
@@ -50,19 +59,79 @@ function createSinglePaneContentLayout(content: PaneContent): SplitLayout {
 
 export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "thread") {
-    return getThreadRoutePath(content);
+    return getThreadLocationPath(content);
   }
   if (content.kind === "new-thread") {
     return getRootComposeRoutePath();
   }
-  return getPluginPanelRoutePath({
+  if (content.kind === "plugin-detail") {
+    return getPluginDetailRoutePath({ pluginId: content.pluginId });
+  }
+  const pathname = getPluginPanelRoutePathFromUrlSubPath({
     pluginId: content.pluginId,
     path: content.panelPath,
-    subPath: content.subPath,
+    urlSubPath: content.subPath,
   });
+  return pathname + (content.search ?? "");
 }
 
-/** Reconciles any splittable page route into the focused pane. */
+function decodePluginRouteParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function paneContentForPathname(
+  pathname: string,
+  search = "",
+): PaneContent | null {
+  if (pathname === APP_ROOT_ROUTE_PATH) {
+    return { kind: "new-thread" };
+  }
+  const thread = matchPath(
+    { path: SPLITTABLE_THREAD_ROUTE_PATH, end: false },
+    pathname,
+  );
+  if (thread?.params.projectId && thread.params.threadId) {
+    return {
+      kind: "thread",
+      projectId: thread.params.projectId,
+      threadId: thread.params.threadId,
+    };
+  }
+  const personalThread = matchPath(
+    { path: SPLITTABLE_PERSONAL_THREAD_ROUTE_PATH, end: false },
+    pathname,
+  );
+  if (personalThread?.params.threadId) {
+    return {
+      kind: "thread",
+      projectId: PERSONAL_PROJECT_ID,
+      threadId: personalThread.params.threadId,
+    };
+  }
+  const detail = matchPath(PLUGIN_DETAIL_ROUTE_PATH, pathname);
+  if (detail?.params.pluginId) {
+    return {
+      kind: "plugin-detail",
+      pluginId: decodePluginRouteParam(detail.params.pluginId),
+    };
+  }
+  const panel = matchPath(PLUGIN_PANEL_ROUTE_PATH, pathname);
+  if (panel?.params.pluginId && panel.params.panelPath) {
+    return {
+      kind: "plugin-panel",
+      pluginId: decodePluginRouteParam(panel.params.pluginId),
+      panelPath: decodePluginRouteParam(panel.params.panelPath),
+      subPath: panel.params["*"] ?? "",
+      ...(search ? { search } : {}),
+    };
+  }
+  return null;
+}
+
 export function reconcileLayoutForContent(
   layout: SplitLayout | null,
   content: PaneContent,
@@ -75,7 +144,8 @@ export function reconcileLayoutForContent(
     const withRouteState =
       existing.content.kind === "plugin-panel" &&
       content.kind === "plugin-panel" &&
-      existing.content.subPath !== content.subPath
+      (existing.content.subPath !== content.subPath ||
+        existing.content.search !== content.search)
         ? replacePaneContent(layout, existing.paneId, content)
         : layout;
     return withRouteState.focusedPaneId === existing.paneId
@@ -83,6 +153,22 @@ export function reconcileLayoutForContent(
       : setFocus(withRouteState, existing.paneId);
   }
   return replacePaneContent(layout, layout.focusedPaneId, content);
+}
+
+export function replaceOriginPaneContent(
+  layout: SplitLayout,
+  paneId: string,
+  originContent: PaneContent,
+  content: PaneContent,
+): SplitLayout | null {
+  const pane = findPane(layout.root, paneId);
+  if (pane === null || !isSamePaneContent(pane.content, originContent)) {
+    return null;
+  }
+  return {
+    ...replacePaneContent(layout, paneId, content),
+    focusedPaneId: layout.focusedPaneId,
+  };
 }
 
 export function focusedPaneRoute(layout: SplitLayout): string | null {
@@ -94,11 +180,6 @@ function threadOpenSplitZone(split: ThreadOpenSplit): SplitZone {
   return split === "replace" ? "center" : split === "down" ? "bottom" : split;
 }
 
-/**
- * Applies a CLI/SDK thread-open intent to the current layout. This deliberately
- * routes through the same drop decision as sidebar dragging so already-open
- * threads focus, and edge splits at the pane cap coerce to replacement.
- */
 export function applyThreadOpenToLayout(
   layout: SplitLayout | null,
   thread: ThreadRoutePathArgs,
@@ -131,11 +212,9 @@ export function applyThreadOpenToLayout(
 interface ThreadPaneActionLayoutResult {
   layout: SplitLayout;
   maximizedPaneId: string | null;
-  /** Explicit preference update requested by the action, or null when unchanged. */
   dimInactiveSplits: boolean | null;
 }
 
-/** Apply one CLI/SDK pane action without creating or replacing pane content. */
 export function applyThreadPaneActionToLayout(
   layout: SplitLayout,
   maximizedPaneId: string | null,

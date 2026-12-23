@@ -30,7 +30,6 @@ describe("readBoundedLines", () => {
     expect(overflows).toEqual([]);
   });
 
-  // The whole point: `readline` would buffer this to death instead.
   it("discards a line past the cap and resumes at the next one", async () => {
     const { lines, overflows } = await readAll(
       ["ok-1\n", "x".repeat(50), "y".repeat(50), "\nok-2\n"],
@@ -45,5 +44,20 @@ describe("readBoundedLines", () => {
     const { lines, overflows } = await readAll(["z".repeat(500)], 64);
     expect(lines).toEqual([]);
     expect(overflows).toEqual([]);
+  });
+
+  it("counts multi-byte characters across chunks and resets per line", async () => {
+    const { lines, overflows } = await readAll(
+      [
+        "\u00e9\u00e9",
+        "\u00e9\u00e9\u00e9\n",
+        "\u00e9\u00e9\u00e9",
+        "\u00e9\u00e9\u00e9",
+        "\nok\n",
+      ],
+      10,
+    );
+    expect(lines).toEqual(["\u00e9".repeat(5), "ok"]);
+    expect(overflows).toEqual([12]);
   });
 });

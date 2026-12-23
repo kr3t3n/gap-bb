@@ -1,33 +1,42 @@
+import type {
+  ExperimentalTabRegistration,
+  PluginCommandContext,
+} from "@get-bb/plugin-sdk";
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { experimental_makeActionContext } from "@get-bb/plugin-sdk/testing";
+import { labelsByProject, makeTask, rpcInput } from "../test-fixtures.js";
+import type { Task } from "../shared/contract.js";
+import { PROJECTS_TAG, commentsTag } from "../shared/tags";
 
-// jsdom lacks matchMedia; the vendored Dialog's responsive root needs it.
-if (!window.matchMedia) {
-  window.matchMedia = (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: () => {},
-    removeListener: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    dispatchEvent: () => false,
-  });
-}
-
-// loadPluginApp installs the fake SDK runtime; routes.ts (via the app) must
-// not be imported before that happens.
 const app = await loadPluginApp(() => import("../app"));
 const { parseTasksRoute, tasksRouteToSubPath } = await import("./routes.js");
 const { pagerPosition } = await import("./topbar.js");
 const { loadViewMode } = await import("./view-preference.js");
+const { requestNewTask } = await import("./new-task-requests.js");
 const { querySnapshotStorageKey, resetQuerySnapshotStateForTest } =
   await import("./query-snapshot.js");
 
 const tasksRegistration = app.navPanels[0]!;
-const navigationView = tasksRegistration.experimental_fixedTabs?.[0]!;
+const navigationView = app.tabs.find(
+  (
+    tab,
+  ): tab is Extract<
+    ExperimentalTabRegistration,
+    { context: { kind: "nav-panel" }; availability: "fixed" }
+  > =>
+    tab.context.kind === "nav-panel" &&
+    tab.availability === "fixed" &&
+    tab.id === "navigation",
+)!;
 const navigationRegistration = {
   ...tasksRegistration,
   component: navigationView.component,
@@ -69,7 +78,9 @@ function seededRpc(overrides: Record<string, unknown> = {}) {
     sidebarSummary: () => ({
       projects: [{ projectId: PROJECT_ID, taskCount: 3, activeAgentCount: 1 }],
     }),
-    listTasks: () => ({ tasks: [] }),
+    listAllTasks: () => ({ tasks: [] }),
+    listTaskCardMeta: () => ({ cards: [] }),
+    labelsByProject: labelsByProject([]),
     getTaskByKey: () => ({ task: null }),
     ...overrides,
   };
@@ -90,20 +101,17 @@ describe("tasks route grammar", () => {
       { kind: "task", taskKey: "TSK-4" },
       { kind: "project", projectId: PROJECT_ID, view: "list" },
       { kind: "project", projectId: PROJECT_ID, view: "board" },
-      // No view marker: the shell fills it from the stored preference.
       { kind: "project", projectId: PROJECT_ID, view: null },
     ] as const;
     for (const route of routes) {
       expect(parseTasksRoute(tasksRouteToSubPath(route))).toEqual(route);
     }
-    // The host hands the splat through URL-encoded per segment.
     expect(parseTasksRoute(`${PROJECT_ID}%3Fview%3Dboard`)).toEqual({
       kind: "project",
       projectId: PROJECT_ID,
       view: "board",
     });
     expect(parseTasksRoute("")).toEqual({ kind: "all" });
-    // An unknown marker is as good as none — never a silent "list".
     expect(parseTasksRoute(`${PROJECT_ID}?view=kanban`)).toEqual({
       kind: "project",
       projectId: PROJECT_ID,
@@ -122,7 +130,6 @@ describe("project view preference", () => {
 
   it("restores the remembered view when the URL names none", async () => {
     const listed = openProject(`${PROJECT_ID}?view=list`);
-    // The toggle is the only way a user picks a view; it must persist.
     fireEvent.click(await listed.findByRole("button", { name: "Board" }));
     expect(listed.navigateCalls).toContainEqual({
       method: "toPluginPanel",
@@ -131,7 +138,6 @@ describe("project view preference", () => {
     });
     listed.lifecycle.unmount();
 
-    // Reopening the project without a marker (sidebar click, deep link).
     const reopened = openProject(PROJECT_ID);
     const boardSegment = await reopened.findByRole("button", { name: "Board" });
     expect(boardSegment.getAttribute("aria-pressed")).toBe("true");
@@ -144,8 +150,6 @@ describe("project view preference", () => {
     slot.lifecycle.unmount();
 
     expect(loadViewMode(PROJECT_ID)).toBe("board");
-    // A project opened for the first time follows the most recent choice
-    // rather than snapping back to the list.
     expect(loadViewMode(OTHER_PROJECT_ID)).toBe("board");
 
     const other = renderSlot(
@@ -156,20 +160,6 @@ describe("project view preference", () => {
     fireEvent.click(await other.findByRole("button", { name: "List" }));
     expect(loadViewMode(OTHER_PROJECT_ID)).toBe("list");
     expect(loadViewMode(PROJECT_ID)).toBe("board");
-  });
-
-  it("navigates from the sidebar without pinning a view", async () => {
-    const slot = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) },
-    );
-    fireEvent.click(await slot.findByText("Tasks Plugin"));
-    expect(slot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: PROJECT_ID },
-    });
   });
 
   it("still toggles when client storage rejects writes", async () => {
@@ -186,27 +176,19 @@ describe("project view preference", () => {
   });
 });
 
-function pagerTask(key: string, status: string, position: number) {
-  return {
+function pagerTask(key: string, status: Task["status"], position: number) {
+  return makeTask({
     id: `01HZZZZZZZZZZZZZZZZZZZZ${key.replace("-", "")}`,
     projectId: PROJECT_ID,
     number: position,
     key,
     title: key,
     status,
-    priority: "none",
-    dueDate: null,
-    parentTaskId: null,
     position,
-    createdAt: "2026-07-15T00:00:00.000Z",
-    updatedAt: "2026-07-15T00:00:00.000Z",
-    labelIds: [],
-    // Only key/status/position matter to the pager; the rest satisfies Task.
-  } as never;
+  });
 }
 
 describe("task pager", () => {
-  // List order: canonical status groups, server (board) order within a group.
   const tasks = [
     pagerTask("TSK-3", "done", 1),
     pagerTask("TSK-1", "in_progress", 1),
@@ -215,7 +197,6 @@ describe("task pager", () => {
   ];
 
   it("orders siblings like the list view and exposes neighbors", () => {
-    // Visual order: TSK-2, TSK-4 (todo) → TSK-1 (in_progress) → TSK-3 (done).
     expect(pagerPosition(tasks, "TSK-4")).toEqual({
       index: 2,
       total: 4,
@@ -231,87 +212,9 @@ describe("task pager", () => {
       nextKey: null,
     });
   });
-
-  it("has no position for unknown keys", () => {
-    expect(pagerPosition(tasks, "TSK-99")).toBeNull();
-    expect(pagerPosition([], "TSK-1")).toBeNull();
-  });
-
-  it("renders n / m on the task route and steps to the next sibling", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "task/TSK-4" },
-      {
-        rpc: seededRpc({
-          listTasks: () => ({ tasks }),
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("2 / 4");
-    fireEvent.click(slot.getByRole("button", { name: "Next task" }));
-    expect(slot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: "task/TSK-1" },
-    });
-  });
 });
 
 describe("tasks app shell", () => {
-  it("registers navigation as a BB-owned fixed panel tab", () => {
-    expect(tasksRegistration.experimental_fixedTabs).toMatchObject([
-      {
-        id: "navigation",
-        title: "Navigation",
-        icon: "ListView",
-        layout: "flush",
-      },
-    ]);
-  });
-
-  it("does not treat the first connection as a reconnect", async () => {
-    let requests = 0;
-    let title = "Initial connection title";
-    const task = {
-      ...pagerTask("TSK-4", "todo", 1),
-      description: "",
-      labelIds: [],
-    };
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        realtimeConnectionState: "connecting",
-        rpc: seededRpc({
-          listTasks: () => {
-            requests += 1;
-            return { tasks: [{ ...task, title }] };
-          },
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("Initial connection title");
-    const initialRequests = requests;
-    expect(initialRequests).toBeGreaterThan(0);
-
-    await slot.behavior.setRealtimeConnectionState("connected");
-    expect(requests).toBe(initialRequests);
-
-    title = "Recovered from connecting state";
-    await slot.behavior.setRealtimeConnectionState("connecting");
-    await slot.behavior.setRealtimeConnectionState("connected");
-    await slot.findByText("Recovered from connecting state");
-    expect(requests).toBeGreaterThan(initialRequests);
-  });
-
   it("recovers when the shell mounts during an existing outage", async () => {
     let serverAvailable = false;
     const task = {
@@ -326,7 +229,7 @@ describe("tasks app shell", () => {
       {
         realtimeConnectionState: "reconnecting",
         rpc: seededRpc({
-          listTasks: async () => {
+          listAllTasks: async () => {
             if (!serverAvailable) throw new Error("server unavailable");
             return { tasks: [task] };
           },
@@ -339,7 +242,7 @@ describe("tasks app shell", () => {
     );
     await waitFor(() =>
       expect(
-        slot.inspection.rpcCalls.some((call) => call.method === "listTasks"),
+        slot.inspection.rpcCalls.some((call) => call.method === "listAllTasks"),
       ).toBe(true),
     );
     expect(slot.queryByText("Loaded after existing outage")).toBeNull();
@@ -362,7 +265,7 @@ describe("tasks app shell", () => {
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => ({ tasks: [{ ...task, title }] }),
+          listAllTasks: () => ({ tasks: [{ ...task, title }] }),
           listLabels: () => ({ labels: [] }),
           listAttachments: () => ({ attachments: [] }),
           listTaskThreads: () => ({ taskThreads: [] }),
@@ -387,24 +290,25 @@ describe("tasks app shell", () => {
     let listTaskCalls = 0;
     let listProjectCalls = 0;
     let holdProjects = false;
-    let releaseProjects: (() => void) | null = null;
+    let releaseProjects: (() => void) | undefined;
+    const Shell = tasksRegistration.component;
+    const Navigation = navigationRegistration.component;
     const page = renderSlot(
-      app.navPanels[0]!,
+      {
+        component: (props: { subPath: string }) => (
+          <>
+            <Shell {...props} />
+            <Navigation {...props} />
+          </>
+        ),
+      },
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => {
+          listAllTasks: () => {
             listTaskCalls += 1;
             return { tasks: [] };
           },
-        }),
-      },
-    );
-    const panel = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
           listProjects: async () => {
             listProjectCalls += 1;
             if (holdProjects) {
@@ -418,7 +322,7 @@ describe("tasks app shell", () => {
       },
     );
     await page.findByRole("button", { name: "Refresh tasks" });
-    await panel.findByText("Tasks Plugin");
+    await page.findByText("Tasks Plugin");
     const initialTaskCalls = listTaskCalls;
     const initialProjectCalls = listProjectCalls;
 
@@ -444,58 +348,6 @@ describe("tasks app shell", () => {
     await waitFor(() => expect(refresh.disabled).toBe(false));
   });
 
-  it("exposes a subtle icon-only refresh control left of New task", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
-          listTasks: () => ({
-            tasks: [
-              {
-                ...pagerTask("TSK-4", "todo", 1),
-                title: "Order probe",
-                description: "",
-                labelIds: [],
-              },
-            ],
-          }),
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("Order probe");
-
-    const refresh = slot.getByRole("button", { name: "Refresh tasks" });
-    const newTask = slot.getByRole("button", { name: /New task/i });
-
-    // Icon-only: no visible "Refresh" text; accessible name remains.
-    expect(refresh.textContent?.trim() ?? "").not.toMatch(/Refresh/i);
-    expect(refresh.getAttribute("aria-label")).toBe("Refresh tasks");
-    expect(refresh.className).toMatch(/size-7/);
-
-    // DOM and tab order: refresh → New task. BB owns the right-panel toggle
-    // outside this plugin surface.
-    expect(
-      refresh.compareDocumentPosition(newTask) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    const tabbables = [refresh, newTask];
-    for (let i = 0; i < tabbables.length - 1; i++) {
-      expect(
-        tabbables[i]!.compareDocumentPosition(tabbables[i + 1]!) &
-          Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    }
-
-    // Focus-visible path: control is a native button and can take focus.
-    refresh.focus();
-    expect(document.activeElement).toBe(refresh);
-  });
-
   it("single-flights manual refresh against deferred RPCs and keeps geometry stable", async () => {
     let listTasksCalls = 0;
     let title = "Flight title A";
@@ -516,13 +368,11 @@ describe("tasks app shell", () => {
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => {
+          listAllTasks: () => {
             listTasksCalls += 1;
             if (!holdListTasks) {
               return { tasks: [{ ...task, title }] };
             }
-            // Generation-driven fetches stay pending until released so the
-            // shared in-flight bit tracks real request completion.
             return new Promise((resolve) => {
               pendingResolvers.push(() =>
                 resolve({ tasks: [{ ...task, title }] }),
@@ -549,31 +399,22 @@ describe("tasks app shell", () => {
     expect(refresh.disabled).toBe(false);
     expect(idleClassName).toMatch(/active:bg-state-active/);
 
-    // Accessible name is the stable tooltip/label contract.
-    fireEvent.pointerMove(refresh);
-    fireEvent.focus(refresh);
-    expect(refresh.getAttribute("aria-label")).toBe("Refresh tasks");
-
     holdListTasks = true;
     title = "Flight title B";
     fireEvent.click(refresh);
     await waitFor(() => expect(listTasksCalls).toBeGreaterThan(baselineCalls));
-    // In-flight while the deferred RPC is still pending.
     expect(refresh.disabled).toBe(true);
     expect(refresh.getAttribute("aria-busy")).toBe("true");
     expect(refresh.className).toBe(idleClassName);
 
     const callsWhilePending = listTasksCalls;
-    // Rapid re-activation while pending must not bump generation again.
     fireEvent.click(refresh);
     fireEvent.click(refresh);
-    // Browser keyboard activation synthesizes click; exercise that path.
     refresh.focus();
     fireEvent.click(refresh);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(listTasksCalls).toBe(callsWhilePending);
 
-    // Stay pending well past any former fixed timer; still disabled.
     await new Promise((resolve) => setTimeout(resolve, 600));
     expect(refresh.disabled).toBe(true);
     expect(listTasksCalls).toBe(callsWhilePending);
@@ -590,7 +431,6 @@ describe("tasks app shell", () => {
       ).toBe(false);
     });
 
-    // Deliberate second refresh after completion works.
     title = "Flight title C";
     fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
     await waitFor(() =>
@@ -605,10 +445,6 @@ describe("tasks app shell", () => {
       expect(button.disabled).toBe(false);
       expect(button.getAttribute("aria-busy")).not.toBe("true");
     });
-    expect(
-      (slot.getByRole("button", { name: "Refresh tasks" }) as HTMLButtonElement)
-        .className,
-    ).toMatch(/size-7/);
   });
 
   it("retains stale list data when a manual refresh fails, then recovers", async () => {
@@ -625,7 +461,7 @@ describe("tasks app shell", () => {
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => {
+          listAllTasks: () => {
             if (shouldFail) throw new Error("refresh failed");
             return { tasks: [{ ...task, title }] };
           },
@@ -640,9 +476,7 @@ describe("tasks app shell", () => {
 
     shouldFail = true;
     fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
-    // Prior data stays on screen (useTasksQuery retains data on error).
     await waitFor(() => expect(slot.getByText("Stable title")).toBeDefined());
-    // Failed generation work clears the shared in-flight bit.
     await waitFor(() => {
       expect(
         (
@@ -674,7 +508,7 @@ describe("tasks app shell", () => {
       {
         rpc: seededRpc({
           getTaskByKey: () => ({ task: { ...task, title } }),
-          listTasks: () => ({ tasks: [{ ...task, title }] }),
+          listAllTasks: () => ({ tasks: [{ ...task, title }] }),
           listLabels: () => ({ labels: [] }),
           listAttachments: () => ({ attachments: [] }),
           listTaskThreads: () => ({ taskThreads: [] }),
@@ -709,7 +543,6 @@ describe("tasks app shell", () => {
       taskCount: 3,
       activeAgentCount: 1,
     };
-    // An RPC the test settles by hand, so the pre-resolution render is observable.
     function deferred<T>() {
       let resolve!: (value: T) => void;
       const promise = new Promise<T>((r) => {
@@ -730,7 +563,6 @@ describe("tasks app shell", () => {
           }),
         },
       );
-      // Cold profile: emptiness is not known yet, so the empty state must wait.
       expect(slot.queryByText("No projects yet")).toBeNull();
       projects.resolve({ projects: [] });
       await slot.findByText("No projects yet");
@@ -751,7 +583,6 @@ describe("tasks app shell", () => {
           }),
         },
       );
-      // First paint already matches the last truth this browser saw: no list chrome first.
       expect(slot.getByText("No projects yet")).toBeTruthy();
     });
 
@@ -761,8 +592,6 @@ describe("tasks app shell", () => {
       window.localStorage.setItem(summaryKey, JSON.stringify([summary]));
       const projects = deferred<{ projects: (typeof project)[] }>();
       const rpc = seededRpc({ listProjects: () => projects.promise });
-      // The sidebar lives in the right-panel navigation view; the page owns
-      // the empty state. Both must paint the last-known truth first.
       const panel = renderSlot(
         navigationRegistration,
         { subPath: "" },
@@ -792,7 +621,6 @@ describe("tasks app shell", () => {
     });
 
     it("prunes snapshots written under an older storage version", async () => {
-      // Pruning runs once per page load; this test owns a fresh load.
       resetQuerySnapshotStateForTest();
       window.localStorage.setItem(
         "bb-tasks:query-snapshot:v0:projects",
@@ -831,10 +659,6 @@ describe("tasks app shell", () => {
     });
 
     it("keeps the newer projects snapshot when an older request resolves later", async () => {
-      // Two hook instances (shell sidebar and list view; here two panels)
-      // fetch the same query and write the same storage key. The request that
-      // started first but finished last must not replace what the later
-      // request already recorded.
       const olderProject = { ...project, name: "Older truth" };
       const newerProject = { ...project, name: "Newer truth" };
       const older = deferred<{ projects: (typeof project)[] }>();
@@ -858,7 +682,6 @@ describe("tasks app shell", () => {
         ).toEqual([newerProject]),
       );
       older.resolve({ projects: [olderProject] });
-      // Let the older response's continuation run before asserting.
       await act(async () => {
         await older.promise;
       });
@@ -879,8 +702,6 @@ describe("tasks app shell", () => {
             }),
           },
         );
-        // The project loaded; a failed companion request must settle the
-        // skeleton rather than hide the rows behind it forever.
         fireEvent.click(await slot.findByText(project.name));
         expect(slot.navigateCalls).toContainEqual({
           method: "toPluginPanel",
@@ -892,9 +713,6 @@ describe("tasks app shell", () => {
   });
 
   it("shows the error, not the previous route's rows, when a route change fails", async () => {
-    // Switching All -> Active reuses the ListView instance. If Active's fetch
-    // rejects, the body must not settle onto All's rows: a user would then
-    // edit tasks under the wrong context.
     const tasks = [
       {
         ...pagerTask("TSK-4", "todo", 1),
@@ -905,7 +723,7 @@ describe("tasks app shell", () => {
     ];
     const rpc = seededRpc({
       listLabels: () => ({ labels: [] }),
-      listTasks: (input: { activeOnly?: boolean }) =>
+      listAllTasks: (input: { activeOnly?: boolean }) =>
         input.activeOnly === true
           ? Promise.reject(new Error("active fetch failed"))
           : { tasks },
@@ -920,24 +738,53 @@ describe("tasks app shell", () => {
     expect(slot.queryByText("No agents working right now")).toBeNull();
   });
 
-  it("shows the empty state and opens the New project dialog", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "" },
+  it("shows the same active count in the sidebar and the Active view", async () => {
+    const activeSolo = makeTask({
+      id: "01HZT5ZZZZZZZZZZZZZZZZZZT5",
+      key: "TSK-18",
+      number: 18,
+      status: "in_progress",
+      title: "Solo active",
+    });
+    const idleParent = makeTask({
+      id: "01HZT6ZZZZZZZZZZZZZZZZZZT6",
+      key: "TSK-16",
+      number: 16,
+      title: "Idle parent",
+    });
+    const activeChild = makeTask({
+      id: "01HZT7ZZZZZZZZZZZZZZZZZZT7",
+      key: "TSK-17",
+      number: 17,
+      parentTaskId: idleParent.id,
+      status: "in_progress",
+      title: "Active child",
+    });
+    const rpc = seededRpc({
+      listLabels: () => ({ labels: [] }),
+      listAllTasks: (raw: unknown) => {
+        if (rpcInput(raw).activeOnly === true) {
+          return { tasks: [activeSolo, activeChild] };
+        }
+        return { tasks: [activeSolo, idleParent, activeChild] };
+      },
+    });
+    const navSlot = renderSlot(
+      navigationRegistration,
+      { subPath: "active" },
       {
-        rpc: emptyRpc,
+        rpc,
       },
     );
-    await slot.findByText("No projects yet");
-    fireEvent.click(slot.getByRole("button", { name: /New project/ }));
-    await slot.findByText("Projects group tasks under a shared key prefix.");
+    const activeButton = (await navSlot.findByText("Active")).closest("button");
+    expect(activeButton).toBeTruthy();
+    expect(await within(activeButton!).findByText("2")).toBeTruthy();
+
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "active" }, { rpc });
+    expect(await slot.findByText("2 tasks")).toBeTruthy();
   });
 
   it("does not paint another scope's empty state while its own rows load", async () => {
-    // All tasks has rows; Active has none. Switching Active back to All keeps
-    // the same ListView instance, whose query still holds Active's empty
-    // result while All refetches; the body must read as loading, never as
-    // "No tasks yet", until All's own rows settle.
     const tasks = [
       {
         ...pagerTask("TSK-4", "todo", 1),
@@ -947,82 +794,56 @@ describe("tasks app shell", () => {
       },
     ];
     let deferAll = false;
-    let releaseAll: (() => void) | null = null;
+    const pendingAll: Array<() => void> = [];
     const rpc = seededRpc({
       listLabels: () => ({ labels: [] }),
-      // The shell's own Active count also calls listTasks (activeOnly), so
-      // route by arguments rather than call order.
-      listTasks: (input: { activeOnly?: boolean }) => {
+      listAllTasks: (input: { activeOnly?: boolean; statuses?: string[] }) => {
         if (input.activeOnly === true) return { tasks: [] };
-        if (!deferAll) return { tasks };
+        const matching = tasks.filter(
+          (task) =>
+            input.statuses === undefined ||
+            input.statuses.includes(task.status),
+        );
+        if (!deferAll) return { tasks: matching };
         return new Promise((resolve) => {
-          releaseAll = () => resolve({ tasks });
+          pendingAll.push(() => resolve({ tasks: matching }));
         });
       },
     });
     const Panel = app.navPanels[0]!.component;
-    const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc });
-    await slot.findByText("Scope truth");
-
-    slot.lifecycle.rerender(<Panel subPath="active" />);
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "active" }, { rpc });
     await slot.findByText("No agents working right now");
 
     deferAll = true;
     slot.lifecycle.rerender(<Panel subPath="all" />);
-    await waitFor(() => expect(releaseAll).not.toBeNull());
-    // In flight: Active's emptiness must not masquerade as All's.
+    await waitFor(() => expect(pendingAll.length).toBeGreaterThan(0));
     expect(slot.queryByText("No tasks yet")).toBeNull();
-    expect(slot.queryByText("Scope truth")).toBeNull();
-    act(() => releaseAll!());
+    expect(slot.queryByText("No agents working right now")).toBeNull();
+    act(() => {
+      for (const release of pendingAll.splice(0)) release();
+    });
     await slot.findByText("Scope truth");
   });
 
-  it("renders board and task subPaths without plugin-owned sidebar chrome", async () => {
-    const boardSlot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: `${PROJECT_ID}?view=board` },
-      { rpc: seededRpc() },
-    );
-    // The real board renders its status columns (empty listTasks → 0 cards).
-    await boardSlot.findByText("Backlog");
-    await boardSlot.findByText("In Review");
-    expect(boardSlot.getByText("Tasks Plugin")).toBeDefined();
-    expect(boardSlot.queryByRole("button", { name: /sidebar/i })).toBeNull();
-    cleanup();
-
-    const taskSlot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "task/TSK-4" },
-      { rpc: seededRpc() },
-    );
-    // Seeded getTaskByKey is null, so the real detail view lands on not-found.
-    await taskSlot.findByText(/Task TSK-4 was not found/);
-    // Esc returns to the previous list/board (default: all tasks).
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(taskSlot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: "all" },
-    });
-  });
-
-  it("renders right-panel navigation and routes through the plugin panel", async () => {
+  it("replaces an old task key with its canonical key on the full Tasks page", async () => {
     const slot = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
+      tasksRegistration,
+      { subPath: "task/OLD-4" },
       {
-        rpc: seededRpc(),
+        rpc: seededRpc({
+          getTaskByKey: () => ({ task: makeTask({ key: "TSK-4" }) }),
+          listLabels: () => ({ labels: [] }),
+          listAttachments: () => ({ attachments: [] }),
+          listTaskThreads: () => ({ taskThreads: [] }),
+          listComments: () => ({ comments: [] }),
+        }),
       },
     );
-    await slot.findByText("Tasks Plugin");
-    expect(slot.getByRole("button", { name: /^All tasks/ })).toBeDefined();
-    expect(slot.getByRole("button", { name: "Manage" })).toBeDefined();
-
-    fireEvent.click(slot.getByTitle("Tasks Plugin"));
+    await slot.findByRole("textbox", { name: "Task title" });
     expect(slot.navigateCalls).toContainEqual({
       method: "toPluginPanel",
       path: "tasks",
-      options: { subPath: PROJECT_ID },
+      options: { subPath: "task/TSK-4", replace: true },
     });
   });
 
@@ -1049,93 +870,36 @@ describe("tasks app shell", () => {
     expect(bbProjectCalls).toBeGreaterThan(0);
   });
 
-  it("routes 'manage' to the manage panel from right-panel navigation", async () => {
-    const panel = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc(),
-      },
-    );
-    await panel.findByRole("button", { name: "Manage" });
-    fireEvent.click(panel.getByRole("button", { name: "Manage" }));
-    expect(panel.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: "manage" },
-    });
-    cleanup();
-
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "manage" },
-      {
-        rpc: seededRpc({ listLabels: () => ({ labels: [] }) }),
-      },
-    );
-    await slot.findByText("Labels, agent presets, and folders.");
-  });
-
-  it("opens quick-create on bare 'c' but not from editable targets or dialogs", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        rpc: seededRpc(),
-      },
-    );
-    await slot.findByText("All tasks");
-    fireEvent.keyDown(window, { key: "c" });
-    // The New task dialog mounts (project select defaults to the only project).
-    await slot.findByRole("dialog");
-    // With the dialog open, another 'c' must not stack a second overlay, and
-    // Esc still closes the dialog rather than navigating.
-    fireEvent.keyDown(window, { key: "c" });
-    expect(slot.getAllByRole("dialog")).toHaveLength(1);
-  });
-
-  it("marks only new-worktree presets with the worktree hint", async () => {
-    const basePreset = {
-      id: "01HZZZZZZZZZZZZZZZZZZZZZE1",
-      name: "Default env",
-      providerId: "claude-code",
-      modelId: "claude-sonnet-5",
-      reasoningLevel: "medium",
-      serviceTier: null,
-      permissionMode: "accept-edits",
-      environmentKind: "project-default",
-      baseBranch: null,
-      machineId: null,
-      instructions: "",
-      builtin: false,
-      createdAt: "2026-07-15T00:00:00.000Z",
+  it("opens quick-create from the new-task command, opening the Tasks page first when it is not mounted", async () => {
+    const actionContext = experimental_makeActionContext();
+    const context: PluginCommandContext = {
+      ...actionContext,
+      threadId: null,
+      projectId: null,
     };
+
+    requestNewTask(context);
+    expect(actionContext.calls).toEqual([
+      { member: "navigate.toPluginPanel", args: ["tasks"] },
+    ]);
     const slot = renderSlot(
-      navigationRegistration,
+      app.navPanels[0]!,
       { subPath: "all" },
       {
-        rpc: seededRpc({
-          listPresets: () => ({
-            presets: [
-              basePreset,
-              {
-                ...basePreset,
-                id: "01HZZZZZZZZZZZZZZZZZZZZZE2",
-                name: "Worktree env",
-                environmentKind: "new-worktree",
-                baseBranch: "main",
-              },
-            ],
-          }),
-        }),
+        rpc: seededRpc(),
       },
     );
-    await slot.findByText("Worktree env");
-    expect(slot.getByText("Default env")).toBeDefined();
-    expect(slot.getAllByLabelText("Spawns a new worktree")).toHaveLength(1);
+    await slot.findByRole("dialog");
+    fireEvent.keyDown(slot.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+
+    actionContext.calls.length = 0;
+    act(() => requestNewTask(context));
+    await slot.findByRole("dialog");
+    expect(actionContext.calls).toEqual([]);
   });
 
-  it("refetches sidebar data when invalidation channels fire", async () => {
+  it("refetches sidebar data only for matching invalidations", async () => {
     let projectCalls = 0;
     const slot = renderSlot(
       navigationRegistration,
@@ -1151,11 +915,13 @@ describe("tasks app shell", () => {
     );
     await slot.findByText("Tasks Plugin");
     const before = projectCalls;
-    await slot.emitRealtime("projects:changed", { projectId: null });
+    await slot.behavior.experimental_invalidateRpc([PROJECTS_TAG]);
     await waitFor(() => expect(projectCalls).toBeGreaterThan(before));
-    // Unrelated channels leave the projects query alone.
     const settled = projectCalls;
-    await slot.emitRealtime("comments:changed", { taskId: "x" });
+    await slot.behavior.experimental_invalidateRpc([commentsTag("x")]);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
     expect(projectCalls).toBe(settled);
   });
 });

@@ -1,15 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  CORE_ITEM_KINDS,
   THREAD_EVENT_ITEM_PRESENTATION_DETAIL_MAX_LENGTH,
-  isCoreItemKind,
   threadEventItemPresentationSchema,
   threadEventItemSchema,
   threadEventSchema,
   threadScope,
   turnScope,
   type ThreadEventItem,
-  type ThreadEventItemType,
 } from "../src/index.js";
 
 const presentation = {
@@ -83,7 +80,6 @@ describe("grammar v3 item variants", () => {
     expect(parsed.type === "toolCall" && parsed.presentation?.suppress).toBe(
       true,
     );
-    // A row persisted before the field existed still parses.
     expect(
       threadEventItemSchema.safeParse({
         type: "toolCall",
@@ -143,12 +139,22 @@ describe("grammar v3 item variants", () => {
         tint: { light: "#112233", dark: "#ddeeff" },
       }).success,
     ).toBe(true);
-    // Persisted icons are host glyphs only: a plugin-relative asset path
-    // cannot survive the plugin's removal (see item-presentation.ts).
     expect(
       threadEventItemPresentationSchema.safeParse({
         ...presentation,
         icon: { asset: "./icons/tool.svg" },
+      }).success,
+    ).toBe(false);
+    const namespaced = threadEventItemPresentationSchema.safeParse({
+      ...presentation,
+      icon: { glyph: "echo-provider/receipt" },
+    });
+    expect(namespaced.success).toBe(true);
+    expect(namespaced.data?.icon.glyph).toBe("echo-provider/receipt");
+    expect(
+      threadEventItemPresentationSchema.safeParse({
+        ...presentation,
+        icon: { glyph: "" },
       }).success,
     ).toBe(false);
   });
@@ -186,7 +192,6 @@ describe("grammar v3 item variants", () => {
         }).success,
       ).toBe(false);
     }
-    // Foreground delegations settle through the turn-scoped item/completed.
     expect(
       threadEventSchema.safeParse({
         type: "item/completed",
@@ -196,17 +201,5 @@ describe("grammar v3 item variants", () => {
         item: { ...item, background: false },
       }).success,
     ).toBe(true);
-  });
-});
-
-describe("CORE_ITEM_KINDS (guardrail G4)", () => {
-  it("enumerates every persisted item kind except extension, exactly once", () => {
-    const schemaKinds = threadEventItemSchema.options
-      .map((option) => option.shape.type.value)
-      .filter((kind): kind is ThreadEventItemType => kind !== "extension");
-    expect([...CORE_ITEM_KINDS].sort()).toEqual([...schemaKinds].sort());
-    expect(new Set(CORE_ITEM_KINDS).size).toBe(CORE_ITEM_KINDS.length);
-    expect(isCoreItemKind("extension")).toBe(false);
-    expect(isCoreItemKind("fileRead")).toBe(true);
   });
 });

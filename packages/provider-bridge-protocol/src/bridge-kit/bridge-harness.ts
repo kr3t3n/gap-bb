@@ -1,3 +1,9 @@
+import {
+  isBridgeJsonRpcErrorCode,
+  type BridgeErrorData,
+  type ProviderRecoveryHint,
+} from "../errors.js";
+
 export type BridgeJsonRpcId = string | number;
 
 type BridgeJsonRpcResponse =
@@ -9,8 +15,35 @@ type BridgeJsonRpcResponse =
   | {
       jsonrpc: "2.0";
       id: BridgeJsonRpcId;
-      error: { code: number; message: string };
+      error: { code: number; message: string; data?: BridgeErrorData };
     };
+
+export type BridgeSendError = (
+  id: BridgeJsonRpcId,
+  code: number,
+  message: string,
+  data?: BridgeErrorData,
+) => void;
+
+export class BridgeRecoveryError extends Error {
+  readonly code: number;
+  readonly recovery: ProviderRecoveryHint;
+
+  constructor(args: {
+    code: number;
+    message: string;
+    recovery: ProviderRecoveryHint;
+    cause?: unknown;
+  }) {
+    super(
+      args.message,
+      args.cause === undefined ? undefined : { cause: args.cause },
+    );
+    this.name = "BridgeRecoveryError";
+    this.code = args.code;
+    this.recovery = args.recovery;
+  }
+}
 
 interface CreateBridgeIoArgs {
   write?: (line: string) => void;
@@ -20,7 +53,7 @@ export function createBridgeIo<TMessage>({
   write = (line) => process.stdout.write(line),
 }: CreateBridgeIoArgs = {}): {
   send: (message: TMessage | BridgeJsonRpcResponse) => void;
-  sendError: (id: BridgeJsonRpcId, code: number, message: string) => void;
+  sendError: BridgeSendError;
   sendResult: (id: BridgeJsonRpcId, result: unknown) => void;
 } {
   const send = (message: TMessage | BridgeJsonRpcResponse): void => {
@@ -28,8 +61,12 @@ export function createBridgeIo<TMessage>({
   };
   return {
     send,
-    sendError: (id, code, message) => {
-      send({ jsonrpc: "2.0", id, error: { code, message } });
+    sendError: (id, code, message, data) => {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code, message, ...(data === undefined ? {} : { data }) },
+      });
     },
     sendResult: (id, result) => {
       send({ jsonrpc: "2.0", id, result });
@@ -61,9 +98,23 @@ export function runBridgeRequest<
 >(args: {
   handleRequest: (request: TRequest) => Promise<void>;
   request: TRequest;
-  sendError: (id: BridgeJsonRpcId, code: number, message: string) => void;
+  sendError: BridgeSendError;
 }): void {
   void args.handleRequest(args.request).catch((error: unknown) => {
+    if (error instanceof BridgeRecoveryError) {
+      args.sendError(args.request.id, error.code, error.message, {
+        recovery: error.recovery,
+      });
+      return;
+    }
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      isBridgeJsonRpcErrorCode(error.code)
+    ) {
+      args.sendError(args.request.id, error.code, error.message);
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     args.sendError(args.request.id, -32000, message);
   });

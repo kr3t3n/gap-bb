@@ -1,13 +1,6 @@
+import { buildShellEnvOverrides } from "./adapter-utils.js";
 import { PROVIDER_BRIDGE_RECORD_DIR_ENV } from "./bridge-recorder.js";
 
-/**
- * The environment a bridge hands its provider child when it wants the child
- * to see the bridge's own environment (ACP agents and the Claude CLI need
- * `BB_CLI` and friends so `bb` works inside their shells). Two variables are
- * bridge-process facts that must never leak downward: the Electron node flag,
- * and the record-mode directory — a recorded provider child that happened to
- * be a bb bridge itself would otherwise start recording too.
- */
 export function withoutBridgeRuntimeEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
@@ -15,4 +8,36 @@ export function withoutBridgeRuntimeEnv(
   delete childEnv.ELECTRON_RUN_AS_NODE;
   delete childEnv[PROVIDER_BRIDGE_RECORD_DIR_ENV];
   return childEnv;
+}
+
+export function buildProviderCliEnv(
+  envVars: Readonly<Record<string, string>> | undefined,
+): NodeJS.ProcessEnv {
+  const inherited = withoutBridgeRuntimeEnv(process.env);
+  const overrides = buildShellEnvOverrides(envVars);
+  if (process.platform === "win32") {
+    const overridden = new Set(
+      Object.keys(overrides).map((name) => name.toUpperCase()),
+    );
+    for (const name of Object.keys(inherited)) {
+      if (overridden.has(name.toUpperCase())) delete inherited[name];
+    }
+  }
+  return { ...inherited, ...overrides };
+}
+
+const THREAD_IDENTITY_ENV_NAMES = [
+  "BB_THREAD_ID",
+  "BB_THREAD_STORAGE",
+  "BB_THREAD_TOKEN",
+  "BB_PROJECT_ID",
+  "BB_ENVIRONMENT_ID",
+] as const;
+
+export function withoutThreadIdentityEnv(
+  envVars: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const shared = { ...envVars };
+  for (const name of THREAD_IDENTITY_ENV_NAMES) delete shared[name];
+  return shared;
 }

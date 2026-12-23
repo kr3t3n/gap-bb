@@ -1,0 +1,56 @@
+import { definePlugin } from "@get-bb/plugin-sdk/next";
+import { personalWorkspaceHostContract } from "./contract.js";
+import { PERSONAL_WORKSPACE_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
+
+export default definePlugin({
+  inject: ["environmentProviders"],
+  apply(ctx) {
+    const host = ctx.remote.host(personalWorkspaceHostContract);
+    ctx.environmentProviders.register({
+      apiVersion: 2,
+      id: PERSONAL_WORKSPACE_ENVIRONMENT_PROVIDER_ID,
+      displayName: "Personal folder",
+      description: "Create a personal directory without a project.",
+      icon: "Folder",
+      requires: { projectless: true },
+      async create({ host: machine, pathKey, signal }) {
+        try {
+          const created = await host.createWorkspace(
+            { pathKey },
+            { hostId: machine.id, signal },
+          );
+          return {
+            status: "created",
+            ownsPath: true,
+            path: created.path,
+          };
+        } catch (error) {
+          if (signal.aborted) throw error;
+          return {
+            status: "failed",
+
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+      async remove({ hostId, path, pathKey, signal }) {
+        if (hostId === null) {
+          return {
+            status: "failed",
+            message: "The personal folder's machine is unknown",
+          };
+        }
+        try {
+          await host.removeWorkspace({ pathKey, path }, { hostId, signal });
+          return { status: "removed" };
+        } catch (error) {
+          if (signal.aborted) throw error;
+          return {
+            status: "failed",
+            message: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+    });
+  },
+});

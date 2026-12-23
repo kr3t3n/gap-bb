@@ -9,7 +9,7 @@ import type {
   PendingInteractionResolution,
   UserQuestionPendingInteractionPayload,
 } from "@bb/domain";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppDeps } from "../../src/types.js";
 import type { PendingInteractionLifecycle } from "../../src/services/interactions/pending-interactions.js";
 import { readJson } from "../helpers/json.js";
@@ -32,11 +32,13 @@ import {
   seedHostSession,
   seedThreadFixture,
   seedProjectWithSource,
+  seedSession,
   seedThread,
   seedThreadRuntimeState,
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { handleDaemonSocketClosed } from "../../src/internal/session-owner-side-effects.js";
 import { appendThreadEvent } from "../../src/services/threads/thread-events.js";
 
 function registerPendingInteraction(
@@ -247,6 +249,10 @@ const invalidUserQuestionResolutionCases: InvalidUserQuestionResolutionCase[] =
   ];
 
 describe("public thread interaction routes", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("lists, gets, and resolves thread-owned interactions", async () => {
     await withTestHarness(async (harness) => {
       const { session, project, environment, thread } = seedThreadFixture(
@@ -472,10 +478,15 @@ describe("public thread interaction routes", () => {
           "Invalid discriminator value. Expected 'allow_once' | 'allow_for_session' | 'deny'",
       });
 
-      harness.deps.pendingInteractions.interruptPendingInteraction({
-        interactionId: commandApproval.interaction.id,
-        reason: "Provider exited",
-      });
+      harness.db.transaction((tx) =>
+        harness.deps.pendingInteractions.interruptPendingInteractionInTransaction(
+          { db: tx, hub: harness.deps.hub },
+          {
+            interactionId: commandApproval.interaction.id,
+            reason: "Provider exited",
+          },
+        ),
+      );
 
       const interruptedResolution = await harness.app.request(
         `/api/v1/threads/${thread.id}/interactions/${commandApproval.interaction.id}/resolve`,
@@ -814,7 +825,88 @@ describe("public thread interaction routes", () => {
     },
   );
 
-  it("rejects send and queued-message send while a thread awaits user interaction", async () => {
+  it.each([
+    { name: "missing", description: "no answer", optionalAnswer: {} },
+    {
+      name: "empty",
+      description: "an empty answer",
+      optionalAnswer: { notes: { selected: [] } },
+    },
+  ])(
+    "accepts $description only for an optional question",
+    async ({ name, optionalAnswer }) => {
+      await withTestHarness(async (harness) => {
+        const { thread } = seedThreadFixture(harness, {
+          session: { id: `host-public-thread-optional-${name}` },
+        });
+        const userQuestion = registerPendingInteraction(
+          harness.deps,
+          harness.deps.pendingInteractions,
+          {
+            threadId: thread.id,
+            turnId: `turn-optional-${name}`,
+            providerId: "codex",
+            providerThreadId: `provider-thread-optional-${name}`,
+            providerRequestId: `request-optional-${name}`,
+            payload: {
+              kind: "user_question",
+              questions: [
+                {
+                  id: "target",
+                  prompt: "Which target?",
+                  multiSelect: false,
+                  options: [{ value: "staging", label: "Staging" }],
+                  allowFreeText: false,
+                  required: true,
+                },
+                {
+                  id: "notes",
+                  prompt: "Anything else?",
+                  multiSelect: false,
+                  allowFreeText: true,
+                  required: false,
+                },
+              ],
+            },
+          },
+        );
+        if (userQuestion.outcome === "rejected") {
+          throw new Error(userQuestion.reason);
+        }
+        const resolve = (answers: Record<string, unknown>) =>
+          harness.app.request(
+            `/api/v1/threads/${thread.id}/interactions/${userQuestion.interaction.id}/resolve`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ kind: "user_answer", answers }),
+            },
+          );
+
+        const missingRequired = await resolve(optionalAnswer);
+        expect(missingRequired.status).toBe(400);
+        await expect(readJson(missingRequired)).resolves.toEqual({
+          code: "invalid_request",
+          message: "Missing answer for question 'target'",
+        });
+
+        const answered = await resolve({
+          target: { selected: ["staging"] },
+          ...optionalAnswer,
+        });
+        expect(answered.status).toBe(200);
+        await expect(readJson(answered)).resolves.toMatchObject({
+          status: "resolving",
+          resolution: {
+            kind: "user_answer",
+            answers: { target: { selected: ["staging"] }, ...optionalAnswer },
+          },
+        });
+      });
+    },
+  );
+
+  it("holds sends and rejects queued-message send while a thread awaits user interaction", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {
         id: "host-public-thread-blocked-send",
@@ -832,13 +924,23 @@ describe("public thread interaction routes", () => {
         environmentId: environment.id,
         status: "idle",
       });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-thread-blocked",
+        threadId: thread.id,
+      });
       const queuedMessage = createQueuedThreadMessage(harness.db, harness.hub, {
+        senderUserId: null,
         threadId: thread.id,
         content: textInput("Queued message"),
         model: "gpt-5",
         serviceTier: "default",
         reasoningLevel: "medium",
         permissionMode: "full",
+        waitingOn: null,
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: null,
       });
       const pending = registerPendingInteraction(
         harness.deps,
@@ -876,8 +978,37 @@ describe("public thread interaction routes", () => {
           }),
         },
       );
-      expect(sendResponse.status).toBe(409);
-      await expect(readJson(sendResponse)).resolves.toEqual({
+      expect(sendResponse.status).toBe(200);
+      await expect(readJson(sendResponse)).resolves.toMatchObject({
+        ok: true,
+        delivery: "queued",
+        queuedMessage: {
+          id: expect.any(String),
+          waitingOn: { kind: "interaction" },
+          sendAt: null,
+        },
+      });
+      expect(
+        listQueuedThreadMessages(harness.db, thread.id).filter(
+          (row) => row.waitingOn !== null,
+        ),
+      ).toHaveLength(1);
+
+      const startResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/send`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            mode: "start",
+            input: [{ type: "text", text: "Try to start" }],
+          }),
+        },
+      );
+      expect(startResponse.status).toBe(409);
+      await expect(readJson(startResponse)).resolves.toEqual({
         code: "awaiting_user_interaction",
         message:
           "Thread is awaiting user interaction. Resolve the pending interaction before sending another prompt.",
@@ -904,6 +1035,11 @@ describe("public thread interaction routes", () => {
         projectId: project.id,
         environmentId: environment.id,
         status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        threadId: activeThread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-thread-active-blocked",
       });
       const activeThreadPending = registerPendingInteraction(
         harness.deps,
@@ -941,15 +1077,19 @@ describe("public thread interaction routes", () => {
           }),
         },
       );
-      expect(activeSendResponse.status).toBe(409);
-      await expect(readJson(activeSendResponse)).resolves.toEqual({
-        code: "awaiting_user_interaction",
-        message:
-          "Thread is awaiting user interaction. Resolve the pending interaction before sending another prompt.",
+      expect(activeSendResponse.status).toBe(200);
+      await expect(readJson(activeSendResponse)).resolves.toMatchObject({
+        ok: true,
+        delivery: "queued",
+        queuedMessage: {
+          id: expect.any(String),
+          waitingOn: { kind: "thread-busy" },
+          sendAt: null,
+        },
       });
-      expect(listQueuedThreadMessages(harness.db, activeThread.id)).toHaveLength(
-        0,
-      );
+      expect(
+        listQueuedThreadMessages(harness.db, activeThread.id),
+      ).toHaveLength(1);
     });
   });
 
@@ -1110,50 +1250,58 @@ describe("public thread interaction routes", () => {
     });
   });
 
-  it("resolves file-change interactions through thread routes", async () => {
+  it("keeps a pending interaction answerable across a host disconnect", async () => {
     await withTestHarness(async (harness) => {
-      const { thread } = seedThreadFixture(harness, {
-        session: {
-          id: "host-public-thread-extra-interactions",
-        },
+      const { host, session, thread } = seedThreadFixture(harness, {
+        session: { id: "host-public-thread-interaction-disconnect" },
+        thread: { status: "active" },
       });
-
-      const fileChange = registerPendingInteraction(
+      const registered = registerPendingInteraction(
         harness.deps,
         harness.deps.pendingInteractions,
         {
           threadId: thread.id,
-          turnId: "turn-file-change",
+          turnId: "turn-disconnect",
           providerId: "codex",
-          providerThreadId: "provider-thread-file-change",
-          providerRequestId: "request-file-change",
+          providerThreadId: "provider-thread-disconnect",
+          providerRequestId: "request-disconnect",
           payload: createFileChangeApprovalPayload({
-            itemId: "item-file-change",
+            itemId: "item-disconnect",
             reason: "Approve file changes",
           }),
         },
       );
-      if (fileChange.outcome === "rejected") {
-        throw new Error(
-          `Expected file-change interaction registration to succeed: ${fileChange.reason}`,
-        );
+      if (registered.outcome === "rejected") {
+        throw new Error(registered.reason);
       }
-
-      const fileChangeResponse = await harness.app.request(
-        `/api/v1/threads/${thread.id}/interactions/${fileChange.interaction.id}/resolve`,
-        {
+      const interactionUrl = `/api/v1/threads/${thread.id}/interactions/${registered.interaction.id}`;
+      const resolve = () =>
+        harness.app.request(`${interactionUrl}/resolve`, {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-          },
+          headers: { "content-type": "application/json" },
           body: JSON.stringify(createAllowOnceResolution()),
-        },
-      );
-      expect(fileChangeResponse.status).toBe(200);
-      await expect(readJson(fileChangeResponse)).resolves.toMatchObject({
-        id: fileChange.interaction.id,
+        });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      handleDaemonSocketClosed(harness.deps, { sessionId: session.id });
+      vi.advanceTimersByTime(10 * 60_000);
+      vi.useRealTimers();
+
+      const offline = await resolve();
+      expect(offline.status).toBe(502);
+      await expect(readJson(offline)).resolves.toMatchObject({
+        code: "host_unavailable",
+      });
+      const stillPending = await harness.app.request(interactionUrl);
+      await expect(readJson(stillPending)).resolves.toMatchObject({
+        status: "pending",
+      });
+
+      seedSession(harness.deps, host.id);
+      const reconnected = await resolve();
+      expect(reconnected.status).toBe(200);
+      await expect(readJson(reconnected)).resolves.toMatchObject({
         status: "resolving",
-        resolution: createAllowOnceResolution(),
       });
     });
   });
@@ -1232,7 +1380,7 @@ describe("public thread interaction routes", () => {
               command: "git push",
               cwd: "/tmp/project",
               status: "pending",
-              approvalStatus: "waiting_for_approval",
+              approvalStatus: null,
             }),
           ]),
         }),

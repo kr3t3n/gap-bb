@@ -1,56 +1,29 @@
 #!/usr/bin/env node
 
-/**
- * Codex provider bridge.
- *
- * Speaks the canonical Provider Bridge Protocol on stdio and supervises
- * `codex app-server` children underneath itself: one child per bb thread
- * (plan decision #5 — process topology is bridge-internal), plus short-lived
- * maintenance children for provider-scoped work (model listing, archive and
- * rename for threads without a live child).
- *
- * Translation lives in `../translator.ts`, `../session-params.ts`, and
- * `../delta-translation.ts`; the bridge emits `thread/delta` semantic deltas
- * and adds the command plane on top:
- *
- * - Codex mints its own turn/item ids and the deltas carry them verbatim as
- *   vouched join keys (`providerTurnId`, `key.providerItemId`); the runtime's
- *   delta assembler mints the bb ids and reverse-maps command-plane ids, so
- *   steer's expectedTurnId and interrupt's activeTurnId arrive here already
- *   provider-native and the bridge does zero id translation. `turn.boundary`
- *   carries the Codex turn id as `providerCheckpointId` on completed and
- *   interrupted turns so checkpoint forks survive bridge and runtime restarts.
- * - Canonical → codex method mapping: `thread/stop {intent: "interrupt"}` →
- *   `turn/interrupt`; `{intent: "release"}` → kill that thread's child (no
- *   fabricated interruption — the rollout stays resumable, #1584);
- *   `thread/discard` → `thread/archive`; a standalone builtin /compact prompt
- *   → `thread/compact/start`; `skills/configure` → `skills/extraRoots/set`.
- * - Codex approval requests are decoded to canonical
- *   `PendingInteractionPayload`s and forwarded as `interaction/request` with
- *   `providerNativeIds: true` (the runtime translates the subject item ids
- *   and turn id onto assembler-minted ids); resolutions map back through the
- *   shared permission mapping.
- */
-
+import { experimental_selectedSkillMentions as selectedSkillMentions } from "@get-bb/plugin-sdk/provider-bridge";
+import type { BridgeMcpServer } from "@get-bb/plugin-sdk/provider-bridge";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   isStandaloneBuiltinCompactCommand,
-  pendingInteractionResolutionSchema,
   type DynamicTool,
   type PromptInput,
   type ThreadDelta,
-  sanitizeInheritedChildProcessEnv,
+  type ProviderRateLimitState,
   BRIDGE_INBOUND_REQUEST_METHODS,
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_NOTIFICATION_METHODS,
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
   THREAD_DELTA_GRAMMAR_V3,
   THREAD_DELTA_NOTIFICATION_METHOD,
+  initializeParamsSchema,
   modelListParamsSchema,
-  experimental_providerInstallationRunParamsSchema,
-  experimental_providerInstallationStatusParamsSchema,
-  experimental_providerMaintenanceParamsSchema,
+  providerInstallationRunParamsSchema,
+  providerInstallationStatusParamsSchema,
+  providerMaintenanceParamsSchema,
   skillsConfigureParamsSchema,
   threadArchiveParamsSchema,
+  threadBackgroundTaskStopParamsSchema,
   threadDiscardParamsSchema,
   threadForkParamsSchema,
   threadGoalClearParamsSchema,
@@ -68,33 +41,58 @@ import {
   createBridgeLineHandler,
   decodeBridgeJsonRpcResponse,
   runBridgeRequest,
-  withoutBridgeRuntimeEnv,
+  experimental_buildProviderCliEnv as buildProviderCliEnv,
   type BridgeJsonRpcResponse,
   type DecodedInteractiveRequest,
   type PreparedProviderCommandDispatch,
-  type ProviderPostInitializeRequest,
   type ProviderRuntimeEvent,
   experimental_defineProviderBridge,
+  experimental_unansweredInteractionErrorMessage,
+  experimental_unansweredInteractionWarning,
+  experimental_compareVersions as compareVersions,
+  type UnansweredInteractionCause,
+  experimental_versionFrom as versionFrom,
+  type ProviderRecoveryHint,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import { resumeWithProviderMigration } from "./provider-migration.js";
 import {
+  CODEX_GOAL_EXTENSION_KIND,
   CODEX_MACOS_PERMISSION_EXTENSION_KIND,
+  codexGoalStateSchema,
   summarizeCodexMacOsPermissions,
+  type CodexGoal,
+  type CodexGoalStatus,
 } from "../extension-kinds.js";
 import {
-  buildCodexInteractiveResponse,
+  buildCodexInteractiveResult,
   decodeCodexInteractiveRequest,
   extractCodexMacOsPermissionRequest,
+  isCodexQuestionRequestMethod,
+  type CodexInteractiveResponse,
   type CodexMacOsPermissionRequest,
 } from "../interactive-requests.js";
-import { parseModelsResponse } from "../models.js";
+import {
+  CODEX_DAYBREAK_OPTION_ID,
+  codexDaybreakOption,
+  cyberProgramForTurn,
+  parseModelCatalog,
+  type CodexCyberProgram,
+  type CodexModelCatalog,
+} from "../models.js";
+import { resolveCodexMcpElicitationAppIcon } from "../mcp-elicitation-host.js";
 import { macOsPermissionPresentation } from "../presentation.js";
 import {
+  codexThreadGoalSchema,
+  codexTurnSchema,
+  codexRateLimitReadResponseSchema,
+} from "../schemas.js";
+import {
+  buildCodexMcpServersConfig,
   resolveCodexInstructionOverrides,
   toCodexDynamicTools,
   toCodexPermissionSettings,
   toCodexServiceTier,
-  toCodexThreadPermissionSettings,
   toCodexUserInput,
   type BbThreadForkParams,
   type BbThreadStartParams,
@@ -108,6 +106,7 @@ import {
 import {
   createCodexAppServerConnection,
   CodexAppServerExitedError,
+  CodexAppServerRpcError,
   type CodexAppServerConnection,
   type CodexAppServerExitInfo,
   type CodexAppServerRequestResponder,
@@ -119,36 +118,29 @@ import {
   getCodexProviderUsage,
 } from "./provider-maintenance.js";
 
-// ---------------------------------------------------------------------------
-// Command schema — reply-never-drop (#853)
-// ---------------------------------------------------------------------------
+type BbThreadResumeParams = ThreadResumeParams & { excludeTurns: boolean };
 
 const codexBridgeCommandSchema = z.discriminatedUnion("method", [
   z.object({
     method: z.literal("initialize"),
-    params: z
-      .object({
-        protocolVersion: z.number().int().positive(),
-        client: z.object({ name: z.string(), version: z.string() }),
-      })
-      .passthrough(),
+    params: initializeParamsSchema,
   }),
   z.object({ method: z.literal("model/list"), params: modelListParamsSchema }),
   z.object({
     method: z.literal("provider/health"),
-    params: experimental_providerMaintenanceParamsSchema,
+    params: providerMaintenanceParamsSchema,
   }),
   z.object({
     method: z.literal("provider/usage"),
-    params: experimental_providerMaintenanceParamsSchema,
+    params: providerMaintenanceParamsSchema,
   }),
   z.object({
     method: z.literal("provider/installation/status"),
-    params: experimental_providerInstallationStatusParamsSchema,
+    params: providerInstallationStatusParamsSchema,
   }),
   z.object({
     method: z.literal("provider/installation/run"),
-    params: experimental_providerInstallationRunParamsSchema,
+    params: providerInstallationRunParamsSchema,
   }),
   z.object({
     method: z.literal("thread/start"),
@@ -187,6 +179,10 @@ const codexBridgeCommandSchema = z.discriminatedUnion("method", [
   z.object({
     method: z.literal("thread/goal/clear"),
     params: threadGoalClearParamsSchema,
+  }),
+  z.object({
+    method: z.literal("thread/backgroundTask/stop"),
+    params: threadBackgroundTaskStopParamsSchema,
   }),
   z.object({
     method: z.literal("skills/configure"),
@@ -250,10 +246,6 @@ function decodeCodexBridgeJsonRpcRequest(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Bridge IO (stdout) and runtime request plumbing
-// ---------------------------------------------------------------------------
-
 interface BridgeNotification {
   jsonrpc: "2.0";
   method: string;
@@ -287,12 +279,23 @@ let runtimeRequestIdCounter = 0;
 function sendRuntimeRequest(
   method: string,
   params: Record<string, unknown>,
+  signal: AbortSignal,
 ): Promise<unknown> {
+  signal.throwIfAborted();
   runtimeRequestIdCounter += 1;
   const requestId = runtimeRequestIdCounter;
   const responsePromise = new Promise<unknown>(
     (resolveResponse, rejectResponse) => {
+      const abort = (): void => {
+        if (!pendingRuntimeRequests.delete(requestId)) return;
+        sendNotification(BRIDGE_NOTIFICATION_METHODS.requestCancelled, {
+          requestId,
+        });
+        rejectResponse(new Error("codex withdrew the request"));
+      };
+      signal.addEventListener("abort", abort, { once: true });
       pendingRuntimeRequests.set(requestId, (response) => {
+        signal.removeEventListener("abort", abort);
         if ("error" in response) {
           rejectResponse(
             new Error(response.error.message ?? "Runtime request failed"),
@@ -307,13 +310,10 @@ function sendRuntimeRequest(
   return responsePromise;
 }
 
-// ---------------------------------------------------------------------------
-// App-server child launch
-// ---------------------------------------------------------------------------
-
-/** Test seam for the app-server command; production launches `codex app-server`. */
 const CODEX_APP_SERVER_COMMAND_ENV = "BB_CODEX_BRIDGE_APP_SERVER_COMMAND";
 const CODEX_APP_SERVER_ARGS_ENV = "BB_CODEX_BRIDGE_APP_SERVER_ARGS";
+const CODEX_POOL_BASE_URL_ENV = "CODEX_OPENAI_BASE_URL";
+const CODEX_POOL_AUTH_TOKEN_ENV = "CODEX_POOL_AUTH_TOKEN";
 
 const CODEX_INITIALIZE_PARAMS = {
   clientInfo: { name: "bb", version: "1.0.0", title: null },
@@ -321,51 +321,165 @@ const CODEX_INITIALIZE_PARAMS = {
 };
 
 const CHILD_REQUEST_TIMEOUT_MS = 60_000;
+const RATE_LIMIT_RECOVERY_TIMEOUT_MS = 5_000;
+const INTERRUPT_SETTLEMENT_TIMEOUT_MS = 5_000;
 const CODEX_ARCHIVED_SESSION_ERROR_PATTERN =
   /\b(?:session|thread)\s+\S+\s+is archived\b/i;
+const CODEX_ACTIVE_WRITER_ERROR_PATTERN =
+  /\bthread\s+\S+\s+already has an active writer\b/i;
+const CODEX_ACTIVE_WRITER_RETRY_DELAYS_MS = [100, 400, 1_000] as const;
+const CODEX_ALREADY_ARCHIVED_ERROR_PATTERN =
+  /\bno rollout found for thread id\b/i;
+const CODEX_NOT_ARCHIVED_ERROR_PATTERN =
+  /\bno archived rollout found for thread id\b/i;
+const CODEX_EMPTY_ROLLOUT_RENAME_ERROR_PATTERN = /\brollout at .+ is empty\b/i;
+const CODEX_RENAME_RETRY_DELAYS_MS = [50, 200] as const;
+const CODEX_AUTH_REQUIRED_TEXT_PATTERN =
+  /\b(?:40[13]|auth(?:entication|orization)?|unauthori[sz]ed)\b/i;
+const CODEX_RATE_LIMITED_TEXT_PATTERN =
+  /\b(?:429|credits?|quota|rate[-\s]?limit(?:ed)?|usage limit)\b/i;
+
+function classifyTerminalAccountError(
+  delta: Extract<ThreadDelta, { kind: "provider.error" }>,
+): "authRequired" | "rateLimited" | null {
+  const category = delta.errorInfo?.category;
+  if (category === "unauthorized") {
+    return "authRequired";
+  }
+  if (category === "rate-limit") {
+    return "rateLimited";
+  }
+  if (category !== undefined && category !== "unknown") {
+    return null;
+  }
+  const text = [delta.message, delta.detail]
+    .filter((part) => part !== undefined)
+    .join("\n");
+  if (CODEX_AUTH_REQUIRED_TEXT_PATTERN.test(text)) {
+    return "authRequired";
+  }
+  if (CODEX_RATE_LIMITED_TEXT_PATTERN.test(text)) {
+    return "rateLimited";
+  }
+  return null;
+}
+
+function archivedSessionHint(message: string): ProviderRecoveryHint | null {
+  return CODEX_ARCHIVED_SESSION_ERROR_PATTERN.test(message)
+    ? { kind: "sessionArchived", message, retryable: true }
+    : null;
+}
+
+async function delay(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 const MISSING_CODEX_CLI_GUIDANCE =
   "bb could not find the Codex CLI on this machine. Install Codex (https://developers.openai.com/codex/cli) or put `codex` on PATH, then retry.";
 
-function resolveAppServerLaunch(): { command: string; args: string[] } {
-  const command = process.env[CODEX_APP_SERVER_COMMAND_ENV];
-  if (!command) {
-    return { command: "codex", args: ["app-server"] };
-  }
-  const rawArgs = process.env[CODEX_APP_SERVER_ARGS_ENV];
-  if (!rawArgs) {
-    return { command, args: [] };
-  }
-  return { command, args: z.array(z.string()).parse(JSON.parse(rawArgs)) };
+export function resolveAppServerLaunch(env: NodeJS.ProcessEnv): {
+  command: string;
+  args: string[];
+} {
+  const command = env[CODEX_APP_SERVER_COMMAND_ENV];
+  const rawArgs = env[CODEX_APP_SERVER_ARGS_ENV];
+  const args = command
+    ? rawArgs
+      ? z.array(z.string()).parse(JSON.parse(rawArgs))
+      : []
+    : ["app-server"];
+  const poolBaseUrl = env[CODEX_POOL_BASE_URL_ENV];
+  const poolToken = env[CODEX_POOL_AUTH_TOKEN_ENV];
+  if (!poolBaseUrl || !poolToken) return { command: command ?? "codex", args };
+  const poolCatalogUrl = new URL(poolBaseUrl);
+  poolCatalogUrl.pathname = `${poolCatalogUrl.pathname.replace(/\/+$/u, "")}/models`;
+  poolCatalogUrl.search = "";
+  poolCatalogUrl.hash = "";
+  return {
+    command: command ?? "codex",
+    args: [
+      ...args,
+      "-c",
+      'model_provider="bb-account-pool"',
+      "-c",
+      'model_providers.bb-account-pool.name="OpenAI"',
+      "-c",
+      `model_providers.bb-account-pool.base_url=${JSON.stringify(poolBaseUrl)}`,
+      "-c",
+      `model_providers.bb-account-pool.model_catalog_url=${JSON.stringify(poolCatalogUrl.href)}`,
+      "-c",
+      'model_providers.bb-account-pool.env_key="CODEX_POOL_AUTH_TOKEN"',
+      "-c",
+      'model_providers.bb-account-pool.wire_api="responses"',
+      "-c",
+      "model_providers.bb-account-pool.requires_openai_auth=true",
+      "-c",
+      "model_providers.bb-account-pool.supports_websockets=false",
+      "-c",
+      'model_providers.bb-account-pool.env_http_headers.x-bb-account-pool-token="CODEX_POOL_AUTH_TOKEN"',
+    ],
+  };
 }
 
-/**
- * Child env is constructed by allowlist: bb runtime-owned vars are stripped
- * (#1366, #1545) and the bridge's own Node-runtime plumbing
- * (ELECTRON_RUN_AS_NODE) is not leaked downward. The bridge's env already
- * carries the daemon's per-environment overlays, so children inherit them.
- */
-function buildAppServerEnv(): NodeJS.ProcessEnv {
-  return withoutBridgeRuntimeEnv(
-    sanitizeInheritedChildProcessEnv({ env: process.env }),
+function isCodexSpawnFailure(error: unknown): boolean {
+  return error instanceof CodexAppServerExitedError && error.spawnFailed;
+}
+
+function isCodexTimeoutFailure(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
   );
 }
 
 function describeCodexLaunchError(error: unknown): string {
-  if (error instanceof CodexAppServerExitedError && error.spawnFailed) {
+  if (isCodexSpawnFailure(error)) {
     return MISSING_CODEX_CLI_GUIDANCE;
   }
   return error instanceof Error ? error.message : String(error);
 }
 
-// ---------------------------------------------------------------------------
-// Sessions
-// ---------------------------------------------------------------------------
-
 interface CodexSessionConstruction {
   cwd: string;
   instructionMode: "append" | "replace";
   dynamicTools: DynamicTool[] | undefined;
+  mcpServers: BridgeMcpServer[] | undefined;
 }
+
+interface ResponseOpenedTurn {
+  nativeStarted: boolean;
+  waiters: Array<(started: boolean) => void>;
+}
+
+const codexTurnNotificationPeekSchema = z
+  .object({
+    threadId: z.string(),
+    turn: z.object({ id: z.string() }).passthrough(),
+  })
+  .passthrough();
+
+interface UnopenedDispatch {
+  clientRequestId: TurnStartParamsShape["clientRequestId"];
+  prepared: PreparedProviderCommandDispatch;
+}
+
+interface PendingCompactionDispatch extends UnopenedDispatch {
+  accepted: boolean;
+  outcome: UnopenedDispatchOutcome | null;
+}
+
+type UnopenedDispatchOutcome =
+  | { status: "completed" }
+  | { status: "failed"; error: { message: string } };
+
+const codexThreadStatusChangedParamsSchema = z
+  .object({
+    threadId: z.string(),
+    status: z.object({ type: z.string() }).passthrough(),
+  })
+  .passthrough();
 
 interface CodexBridgeSession {
   bbThreadId: string;
@@ -375,39 +489,36 @@ interface CodexBridgeSession {
   translator: CodexEventTranslator;
   construction: CodexSessionConstruction;
   constructionSignature: string;
-  /** Codex-id space; open turns settle as failed if the child dies. */
+  grantedWriteRoots: string[];
+  environmentHash: string;
+  turnPermissionSettings: ReturnType<typeof toCodexPermissionSettings>;
   openCodexTurnIds: Set<string>;
-  /**
-   * True from thread/resume or thread/fork construction until this session's
-   * first turn/started. Codex replays the rollout's last-turn usage in that
-   * window, scoped to a turn this session never started; the bridge must not
-   * emit it under a bridge-minted turn id bb has never seen (#1727).
-   */
+  responseOpenedTurns: Map<string, ResponseOpenedTurn>;
+  unopenedCompactionDispatches: PendingCompactionDispatch[];
+  turnSettledWaiters: Map<string, Array<() => void>>;
   awaitingReplayedUsage: boolean;
   identityAnnounced: boolean;
-  /**
-   * Deltas translated before the session's identity is known (codex can emit
-   * startup warnings before thread/started). thread/identity must precede
-   * every thread/delta for the session, so these flush right after it.
-   */
   pendingPreIdentityDeltas: ThreadDelta[];
+  turnRateLimits: ProviderRateLimitState | null;
+  quotaRecoveryAttempted: boolean;
+  quotaRecoveryAllowed: boolean;
+  rebuildBeforeNextTurnReason: string | null;
+  daybreakEnabled: boolean | null;
+  modelCatalog: Promise<CodexModelCatalog | null> | null;
+  publishedSessionOptions: string | null;
   closing: boolean;
+  previousChildExit: Promise<void> | null;
+  releasePromise: Promise<void> | null;
+  goalStatus: CodexGoalStatus | null;
+  stopsRequested: number;
+  pendingChildRequests: Map<string | number, AbortController>;
 }
 
 const sessionsByBbThreadId = new Map<string, CodexBridgeSession>();
 const maintenanceConnections = new Set<CodexAppServerConnection>();
-let modelListConnection: CodexAppServerConnection | null = null;
-let modelListConnectionPromise: Promise<CodexAppServerConnection> | null = null;
 let sessionSerialCounter = 0;
 let configuredSkillExtraRoots: string[] | null = null;
 
-/**
- * Shape of the ids this bridge minted before the narrow-grammar cutover:
- * entropy + session serial + the Codex-native id. Fork checkpoints persisted
- * under that scheme still arrive here, so the fork path strips the prefix
- * structurally; every id minted since IS the raw Codex turn id and passes
- * through unchanged.
- */
 const LEGACY_BRIDGE_MINTED_ID_PATTERN = /^bt[0-9a-f]{8}-\d+-/;
 
 function stripLegacyBridgeIdPrefix(id: string): string {
@@ -426,28 +537,33 @@ function currentSession(
   return session;
 }
 
-function releaseSession(session: CodexBridgeSession): void {
+function releaseSession(session: CodexBridgeSession): Promise<void> {
+  if (session.releasePromise !== null) {
+    return session.releasePromise;
+  }
   session.closing = true;
   if (sessionsByBbThreadId.get(session.bbThreadId) === session) {
     sessionsByBbThreadId.delete(session.bbThreadId);
   }
-  session.connection?.kill();
+  withdrawChildRequests(session, session.pendingChildRequests.keys());
+  const previousChildExit = session.previousChildExit;
+  session.previousChildExit = null;
+  const currentChildExit = session.connection?.kill() ?? Promise.resolve();
   session.connection = null;
+  const releasePromise =
+    previousChildExit === null
+      ? currentChildExit
+      : Promise.all([previousChildExit, currentChildExit]).then(
+          () => undefined,
+        );
+  session.releasePromise = releasePromise;
+  return releasePromise;
 }
-
-// ---------------------------------------------------------------------------
-// Options
-// ---------------------------------------------------------------------------
 
 const codexProviderOptionsSchema = z
   .object({
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
-    /**
-     * Environment-level extra write roots. Rides the opaque provider-options
-     * bag (packed by the registry) because the canonical wire has no core
-     * field for it — same delivery as the ACP launch spec.
-     */
     additionalWorkspaceWriteRoots: z.array(z.string()).optional(),
   })
   .passthrough();
@@ -455,6 +571,7 @@ const codexProviderOptionsSchema = z
 interface DecodedCodexOptions {
   sessionOptions: CodexSessionOptions;
   additionalWorkspaceWriteRoots: string[];
+  daybreak: boolean | null;
 }
 
 function decodeCodexOptions(
@@ -474,54 +591,38 @@ function decodeCodexOptions(
         : {}),
     },
     additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots ?? [],
+    daybreak: requestedDaybreak(options),
   };
 }
 
-/**
- * The construction-scoped option facts. A turn arriving with a different set
- * rebuilds the provider session, reported via session/replaced. Compare the
- * effective Codex permissions, not bb's source policy: auto-reviewed user and
- * system turns differ in permissionEscalation (`ask` versus `deny`) but both
- * map to the same Codex construction settings and must keep one session.
- * Model and serviceTier are deliberately absent: they ride every codex
- * turn/start.
- *
- * envVars is deliberately absent too: the runtime builds the shell
- * environment only for session-construction commands and sends
- * `envVars: {}` on every turn/start and turn/steer, so a turn's signature
- * could never match a constructed session's and every first turn would
- * rebuild the session (and fail outright on a fresh thread, whose rollout
- * codex only persists once a turn has run).
- */
+function requestedDaybreak(options: BridgeExecutionOptions): boolean | null {
+  const requested = options.sessionOptions?.[CODEX_DAYBREAK_OPTION_ID];
+  return typeof requested === "boolean" ? requested : null;
+}
+
+function environmentHash(
+  envVars: Readonly<Record<string, string>> | undefined,
+): string {
+  const entries = Object.entries(envVars ?? {}).sort(([left], [right]) =>
+    left.localeCompare(right),
+  );
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
 function constructionSignature(
   cwd: string,
   sessionOptions: CodexSessionOptions,
+  envHash: string,
 ): string {
-  const permissionSettings = toCodexThreadPermissionSettings(sessionOptions);
   return JSON.stringify({
     cwd,
     reasoningLevel: sessionOptions.reasoningLevel ?? null,
     memoryEnabled: sessionOptions.memoryEnabled ?? null,
     providerSubagentsEnabled: sessionOptions.providerSubagentsEnabled ?? null,
-    approvalPolicy: permissionSettings.approvalPolicy,
-    approvalsReviewer: permissionSettings.approvalsReviewer,
-    sandbox: permissionSettings.sandbox,
+    envHash,
   });
 }
 
-// ---------------------------------------------------------------------------
-// Thread-delta emission
-// ---------------------------------------------------------------------------
-
-/**
- * Emit one batched `thread/delta` notification, buffering while the session's
- * identity is unknown (codex can emit startup warnings before thread/started;
- * thread/identity must precede every thread/delta for the session). The
- * bridge also tracks the open codex turns off its own delta stream — the
- * command plane needs them for zero-work gating and child-exit settlement,
- * and it is the one piece of timeline knowledge that cannot live runtime-side
- * (a dead child answers no more events).
- */
 function sendThreadDeltas(
   session: CodexBridgeSession,
   deltas: readonly ThreadDelta[],
@@ -531,7 +632,28 @@ function sendThreadDeltas(
   }
   const outDeltas: ThreadDelta[] = [];
   for (const delta of deltas) {
+    if (delta.kind === "input.accepted") {
+      session.unopenedCompactionDispatches =
+        session.unopenedCompactionDispatches.filter(
+          (dispatch) => dispatch.clientRequestId !== delta.clientRequestId,
+        );
+    }
+    if (delta.kind === "provider.rateLimits") {
+      session.turnRateLimits = delta.rateLimits;
+    }
+    if (
+      delta.kind === "extension.state" &&
+      delta.extensionKind === CODEX_GOAL_EXTENSION_KIND
+    ) {
+      const goal = codexGoalStateSchema.safeParse(delta.payload);
+      if (goal.success) {
+        session.goalStatus = goal.data?.status ?? null;
+      }
+    }
     if (delta.kind === "turn.open") {
+      session.translator.resetRateLimits();
+      session.turnRateLimits = null;
+      session.quotaRecoveryAttempted = false;
       session.awaitingReplayedUsage = false;
       if (delta.providerTurnId !== undefined) {
         session.openCodexTurnIds.add(delta.providerTurnId);
@@ -539,16 +661,15 @@ function sendThreadDeltas(
     }
     if (delta.kind === "turn.boundary" && delta.providerTurnId !== undefined) {
       session.openCodexTurnIds.delete(delta.providerTurnId);
+      settleResponseOpenedTurn(session, delta.providerTurnId);
+      const waiters = session.turnSettledWaiters.get(delta.providerTurnId);
+      if (waiters !== undefined) {
+        session.turnSettledWaiters.delete(delta.providerTurnId);
+        for (const resolve of waiters) {
+          resolve();
+        }
+      }
     }
-    // Replayed thread-state snapshot (thread/resume, thread/fork): the turn
-    // it names was never started in this session, so its vouched provider
-    // turn id would mint a bb turn id unknown to bb and the server would
-    // drop the usage as an orphan. Context-window usage is session state and
-    // may be thread-scoped; token usage is turn-only and, on resume,
-    // duplicates the snapshot bb already persisted for that turn, so drop it
-    // (#1727). The fresh session has no current or last turn yet, so the
-    // context-window delta, stripped of its vouched turn, assembles
-    // thread-scoped.
     if (session.awaitingReplayedUsage) {
       if (delta.kind === "usage") {
         continue;
@@ -582,8 +703,6 @@ function announceSessionIdentity(
     return;
   }
   session.identityAnnounced = true;
-  // Identity precedes every thread/delta for the session (ordering rule).
-  // Codex rollouts persist on disk, so every session is restorable.
   sendNotification(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
     threadId: session.bbThreadId,
     providerThreadId: codexThreadId,
@@ -594,10 +713,6 @@ function announceSessionIdentity(
   sendThreadDeltas(session, buffered);
 }
 
-// ---------------------------------------------------------------------------
-// Child callbacks
-// ---------------------------------------------------------------------------
-
 const codexThreadStartedNotificationSchema = z
   .object({ thread: z.object({ id: z.string().min(1) }).passthrough() })
   .passthrough();
@@ -606,7 +721,6 @@ function toProviderRuntimeEvent(
   method: string,
   params: unknown,
 ): ProviderRuntimeEvent {
-  // Freeform provider wire traffic; the shared translator narrows by schema.
   return {
     jsonrpc: "2.0",
     method,
@@ -614,16 +728,18 @@ function toProviderRuntimeEvent(
   } as ProviderRuntimeEvent;
 }
 
-function handleChildNotification(
+const codexServerRequestResolvedSchema = z
+  .object({ requestId: z.union([z.string(), z.number()]) })
+  .passthrough();
+
+async function handleChildNotification(
   bbThreadId: string,
   serial: number,
   method: string,
   params: unknown,
-): void {
+): Promise<void> {
   const session = currentSession(bbThreadId, serial);
   if (!session) {
-    // Stale child (replaced or released): its late output must not reach a
-    // fresh session (#1402).
     return;
   }
   if (method === "thread/started") {
@@ -632,10 +748,92 @@ function handleChildNotification(
       announceSessionIdentity(session, parsed.data.thread.id);
     }
   }
-  sendThreadDeltas(
-    session,
-    session.translator.translateEvent(toProviderRuntimeEvent(method, params)),
+  if (method === "thread/status/changed") {
+    settleCompactionDispatchesWhenCodexIsNotRunning(session, params);
+  }
+  if (method === "serverRequest/resolved") {
+    const parsed = codexServerRequestResolvedSchema.safeParse(params);
+    if (parsed.success) {
+      withdrawChildRequests(session, [parsed.data.requestId]);
+    }
+  }
+  if (method === "turn/started") {
+    const parsed = codexTurnNotificationPeekSchema.safeParse(params);
+    if (parsed.success && parsed.data.threadId === session.codexThreadId) {
+      markResponseOpenedTurnNativelyStarted(session, parsed.data.turn.id);
+    }
+  }
+  const deltas = session.translator.translateEvent(
+    toProviderRuntimeEvent(method, params),
   );
+  const quotaFailure = deltas.some(
+    (delta) =>
+      delta.kind === "provider.error" &&
+      delta.willRetry !== true &&
+      delta.errorInfo?.category === "rate-limit",
+  );
+  const quota = session.turnRateLimits;
+  const blockedWindows =
+    quota?.windows.filter((window) => window.status === "blocked") ?? [];
+  const quotaExplainsFailure =
+    quota?.status === "blocked" &&
+    (quota.kind !== "subscription-window" ||
+      (blockedWindows.length > 0 &&
+        blockedWindows.every(
+          (window) =>
+            window.resetsAtMs !== null && window.resetsAtMs > Date.now(),
+        )));
+  if (
+    quotaFailure &&
+    !quotaExplainsFailure &&
+    !session.quotaRecoveryAttempted
+  ) {
+    session.quotaRecoveryAttempted = true;
+    try {
+      const snapshot =
+        session.quotaRecoveryAllowed && session.connection !== null
+          ? await session.connection.request({
+              method: "account/rateLimits/read",
+              params: { excludeResetCreditDetails: true },
+              resultSchema: codexRateLimitReadResponseSchema,
+              timeoutMs: RATE_LIMIT_RECOVERY_TIMEOUT_MS,
+            })
+          : null;
+      if (currentSession(bbThreadId, serial) !== session) return;
+      sendThreadDeltas(session, session.translator.recoverRateLimits(snapshot));
+    } catch {
+      if (currentSession(bbThreadId, serial) !== session) return;
+      sendThreadDeltas(session, session.translator.recoverRateLimits(null));
+    }
+    if (currentSession(bbThreadId, serial) !== session) return;
+  }
+  sendThreadDeltas(session, deltas);
+  for (const delta of deltas) {
+    if (delta.kind === "provider.error" && delta.willRetry !== true) {
+      emitTerminalAccountErrorHint(session, delta);
+    }
+  }
+}
+
+function emitTerminalAccountErrorHint(
+  session: CodexBridgeSession,
+  delta: Extract<ThreadDelta, { kind: "provider.error" }>,
+): void {
+  const kind = classifyTerminalAccountError(delta);
+  if (kind === null) {
+    return;
+  }
+  const message = delta.detail ?? delta.message;
+  session.rebuildBeforeNextTurnReason =
+    kind === "authRequired"
+      ? "codex session restarted after an authentication failure so a new login can take effect."
+      : "codex session restarted after a rate limit so a refreshed account state can take effect.";
+  sendNotification(BRIDGE_NOTIFICATION_METHODS.providerRecovery, {
+    threadId: session.bbThreadId,
+    kind,
+    message,
+    retryable: false,
+  });
 }
 
 const codexChildToolCallParamsSchema = z.object({
@@ -671,35 +869,33 @@ function handleChildRequest(
       );
       return;
     }
-    void sendRuntimeRequest(BRIDGE_INBOUND_REQUEST_METHODS.toolCall, {
-      providerThreadId: session.codexThreadId ?? parsed.data.threadId,
-      threadId: session.bbThreadId,
-      // Codex-native ids: the runtime adapter translates them through the
-      // delta assembler's maps (providerNativeIds below).
-      turnId: parsed.data.turnId,
-      callId: parsed.data.callId,
-      tool: parsed.data.tool,
-      arguments: parsed.data.arguments ?? {},
-      providerNativeIds: true,
-    })
+    const signal = trackChildRequest(session, responder.requestId);
+    void sendRuntimeRequest(
+      BRIDGE_INBOUND_REQUEST_METHODS.toolCall,
+      {
+        providerThreadId: session.codexThreadId ?? parsed.data.threadId,
+        threadId: session.bbThreadId,
+        turnId: parsed.data.turnId,
+        callId: parsed.data.callId,
+        tool: parsed.data.tool,
+        arguments: parsed.data.arguments ?? {},
+      },
+      signal,
+    )
       .then((result) => {
-        // The canonical tool-call result shape is codex's native response
-        // shape ({success, contentItems}); pass it through verbatim.
         responder.result(result);
       })
       .catch((error: unknown) => {
+        if (signal.aborted) return;
         responder.error(
           BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
           error instanceof Error ? error.message : String(error),
         );
-      });
+      })
+      .finally(() => untrackChildRequest(session, responder.requestId, signal));
     return;
   }
 
-  // A macOS permission profile on a command approval is codex vocabulary
-  // bb's permission layer cannot grant: it goes on the timeline as its own
-  // row (`provider-codex/macos-permission`) and the approval proceeds for
-  // the command itself.
   const macOsPermission = extractCodexMacOsPermissionRequest({
     id: 0,
     method,
@@ -709,51 +905,145 @@ function handleChildRequest(
     sendThreadDeltas(session, [buildMacOsPermissionItemDelta(macOsPermission)]);
   }
 
+  const stopsAtRequest = session.stopsRequested;
+  const answerWithoutUser = (
+    cause: UnansweredInteractionCause,
+    response: CodexInteractiveResponse | null,
+    errorCode: number = BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+  ): void => {
+    if (
+      currentSession(bbThreadId, serial) === session &&
+      session.stopsRequested === stopsAtRequest
+    ) {
+      sendThreadDeltas(session, [
+        experimental_unansweredInteractionWarning({
+          cause,
+          answer:
+            response === null
+              ? { kind: "error" }
+              : { kind: "value", value: "cancel" },
+        }),
+      ]);
+    }
+    if (response === null) {
+      responder.error(
+        errorCode,
+        experimental_unansweredInteractionErrorMessage(cause),
+      );
+      return;
+    }
+    responder.result(response);
+  };
+
   let decoded: DecodedInteractiveRequest | null;
   try {
     decoded = decodeCodexInteractiveRequest({ id: 0, method, params });
   } catch (error) {
-    responder.error(
+    answerWithoutUser(
+      {
+        kind: "unshowable-request",
+        detail: error instanceof Error ? error.message : String(error),
+      },
+      null,
       BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
-      error instanceof Error ? error.message : String(error),
     );
     return;
   }
   if (decoded === null) {
+    if (isCodexQuestionRequestMethod(method)) {
+      answerWithoutUser(
+        {
+          kind: "unshowable-request",
+          detail: `bb could not read the ${method} request`,
+        },
+        null,
+        BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
+      );
+      return;
+    }
     responder.error(
       BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND,
       `Unhandled codex request "${method}"`,
     );
     return;
   }
-  const request = decoded;
-
-  void sendRuntimeRequest(BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest, {
-    providerThreadId: session.codexThreadId ?? request.providerThreadId,
-    threadId: session.bbThreadId,
-    // Codex-native ids: the runtime adapter translates the turn id and the
-    // approval subject's item id through the delta assembler's maps.
-    turnId: request.turnId,
-    payload: request.payload,
-    providerNativeIds: true,
-  })
-    .then((result) => {
-      const resolution = pendingInteractionResolutionSchema.parse(result);
-      responder.result(buildCodexInteractiveResponse({ request, resolution }));
+  const signal = trackChildRequest(session, responder.requestId);
+  void resolveCodexMcpElicitationAppIcon(decoded)
+    .then(async (request) => {
+      if (currentSession(bbThreadId, serial) !== session) {
+        responder.error(
+          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+          "codex session is no longer current",
+        );
+        return;
+      }
+      const [runtimeResult] = await Promise.allSettled([
+        sendRuntimeRequest(
+          BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
+          {
+            providerThreadId: session.codexThreadId ?? request.providerThreadId,
+            threadId: session.bbThreadId,
+            turnId: request.turnId,
+            payload: request.payload,
+          },
+          signal,
+        ),
+      ]);
+      if (signal.aborted) return;
+      const result = buildCodexInteractiveResult(
+        request.payload,
+        runtimeResult,
+      );
+      if (result.kind === "unanswered") {
+        answerWithoutUser(result.cause, result.response);
+        return;
+      }
+      responder.result(result.response);
     })
     .catch((error: unknown) => {
-      responder.error(
-        BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-        error instanceof Error ? error.message : String(error),
+      if (signal.aborted) return;
+      answerWithoutUser(
+        {
+          kind: "runtime-error",
+          message: error instanceof Error ? error.message : String(error),
+        },
+        null,
       );
-    });
+    })
+    .finally(() => untrackChildRequest(session, responder.requestId, signal));
 }
 
-/**
- * The `provider-codex/macos-permission` row for a command approval that asked
- * for macOS capabilities. Keyed by the approval's codex item id under its own
- * channel, so a re-asked approval for the same command reuses the row.
- */
+function trackChildRequest(
+  session: CodexBridgeSession,
+  requestId: string | number,
+): AbortSignal {
+  const controller = new AbortController();
+  session.pendingChildRequests.set(requestId, controller);
+  return controller.signal;
+}
+
+function untrackChildRequest(
+  session: CodexBridgeSession,
+  requestId: string | number,
+  signal: AbortSignal,
+): void {
+  if (session.pendingChildRequests.get(requestId)?.signal === signal) {
+    session.pendingChildRequests.delete(requestId);
+  }
+}
+
+function withdrawChildRequests(
+  session: CodexBridgeSession,
+  requestIds: Iterable<string | number>,
+): void {
+  for (const requestId of [...requestIds]) {
+    const controller = session.pendingChildRequests.get(requestId);
+    if (!controller) continue;
+    session.pendingChildRequests.delete(requestId);
+    controller.abort();
+  }
+}
+
 function buildMacOsPermissionItemDelta(
   request: CodexMacOsPermissionRequest,
 ): ThreadDelta {
@@ -785,13 +1075,8 @@ function handleChildExit(
     return;
   }
   session.connection = null;
+  withdrawChildRequests(session, session.pendingChildRequests.keys());
 
-  // Unexpected death with in-flight work: every accepted turn must reach a
-  // terminal state, so settle open turns as failed before reporting. The
-  // boundaries ride keyed turn.boundary deltas — the bridge owns the
-  // open-turn set anyway for the zero-work gate, and the generic
-  // session-ended settlement would add item completions codex never emitted
-  // here (and settles turns as interrupted, not failed).
   const openTurnIds = [...session.openCodexTurnIds];
   const message = `codex app-server exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"})${info.stderrTail ? `: ${info.stderrTail}` : ""}`;
   sendThreadDeltas(
@@ -804,6 +1089,18 @@ function handleChildExit(
     })),
   );
   session.openCodexTurnIds.clear();
+  for (const codexTurnId of [...session.responseOpenedTurns.keys()]) {
+    settleResponseOpenedTurn(session, codexTurnId);
+  }
+  const unopenedCompactions = session.unopenedCompactionDispatches;
+  session.unopenedCompactionDispatches = [];
+  for (const dispatch of unopenedCompactions) {
+    if (!dispatch.accepted) continue;
+    settleUnopenedDispatch(session, dispatch, {
+      status: "failed",
+      error: { message },
+    });
+  }
   sendNotification(BRIDGE_NOTIFICATION_METHODS.error, {
     threadId: session.bbThreadId,
     ...(session.codexThreadId !== null
@@ -811,10 +1108,6 @@ function handleChildExit(
       : {}),
     message,
   });
-  // Nothing runs behind a dead child, so drop its live state and settle every
-  // delegation it still had open as failed: open delegations are open work
-  // for the runtime's reaper, and without the closes the thread would never
-  // be idle-reaped.
   if (session.codexThreadId !== null) {
     sendThreadDeltas(
       session,
@@ -823,16 +1116,10 @@ function handleChildExit(
       }),
     );
   }
-  // The session entry stays (with its identity) so the next turn/start can
-  // restore the thread from its rollout via session/replaced.
 }
 
-// ---------------------------------------------------------------------------
-// Child construction
-// ---------------------------------------------------------------------------
-
 function spawnChildConnection(callbacks: {
-  /** The bb thread the child serves (record-mode scope); null when none. */
+  envVars?: Readonly<Record<string, string>>;
   recordThreadId: string | null;
   onNotification: (method: string, params: unknown) => void;
   onRequest: (
@@ -842,45 +1129,32 @@ function spawnChildConnection(callbacks: {
   ) => void;
   onExit: (info: CodexAppServerExitInfo) => void;
 }): CodexAppServerConnection {
-  const launch = resolveAppServerLaunch();
+  const env = buildProviderCliEnv(callbacks.envVars);
+  const launch = resolveAppServerLaunch(env);
+  const { envVars: _envVars, ...connectionCallbacks } = callbacks;
   return createCodexAppServerConnection({
     command: launch.command,
     args: launch.args,
     cwd: process.cwd(),
-    env: buildAppServerEnv(),
-    ...callbacks,
+    env,
+    ...connectionCallbacks,
   });
 }
 
 const ignoredChildResultSchema = z.unknown();
+const initializeChildResultSchema = z.object({
+  userAgent: z.string().optional(),
+});
 
 async function initializeChild(
   connection: CodexAppServerConnection,
-  postInitializeRequests?: readonly ProviderPostInitializeRequest[],
-): Promise<void> {
-  await connection.request({
+): Promise<boolean> {
+  const result = await connection.request({
     method: "initialize",
     params: CODEX_INITIALIZE_PARAMS,
-    resultSchema: ignoredChildResultSchema,
+    resultSchema: initializeChildResultSchema,
     timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
   });
-  for (const request of postInitializeRequests ?? []) {
-    try {
-      const result = await connection.request({
-        method: request.plan.method,
-        ...("params" in request.plan && request.plan.params !== undefined
-          ? { params: request.plan.params }
-          : {}),
-        resultSchema: ignoredChildResultSchema,
-        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-      });
-      request.onResult(result);
-    } catch (error) {
-      if (request.required) {
-        throw error;
-      }
-    }
-  }
   if (configuredSkillExtraRoots !== null) {
     await connection.request({
       method: "skills/extraRoots/set",
@@ -889,11 +1163,180 @@ async function initializeChild(
       timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
     });
   }
+  const version = versionFrom(
+    result.userAgent?.match(/^[^/\s]+\/(\S+)/)?.[1] ?? null,
+  );
+  return version !== null && compareVersions(version, "0.145.0") >= 0;
 }
 
 const codexThreadIdentityResultSchema = z
-  .object({ thread: z.object({ id: z.string().min(1) }).passthrough() })
+  .object({
+    modelProvider: z.string().optional(),
+    sandbox: z
+      .object({ writableRoots: z.array(z.string()).optional() })
+      .passthrough()
+      .nullish(),
+    thread: z
+      .object({
+        id: z.string().min(1),
+        daybreakEnabled: z.boolean().nullish().catch(null),
+        modelProvider: z.string().optional(),
+      })
+      .passthrough(),
+  })
   .passthrough();
+
+const SESSION_OPTIONS_STATE_KIND = "bb/session-options";
+const SESSION_MODEL_CATALOG_TIMEOUT_MS = 10_000;
+
+async function loadModelCatalog(
+  connection: CodexAppServerConnection,
+  timeoutMs: number,
+): Promise<CodexModelCatalog> {
+  const result = await connection.request({
+    method: "model/list",
+    params: {},
+    resultSchema: ignoredChildResultSchema,
+    timeoutMs,
+  });
+  const catalog = parseModelCatalog(result);
+  const configuredModel = await connection
+    .request({
+      method: "config/read",
+      params: {},
+      resultSchema: z.object({
+        config: z.object({ model: z.string().nullish() }),
+      }),
+      timeoutMs,
+    })
+    .then((configResult) => configResult.config.model)
+    .catch(() => null);
+  if (catalog.models.some((model) => model.model === configuredModel)) {
+    for (const model of catalog.models) {
+      model.isDefault = model.model === configuredModel;
+    }
+  }
+  return catalog;
+}
+
+function loadSessionModelCatalog(
+  connection: CodexAppServerConnection,
+): Promise<CodexModelCatalog | null> {
+  return loadModelCatalog(connection, SESSION_MODEL_CATALOG_TIMEOUT_MS).catch(
+    () => null,
+  );
+}
+
+function publishDaybreakState(
+  session: CodexBridgeSession,
+  catalog: CodexModelCatalog | null,
+): void {
+  if (session.closing || catalog === null || !catalog.daybreakAvailable) {
+    return;
+  }
+  const payload = {
+    options: [codexDaybreakOption(session.daybreakEnabled ?? false)],
+  };
+  const serialized = JSON.stringify(payload);
+  if (session.publishedSessionOptions === serialized) {
+    return;
+  }
+  session.publishedSessionOptions = serialized;
+  sendThreadDeltas(session, [
+    {
+      kind: "extension.state",
+      extensionKind: SESSION_OPTIONS_STATE_KIND,
+      payload,
+    },
+  ]);
+}
+
+async function saveDaybreakChoice(
+  session: CodexBridgeSession,
+  connection: CodexAppServerConnection,
+  codexThreadId: string,
+  daybreakEnabled: boolean,
+): Promise<void> {
+  session.daybreakEnabled = daybreakEnabled;
+  await connection
+    .request({
+      method: "thread/metadata/update",
+      params: { threadId: codexThreadId, daybreakEnabled },
+      resultSchema: ignoredChildResultSchema,
+      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(
+        `codex thread/metadata/update could not save the Daybreak choice: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    });
+}
+
+async function resolveTurnCyberAccessProgram(
+  session: CodexBridgeSession,
+  connection: CodexAppServerConnection,
+  codexThreadId: string,
+  decoded: DecodedCodexOptions,
+): Promise<CodexCyberProgram | null> {
+  if (
+    decoded.daybreak !== null &&
+    decoded.daybreak !== session.daybreakEnabled
+  ) {
+    await saveDaybreakChoice(
+      session,
+      connection,
+      codexThreadId,
+      decoded.daybreak,
+    );
+  }
+  if (session.daybreakEnabled === null) {
+    return null;
+  }
+  const catalog = await session.modelCatalog;
+  publishDaybreakState(session, catalog);
+  const model = decoded.sessionOptions.model;
+  if (catalog === null || !catalog.daybreakAvailable || model === undefined) {
+    return null;
+  }
+  return cyberProgramForTurn(
+    catalog.cyberProgramsByModel.get(model) ?? [],
+    session.daybreakEnabled,
+  );
+}
+
+async function requestThreadConstructionWithWriterRetry(
+  connection: CodexAppServerConnection,
+  method: string,
+  params: BbThreadStartParams | BbThreadResumeParams | BbThreadForkParams,
+): Promise<z.infer<typeof codexThreadIdentityResultSchema>> {
+  const sendOnce = (): Promise<
+    z.infer<typeof codexThreadIdentityResultSchema>
+  > =>
+    connection.request({
+      method,
+      params,
+      resultSchema: codexThreadIdentityResultSchema,
+      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+    });
+  for (const [
+    retryIndex,
+    retryDelayMs,
+  ] of CODEX_ACTIVE_WRITER_RETRY_DELAYS_MS.entries()) {
+    try {
+      return await sendOnce();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!CODEX_ACTIVE_WRITER_ERROR_PATTERN.test(message)) {
+        throw error;
+      }
+      process.stderr.write(
+        `codex ${method} found an active rollout writer; retrying in ${retryDelayMs}ms (${retryIndex + 1}/${CODEX_ACTIVE_WRITER_RETRY_DELAYS_MS.length}).\n`,
+      );
+      await delay(retryDelayMs);
+    }
+  }
+  return await sendOnce();
+}
 
 type CodexSessionConstructionRequest =
   | { kind: "start" }
@@ -910,6 +1353,7 @@ interface ConstructThreadSessionArgs {
   options: BridgeExecutionOptions;
   instructionMode: "append" | "replace";
   dynamicTools?: DynamicTool[];
+  mcpServers?: BridgeMcpServer[];
   request: CodexSessionConstructionRequest;
 }
 
@@ -922,10 +1366,6 @@ async function constructThreadSession(
   args: ConstructThreadSessionArgs,
 ): Promise<ConstructedCodexSession> {
   const existing = sessionsByBbThreadId.get(args.threadId);
-  if (existing) {
-    releaseSession(existing);
-  }
-
   const decoded = decodeCodexOptions(args.options);
   sessionSerialCounter += 1;
   const serial = sessionSerialCounter;
@@ -940,6 +1380,11 @@ async function constructThreadSession(
         : { presentation: tool.presentation }),
     })),
   );
+  const launchEnv = buildProviderCliEnv(decoded.sessionOptions.envVars);
+  const poolSelected = Boolean(
+    launchEnv[CODEX_POOL_BASE_URL_ENV] && launchEnv[CODEX_POOL_AUTH_TOKEN_ENV],
+  );
+  const envHash = environmentHash(decoded.sessionOptions.envVars);
   const session: CodexBridgeSession = {
     bbThreadId: args.threadId,
     codexThreadId:
@@ -951,43 +1396,93 @@ async function constructThreadSession(
       cwd: args.cwd,
       instructionMode: args.instructionMode,
       dynamicTools: args.dynamicTools,
+      mcpServers: args.mcpServers,
     },
     constructionSignature: constructionSignature(
       args.cwd,
       decoded.sessionOptions,
+      envHash,
     ),
+    grantedWriteRoots: decoded.additionalWorkspaceWriteRoots,
+    environmentHash: envHash,
+    turnPermissionSettings: toCodexPermissionSettings({
+      additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots,
+      gitWritableRoots: [],
+      options: decoded.sessionOptions,
+    }),
     openCodexTurnIds: new Set(),
+    pendingChildRequests: new Map(),
+    responseOpenedTurns: new Map(),
+    unopenedCompactionDispatches: [],
+    turnSettledWaiters: new Map(),
     awaitingReplayedUsage: args.request.kind !== "start",
     identityAnnounced: false,
     pendingPreIdentityDeltas: [],
+    turnRateLimits: null,
+    quotaRecoveryAttempted: false,
+    quotaRecoveryAllowed: !poolSelected,
+    rebuildBeforeNextTurnReason: null,
+    daybreakEnabled: null,
+    modelCatalog: null,
+    publishedSessionOptions: existing?.publishedSessionOptions ?? null,
     closing: false,
+    previousChildExit: null,
+    releasePromise: null,
+    goalStatus: existing?.goalStatus ?? null,
+    stopsRequested: 0,
   };
   sessionsByBbThreadId.set(args.threadId, session);
+  if (existing) {
+    const previousChildExit = releaseSession(existing);
+    session.previousChildExit = previousChildExit;
+    await previousChildExit;
+    if (session.previousChildExit === previousChildExit) {
+      session.previousChildExit = null;
+    }
+    if (session.closing) {
+      throw new CodexSessionReleasedError(
+        new Error(
+          "codex session was released while waiting for the previous app-server to exit",
+        ),
+      );
+    }
+  }
   if (args.request.kind === "resume") {
-    // The provider identity is already known for a resume; announcing before
-    // the child speaks keeps identity ahead of any startup notification.
     announceSessionIdentity(session, args.request.providerThreadId);
   }
-  // A fresh provider session may reuse codex-native turn/item ids (a resumed
-  // rollout, a restarted child): reset the assembler's id space for the
-  // thread before any of the new session's deltas. Buffered pre-identity for
-  // start/fork, so it still lands first.
   sendThreadDeltas(session, [{ kind: "session.reset" }]);
 
+  let notifications = Promise.resolve();
   const connection = spawnChildConnection({
+    envVars: decoded.sessionOptions.envVars,
     recordThreadId: args.threadId,
-    onNotification: (method, params) =>
-      handleChildNotification(args.threadId, serial, method, params),
+    onNotification: (method, params) => {
+      notifications = notifications
+        .then(() =>
+          handleChildNotification(args.threadId, serial, method, params),
+        )
+        .catch((error: unknown) => {
+          sendNotification(BRIDGE_NOTIFICATION_METHODS.error, {
+            threadId: args.threadId,
+            message: describeCodexLaunchError(error),
+          });
+        });
+    },
     onRequest: (method, params, responder) =>
       handleChildRequest(args.threadId, serial, method, params, responder),
-    onExit: (info) => handleChildExit(args.threadId, serial, info),
+    onExit: (info) => {
+      void notifications.then(() =>
+        handleChildExit(args.threadId, serial, info),
+      );
+    },
   });
   session.connection = connection;
 
   try {
-    await initializeChild(connection, translator.buildPostInitializeRequests());
+    const supportsAgentsEnabled = await initializeChild(connection);
 
     const preparedGitRoots = translator.prepareWorkspaceWriteGitRoots({
+      supportsAgentsEnabled,
       command: {
         threadId: args.threadId,
         cwd: args.cwd,
@@ -1007,32 +1502,37 @@ async function constructThreadSession(
       ...instructionOverrides,
       model: decoded.sessionOptions.model ?? undefined,
       serviceTier: toCodexServiceTier(decoded.sessionOptions.serviceTier),
-      config: preparedGitRoots.config ?? undefined,
+      config:
+        args.mcpServers !== undefined && args.mcpServers.length > 0
+          ? {
+              ...preparedGitRoots.config,
+              ...buildCodexMcpServersConfig(args.mcpServers),
+            }
+          : (preparedGitRoots.config ?? undefined),
       ...(dynamicTools && dynamicTools.length > 0 ? { dynamicTools } : {}),
     };
 
     let method: string;
-    let params: BbThreadStartParams | ThreadResumeParams | BbThreadForkParams;
+    let params: BbThreadStartParams | BbThreadResumeParams | BbThreadForkParams;
     switch (args.request.kind) {
       case "start": {
         method = "thread/start";
         const startParams: BbThreadStartParams = {
           ...sharedConstructionParams,
-          // bb releases idle sessions and later resumes by provider thread
-          // id, so the rollout must exist on disk. Codex already defaults to
-          // non-ephemeral; pin the value so a future default flip cannot
-          // silently break resume.
           ephemeral: false,
-          // Codex only exposes raw Responses items as a thread/start opt-in.
           experimentalRawEvents: true,
+          ...(decoded.daybreak === null
+            ? {}
+            : { daybreakEnabled: decoded.daybreak }),
         };
         params = startParams;
         break;
       }
       case "resume": {
         method = "thread/resume";
-        const resumeParams: ThreadResumeParams = {
+        const resumeParams: BbThreadResumeParams = {
           threadId: args.request.providerThreadId,
+          excludeTurns: true,
           ...sharedConstructionParams,
         };
         params = resumeParams;
@@ -1042,13 +1542,9 @@ async function constructThreadSession(
         method = "thread/fork";
         const forkParams: BbThreadForkParams = {
           threadId: args.request.sourceProviderThreadId,
+          excludeTurns: true,
           ...(args.request.sourceProviderCheckpointId !== undefined
             ? {
-                // Checkpoints reaching a codex bridge are raw Codex turn ids
-                // (turn.boundary stamps them natively) or legacy bridge-minted
-                // ids persisted before the narrow-grammar cutover (strip to
-                // the Codex turn id) — codex thread/fork takes the Codex turn
-                // id as lastTurnId either way.
                 lastTurnId: stripLegacyBridgeIdPrefix(
                   args.request.sourceProviderCheckpointId,
                 ),
@@ -1061,40 +1557,164 @@ async function constructThreadSession(
       }
     }
 
-    const result = await connection.request({
+    const result = await resumeWithProviderMigration({
       method,
       params,
-      resultSchema: codexThreadIdentityResultSchema,
-      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+      poolSelected,
+      currentProvider: async () => {
+        const result = await connection.request({
+          method: "config/read",
+          params: {},
+          resultSchema: z.object({
+            config: z.object({ model_provider: z.string().nullish() }),
+          }),
+          timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+        });
+        return result.config.model_provider ?? "openai";
+      },
+      request: (nextMethod, nextParams) =>
+        requestThreadConstructionWithWriterRetry(
+          connection,
+          nextMethod,
+          nextParams,
+        ),
     });
     const codexThreadId = result.thread.id;
     session.codexThreadId = codexThreadId;
+    if (
+      args.request.kind === "resume" &&
+      args.request.providerThreadId !== codexThreadId
+    ) {
+      session.identityAnnounced = false;
+      announceSessionIdentity(session, codexThreadId);
+      sendNotification(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+        threadId: args.threadId,
+        providerThreadId: codexThreadId,
+        reason:
+          "Codex provider routing changed; conversation history was preserved.",
+        contextLost: false,
+      });
+    }
     translator.activateThreadGitWritableRoots({
       providerThreadId: codexThreadId,
       threadId: args.threadId,
     });
+    const gitWritableRoots = translator.getThreadGitWritableRoots(
+      args.threadId,
+    );
+    session.turnPermissionSettings = toCodexPermissionSettings({
+      additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots,
+      gitWritableRoots,
+      options: decoded.sessionOptions,
+    });
+    session.grantedWriteRoots = [
+      ...new Set([
+        ...decoded.additionalWorkspaceWriteRoots,
+        ...(result.sandbox?.writableRoots ?? []).filter(
+          (root) =>
+            !gitWritableRoots.includes(root) &&
+            !decoded.additionalWorkspaceWriteRoots.includes(root),
+        ),
+      ]),
+    ];
     announceSessionIdentity(session, codexThreadId);
+    session.daybreakEnabled = result.thread.daybreakEnabled ?? null;
+    if (args.request.kind === "start" && decoded.daybreak !== null) {
+      session.daybreakEnabled = decoded.daybreak;
+    } else if (
+      decoded.daybreak !== null &&
+      decoded.daybreak !== session.daybreakEnabled
+    ) {
+      await saveDaybreakChoice(
+        session,
+        connection,
+        codexThreadId,
+        decoded.daybreak,
+      );
+    }
+    const modelCatalog = loadSessionModelCatalog(connection);
+    session.modelCatalog = modelCatalog;
+    void modelCatalog.then((catalog) => {
+      if (!session.closing && catalog !== null) {
+        sendThreadDeltas(session, [
+          {
+            kind: "extension.state",
+            extensionKind: "bb/provider-model-catalog",
+            payload: {
+              models: catalog.models,
+              selectedOnlyModels: catalog.selectedOnlyModels,
+            },
+          },
+        ]);
+      }
+      publishDaybreakState(session, catalog);
+    });
     return { session, codexThreadId };
   } catch (error) {
+    const released = session.closing;
     if (sessionsByBbThreadId.get(args.threadId) === session) {
       sessionsByBbThreadId.delete(args.threadId);
     }
     session.closing = true;
-    connection.kill();
-    throw error;
+    await connection.kill();
+    throw released ? new CodexSessionReleasedError(error) : error;
   }
 }
 
-/**
- * Rebuild a live session's provider side (execution-option change codex
- * cannot apply in place, or recovery after the child died). Never silent:
- * the replacement is announced via session/replaced (#1268). There is no
- * in-flight turn at any rebuild site, so no settlement events are owed.
- */
+class CodexSessionReleasedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "CodexSessionReleasedError";
+  }
+}
+
+function registerResumableSession(session: CodexBridgeSession): void {
+  if (
+    session.codexThreadId === null ||
+    sessionsByBbThreadId.has(session.bbThreadId)
+  ) {
+    return;
+  }
+  sessionSerialCounter += 1;
+  sessionsByBbThreadId.set(session.bbThreadId, {
+    bbThreadId: session.bbThreadId,
+    codexThreadId: session.codexThreadId,
+    serial: sessionSerialCounter,
+    connection: null,
+    translator: session.translator,
+    construction: session.construction,
+    constructionSignature: session.constructionSignature,
+    grantedWriteRoots: session.grantedWriteRoots,
+    environmentHash: session.environmentHash,
+    turnPermissionSettings: session.turnPermissionSettings,
+    openCodexTurnIds: new Set(),
+    pendingChildRequests: new Map(),
+    responseOpenedTurns: new Map(),
+    unopenedCompactionDispatches: [],
+    turnSettledWaiters: new Map(),
+    awaitingReplayedUsage: true,
+    identityAnnounced: session.identityAnnounced,
+    pendingPreIdentityDeltas: [],
+    turnRateLimits: null,
+    quotaRecoveryAttempted: false,
+    quotaRecoveryAllowed: session.quotaRecoveryAllowed,
+    rebuildBeforeNextTurnReason: null,
+    daybreakEnabled: session.daybreakEnabled,
+    modelCatalog: null,
+    publishedSessionOptions: session.publishedSessionOptions,
+    closing: false,
+    previousChildExit: null,
+    releasePromise: null,
+    goalStatus: session.goalStatus,
+    stopsRequested: 0,
+  });
+}
+
 async function rebuildThreadSession(
   session: CodexBridgeSession,
   options: BridgeExecutionOptions,
   reason: string,
+  restore: "resume" | "fork",
 ): Promise<CodexBridgeSession> {
   const codexThreadId = session.codexThreadId;
   if (codexThreadId === null) {
@@ -1102,16 +1722,30 @@ async function rebuildThreadSession(
       "codex session has no provider thread id to restore from its rollout",
     );
   }
-  const replacement = await constructThreadSession({
-    threadId: session.bbThreadId,
-    cwd: session.construction.cwd,
-    options,
-    instructionMode: session.construction.instructionMode,
-    ...(session.construction.dynamicTools !== undefined
-      ? { dynamicTools: session.construction.dynamicTools }
-      : {}),
-    request: { kind: "resume", providerThreadId: codexThreadId },
-  });
+  let replacement: ConstructedCodexSession;
+  try {
+    replacement = await constructThreadSession({
+      threadId: session.bbThreadId,
+      cwd: session.construction.cwd,
+      options,
+      instructionMode: session.construction.instructionMode,
+      ...(session.construction.dynamicTools !== undefined
+        ? { dynamicTools: session.construction.dynamicTools }
+        : {}),
+      ...(session.construction.mcpServers !== undefined
+        ? { mcpServers: session.construction.mcpServers }
+        : {}),
+      request:
+        restore === "fork"
+          ? { kind: "fork", sourceProviderThreadId: codexThreadId }
+          : { kind: "resume", providerThreadId: codexThreadId },
+    });
+  } catch (error) {
+    if (!(error instanceof CodexSessionReleasedError)) {
+      registerResumableSession(session);
+    }
+    throw error;
+  }
   sendNotification(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
     threadId: replacement.session.bbThreadId,
     providerThreadId: replacement.codexThreadId,
@@ -1121,20 +1755,12 @@ async function rebuildThreadSession(
   return replacement.session;
 }
 
-// ---------------------------------------------------------------------------
-// Maintenance children (thread ops without a live child; reusable model list)
-// ---------------------------------------------------------------------------
-
-/**
- * Run one request against a one-shot app-server. Thread-scoped maintenance
- * uses the thread's live child when one exists (the rollout is open there);
- * archive/rename after release are rare enough that spawning here remains the
- * simpler trade.
- */
 async function withMaintenanceChild<T>(
   fn: (connection: CodexAppServerConnection) => Promise<T>,
+  envVars?: Readonly<Record<string, string>>,
 ): Promise<T> {
   const connection = spawnChildConnection({
+    envVars,
     recordThreadId: null,
     onNotification: () => {},
     onRequest: (_method, _params, responder) => {
@@ -1151,75 +1777,8 @@ async function withMaintenanceChild<T>(
     return await fn(connection);
   } finally {
     maintenanceConnections.delete(connection);
-    connection.kill();
+    await connection.kill();
   }
-}
-
-/**
- * Lazily initialize and retain the app-server used for model catalogs. The
- * host daemon already retains one bridge runtime for model listing, so keeping
- * its child alive restores the pre-plugin behavior: later picker refreshes ask
- * an initialized process instead of paying process startup on every request.
- * A concurrent cold lookup shares the same initialization promise, and an
- * exited child is replaced by the next lookup.
- */
-async function getModelListConnection(): Promise<CodexAppServerConnection> {
-  if (modelListConnection !== null && !modelListConnection.exited) {
-    return modelListConnection;
-  }
-  if (modelListConnectionPromise !== null) {
-    return modelListConnectionPromise;
-  }
-
-  const connectionPromise = (async () => {
-    const connection = spawnChildConnection({
-      recordThreadId: null,
-      onNotification: () => {},
-      onRequest: (_method, _params, responder) => {
-        responder.error(
-          BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND,
-          "model-list codex app-server does not serve requests",
-        );
-      },
-      onExit: () => {
-        maintenanceConnections.delete(connection);
-        if (modelListConnection === connection) {
-          modelListConnection = null;
-        }
-      },
-    });
-    maintenanceConnections.add(connection);
-    try {
-      await initializeChild(connection);
-      modelListConnection = connection;
-      return connection;
-    } catch (error) {
-      maintenanceConnections.delete(connection);
-      connection.kill();
-      throw error;
-    }
-  })();
-  modelListConnectionPromise = connectionPromise;
-  try {
-    return await connectionPromise;
-  } finally {
-    if (modelListConnectionPromise === connectionPromise) {
-      modelListConnectionPromise = null;
-    }
-  }
-}
-
-/**
- * Retire a cached model-list child after a request-level failure. A timeout or
- * malformed response does not make the connection report `exited`, but it is
- * no longer safe to reuse: a later picker refresh must get a fresh process.
- */
-function retireModelListConnection(connection: CodexAppServerConnection): void {
-  maintenanceConnections.delete(connection);
-  if (modelListConnection === connection) {
-    modelListConnection = null;
-  }
-  connection.kill();
 }
 
 async function withChildForThread<T>(
@@ -1238,25 +1797,12 @@ async function withChildForThread<T>(
   return withMaintenanceChild(fn);
 }
 
-// ---------------------------------------------------------------------------
-// Request handlers
-// ---------------------------------------------------------------------------
-
 type ThreadStartParamsShape = z.infer<typeof threadStartParamsSchema>;
 type TurnStartParamsShape = z.infer<typeof turnStartParamsSchema>;
 type TurnSteerParamsShape = z.infer<typeof turnSteerParamsSchema>;
 type ThreadStopParamsShape = z.infer<typeof threadStopParamsSchema>;
 
 function handleInitialize(id: string | number): void {
-  // Session-behavior facts, each backed by the codex methods this bridge
-  // implements: sessionRestore — rollouts persist and thread/resume reopens
-  // them; threadArchive/threadRename — codex thread/archive|unarchive and
-  // thread/name/set; threadGoalClear — thread/goal/clear;
-  // fork "checkpoint" — thread/fork accepts lastTurnId;
-  // approvalEnforcedBy "runtime" — codex forwards every approval and the
-  // runtime applies thread policy.
-  // Typed so a capability rename cannot silently degrade this bridge: an
-  // unrenamed key would be missing from InitializeResult, not defaulted false.
   const result: InitializeResult = {
     protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
     capabilities: {
@@ -1266,41 +1812,39 @@ function handleInitialize(id: string | number): void {
       threadGoalClear: true,
       fork: "checkpoint",
       approvalEnforcedBy: "runtime",
-      // grammarVersions [3, 3] — this bridge emits the v3 delta grammar (one
-      // streaming dialect, one usage dialect; the v3 item shapes land per
-      // bridge in WS1b). steerMode "inject" — codex `turn/steer` injects into
-      // the live turn natively.
       grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
       steerMode: "inject",
+      skills: { configure: true, reconfigure: true },
+      commands: { list: false },
+      mcpServers: { http: true },
     },
   };
   sendResult(id, result);
 }
 
-async function handleModelList(id: string | number): Promise<void> {
-  let connection: CodexAppServerConnection | null = null;
+async function handleModelList(
+  id: string | number,
+  params: z.infer<typeof modelListParamsSchema>,
+): Promise<void> {
   try {
-    connection = await getModelListConnection();
-    const result = await connection.request({
-      method: "model/list",
-      params: {},
-      resultSchema: ignoredChildResultSchema,
-      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-    });
-    // Codex's upstream API only exposes an active model list; legacy/retired
-    // models aren't surfaced separately, so selectedOnlyModels is always
-    // empty.
-    sendResult(id, {
-      models: parseModelsResponse(result),
-      selectedOnlyModels: [],
-    });
+    await withMaintenanceChild(async (connection) => {
+      const { models, selectedOnlyModels } = await loadModelCatalog(
+        connection,
+        CHILD_REQUEST_TIMEOUT_MS,
+      );
+      sendResult(id, {
+        models,
+        selectedOnlyModels,
+      });
+    }, params.envVars);
   } catch (error) {
-    if (connection !== null) {
-      retireModelListConnection(connection);
-    }
     sendError(
       id,
-      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+      isCodexSpawnFailure(error)
+        ? BRIDGE_JSON_RPC_ERRORS.MISSING_EXECUTABLE
+        : isCodexTimeoutFailure(error)
+          ? BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+          : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
       describeCodexLaunchError(error),
     );
   }
@@ -1312,21 +1856,19 @@ function sendConstructionError(
   resumable: boolean,
 ): void {
   const message = describeCodexLaunchError(error);
-  // Codex's archived-session failure becomes the typed protocol error; the
-  // original text is preserved because the runtime's unarchive-and-retry
-  // recovery matches on it.
-  if (resumable && CODEX_ARCHIVED_SESSION_ERROR_PATTERN.test(message)) {
-    sendError(id, BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE, message);
-    return;
-  }
-  sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message);
+  const recovery = archivedSessionHint(message);
+  sendError(
+    id,
+    resumable && recovery !== null
+      ? BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE
+      : isCodexTimeoutFailure(error)
+        ? BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+        : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+    message,
+    recovery === null ? undefined : { recovery },
+  );
 }
 
-/**
- * The one session-construction path. `resumable` is the only thing that
- * differs on failure: a resume that fails can be retried against the same
- * rollout, a start or fork cannot.
- */
 async function handleThreadConstruction(
   id: string | number,
   params: ThreadStartParamsShape,
@@ -1340,6 +1882,9 @@ async function handleThreadConstruction(
       instructionMode: params.instructionMode,
       ...(params.dynamicTools !== undefined
         ? { dynamicTools: params.dynamicTools }
+        : {}),
+      ...(params.mcpServers !== undefined
+        ? { mcpServers: params.mcpServers }
         : {}),
       request,
     });
@@ -1357,14 +1902,6 @@ interface LiveSessionForTurn {
   connection: CodexAppServerConnection;
 }
 
-/**
- * Resolve a live session for a turn command, reconciling execution options
- * first: a construction-scoped change (or a dead child) rebuilds the provider
- * session from its rollout with a session/replaced report. The request
- * dispatch and the child's event stream live in the same loop here, so the
- * turn-start correlation queue is populated before the request is written —
- * codex can emit turn/started before its turn/start response settles.
- */
 async function requireLiveSessionForTurn(
   params: TurnStartParamsShape,
 ): Promise<LiveSessionForTurn> {
@@ -1374,60 +1911,217 @@ async function requireLiveSessionForTurn(
   }
 
   const decoded = decodeCodexOptions(params.options);
+  const turnEnvVars = decoded.sessionOptions.envVars ?? {};
   const signature = constructionSignature(
     session.construction.cwd,
     decoded.sessionOptions,
+    Object.keys(turnEnvVars).length === 0
+      ? session.environmentHash
+      : environmentHash(turnEnvVars),
   );
-  if (session.connection === null || session.connection.exited) {
+  const revokesWriteRoot = (candidate: CodexBridgeSession): boolean =>
+    candidate.grantedWriteRoots.some(
+      (root) => !decoded.additionalWorkspaceWriteRoots.includes(root),
+    );
+  const forkWithoutRevokedRoots = (
+    candidate: CodexBridgeSession,
+  ): Promise<CodexBridgeSession> =>
+    rebuildThreadSession(
+      candidate,
+      params.options,
+      "A writable folder was removed; the codex session was forked from its rollout to drop its access.",
+      "fork",
+    );
+  const resumeReason =
+    session.connection === null || session.connection.exited
+      ? "codex app-server exited; the session was restored from its rollout."
+      : (session.rebuildBeforeNextTurnReason ??
+        (signature !== session.constructionSignature
+          ? "Execution settings changed; the codex session was rebuilt to apply them."
+          : null));
+  if (revokesWriteRoot(session)) {
+    session = await forkWithoutRevokedRoots(session);
+  } else if (resumeReason !== null) {
     session = await rebuildThreadSession(
       session,
       params.options,
-      "codex app-server exited; the session was restored from its rollout.",
+      resumeReason,
+      "resume",
     );
-  } else if (signature !== session.constructionSignature) {
-    session = await rebuildThreadSession(
-      session,
-      params.options,
-      "Execution settings changed; the codex session was rebuilt to apply them.",
-    );
+    if (revokesWriteRoot(session)) {
+      session = await forkWithoutRevokedRoots(session);
+    }
   }
   if (session.connection === null) {
     throw new Error(`No active codex session for thread "${params.threadId}"`);
   }
+  session.grantedWriteRoots = [
+    ...new Set([
+      ...session.grantedWriteRoots,
+      ...decoded.additionalWorkspaceWriteRoots,
+    ]),
+  ];
   return { session, connection: session.connection };
 }
 
-/**
- * How long after a dispatch is answered the zero-work settlement decision
- * waits. Codex emits `turn/started` before it answers `turn/start`
- * (68d80092f — the reason `prepareTurnStart` queues the correlation before
- * dispatch), so a dispatch still unclaimed when its answer arrives already
- * means the provider opened no turn for it. The window is insurance against a
- * reordered stream: a `turn/started` that lands inside it claims the dispatch
- * first and the real turn wins.
- */
+const codexTurnStartResultSchema = z
+  .object({ turn: codexTurnSchema })
+  .passthrough();
+
+function settleAcceptedDispatch(args: {
+  clientRequestId: TurnStartParamsShape["clientRequestId"];
+  compaction: boolean;
+  prepared: PreparedProviderCommandDispatch | null;
+  session: CodexBridgeSession;
+  result: unknown;
+}): void {
+  const { clientRequestId, prepared, session, result } = args;
+  if (args.compaction) {
+    const dispatch = session.unopenedCompactionDispatches.find(
+      (pending) => pending.clientRequestId === clientRequestId,
+    );
+    if (dispatch !== undefined) {
+      dispatch.accepted = true;
+      if (dispatch.outcome !== null) {
+        settleUnopenedDispatch(session, dispatch, dispatch.outcome);
+      }
+    }
+    return;
+  }
+  const parsed = codexTurnStartResultSchema.safeParse(result);
+  if (!parsed.success) {
+    scheduleZeroWorkTurnSettlement({
+      clientRequestId,
+      prepared,
+      session,
+      graceMs: ZERO_WORK_SETTLEMENT_GRACE_MS,
+    });
+    return;
+  }
+  if (prepared === null) {
+    return;
+  }
+  const live = currentSession(session.bbThreadId, session.serial);
+  if (!live || live.codexThreadId === null) {
+    return;
+  }
+  const codexTurnId = parsed.data.turn.id;
+  const turnAlreadyOpen = live.openCodexTurnIds.has(codexTurnId);
+  sendThreadDeltas(
+    live,
+    live.translator.openTurnFromStartResponse({
+      providerThreadId: live.codexThreadId,
+      turn: parsed.data.turn,
+      clientRequestId,
+      turnAlreadyOpen,
+    }),
+  );
+  if (
+    !turnAlreadyOpen &&
+    live.openCodexTurnIds.has(codexTurnId) &&
+    !live.responseOpenedTurns.has(codexTurnId)
+  ) {
+    live.responseOpenedTurns.set(codexTurnId, {
+      nativeStarted: false,
+      waiters: [],
+    });
+  }
+}
+
+function markResponseOpenedTurnNativelyStarted(
+  session: CodexBridgeSession,
+  codexTurnId: string,
+): void {
+  const turn = session.responseOpenedTurns.get(codexTurnId);
+  if (turn === undefined || turn.nativeStarted) {
+    return;
+  }
+  turn.nativeStarted = true;
+  const waiters = turn.waiters;
+  turn.waiters = [];
+  for (const resolve of waiters) {
+    resolve(true);
+  }
+}
+
+function settleResponseOpenedTurn(
+  session: CodexBridgeSession,
+  codexTurnId: string,
+): void {
+  const turn = session.responseOpenedTurns.get(codexTurnId);
+  if (turn === undefined) {
+    return;
+  }
+  session.responseOpenedTurns.delete(codexTurnId);
+  for (const resolve of turn.waiters) {
+    resolve(false);
+  }
+}
+
+function waitForNativeTurnStart(
+  session: CodexBridgeSession,
+  codexTurnId: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  const turn = session.responseOpenedTurns.get(codexTurnId);
+  if (turn === undefined) {
+    return Promise.resolve(false);
+  }
+  if (turn.nativeStarted) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    const onStart = (started: boolean): void => {
+      clearTimeout(timer);
+      resolve(started);
+    };
+    const timer = setTimeout(() => {
+      turn.waiters = turn.waiters.filter((waiter) => waiter !== onStart);
+      resolve(false);
+    }, timeoutMs);
+    timer.unref?.();
+    turn.waiters.push(onStart);
+  });
+}
+
 const ZERO_WORK_SETTLEMENT_GRACE_MS = 250;
+const GOAL_RESUME_TURN_GRACE_MS = 5_000;
 
 let syntheticZeroWorkTurnCounter = 0;
 
-/**
- * Settle a prompt the app-server accepted and finished without opening a turn
- * (#1431's shape): a zero-work prompt, or a `thread/compact/start` dispatch
- * the provider answers without turn activity. Nothing in the child's output
- * can start or settle a bb turn for it, so the bb turn would never settle and
- * the thread would stay active forever.
- *
- * Ownership is proved, never guessed (the ACP bug 0c2f4cc9a fabricated turns
- * from late signals): the only dispatch settled here is the queued turn-start
- * correlation this call created, and only while `claim()` shows no
- * `turn/started` (or `turn/completed`, which clears the thread's queue) has
- * consumed it. A session that has any open codex turn is left alone as well —
- * a real turn is running and owns the settlement.
- */
+function settleUnopenedDispatch(
+  session: CodexBridgeSession,
+  dispatch: UnopenedDispatch,
+  outcome: UnopenedDispatchOutcome,
+): void {
+  if (!dispatch.prepared.claim()) {
+    return;
+  }
+  syntheticZeroWorkTurnCounter += 1;
+  const providerTurnId = `zero-work-${syntheticZeroWorkTurnCounter}`;
+  sendThreadDeltas(session, [
+    { kind: "turn.open", providerTurnId },
+    {
+      kind: "input.accepted",
+      clientRequestId: dispatch.clientRequestId,
+      providerTurnId,
+    },
+    outcome.status === "completed"
+      ? { kind: "turn.boundary", providerTurnId, status: "completed" }
+      : {
+          kind: "turn.boundary",
+          providerTurnId,
+          status: "failed",
+          error: outcome.error,
+        },
+  ]);
+}
+
 function scheduleZeroWorkTurnSettlement(args: {
   clientRequestId: TurnStartParamsShape["clientRequestId"];
   prepared: PreparedProviderCommandDispatch | null;
   session: CodexBridgeSession;
+  graceMs: number;
 }): void {
   const { clientRequestId, prepared, session } = args;
   if (prepared === null) {
@@ -1439,21 +2133,110 @@ function scheduleZeroWorkTurnSettlement(args: {
     if (!live || live.openCodexTurnIds.size > 0) {
       return;
     }
-    if (!prepared.claim()) {
-      return;
-    }
-    syntheticZeroWorkTurnCounter += 1;
-    const providerTurnId = `zero-work-${syntheticZeroWorkTurnCounter}`;
-    // Canonical terminal shape: the turn opens, the input that started it is
-    // acknowledged against that turn, and it settles. No providerCheckpointId
-    // — a synthetic turn is not a codex fork point.
-    sendThreadDeltas(live, [
-      { kind: "turn.open", providerTurnId },
-      { kind: "input.accepted", clientRequestId, providerTurnId },
-      { kind: "turn.boundary", providerTurnId, status: "completed" },
-    ]);
-  }, ZERO_WORK_SETTLEMENT_GRACE_MS);
+    settleUnopenedDispatch(
+      live,
+      { clientRequestId, prepared },
+      { status: "completed" },
+    );
+  }, args.graceMs);
   timer.unref?.();
+}
+
+function awaitCompactionTurn(args: {
+  clientRequestId: TurnStartParamsShape["clientRequestId"];
+  prepared: PreparedProviderCommandDispatch | null;
+  session: CodexBridgeSession;
+}): void {
+  const { clientRequestId, prepared, session } = args;
+  if (prepared === null) {
+    return;
+  }
+  const live = currentSession(session.bbThreadId, session.serial);
+  if (!live) {
+    return;
+  }
+  live.unopenedCompactionDispatches.push({
+    clientRequestId,
+    prepared,
+    accepted: false,
+    outcome: null,
+  });
+}
+
+function settleCompactionDispatchesWhenCodexIsNotRunning(
+  session: CodexBridgeSession,
+  params: unknown,
+): void {
+  if (session.unopenedCompactionDispatches.length === 0) {
+    return;
+  }
+  const parsed = codexThreadStatusChangedParamsSchema.safeParse(params);
+  if (
+    !parsed.success ||
+    parsed.data.threadId !== session.codexThreadId ||
+    session.openCodexTurnIds.size > 0
+  ) {
+    return;
+  }
+  const status = parsed.data.status.type;
+  if (status !== "idle" && status !== "systemError") {
+    return;
+  }
+  const outcome: UnopenedDispatchOutcome =
+    status === "idle"
+      ? { status: "completed" }
+      : {
+          status: "failed",
+          error: {
+            message:
+              "codex reported a system error before the compaction turn started",
+          },
+        };
+  for (const dispatch of session.unopenedCompactionDispatches) {
+    if (dispatch.accepted) {
+      settleUnopenedDispatch(session, dispatch, outcome);
+    } else {
+      dispatch.outcome = outcome;
+    }
+  }
+}
+
+const skillListSchema = z.object({
+  data: z.array(
+    z.object({
+      cwd: z.string(),
+      skills: z.array(
+        z.object({ name: z.string(), path: z.string(), enabled: z.boolean() }),
+      ),
+    }),
+  ),
+});
+
+async function resolveCodexSkillInput(
+  session: CodexBridgeSession,
+  input: PromptInput[],
+) {
+  if (
+    !input.some(
+      (chunk) =>
+        chunk.type === "text" && selectedSkillMentions(chunk).length > 0,
+    )
+  )
+    return toCodexUserInput(input);
+  if (session.connection === null)
+    throw new Error("Codex session is disconnected");
+  const result = await session.connection.request({
+    method: "skills/list",
+    params: { cwds: [session.construction.cwd], forceReload: true },
+    resultSchema: skillListSchema,
+    timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+  });
+  return toCodexUserInput(
+    input,
+    result.data.flatMap((entry) =>
+      entry.skills.filter((skill) => skill.enabled),
+    ),
+  );
 }
 
 async function handleTurnStart(
@@ -1464,11 +2247,7 @@ async function handleTurnStart(
   try {
     live = await requireLiveSessionForTurn(params);
   } catch (error) {
-    sendError(
-      id,
-      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-      error instanceof Error ? error.message : String(error),
-    );
+    rejectWithCodexError(id, error);
     return;
   }
   const { session, connection } = live;
@@ -1485,20 +2264,50 @@ async function handleTurnStart(
   const input: PromptInput[] = params.input;
   const decoded = decodeCodexOptions(params.options);
 
-  // Queue before dispatch: codex emits turn/started (which drains this
-  // queue into turn/input/accepted) before the turn/start response settles.
   const prepared = session.translator.prepareTurnStart({
     clientRequestId: params.clientRequestId,
     providerThreadId: codexThreadId,
   });
 
+  const goalCommand = parseCodexGoalCommand(input);
+  if (goalCommand !== null) {
+    try {
+      await runCodexGoalCommand(connection, codexThreadId, goalCommand);
+    } catch (error) {
+      prepared?.rollback();
+      sendError(
+        id,
+        BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+        error instanceof Error ? error.message : String(error),
+      );
+      return;
+    }
+    sendResult(id, { threadId: params.threadId });
+    scheduleZeroWorkTurnSettlement({
+      clientRequestId: params.clientRequestId,
+      prepared,
+      session,
+      graceMs:
+        goalCommand === "resume"
+          ? GOAL_RESUME_TURN_GRACE_MS
+          : ZERO_WORK_SETTLEMENT_GRACE_MS,
+    });
+    return;
+  }
+
+  const compaction = isStandaloneBuiltinCompactCommand(input);
   try {
-    if (isStandaloneBuiltinCompactCommand(input)) {
-      await connection.request({
+    let result: unknown;
+    if (compaction) {
+      awaitCompactionTurn({
+        clientRequestId: params.clientRequestId,
+        prepared,
+        session,
+      });
+      result = await connection.request({
         method: "thread/compact/start",
         params: { threadId: codexThreadId },
         resultSchema: ignoredChildResultSchema,
-        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
       });
     } else {
       const permissionSettings = toCodexPermissionSettings({
@@ -1508,28 +2317,49 @@ async function handleTurnStart(
         ),
         options: decoded.sessionOptions,
       });
-      await connection.request({
-        method: "turn/start",
-        params: {
-          threadId: codexThreadId,
-          input: toCodexUserInput(input),
-          approvalPolicy: permissionSettings.approvalPolicy,
-          approvalsReviewer: permissionSettings.approvalsReviewer,
-          sandboxPolicy: permissionSettings.sandboxPolicy,
-          model: decoded.sessionOptions.model ?? undefined,
-          serviceTier: toCodexServiceTier(decoded.sessionOptions.serviceTier),
-        },
-        resultSchema: ignoredChildResultSchema,
-        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-      });
+      const cyberAccessProgram = await resolveTurnCyberAccessProgram(
+        session,
+        connection,
+        codexThreadId,
+        decoded,
+      );
+      const previousPermissions = session.turnPermissionSettings;
+      session.turnPermissionSettings = permissionSettings;
+      result = await connection
+        .request({
+          method: "turn/start",
+          params: {
+            threadId: codexThreadId,
+            input: await resolveCodexSkillInput(session, input),
+            approvalPolicy: permissionSettings.approvalPolicy,
+            approvalsReviewer: permissionSettings.approvalsReviewer,
+            sandboxPolicy: permissionSettings.sandboxPolicy,
+            model: decoded.sessionOptions.model ?? undefined,
+            serviceTier: toCodexServiceTier(decoded.sessionOptions.serviceTier),
+            ...(cyberAccessProgram === null ? {} : { cyberAccessProgram }),
+          },
+          resultSchema: ignoredChildResultSchema,
+        })
+        .catch((error: unknown) => {
+          if (session.turnPermissionSettings === permissionSettings) {
+            session.turnPermissionSettings = previousPermissions;
+          }
+          throw error;
+        });
     }
     sendResult(id, { threadId: params.threadId });
-    scheduleZeroWorkTurnSettlement({
+    settleAcceptedDispatch({
       clientRequestId: params.clientRequestId,
+      compaction,
       prepared,
       session,
+      result,
     });
   } catch (error) {
+    session.unopenedCompactionDispatches =
+      session.unopenedCompactionDispatches.filter(
+        (dispatch) => dispatch.clientRequestId !== params.clientRequestId,
+      );
     prepared?.rollback();
     sendError(
       id,
@@ -1538,6 +2368,9 @@ async function handleTurnStart(
     );
   }
 }
+
+const CODEX_STALE_STEER_MESSAGE_PATTERN =
+  /^(?:no active turn to steer|expected active turn id `[^`]+` but found `[^`]+`)$/;
 
 async function handleTurnSteer(
   id: string | number,
@@ -1559,20 +2392,49 @@ async function handleTurnSteer(
     return;
   }
   try {
+    const decoded = decodeCodexOptions(params.options);
+    const permissionSettings = toCodexPermissionSettings({
+      additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots,
+      gitWritableRoots: session.translator.getThreadGitWritableRoots(
+        params.threadId,
+      ),
+      options: decoded.sessionOptions,
+    });
+    if (
+      !isDeepStrictEqual(session.turnPermissionSettings, permissionSettings)
+    ) {
+      if (!session.openCodexTurnIds.has(params.expectedTurnId)) {
+        rejectStaleSteer(id, "The turn to steer is no longer active");
+        return;
+      }
+      const failure = await interruptCodexTurn(
+        session,
+        session.codexThreadId,
+        params.expectedTurnId,
+      );
+      if (failure !== null) throw failure;
+      const settled = await waitForCodexTurnSettlement(
+        session,
+        params.expectedTurnId,
+        INTERRUPT_SETTLEMENT_TIMEOUT_MS,
+      );
+      if (!settled) {
+        throw new Error(
+          "Codex did not stop the active turn before applying new permissions",
+        );
+      }
+      await handleTurnStart(id, params);
+      return;
+    }
     await session.connection.request({
       method: "turn/steer",
       params: {
-        // The runtime reverse-maps expectedTurnId to the codex-native turn id
-        // before dispatch (assembler-owned bidirectional maps).
         threadId: session.codexThreadId,
         expectedTurnId: params.expectedTurnId,
-        input: toCodexUserInput(params.input),
+        input: await resolveCodexSkillInput(session, params.input),
       },
       resultSchema: ignoredChildResultSchema,
-      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
     });
-    // A steer joins the active turn; codex accepted it against the expected
-    // turn, so the acceptance is emitted against that vouched turn.
     sendThreadDeltas(session, [
       {
         kind: "input.accepted",
@@ -1582,12 +2444,22 @@ async function handleTurnSteer(
     ]);
     sendResult(id, { threadId: params.threadId });
   } catch (error) {
-    sendError(
-      id,
-      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-      error instanceof Error ? error.message : String(error),
-    );
+    if (
+      error instanceof CodexAppServerRpcError &&
+      error.code === -32600 &&
+      CODEX_STALE_STEER_MESSAGE_PATTERN.test(error.message)
+    ) {
+      rejectStaleSteer(id, error.message);
+      return;
+    }
+    rejectWithCodexError(id, error);
   }
+}
+
+function rejectStaleSteer(id: string | number, message: string): void {
+  sendError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, message, {
+    recovery: { kind: "staleTurn", message, retryable: false },
+  });
 }
 
 async function handleThreadStop(
@@ -1595,13 +2467,13 @@ async function handleThreadStop(
   params: ThreadStopParamsShape,
 ): Promise<void> {
   const session = sessionsByBbThreadId.get(params.threadId);
+  if (session && params.intent === "interrupt") {
+    session.stopsRequested += 1;
+  }
 
   if (params.intent === "release") {
-    // Release detaches the idle session: kill that thread's app-server child
-    // and nothing else. No fabricated interruption (#1584); the rollout on
-    // disk keeps the session resumable.
     if (session) {
-      releaseSession(session);
+      await releaseSession(session);
     }
     sendResult(id, { ok: true });
     return;
@@ -1615,32 +2487,250 @@ async function handleThreadStop(
     session.codexThreadId === null ||
     params.activeTurnId === null
   ) {
-    // Nothing to interrupt: an interrupt with no active turn is a noop.
     sendResult(id, { ok: true });
     return;
   }
 
-  try {
-    await session.connection.request({
-      method: "turn/interrupt",
-      params: {
-        // Reverse-mapped runtime-side, like steer's expectedTurnId.
-        threadId: session.codexThreadId,
-        turnId: params.activeTurnId,
-      },
-      resultSchema: ignoredChildResultSchema,
-      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-    });
-    // Settlement arrives from the child's own stream: codex emits
-    // turn/completed {status: "interrupted"} for the interrupted turn.
-    sendResult(id, { ok: true });
-  } catch (error) {
+  if (session.goalStatus === "active") {
+    await pauseActiveGoalForInterrupt(session, session.codexThreadId);
+  }
+  const interruptFailure = await interruptCodexTurn(
+    session,
+    session.codexThreadId,
+    params.activeTurnId,
+  );
+  const nativeStartTimedOut =
+    interruptFailure instanceof CodexAppServerRpcError &&
+    interruptFailure.code === -32600 &&
+    interruptFailure.message === "no active turn to interrupt" &&
+    session.responseOpenedTurns.get(params.activeTurnId)?.nativeStarted ===
+      false;
+  if (interruptFailure !== null && !nativeStartTimedOut) {
     sendError(
       id,
       BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-      error instanceof Error ? error.message : String(error),
+      interruptFailure.message,
+    );
+    return;
+  }
+  const settled =
+    !nativeStartTimedOut &&
+    (await waitForCodexTurnSettlement(
+      session,
+      params.activeTurnId,
+      INTERRUPT_SETTLEMENT_TIMEOUT_MS,
+    ));
+  if (!settled) {
+    sendThreadDeltas(session, [
+      {
+        kind: "turn.boundary",
+        providerTurnId: params.activeTurnId,
+        status: "interrupted",
+      },
+    ]);
+  }
+  sendThreadDeltas(
+    session,
+    session.translator.clearExitedChildThreadState({
+      providerThreadId: session.codexThreadId,
+    }),
+  );
+  await releaseSession(session);
+  sendResult(id, { ok: true });
+}
+
+async function setCodexGoalStatus(
+  connection: CodexAppServerConnection,
+  codexThreadId: string,
+  status: "active" | "paused",
+): Promise<CodexGoal> {
+  const { goal } = await connection.request({
+    method: "thread/goal/set",
+    params: { threadId: codexThreadId, origin: "user", status },
+    resultSchema: z.object({ goal: codexThreadGoalSchema }).passthrough(),
+    timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+  });
+  return {
+    objective: goal.objective,
+    status: goal.status,
+    tokenBudget: goal.tokenBudget,
+    tokensUsed: goal.tokensUsed,
+    timeUsedSeconds: goal.timeUsedSeconds,
+  };
+}
+
+async function pauseActiveGoalForInterrupt(
+  session: CodexBridgeSession,
+  codexThreadId: string,
+): Promise<void> {
+  const connection = session.connection;
+  if (connection === null || connection.exited) {
+    return;
+  }
+  try {
+    const goal = await setCodexGoalStatus(connection, codexThreadId, "paused");
+    sendThreadDeltas(session, [
+      {
+        kind: "extension.state",
+        extensionKind: CODEX_GOAL_EXTENSION_KIND,
+        payload: goal,
+      },
+    ]);
+  } catch (error) {
+    process.stderr.write(
+      `codex goal pause before interrupt failed: ${describeCodexLaunchError(error)}\n`,
     );
   }
+}
+
+const codexGoalCommandSchema = z.enum(["resume", "pause", "clear"]);
+type CodexGoalCommand = z.infer<typeof codexGoalCommandSchema>;
+
+function parseCodexGoalCommand(
+  input: readonly PromptInput[],
+): CodexGoalCommand | null {
+  const texts = input.flatMap((chunk) =>
+    chunk.type === "text" ? [chunk.text] : [],
+  );
+  if (texts.length !== input.length) {
+    return null;
+  }
+  const match = /^\/goal\s+(\S+)$/u.exec(texts.join("").trim());
+  const command = codexGoalCommandSchema.safeParse(match?.[1]?.toLowerCase());
+  return command.success ? command.data : null;
+}
+
+async function runCodexGoalCommand(
+  connection: CodexAppServerConnection,
+  codexThreadId: string,
+  command: CodexGoalCommand,
+): Promise<void> {
+  const { goal } = await connection.request({
+    method: "thread/goal/get",
+    params: { threadId: codexThreadId },
+    resultSchema: z
+      .object({ goal: codexThreadGoalSchema.nullish() })
+      .passthrough(),
+    timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+  });
+  if (goal === null || goal === undefined) {
+    throw new Error(`This thread has no Goal to ${command}.`);
+  }
+  switch (command) {
+    case "clear":
+      await connection.request({
+        method: "thread/goal/clear",
+        params: { threadId: codexThreadId },
+        resultSchema: ignoredChildResultSchema,
+        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+      });
+      return;
+    case "pause":
+      if (goal.status !== "active") {
+        throw new Error(
+          "The Goal is not active, so there is nothing to pause.",
+        );
+      }
+      await setCodexGoalStatus(connection, codexThreadId, "paused");
+      return;
+    case "resume":
+      if (goal.status === "active" || goal.status === "complete") {
+        throw new Error(`The Goal is already ${goal.status}.`);
+      }
+      await setCodexGoalStatus(connection, codexThreadId, "active");
+      return;
+  }
+}
+
+async function requestCodexTurnInterrupt(
+  session: CodexBridgeSession,
+  codexThreadId: string,
+  codexTurnId: string,
+): Promise<Error | null> {
+  const connection = session.connection;
+  if (connection === null || connection.exited) {
+    return null;
+  }
+  try {
+    await connection.request({
+      method: "turn/interrupt",
+      params: { threadId: codexThreadId, turnId: codexTurnId },
+      resultSchema: ignoredChildResultSchema,
+      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+    });
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
+
+async function interruptCodexTurn(
+  session: CodexBridgeSession,
+  codexThreadId: string,
+  codexTurnId: string,
+): Promise<Error | null> {
+  const responseOpened = session.responseOpenedTurns.get(codexTurnId);
+  const awaitingNativeStart =
+    responseOpened !== undefined && !responseOpened.nativeStarted;
+  const failure = await requestCodexTurnInterrupt(
+    session,
+    codexThreadId,
+    codexTurnId,
+  );
+  if (
+    failure === null ||
+    !awaitingNativeStart ||
+    !(failure instanceof CodexAppServerRpcError) ||
+    failure.code !== -32600 ||
+    failure.message !== "no active turn to interrupt"
+  ) {
+    return failure;
+  }
+  if (!session.openCodexTurnIds.has(codexTurnId)) {
+    return null;
+  }
+  const started = await waitForNativeTurnStart(
+    session,
+    codexTurnId,
+    INTERRUPT_SETTLEMENT_TIMEOUT_MS,
+  );
+  if (!session.openCodexTurnIds.has(codexTurnId)) {
+    return null;
+  }
+  if (!started) {
+    return failure;
+  }
+  return requestCodexTurnInterrupt(session, codexThreadId, codexTurnId);
+}
+
+function waitForCodexTurnSettlement(
+  session: CodexBridgeSession,
+  codexTurnId: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (!session.openCodexTurnIds.has(codexTurnId)) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      const waiters = session.turnSettledWaiters.get(codexTurnId);
+      if (waiters !== undefined) {
+        session.turnSettledWaiters.set(
+          codexTurnId,
+          waiters.filter((waiter) => waiter !== onSettled),
+        );
+      }
+      resolve(false);
+    }, timeoutMs);
+    timer.unref?.();
+    const onSettled = (): void => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const waiters = session.turnSettledWaiters.get(codexTurnId) ?? [];
+    waiters.push(onSettled);
+    session.turnSettledWaiters.set(codexTurnId, waiters);
+  });
 }
 
 interface ThreadRefParamsShape {
@@ -1648,45 +2738,167 @@ interface ThreadRefParamsShape {
   providerThreadId: string;
 }
 
+async function handleThreadGoalClear(
+  id: string | number,
+  params: ThreadRefParamsShape,
+): Promise<void> {
+  try {
+    const result = await withChildForThread(params.threadId, (connection) =>
+      connection.request({
+        method: "thread/goal/clear",
+        params: { threadId: params.providerThreadId },
+        resultSchema: z.object({ cleared: z.boolean() }),
+        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+      }),
+    );
+    sendResult(id, result);
+  } catch (error) {
+    rejectWithCodexError(id, error);
+  }
+}
+
+async function handleBackgroundTaskStop(
+  id: string | number,
+  params: z.infer<typeof threadBackgroundTaskStopParamsSchema>,
+): Promise<void> {
+  const session = sessionsByBbThreadId.get(params.threadId);
+  const connection = session?.connection ?? null;
+  if (
+    session === undefined ||
+    session.closing ||
+    connection === null ||
+    connection.exited
+  ) {
+    sendError(
+      id,
+      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+      `Thread ${params.threadId} has no running Codex session`,
+    );
+    return;
+  }
+  const stopArgs = {
+    providerThreadId: params.providerThreadId,
+    itemId: params.familyId,
+  };
+  const processId = session.translator.beginBackgroundCommandStop(stopArgs);
+  if (processId === null) {
+    sendError(
+      id,
+      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+      `Codex is not running background command ${params.familyId}`,
+    );
+    return;
+  }
+  try {
+    const result = await connection.request({
+      method: "thread/backgroundTerminals/terminate",
+      params: { threadId: params.providerThreadId, processId },
+      resultSchema: z.object({ terminated: z.boolean() }),
+      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+    });
+    if (!result.terminated) {
+      sendThreadDeltas(
+        session,
+        session.translator.settleBackgroundCommand(stopArgs),
+      );
+    }
+    sendResult(id, {});
+  } catch (error) {
+    session.translator.cancelBackgroundCommandStop(stopArgs);
+    rejectWithCodexError(id, error);
+  }
+}
+
 async function handleThreadMaintenance(
   id: string | number,
   params: ThreadRefParamsShape,
   request: { method: string; params: Record<string, unknown> },
-  options?: { releaseAfter?: boolean },
+  options?: {
+    releaseAfter?: boolean;
+    alreadyInRequestedState?: RegExp;
+  },
 ): Promise<void> {
-  try {
-    await withChildForThread(params.threadId, (connection) =>
-      connection.request({
-        method: request.method,
-        params: request.params,
-        resultSchema: ignoredChildResultSchema,
-        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-      }),
-    );
+  const settle = async (): Promise<void> => {
     if (options?.releaseAfter) {
       const session = sessionsByBbThreadId.get(params.threadId);
       if (session) {
-        releaseSession(session);
+        await releaseSession(session);
       }
     }
     sendResult(id, { ok: true });
-  } catch (error) {
-    // Codex error text passes through verbatim: the runtime's rename
-    // rollout-retry and archive-idempotency tolerances match on it.
-    sendError(
-      id,
-      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-      describeCodexLaunchError(error),
+  };
+  try {
+    await withChildForThread(params.threadId, (connection) =>
+      sendMaintenanceRequestWithRetries(connection, request),
     );
+    await settle();
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      options?.alreadyInRequestedState?.test(error.message) === true
+    ) {
+      await settle();
+      return;
+    }
+    rejectWithCodexError(id, error);
   }
+}
+
+function rejectWithCodexError(id: string | number, error: unknown): void {
+  const message = describeCodexLaunchError(error);
+  const recovery = archivedSessionHint(message);
+  if (recovery !== null) {
+    sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message, { recovery });
+    return;
+  }
+  sendError(
+    id,
+    isCodexTimeoutFailure(error)
+      ? BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+      : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+    message,
+  );
+}
+
+async function sendMaintenanceRequestWithRetries(
+  connection: CodexAppServerConnection,
+  request: { method: string; params: Record<string, unknown> },
+): Promise<void> {
+  const sendOnce = (): Promise<unknown> =>
+    connection.request({
+      method: request.method,
+      params: request.params,
+      resultSchema: ignoredChildResultSchema,
+      timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+    });
+  if (request.method !== "thread/name/set") {
+    await sendOnce();
+    return;
+  }
+  for (const retryDelayMs of CODEX_RENAME_RETRY_DELAYS_MS) {
+    try {
+      await sendOnce();
+      return;
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        !CODEX_EMPTY_ROLLOUT_RENAME_ERROR_PATTERN.test(error.message)
+      ) {
+        throw error;
+      }
+      process.stderr.write(
+        `codex rollout is not ready; retrying rename in ${retryDelayMs}ms.\n`,
+      );
+      await delay(retryDelayMs);
+    }
+  }
+  await sendOnce();
 }
 
 async function handleSkillsConfigure(
   id: string | number,
   params: z.infer<typeof skillsConfigureParamsSchema>,
 ): Promise<void> {
-  // Codex consumes the canonical payload as extra skill roots: each staged
-  // root is a directory codex scans for skill files.
   configuredSkillExtraRoots = params.roots.map((root) => root.path);
   try {
     for (const session of sessionsByBbThreadId.values()) {
@@ -1722,24 +2934,41 @@ async function handleRequest(
       handleInitialize(request.id);
       break;
     case "model/list":
-      await handleModelList(request.id);
+      await handleModelList(request.id, request.params);
       break;
     case "provider/health":
-      sendResult(request.id, await getCodexProviderHealth());
+      sendResult(
+        request.id,
+        await getCodexProviderHealth(
+          buildProviderCliEnv(request.params.envVars),
+        ),
+      );
       break;
     case "provider/usage":
-      sendResult(request.id, await getCodexProviderUsage());
+      sendResult(
+        request.id,
+        await getCodexProviderUsage(
+          buildProviderCliEnv(request.params.envVars),
+        ),
+      );
       break;
     case "provider/installation/status":
       sendResult(
         request.id,
-        await getCodexProviderInstallationStatus(request.params.requirement),
+        await getCodexProviderInstallationStatus(
+          buildProviderCliEnv(request.params.envVars),
+          request.params.requirement,
+          request.params.checkUpdates,
+        ),
       );
       break;
     case "provider/installation/run":
       sendResult(
         request.id,
-        await getCodexProviderInstallationRun(request.params.action),
+        await getCodexProviderInstallationRun(
+          buildProviderCliEnv(request.params.envVars),
+          request.params.action,
+        ),
       );
       break;
     case "thread/start":
@@ -1775,9 +3004,6 @@ async function handleRequest(
       await handleThreadStop(request.id, request.params);
       break;
     case "thread/discard":
-      // Codex's discard mapping is archive: the staged provider thread is
-      // removed from the active rollout list, and any live child dies with
-      // the discarded session.
       await handleThreadMaintenance(
         request.id,
         request.params,
@@ -1798,8 +3024,6 @@ async function handleRequest(
       });
       break;
     case "thread/archive":
-      // An archived thread is no longer live: release the child so the next
-      // turn resumes it (after unarchive) instead of reusing stale state.
       await handleThreadMaintenance(
         request.id,
         request.params,
@@ -1807,30 +3031,34 @@ async function handleRequest(
           method: "thread/archive",
           params: { threadId: request.params.providerThreadId },
         },
-        { releaseAfter: true },
+        {
+          releaseAfter: true,
+          alreadyInRequestedState: CODEX_ALREADY_ARCHIVED_ERROR_PATTERN,
+        },
       );
       break;
     case "thread/unarchive":
-      await handleThreadMaintenance(request.id, request.params, {
-        method: "thread/unarchive",
-        params: { threadId: request.params.providerThreadId },
-      });
+      await handleThreadMaintenance(
+        request.id,
+        request.params,
+        {
+          method: "thread/unarchive",
+          params: { threadId: request.params.providerThreadId },
+        },
+        { alreadyInRequestedState: CODEX_NOT_ARCHIVED_ERROR_PATTERN },
+      );
       break;
     case "thread/goal/clear":
-      await handleThreadMaintenance(request.id, request.params, {
-        method: "thread/goal/clear",
-        params: { threadId: request.params.providerThreadId },
-      });
+      await handleThreadGoalClear(request.id, request.params);
+      break;
+    case "thread/backgroundTask/stop":
+      await handleBackgroundTaskStop(request.id, request.params);
       break;
     case "skills/configure":
       await handleSkillsConfigure(request.id, request.params);
       break;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Stdio wiring
-// ---------------------------------------------------------------------------
 
 function handleParsedMessage(parsed: unknown): void {
   const response = decodeBridgeJsonRpcResponse(parsed);
@@ -1871,14 +3099,12 @@ export const handleLine = createBridgeLineHandler({ handleParsedMessage });
 function killAllChildren(): void {
   for (const session of sessionsByBbThreadId.values()) {
     session.closing = true;
-    session.connection?.kill();
+    void session.connection?.kill();
     session.connection = null;
   }
   sessionsByBbThreadId.clear();
-  modelListConnection = null;
-  modelListConnectionPromise = null;
   for (const connection of maintenanceConnections) {
-    connection.kill();
+    void connection.kill();
   }
   maintenanceConnections.clear();
 }
@@ -1889,9 +3115,6 @@ export const experimental_killAllChildrenForTests = killAllChildren;
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   onClose: () => {
-    // Stdin close is the process shutdown boundary: no app-server child may
-    // outlive the bridge (they SIGTERM now and SIGKILL on the bounded
-    // escalation timer inside each connection).
     killAllChildren();
     process.exit(0);
   },

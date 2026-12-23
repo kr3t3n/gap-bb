@@ -1,50 +1,144 @@
 import { z } from "zod";
+import { completedTurnDisplaySchema } from "./completed-turn-display.js";
+import { isValidGitBranchName } from "./git-checkout.js";
 
-// Adding a preference here plus its default below is the whole change: values
-// persist as key/value rows, the route and SDK carry the object as a whole,
-// and `bb settings general` takes its keys from this schema. Only the UI
-// control that exposes it is left.
-/**
- * App-wide server-backed preferences.
- * Client-local settings stay in the frontend localStorage helpers instead.
- */
+export const MANAGED_BRANCH_PREFIX_MAX_LENGTH = 64;
+
+export const DEFAULT_MANAGED_BRANCH_PREFIX = "bb/";
+
+export const LOCAL_NETWORK_SERVER_ACCESS_PROVIDER_ID = "local-network";
+export const MANUAL_SERVER_ACCESS_PROVIDER_ID = "direct";
+
+export const IDLE_PROVIDER_SESSION_TIMEOUT_MINUTES = [
+  0, 5, 10, 30, 60,
+] as const;
+
+export const idleProviderSessionTimeoutMinutesSchema = z.literal(
+  IDLE_PROVIDER_SESSION_TIMEOUT_MINUTES,
+);
+
+export const managedBranchPrefixSchema = z
+  .string()
+  .max(MANAGED_BRANCH_PREFIX_MAX_LENGTH)
+  .refine((prefix) => isValidGitBranchName(`${prefix}slug-thr_id`), {
+    message: "Prefix must start a valid git branch name",
+  });
+
 export const appSettingsSchema = z
   .object({
-    /** Show shortcut hints after holding Command or Control. */
     showKeyboardHints: z.boolean(),
-    /**
-     * While a thread is running, make Enter steer the active turn and use
-     * Command+Enter to queue a follow-up.
-     */
     steerActiveThreadOnEnter: z.boolean(),
-    /** Show raw provider events that bb does not yet understand. */
-    showUnhandledProviderEvents: z.boolean(),
-    /**
-     * Provider ids that lead the picker, in this order. Ids not listed follow
-     * in plugin install order; an id that names no registered provider is
-     * ignored. Empty means plain install order.
-     */
+    terminalCopyOnSelect: z.boolean(),
+    confirmThreadArchive: z.boolean(),
+    confirmDesktopQuit: z.boolean(),
+    showDiagnosticEvents: z.boolean(),
+    keepHistoryAfterContextClear: z.boolean(),
+    summarizeShellCommands: z.boolean(),
+    resumeThreadsAfterRestart: z.boolean(),
     providerOrder: z.array(z.string().min(1)),
-    /**
-     * The provider new threads default to when neither the caller nor the
-     * project chose one. Null means the first available provider in picker
-     * order.
-     */
     defaultProviderId: z.string().min(1).nullable(),
-    /**
-     * Hide the `customModels` entries from `config.json` in every model list
-     * (pickers, CLI, SDK) so a screen share does not reveal a private model id.
-     */
+    providerCompletedTurnDisplay: z.record(
+      z.string().min(1),
+      completedTurnDisplaySchema,
+    ),
     streamerMode: z.boolean(),
+    allowFastServiceTier: z.boolean(),
+    telemetryEnabled: z.boolean(),
+    managedBranchPrefix: managedBranchPrefixSchema,
+    idleProviderSessionTimeoutMinutes: idleProviderSessionTimeoutMinutesSchema,
+    machineServerUrl: z
+      .string()
+      .url()
+      .refine((value) => {
+        const url = new URL(value);
+        return (
+          ["http:", "https:"].includes(url.protocol) &&
+          !url.username &&
+          !url.password
+        );
+      })
+      .nullable(),
+    machineGitCredentialsEnabled: z.boolean(),
+    serverAccessOrder: z.array(z.string().min(1)),
+    localNetworkEnabled: z.boolean(),
+    onboardingCompletedAt: z.string().min(1).nullable(),
+    earlyAdopter: z.boolean(),
   })
   .strict();
 export type AppSettings = z.infer<typeof appSettingsSchema>;
 
 export const defaultAppSettings: AppSettings = {
   showKeyboardHints: true,
-  steerActiveThreadOnEnter: false,
-  showUnhandledProviderEvents: false,
+  steerActiveThreadOnEnter: true,
+  terminalCopyOnSelect: true,
+  confirmThreadArchive: true,
+  confirmDesktopQuit: true,
+  showDiagnosticEvents: false,
+  keepHistoryAfterContextClear: false,
+  summarizeShellCommands: true,
+  resumeThreadsAfterRestart: false,
   providerOrder: [],
   defaultProviderId: null,
+  providerCompletedTurnDisplay: {},
   streamerMode: false,
+  allowFastServiceTier: true,
+  telemetryEnabled: true,
+  managedBranchPrefix: DEFAULT_MANAGED_BRANCH_PREFIX,
+  idleProviderSessionTimeoutMinutes: 30,
+  machineServerUrl: null,
+  serverAccessOrder: [],
+  localNetworkEnabled: false,
+  machineGitCredentialsEnabled: true,
+  onboardingCompletedAt: null,
+  earlyAdopter: false,
 };
+
+export const disabledProviderIdsSchema = z.array(z.string().min(1));
+
+export const serverAccessOriginsSchema = z.array(
+  z
+    .object({
+      providerId: z.string().min(1),
+      pluginId: z.string().min(1).nullable(),
+      origin: z.string().min(1),
+    })
+    .strict(),
+);
+
+export type ServerAccessOrigin = z.infer<
+  typeof serverAccessOriginsSchema
+>[number];
+
+export const appSettingsUpdateSchema = z.union([
+  appSettingsSchema.extend({
+    idleProviderSessionTimeoutMinutes:
+      idleProviderSessionTimeoutMinutesSchema.optional(),
+    terminalCopyOnSelect: z.boolean().optional(),
+    allowFastServiceTier: z.boolean().optional(),
+    telemetryEnabled: z.boolean().optional(),
+    confirmThreadArchive: z.boolean().optional(),
+    confirmDesktopQuit: z.boolean().optional(),
+    keepHistoryAfterContextClear: z.boolean().optional(),
+    summarizeShellCommands: z.boolean().optional(),
+    resumeThreadsAfterRestart: z.boolean().optional(),
+    showUnhandledProviderEvents: z.boolean().optional(),
+    onboardingCompletedAt: z.string().min(1).nullable().optional(),
+    earlyAdopter: z.boolean().optional(),
+  }),
+  appSettingsSchema.omit({ showDiagnosticEvents: true }).extend({
+    idleProviderSessionTimeoutMinutes:
+      idleProviderSessionTimeoutMinutesSchema.optional(),
+    terminalCopyOnSelect: z.boolean().optional(),
+    allowFastServiceTier: z.boolean().optional(),
+    telemetryEnabled: z.boolean().optional(),
+    confirmThreadArchive: z.boolean().optional(),
+    confirmDesktopQuit: z.boolean().optional(),
+    keepHistoryAfterContextClear: z.boolean().optional(),
+    summarizeShellCommands: z.boolean().optional(),
+    resumeThreadsAfterRestart: z.boolean().optional(),
+    showUnhandledProviderEvents: z.boolean(),
+    onboardingCompletedAt: z.string().min(1).nullable().optional(),
+    earlyAdopter: z.boolean().optional(),
+  }),
+]);
+export type AppSettingsUpdate = z.infer<typeof appSettingsUpdateSchema>;

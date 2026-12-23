@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { ExpandableText } from "@bb/shared-ui/expandable-text";
+import { usePluginEnabledMutation } from "@/components/plugin/usePluginEnabledMutation";
+import { useId, useState, type FocusEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { appToast } from "@/components/ui/app-toast.js";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
 import { Button } from "@bb/shared-ui/button";
 import {
@@ -11,41 +12,67 @@ import {
 } from "@bb/shared-ui/dropdown-menu";
 import { Icon } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
+import { Textarea } from "@bb/shared-ui/textarea";
 import { Link } from "react-router-dom";
-import { SettingsWithControl } from "@/components/ui/settings-section.js";
+import { SettingsWithControl } from "@bb/shared-ui/settings-section";
 import { getPluginDetailRoutePath } from "@/lib/route-paths";
+import { Skeleton } from "@bb/shared-ui/skeleton";
 import { Switch } from "@bb/shared-ui/switch";
 import {
   ResourceDetailConfigurationSection,
-  ResourceDetailOverviewSection,
-  ResourceDetailPanel,
   ResourceDetailStack,
-} from "@bb/shared-ui/resource-detail";
+} from "@bb/shared-ui/resource-list";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
+import { PluginNameTagSlot } from "@/components/plugin/management/PluginNameTag";
+import { splitPluginDisplayName } from "@bb/domain/plugin-display-name";
 import { applyPluginSettingsView } from "@/hooks/cache-owners/plugin-cache-owner";
 import {
-  updatePluginSettings,
   usePluginList,
-  usePluginSettingsView,
   type PluginListItem,
-  type PluginSettingFieldDescriptor,
 } from "@/hooks/queries/plugin-settings-queries";
+import {
+  updatePluginSettings,
+  usePluginSettingsView,
+  type PluginSettingFieldDescriptor,
+} from "@/hooks/queries/plugin-management-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlotKind } from "@/lib/plugin-slots";
+import { arePluginSettingsAvailable } from "@/lib/plugin-settings-availability";
+import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { PluginMachineServerAccessNotice } from "@/components/machines/MachineServerAccessNotice";
+import { invalidateMachineProviders } from "@/hooks/cache-owners/system-cache-effects";
+import {
+  SETTINGS_DROPDOWN_CONTENT_CLASS,
+  SETTINGS_DROPDOWN_TRIGGER_CLASS,
+} from "@/components/settings/settings-dropdown";
 
-/**
- * Plugin configuration rendered inside the canonical Plugins detail surface.
- * Declarative settings remain host-rendered, while `settingsSection` slots
- * can provide richer plugin-owned controls. Secrets are write-only: the
- * server reports only `{ set }`, and an empty secret input leaves it unchanged.
- */
+const MULTILINE_MIN_ROWS = 6;
+const MULTILINE_MAX_ROWS = 24;
+const INVALID_NUMBER_DRAFT = Symbol();
+const MULTILINE_TEXTAREA_CLASS =
+  "max-h-96 min-h-32 w-full resize-y overflow-y-auto font-mono text-xs field-sizing-content";
+function multilineRows(value: string): number {
+  let rows = 2;
+  for (let start = 0; rows < MULTILINE_MAX_ROWS;) {
+    const end = value.indexOf("\n", start);
+    if (end === -1) break;
+    rows += 1;
+    start = end + 1;
+  }
+  return Math.max(MULTILINE_MIN_ROWS, rows);
+}
 
-const DROPDOWN_TRIGGER_CLASS =
-  "h-7 w-full justify-between border-border/60 bg-card px-2 text-xs sm:w-44";
-const DROPDOWN_CONTENT_CLASS =
-  "min-w-[var(--radix-dropdown-menu-trigger-width)]";
+function isMultilineSetting(descriptor: PluginSettingFieldDescriptor): boolean {
+  return (
+    descriptor.type === "string" &&
+    descriptor.experimental_multiline === true &&
+    descriptor.secret !== true
+  );
+}
 
 interface SettingOptionPickerProps {
+  ariaDescribedBy: string | undefined;
+  ariaInvalid: boolean;
   ariaLabel: string;
   onSelect: (value: string) => void;
   options: readonly { label: string; value: string }[];
@@ -53,6 +80,8 @@ interface SettingOptionPickerProps {
 }
 
 function SettingOptionPicker({
+  ariaDescribedBy,
+  ariaInvalid,
   ariaLabel,
   onSelect,
   options,
@@ -64,14 +93,19 @@ function SettingOptionPicker({
         <Button
           variant="outline"
           size="sm"
-          className={DROPDOWN_TRIGGER_CLASS}
+          className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
           aria-label={ariaLabel}
+          aria-describedby={ariaDescribedBy}
+          aria-invalid={ariaInvalid}
         >
           <span className="min-w-0 truncate">{valueLabel}</span>
           <Icon name="ChevronDown" className="size-3.5 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className={DROPDOWN_CONTENT_CLASS}>
+      <DropdownMenuContent
+        align="end"
+        className={SETTINGS_DROPDOWN_CONTENT_CLASS}
+      >
         {options.map((option) => (
           <DropdownMenuItem
             key={option.value}
@@ -86,15 +120,21 @@ function SettingOptionPicker({
 }
 
 interface PluginSettingFieldProps {
+  ariaDescribedBy: string | undefined;
+  ariaInvalid: boolean;
   descriptor: PluginSettingFieldDescriptor;
-  draft: unknown;
+  draft: string | boolean;
+  onBlur: (event: FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   onChange: (value: string | boolean) => void;
   storedValue: unknown;
 }
 
 function PluginSettingField({
+  ariaDescribedBy,
+  ariaInvalid,
   descriptor,
   draft,
+  onBlur,
   onChange,
   storedValue,
 }: PluginSettingFieldProps) {
@@ -114,6 +154,8 @@ function PluginSettingField({
         checked={checked}
         onCheckedChange={onChange}
         aria-label={descriptor.label}
+        aria-describedby={ariaDescribedBy}
+        aria-invalid={ariaInvalid}
       />
     );
   }
@@ -127,10 +169,16 @@ function PluginSettingField({
           : "";
     return (
       <SettingOptionPicker
+        ariaDescribedBy={ariaDescribedBy}
+        ariaInvalid={ariaInvalid}
         ariaLabel={descriptor.label}
-        valueLabel={value.length > 0 ? value : "Select…"}
+        valueLabel={
+          value.length > 0
+            ? (descriptor.experimental_optionLabels?.[value] ?? value)
+            : "Select…"
+        }
         options={descriptor.options.map((option) => ({
-          label: option,
+          label: descriptor.experimental_optionLabels?.[option] ?? option,
           value: option,
         }))}
         onSelect={onChange}
@@ -163,6 +211,8 @@ function PluginSettingField({
       (value.length > 0 ? value : "Select a project…");
     return (
       <SettingOptionPicker
+        ariaDescribedBy={ariaDescribedBy}
+        ariaInvalid={ariaInvalid}
         ariaLabel={descriptor.label}
         valueLabel={valueLabel}
         options={options}
@@ -171,142 +221,358 @@ function PluginSettingField({
     );
   }
 
-  // type === "string" (including secrets).
+  if (descriptor.type === "number") {
+    const value =
+      typeof draft === "string"
+        ? draft
+        : typeof storedValue === "number"
+          ? String(storedValue)
+          : "";
+    return (
+      <Input
+        type="number"
+        inputMode="decimal"
+        step="any"
+        value={value}
+        aria-label={descriptor.label}
+        aria-describedby={ariaDescribedBy}
+        aria-invalid={ariaInvalid}
+        onChange={(event) => onChange(event.target.value)}
+        onBlur={onBlur}
+        className="h-7 w-full text-xs @min-[36rem]/settings:w-64"
+      />
+    );
+  }
+
   const isSecret = descriptor.secret === true;
   const secretIsSet =
     isSecret &&
     typeof storedValue === "object" &&
     storedValue !== null &&
-    (storedValue as { set?: unknown }).set === true;
+    "set" in storedValue &&
+    storedValue.set === true;
   const value =
     typeof draft === "string"
       ? draft
       : !isSecret && typeof storedValue === "string"
         ? storedValue
         : "";
+  if (isMultilineSetting(descriptor)) {
+    return (
+      <Textarea
+        value={value}
+        aria-label={descriptor.label}
+        aria-describedby={ariaDescribedBy}
+        aria-invalid={ariaInvalid}
+        rows={multilineRows(value)}
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        onChange={(event) => onChange(event.target.value)}
+        onBlur={onBlur}
+        className={MULTILINE_TEXTAREA_CLASS}
+      />
+    );
+  }
   return (
     <Input
       type={isSecret ? "password" : "text"}
       value={value}
       aria-label={descriptor.label}
+      aria-describedby={ariaDescribedBy}
+      aria-invalid={ariaInvalid}
       placeholder={isSecret ? (secretIsSet ? "[set]" : "[not set]") : undefined}
       onChange={(event) => onChange(event.target.value)}
-      className="h-7 w-full text-xs sm:w-64"
+      onBlur={onBlur}
+      className="h-7 w-full text-xs @min-[36rem]/settings:w-64"
     />
   );
 }
 
-/** Host-rendered declarative settings form for a plugin detail page. */
-export function PluginSettingsForm({ pluginId }: { pluginId: string }) {
+function initialSettingDraft(
+  descriptor: PluginSettingFieldDescriptor,
+  storedValue: unknown,
+): string | boolean {
+  if (descriptor.type === "boolean") {
+    return typeof storedValue === "boolean" ? storedValue : false;
+  }
+  if (descriptor.type === "number") {
+    return typeof storedValue === "number" ? String(storedValue) : "";
+  }
+  if (descriptor.type === "string" && descriptor.secret === true) return "";
+  return typeof storedValue === "string" ? storedValue : "";
+}
+
+interface AutosavingPluginSettingProps {
+  descriptor: PluginSettingFieldDescriptor;
+  pluginId: string;
+  settingKey: string;
+  storedValue: unknown;
+}
+
+function AutosavingPluginSetting({
+  descriptor,
+  pluginId,
+  settingKey,
+  storedValue,
+}: AutosavingPluginSettingProps) {
   const queryClient = useQueryClient();
-  const viewQuery = usePluginSettingsView(pluginId, { enabled: true });
-  const [drafts, setDrafts] = useState<Record<string, string | boolean>>({});
+  const messageId = useId();
+  const savesOnChange =
+    descriptor.type !== "string" && descriptor.type !== "number";
+  const initialDraft = initialSettingDraft(descriptor, storedValue);
+  const [draftState, setDraftState] = useState({
+    value: initialDraft,
+    hasNewerDraft: false,
+  });
+  const draft = draftState.value;
   const save = useMutation({
-    mutationFn: (values: Record<string, unknown>) =>
-      updatePluginSettings(fetch, pluginId, values),
+    scope: { id: `plugin-setting:${pluginId}:${settingKey}` },
+    mutationFn: (value: string | boolean | typeof INVALID_NUMBER_DRAFT) => {
+      if (value === INVALID_NUMBER_DRAFT)
+        throw new Error("Enter a finite number");
+      let settingValue: string | number | boolean | null = value;
+      if (descriptor.type === "number") {
+        const trimmed = typeof value === "string" ? value.trim() : "";
+        const parsed = Number(trimmed);
+        if (trimmed.length > 0 && !Number.isFinite(parsed)) {
+          throw new Error("Enter a finite number");
+        }
+        settingValue = trimmed.length === 0 ? null : parsed;
+      }
+      return updatePluginSettings(fetch, pluginId, {
+        [settingKey]: settingValue,
+      });
+    },
     onSuccess: (view) => {
       applyPluginSettingsView({ queryClient, pluginId, view });
-      setDrafts({});
-      appToast.success("Plugin settings saved");
-    },
-    onError: (error) => {
-      appToast.error("Saving plugin settings failed", {
-        description: error instanceof Error ? error.message : String(error),
-      });
+      void invalidateMachineProviders({ queryClient });
     },
   });
 
-  const view = viewQuery.data ?? null;
-  if (view === null || Object.keys(view.schema).length === 0) return null;
-
-  // Secrets are write-only; an untouched or emptied secret input means
-  // "leave unchanged", so it never rides the update payload.
-  const changedValues: Record<string, unknown> = {};
-  for (const [key, draft] of Object.entries(drafts)) {
-    const descriptor = view.schema[key];
-    if (descriptor === undefined) continue;
-    const isSecret = descriptor.type === "string" && descriptor.secret === true;
-    if (isSecret && draft === "") continue;
-    if (!isSecret && draft === view.values[key]) continue;
-    changedValues[key] = draft;
+  const syncInputs = {
+    hasNewerDraft: draftState.hasNewerDraft,
+    initialDraft,
+    isError: save.isError,
+    isPending: save.isPending,
+  };
+  const [syncedInputs, setSyncedInputs] = useState(syncInputs);
+  if (
+    syncedInputs.hasNewerDraft !== syncInputs.hasNewerDraft ||
+    syncedInputs.initialDraft !== syncInputs.initialDraft ||
+    syncedInputs.isError !== syncInputs.isError ||
+    syncedInputs.isPending !== syncInputs.isPending
+  ) {
+    setSyncedInputs(syncInputs);
+    if (
+      !draftState.hasNewerDraft &&
+      !save.isPending &&
+      (!save.isError || savesOnChange)
+    ) {
+      const value =
+        save.isSuccess && syncedInputs.initialDraft === initialDraft
+          ? initialSettingDraft(descriptor, save.data.values[settingKey])
+          : initialDraft;
+      setDraftState({ value, hasNewerDraft: false });
+    }
   }
-  const hasChanges = Object.keys(changedValues).length > 0;
 
+  function changeDraft(value: string | boolean): void {
+    setDraftState({
+      value,
+      hasNewerDraft: !savesOnChange,
+    });
+    if (!save.isPending) save.reset();
+    if (savesOnChange) {
+      save.mutate(value);
+    }
+  }
+
+  function saveDraft(
+    event: FocusEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ): void {
+    if (descriptor.type !== "string" && descriptor.type !== "number") return;
+    if (descriptor.type === "number" && event.currentTarget.validity.badInput) {
+      setDraftState({ value: initialDraft, hasNewerDraft: false });
+      save.mutate(INVALID_NUMBER_DRAFT);
+      return;
+    }
+    if (descriptor.type === "number") {
+      const trimmed = typeof draft === "string" ? draft.trim() : "";
+      const parsed = Number(trimmed);
+      if (
+        (trimmed.length === 0 && storedValue === undefined) ||
+        (trimmed.length > 0 && parsed === storedValue && !save.isPending)
+      ) {
+        setDraftState({ value: draft, hasNewerDraft: false });
+        return;
+      }
+    }
+    if (
+      (draft === storedValue && !save.isPending) ||
+      (descriptor.type === "string" &&
+        descriptor.secret === true &&
+        draft === "")
+    ) {
+      setDraftState({ value: draft, hasNewerDraft: false });
+      return;
+    }
+    setDraftState({ value: draft, hasNewerDraft: false });
+    save.mutate(draft);
+  }
+
+  const saveError = save.isError
+    ? getMutationErrorMessage({
+        error: save.error,
+        fallbackMessage: "Could not save this setting",
+      })
+    : null;
   return (
-    <form
-      className="space-y-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (hasChanges) save.mutate(changedValues);
-      }}
+    <SettingsWithControl
+      label={descriptor.label}
+      labelBadge={
+        descriptor.type === "string" && descriptor.secret === true
+          ? "secret"
+          : undefined
+      }
+      controlPlacement={
+        descriptor.type === "boolean"
+          ? "trailing"
+          : isMultilineSetting(descriptor)
+            ? "below"
+            : "inline"
+      }
+      {...(descriptor.description !== undefined
+        ? { description: descriptor.description }
+        : {})}
     >
-      {Object.entries(view.schema).map(([key, descriptor]) => (
-        <SettingsWithControl
-          key={key}
-          label={descriptor.label}
-          labelBadge={
-            descriptor.type === "string" && descriptor.secret === true
-              ? "secret"
-              : undefined
-          }
-          {...(descriptor.description !== undefined
-            ? { description: descriptor.description }
-            : {})}
-        >
-          <PluginSettingField
-            descriptor={descriptor}
-            storedValue={view.values[key]}
-            draft={drafts[key]}
-            onChange={(value) => {
-              setDrafts((current) => ({ ...current, [key]: value }));
-            }}
-          />
-        </SettingsWithControl>
-      ))}
-      <div className="flex justify-end">
-        <Button
-          type="submit"
-          size="sm"
-          variant="outline"
-          disabled={!hasChanges || save.isPending}
-          aria-busy={save.isPending}
-        >
-          {save.isPending ? (
-            <Icon name="Spinner" className="animate-spin" />
-          ) : null}
-          Save settings
-        </Button>
+      <div className="space-y-1">
+        <PluginSettingField
+          ariaDescribedBy={saveError !== null ? messageId : undefined}
+          ariaInvalid={saveError !== null}
+          descriptor={descriptor}
+          storedValue={storedValue}
+          draft={draft}
+          onBlur={saveDraft}
+          onChange={changeDraft}
+        />
+        {saveError !== null ? (
+          <p id={messageId} className="text-xs text-destructive" role="alert">
+            {saveError}
+          </p>
+        ) : null}
       </div>
-    </form>
+    </SettingsWithControl>
   );
 }
 
-/**
- * Statuses whose factory ran, so a settings schema exists server-side. A
- * needs-configuration plugin MUST be configurable here — that status exists
- * precisely to send the user to this form — and degraded plugins are loaded
- * too. Errored/missing/incompatible plugins have no schema to render.
- */
-const PLUGIN_STATUSES_WITH_SETTINGS = [
-  "running",
-  "needs-configuration",
-  "degraded",
-];
+export function PluginSettingsForm({ pluginId }: { pluginId: string }) {
+  const viewQuery = usePluginSettingsView(pluginId, { enabled: true });
+  const view = viewQuery.data ?? null;
+  if (viewQuery.isPending) return <PluginSettingsFieldsSkeleton />;
+  if (view === null || Object.keys(view.schema).length === 0) return null;
 
-/**
- * The Settings-page home for one plugin's configuration. The Extensions
- * detail page links here rather than hosting the form itself.
- */
-export function PluginSettingsPage({ pluginId }: { pluginId: string }) {
+  return (
+    <div className="space-y-4">
+      {Object.entries(view.schema).map(([key, descriptor]) => (
+        <AutosavingPluginSetting
+          key={key}
+          descriptor={descriptor}
+          pluginId={pluginId}
+          settingKey={key}
+          storedValue={view.values[key]}
+        />
+      ))}
+    </div>
+  );
+}
+
+function PluginSettingsFieldSkeleton() {
+  return (
+    <div className="min-w-0 space-y-2">
+      <div className="flex h-5 items-center">
+        <Skeleton className="h-3.5 w-40 max-w-[60%]" />
+      </div>
+      <div className="flex h-4 items-center">
+        <Skeleton className="h-3 w-72 max-w-full" />
+      </div>
+    </div>
+  );
+}
+
+function PluginSettingsFieldsSkeleton() {
+  return (
+    <div className="space-y-4" role="status" aria-busy="true">
+      <span className="sr-only">Loading plugin settings…</span>
+      <PluginSettingsFieldSkeleton />
+      <PluginSettingsFieldSkeleton />
+    </div>
+  );
+}
+
+function PluginSettingsPageSkeleton() {
+  return (
+    <div
+      className="mx-auto w-full max-w-3xl"
+      data-testid="plugin-settings-skeleton"
+      role="status"
+      aria-busy="true"
+    >
+      <span className="sr-only">Loading plugin settings…</span>
+      <div aria-hidden>
+        <div className="mb-3 flex h-7 items-center">
+          <Skeleton className="h-3 w-24" />
+        </div>
+        <header className="flex items-start justify-between gap-4">
+          <div className="flex min-w-0 items-start gap-3">
+            <Skeleton className="size-9 shrink-0" />
+            <div className="min-w-0">
+              <div className="flex h-7 items-center">
+                <Skeleton className="h-4 w-44 max-w-full" />
+              </div>
+              <div className="flex h-4 items-center">
+                <Skeleton className="h-3 w-80 max-w-full" />
+              </div>
+            </div>
+          </div>
+          <Skeleton className="h-5 w-9 shrink-0 rounded-full" />
+        </header>
+        <ResourceDetailStack className="mt-6">
+          <ResourceDetailConfigurationSection
+            label={<Skeleton className="h-3.5 w-24" />}
+          >
+            <div className="rounded-lg border border-border bg-card px-4 py-3.5">
+              <div className="space-y-4">
+                <PluginSettingsFieldSkeleton />
+                <PluginSettingsFieldSkeleton />
+              </div>
+            </div>
+          </ResourceDetailConfigurationSection>
+        </ResourceDetailStack>
+      </div>
+    </div>
+  );
+}
+
+export function PluginSettingsPage({
+  pluginId,
+  onBackToDetails,
+}: {
+  pluginId: string;
+  onBackToDetails?: () => void;
+}) {
   const listQuery = usePluginList({ enabled: true });
   const plugin =
     listQuery.data?.plugins.find(
       (entry: PluginListItem) => entry.id === pluginId,
     ) ?? null;
-  if (listQuery.isFetching && listQuery.data === undefined) {
+  if (listQuery.data === undefined && !listQuery.isError) {
+    return <PluginSettingsPageSkeleton />;
+  }
+  if (listQuery.data === undefined && listQuery.isError) {
     return (
       <p className="text-sm text-muted-foreground" role="status">
-        Loading plugin settings…
+        Could not load plugin settings.
       </p>
     );
   }
@@ -317,72 +583,125 @@ export function PluginSettingsPage({ pluginId }: { pluginId: string }) {
       </p>
     );
   }
-  // Mirrors the Extensions detail page: the same header anatomy and section
-  // stack, with a "Plugin details" section that is the counterpart of the
-  // detail page's Configuration section (each one sentence linking across).
   return (
-    <div className="mx-auto w-full max-w-5xl">
-      <div className="flex items-center gap-3">
-        <div className="size-9 shrink-0">
-          <PluginIcon
-            pluginId={plugin.id}
-            icon={plugin.icon}
-            className="size-full"
-          />
+    <PluginSettingsContent
+      key={plugin.id}
+      plugin={plugin}
+      onBackToDetails={onBackToDetails}
+    />
+  );
+}
+
+function PluginSettingsDetailsLink({
+  pluginId,
+  onBackToDetails,
+}: {
+  pluginId: string;
+  onBackToDetails?: () => void;
+}) {
+  const content = (
+    <>
+      <Icon name="ChevronLeft" className="size-3.5" aria-hidden />
+      Plugin details
+    </>
+  );
+  const className =
+    "-ml-2 mb-3 h-7 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-foreground";
+  return onBackToDetails ? (
+    <Button
+      variant="ghost"
+      size="sm"
+      className={className}
+      onClick={onBackToDetails}
+    >
+      {content}
+    </Button>
+  ) : (
+    <Button variant="ghost" size="sm" className={className} asChild>
+      <Link to={getPluginDetailRoutePath({ pluginId, view: "installed" })}>
+        {content}
+      </Link>
+    </Button>
+  );
+}
+
+function PluginSettingsContent({
+  plugin,
+  onBackToDetails,
+}: {
+  plugin: PluginListItem;
+  onBackToDetails?: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const settingsSections = usePluginSlotKind("settingsSections");
+  const { toggle, enabled } = usePluginEnabledMutation(plugin, () =>
+    invalidateMachineProviders({ queryClient }),
+  );
+  const hasAvailableSettings =
+    plugin.hasSettings ||
+    settingsSections.some((section) => section.pluginId === plugin.id);
+  const title = splitPluginDisplayName(plugin.name ?? plugin.id);
+  return (
+    <div className="mx-auto w-full max-w-3xl">
+      <PluginSettingsDetailsLink
+        pluginId={plugin.id}
+        onBackToDetails={onBackToDetails}
+      />
+      <header className="flex items-start justify-between gap-4">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="size-9 shrink-0">
+            <PluginIcon
+              pluginId={plugin.id}
+              icon={plugin.icon}
+              className="size-full"
+            />
+          </div>
+          <div className="min-w-0">
+            <h1 className="flex min-w-0 items-center gap-2 text-lg font-semibold text-foreground">
+              <span className="min-w-0 truncate">{title.name}</span>
+              {title.tag ? <PluginNameTagSlot tag={title.tag} /> : null}
+            </h1>
+            {plugin.description ? (
+              <ExpandableText className="text-xs text-subtle-foreground">
+                {plugin.description}
+              </ExpandableText>
+            ) : null}
+          </div>
         </div>
-        <div className="min-w-0">
-          <h1 className="truncate text-lg font-semibold text-foreground">
-            {plugin.name ?? plugin.id}
-          </h1>
-          {plugin.description ? (
-            <p className="truncate text-xs text-subtle-foreground">
-              {plugin.description}
-            </p>
-          ) : null}
-        </div>
-      </div>
+        <Switch
+          className="mr-[17px] mt-1"
+          checked={enabled}
+          disabled={toggle.isPending}
+          onCheckedChange={(next) => toggle.mutate(next)}
+          aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}`}
+        />
+      </header>
       <ResourceDetailStack className="mt-6">
-        <ResourceDetailConfigurationSection label="Configuration">
-          <PluginSettingsDetail plugin={plugin} />
-        </ResourceDetailConfigurationSection>
-        <ResourceDetailOverviewSection label="Plugin details">
-          <p className="max-w-none text-sm leading-relaxed text-muted-foreground">
-            Release, capabilities, and health live on{" "}
-            <Link
-              to={getPluginDetailRoutePath({
-                pluginId,
-                view: "installed",
-              })}
-              className="inline-flex items-center gap-0.5 rounded-sm underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              its plugin page
-              <Icon
-                name="ChevronRight"
-                className="size-3.5 no-underline"
-                aria-hidden
-              />
-            </Link>
-          </p>
-        </ResourceDetailOverviewSection>
+        {enabled && plugin.enabled ? (
+          <PluginMachineServerAccessNotice pluginId={plugin.id} />
+        ) : null}
+        {enabled && plugin.enabled && hasAvailableSettings ? (
+          <ResourceDetailConfigurationSection label="Configuration">
+            <PluginSettingsDetail plugin={plugin} />
+          </ResourceDetailConfigurationSection>
+        ) : null}
       </ResourceDetailStack>
     </div>
   );
 }
 
-/** Exported for tests (status gating of the settings form). */
 export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
-  const { settingsSections } = usePluginSlots();
+  const settingsSections = usePluginSlotKind("settingsSections");
   const hasSettingsSections = settingsSections.some(
     (section) => section.pluginId === plugin.id,
   );
-  const settingsAvailable =
-    plugin.enabled && PLUGIN_STATUSES_WITH_SETTINGS.includes(plugin.status);
+  const settingsAvailable = arePluginSettingsAvailable(plugin);
   if (!plugin.hasSettings && !hasSettingsSections) return null;
 
   return (
     <div className="space-y-6" data-testid={`plugin-detail-${plugin.id}`}>
       {plugin.hasSettings || !settingsAvailable ? (
-        <ResourceDetailPanel surface="recessed" className="px-3 py-3">
+        <div className="rounded-lg border border-border bg-card px-4 py-3.5">
           {settingsAvailable ? (
             <PluginSettingsForm key={plugin.id} pluginId={plugin.id} />
           ) : (
@@ -392,7 +711,7 @@ export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
                 : "Enable this plugin to edit its settings."}
             </p>
           )}
-        </ResourceDetailPanel>
+        </div>
       ) : null}
       {settingsAvailable ? (
         <PluginSettingsSections pluginId={plugin.id} />

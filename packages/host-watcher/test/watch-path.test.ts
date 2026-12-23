@@ -2,8 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import parcelWatcher from "@parcel/watcher";
+import { makeTempDir } from "@bb/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
-// Import the ESM namespace so Vitest can spy on the exported pathExists binding.
 import * as pathExistsModule from "../src/path-exists.js";
 import { watchPathChanges as watchPathChangesImpl } from "../src/watch-path.js";
 
@@ -31,7 +31,6 @@ interface ImportWatchPathOptions {
 
 type Sleep = (durationMs: number) => Promise<void>;
 
-const tempDirs: string[] = [];
 const sleep: Sleep = (durationMs) =>
   new Promise((resolve) => {
     setTimeout(() => {
@@ -40,16 +39,9 @@ const sleep: Sleep = (durationMs) =>
   });
 
 async function settleAsyncWatchWork(): Promise<void> {
-  // Let watcher startup/retry microtasks finish before restoring shared spies.
   await Promise.resolve();
   await sleep(0);
   await Promise.resolve();
-}
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
 }
 
 async function waitFor<T>(
@@ -123,15 +115,9 @@ function createEventBatch(paths: string[]): ParcelWatcherEventBatch {
 afterEach(async () => {
   await settleAsyncWatchWork();
   vi.restoreAllMocks();
-  await Promise.all(
-    tempDirs.splice(0).map(async (dir) => {
-      await fs.rm(dir, { force: true, recursive: true });
-    }),
-  );
 });
 
-// These tests mutate shared module spies, so keep them out of Vitest parallelism.
-describe.sequential("watchPathChanges", () => {
+describe("watchPathChanges", () => {
   it("watches the target path and reports changed paths within that subtree", async () => {
     const dataDir = await makeTempDir("bb-watch-path-");
     const threadStorageRoot = path.join(dataDir, "thread-storage");
@@ -175,11 +161,48 @@ describe.sequential("watchPathChanges", () => {
     });
     expect(onWatchError).not.toHaveBeenCalled();
 
-    stopWatching();
+    await stopWatching();
   });
 
+  it.each([
+    ["win32", "windows"],
+    ["linux", undefined],
+  ] as const)(
+    "on %s subscribes with backend %s so Windows skips the watchman console probe",
+    async (platform, expectedBackend) => {
+      const watchedRoot = await makeTempDir("bb-watch-path-backend-");
+      const subscribedOptions: ParcelWatcherSubscribeArgs[2][] = [];
+      const { watchPathChanges } = await importWatchPathWithMockedWatcher({
+        subscribeImplementation: async (args) => {
+          subscribedOptions.push(args[2]);
+          return { unsubscribe: async () => undefined };
+        },
+      });
+      const realPlatform = process.platform;
+      Object.defineProperty(process, "platform", { value: platform });
+      try {
+        const stopWatching = watchPathChanges(watchedRoot, {
+          onChange: () => undefined,
+          onWatchError: () => undefined,
+        });
+        await waitFor(
+          () => subscribedOptions.length,
+          (count) => count === 1,
+        );
+        await stopWatching();
+      } finally {
+        Object.defineProperty(process, "platform", { value: realPlatform });
+      }
+
+      expect(subscribedOptions.map((options) => options?.backend)).toEqual([
+        expectedBackend,
+      ]);
+      expect(subscribedOptions[0]?.ignore).not.toHaveLength(0);
+    },
+  );
+
   it("reports a missing watched path once and retries until it appears", async () => {
-    const threadStorageRoot = path.join("/tmp", "bb-watch-path-missing");
+    const threadStorageRoot = path.join(os.tmpdir(), "bb-watch-path-missing");
     let pathExistsCallCount = 0;
     const onWatchError = vi.fn();
     const { rootPaths, watchPathChanges } =
@@ -214,12 +237,12 @@ describe.sequential("watchPathChanges", () => {
       expect(rootPaths).toEqual([threadStorageRoot]);
       expect(onWatchError).toHaveBeenCalledTimes(1);
     } finally {
-      stopWatching();
+      await stopWatching();
     }
   });
 
   it("retries path subscriptions after a startup failure", async () => {
-    const threadStorageRoot = path.join("/tmp", "bb-watch-path-retry");
+    const threadStorageRoot = path.join(os.tmpdir(), "bb-watch-path-retry");
     const onWatchError = vi.fn();
     let shouldFail = true;
     const { rootPaths, subscribeCallCount, watchPathChanges } =
@@ -252,12 +275,12 @@ describe.sequential("watchPathChanges", () => {
 
       expect(rootPaths).toEqual([threadStorageRoot, threadStorageRoot]);
     } finally {
-      stopWatching();
+      await stopWatching();
     }
   });
 
   it("does not retry or unsubscribe after Parcel inotify poll interruptions", async () => {
-    const threadStorageRoot = path.join("/tmp", "bb-watch-path-poll");
+    const threadStorageRoot = path.join(os.tmpdir(), "bb-watch-path-poll");
     const onWatchError = vi.fn();
     const { callbacks, subscribeCallCount, unsubscribe, watchPathChanges } =
       await importWatchPathWithMockedWatcher({
@@ -296,8 +319,8 @@ describe.sequential("watchPathChanges", () => {
     expect(unsubscribe).not.toHaveBeenCalled();
   });
 
-  it("waits for late startup unsubscribe when disposed during startup", async () => {
-    const threadStorageRoot = path.join("/tmp", "bb-watch-path-late");
+  it("settles disposal and cleans up a late startup subscription", async () => {
+    const threadStorageRoot = path.join(os.tmpdir(), "bb-watch-path-late");
     const subscriptionDeferred =
       createDeferredPromise<ParcelWatcherSubscribeResult>();
     const unsubscribeDeferred = createDeferredPromise<void>();
@@ -323,8 +346,8 @@ describe.sequential("watchPathChanges", () => {
     const stopPromise = stopWatching().then(() => {
       stopResolved = true;
     });
-    await Promise.resolve();
-    expect(stopResolved).toBe(false);
+    await stopPromise;
+    expect(stopResolved).toBe(true);
 
     subscriptionDeferred.resolve({ unsubscribe });
 
@@ -332,13 +355,10 @@ describe.sequential("watchPathChanges", () => {
       () => unsubscribe.mock.calls.length,
       (callCount) => callCount === 1,
     );
-    expect(stopResolved).toBe(false);
 
     unsubscribeDeferred.resolve(undefined);
-    await stopPromise;
 
     expect(unsubscribe).toHaveBeenCalledTimes(1);
-    expect(stopResolved).toBe(true);
   });
 
   it("coalesces repeated batches before flushing", async () => {
@@ -383,7 +403,7 @@ describe.sequential("watchPathChanges", () => {
       ],
     });
 
-    stopWatching();
+    await stopWatching();
   });
 
   it("rescans children without warning when FSEvents drops events", async () => {
@@ -418,9 +438,6 @@ describe.sequential("watchPathChanges", () => {
         [],
       );
 
-      // The dropped-events error is recoverable: no watch error is surfaced,
-      // the subscription is re-established, and every tracked child is re-emitted
-      // so downstream collectors reconcile against current on-disk state.
       await waitFor(
         () => onChange.mock.calls.length,
         (callCount) => callCount >= 1,
@@ -435,7 +452,7 @@ describe.sequential("watchPathChanges", () => {
         ],
       });
     } finally {
-      stopWatching();
+      await stopWatching();
     }
   });
 });

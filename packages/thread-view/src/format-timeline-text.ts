@@ -3,6 +3,7 @@ import type {
   TimelineRow,
   TimelineRowStatus,
 } from "@bb/server-contract";
+import { displayWidth, terminalOutputToPlainText } from "@bb/text-utils";
 import { assertNever } from "./assert-never.js";
 import {
   buildTimelineWorkSummaryLabel,
@@ -12,6 +13,7 @@ import {
   formatTimelineActivityIntentDetail,
   getTimelineActivityIntentDetailDedupeKey,
   hasTimelineExplorationIntent,
+  timelineRowActivityIntents,
   type TimelineExplorationWorkRow,
 } from "./timeline-activity-intents.js";
 import {
@@ -37,12 +39,6 @@ interface TimelineTextFormatContext {
   verbose: boolean;
   color: boolean;
   depth: number;
-  /**
-   * `id` of the bundle-summary that is the open step's active-latest bundle
-   * for the row list currently being formatted. Computed once per list via
-   * `findActiveLatestBundleId` and passed down so per-row title formatting can
-   * mark only the matching bundle as active.
-   */
   activeLatestBundleId: string | null;
 }
 
@@ -88,7 +84,7 @@ function cyan(text: string, color: boolean): string {
 }
 
 function separator(label: string, color: boolean): string {
-  const pad = Math.max(0, 60 - label.length - 4);
+  const pad = Math.max(0, 60 - displayWidth(label) - 4);
   const suffix = "─".repeat(pad);
   return dim(
     suffix.length > 0 ? `── ${label} ${suffix}` : `── ${label}`,
@@ -103,13 +99,6 @@ function rowHeader(label: string, context: TimelineTextFormatContext): string {
   return dim(`── ${label}`, context.color);
 }
 
-// Active-latest bundle treatment fires only for the trailing bundle of a
-// "feed-like" container — top-level rows and delegation childRows. Turn
-// children and bundle/step children are excluded: a turn's children are an
-// archived completed-turn body, and bundle children are a single grouped
-// concept where there is no separate "frontier" to mark. `nestedRows`
-// drives the active-latest lookup for feed-like containers; pass `null`
-// for non-feed scopes to suppress active-latest treatment.
 function nestedContext(
   context: TimelineTextFormatContext,
   nestedRows: readonly ThreadTimelineViewRow[] | null,
@@ -173,7 +162,10 @@ function formatWorkTitle(
 }
 
 function formatWorkOutput(output: string, color: boolean): string {
-  return dim(indentBlock(output.trim(), "  "), color);
+  return dim(
+    indentBlock(terminalOutputToPlainText(output).trim(), "  "),
+    color,
+  );
 }
 
 function formatCommandExitCodeLine(
@@ -216,17 +208,16 @@ function formatWorkBody(
       if (row.approvalStatus !== null) {
         lines.push(`  ${workStatusLabel(row, context.color)}`);
       }
-      if (
-        context.verbose &&
-        row.output.trim() &&
-        !hasTimelineExplorationIntent(row)
-      ) {
+      if (context.verbose && row.output.trim()) {
         lines.push(formatWorkOutput(row.output, context.color));
       }
       return lines;
     case "file-change":
       if (row.approvalStatus !== null) {
         lines.push(`  ${workStatusLabel(row, context.color)}`);
+      }
+      if (context.verbose && row.stderr?.trim()) {
+        lines.push(red(indentBlock(row.stderr.trimEnd(), "  "), context.color));
       }
       if (context.verbose && row.change.diff) {
         lines.push(
@@ -238,14 +229,42 @@ function formatWorkBody(
       return lines;
     case "web-fetch":
       return lines;
+    case "image-generation":
+      return lines;
     case "image-view":
+      return lines;
+    case "file-read":
+    case "search":
+      return lines;
+    case "plan-steps":
+      if (context.verbose) {
+        for (const step of row.steps) {
+          const marker =
+            step.status === "completed"
+              ? "[x]"
+              : step.status === "active"
+                ? "[>]"
+                : step.status === "failed"
+                  ? "[!]"
+                  : "[ ]";
+          lines.push(dim(`  ${marker} ${step.step}`, context.color));
+        }
+      }
+      return lines;
+    case "extension":
+      if (row.presentation.detail && row.presentation.detail.trim()) {
+        lines.push(
+          dim(indentBlock(row.presentation.detail, "  "), context.color),
+        );
+      }
       return lines;
     case "approval":
     case "question":
+    case "form":
     case "workflow":
       return lines;
     case "delegation":
-      if (row.childRows.length > 0) {
+      if (row.childRows !== null && row.childRows.length > 0) {
         lines.push(
           indentBlock(
             formatRows(row.childRows, nestedContext(context, row.childRows)),
@@ -274,7 +293,7 @@ function formatExplorationWorkDetails(
 ): string[] {
   let lastEmittedKey: string | null = null;
   const details: string[] = [];
-  for (const intent of row.activityIntents) {
+  for (const intent of timelineRowActivityIntents(row)) {
     if (intent.type === "unknown") {
       continue;
     }
@@ -301,8 +320,14 @@ function formatWorkSummaryDetails(
   const lines: string[] = [];
   const childContext = nestedContext(context, null);
   for (const child of row.children) {
+    if (child.kind === "system") {
+      lines.push(formatRow(child, childContext));
+      continue;
+    }
     if (
-      (child.workKind === "command" || child.workKind === "tool") &&
+      (child.workKind === "command" ||
+        child.workKind === "file-read" ||
+        child.workKind === "search") &&
       hasTimelineExplorationIntent(child)
     ) {
       lines.push(
@@ -315,7 +340,9 @@ function formatWorkSummaryDetails(
     if (
       child.workKind === "web-search" ||
       child.workKind === "web-fetch" ||
-      child.workKind === "image-view"
+      child.workKind === "image-view" ||
+      child.workKind === "plan-steps" ||
+      child.workKind === "extension"
     ) {
       lines.push(rowHeader(formatWorkTitle(child, childContext), childContext));
       continue;

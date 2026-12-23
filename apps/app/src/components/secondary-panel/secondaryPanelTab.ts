@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 import type { SecondaryFileFixedPanelTab } from "@/lib/fixed-panel-tabs-state";
 
+export const PANEL_TAB_DRAG_DISTANCE_PX = 8;
+
 export interface SecondaryPanelTabReorderRequest {
   activeTabId: string;
   overTabId: string;
@@ -15,11 +17,6 @@ export interface SecondaryPanelPaneRenderContext {
   onFocusPane: () => void;
 }
 
-/**
- * One closable right-panel tab, including its persisted model, chrome, and
- * pane-local content. Keeping these together prevents the panel from joining
- * parallel representations by id when tabs move between split panes.
- */
 export interface SecondaryPanelRenderableTab {
   contentFillsRegion?: boolean;
   label: string;

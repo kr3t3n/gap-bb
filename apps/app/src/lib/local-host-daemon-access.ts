@@ -37,9 +37,6 @@ export function getBrowserLocalNetworkPermissionQuery(): LocalNetworkPermissionQ
     return null;
   }
 
-  // Local Network Access permission names are newer than the DOM typings used
-  // by some supported browsers. Narrow this browser boundary once, then keep
-  // the rest of the app on the explicit local contract above.
   return navigator.permissions as unknown as LocalNetworkPermissionQuery;
 }
 
@@ -54,14 +51,20 @@ async function queryLoopbackPermissionState(
     try {
       const result = await permissions.query({ name });
       return result.state;
-    } catch {
-      // Chrome 142–144 only knows the original permission name. Chrome 145+
-      // supports the loopback-specific name and retains the old name as an
-      // alias, so only fall back when the newer query is unsupported.
-    }
+    } catch {}
   }
 
   return "unsupported";
+}
+
+export function viewerIsOnThisComputer({
+  hostname,
+  isDesktop,
+}: {
+  hostname: string | null;
+  isDesktop: boolean;
+}): boolean {
+  return isDesktop || (hostname !== null && isLoopbackHostname(hostname));
 }
 
 export async function resolveLocalHostDaemonAccess({
@@ -75,11 +78,7 @@ export async function resolveLocalHostDaemonAccess({
     return "unavailable";
   }
 
-  if (
-    sessionAccessGranted ||
-    isDesktop ||
-    (hostname !== null && isLoopbackHostname(hostname))
-  ) {
+  if (sessionAccessGranted || viewerIsOnThisComputer({ hostname, isDesktop })) {
     return "available";
   }
 

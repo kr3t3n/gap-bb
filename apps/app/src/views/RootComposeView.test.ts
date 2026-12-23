@@ -4,63 +4,101 @@ import {
   type ThreadListEntry,
 } from "@bb/domain";
 import type {
-  ProjectBranchesResponse,
   ProjectWithThreadsResponse,
   SidebarBootstrapResponse,
+  SystemEnvironmentProvider,
   TerminalSession,
 } from "@bb/server-contract";
 import { describe, expect, it } from "vitest";
-import { parseEnvironmentValue } from "@/components/pickers/environment-picker-value";
-import type { ReuseThreadOption } from "@/components/pickers/WorktreePicker";
+import type { ReuseThreadOption } from "@/components/pickers/ReuseEnvironmentPicker";
 import {
-  hasPromptBranchSelectionChanged,
-  hasPromptOptionValueChanged,
-  mergeMissingPromptDraftAttachments,
   resolveNewThreadProjectDefaultsState,
+  resolveNewThreadBlocker,
   resolveNewThreadSubmitDisabledReason,
   restorePromptDraftAfterOptionChange,
   type ResolveNewThreadSubmitDisabledReasonArgs,
 } from "@/components/promptbox/NewThreadComposer";
 import { getProjectStoredPromptAttachmentPaths } from "@bb/client-core";
-import { THREAD_HANDOFF_CREATE_SEED_LOCATION_STATE_KEY } from "@bb/client-core";
 import {
   buildRootComposeTerminalSessions,
+  isRootComposeTerminalSession,
   buildMobileRecentThreads,
   canCreateRootComposeTerminal,
-  hasSingleUseRootComposeTargetState,
-  readSectionIdFromLocationState,
-  readRootComposeSectionTargetFromLocationState,
+  readRootComposeEnvironmentTargetFromLocationState,
   readInitialPromptFromLocationState,
-  shouldReplaceInitialPromptFromLocationState,
-  shouldStartComposingFromLocationState,
-  shouldNavigateAfterThreadCreate,
 } from "./RootComposeView";
 import { resolveRootComposeProjectFileRouting } from "./RootComposePanelTabContent";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 import {
-  resolveProjectSourceWorktreeDisabledReason,
-  resolveComposeHostId,
+  makeProjectWithThreadsResponse,
+  makeSidebarBootstrapResponse,
+} from "@/test/fixtures/projects";
+import { makeTerminalSession as makeTerminalSessionFixture } from "@/test/fixtures/terminal-sessions";
+import {
+  buildReuseThreadOptions,
+  resolveHostEnvironmentProvider,
+  resolveNewThreadHostEnvironmentProvider,
   resolveRootComposeEffectiveEnvironmentValue,
-  resolveRootComposeProjectRouting,
-  resolveRootComposeProviderRouting,
 } from "./root-compose-environment-selection";
 
-describe("root-compose project file routing", () => {
-  it("uses a persisted opener host instead of the newly selected context", () => {
+describe("resolveHostEnvironmentProvider", () => {
+  const checkoutProvider = makeProjectProvider("project-checkout");
+  const worktreeProvider = makeProjectProvider("git-worktree");
+
+  it("falls back to the first usable option when the current one is unavailable", () => {
+    const unavailableWorktree = {
+      ...worktreeProvider,
+      availability: {
+        status: "unavailable" as const,
+        message: "Not installed",
+      },
+    };
     expect(
-      resolveRootComposeProjectFileRouting({
-        fileOpenerSource: {
-          kind: "workspace",
-          threadId: null,
-          environmentId: null,
-          projectId: "proj_opened",
-          experimental_hostId: "host_opened",
-        },
-        selectedEnvironmentId: "env_selected",
-        selectedHostId: "host_selected",
+      resolveHostEnvironmentProvider({
+        currentProvider: unavailableWorktree,
+        providers: [checkoutProvider, unavailableWorktree],
       }),
-    ).toEqual({ environmentId: null, hostId: "host_opened" });
+    ).toBe(checkoutProvider);
   });
 
+  it("keeps the current option so selecting an unconfigured host still takes effect", () => {
+    expect(
+      resolveHostEnvironmentProvider({
+        currentProvider: worktreeProvider,
+        providers: [],
+      }),
+    ).toBe(worktreeProvider);
+  });
+});
+
+describe("resolveNewThreadHostEnvironmentProvider", () => {
+  const checkout = makeProjectProvider("project-checkout");
+  const worktree = makeProjectProvider("git-worktree");
+
+  it("falls back to a usable provider and rejects a machine without one", () => {
+    const unavailableWorktree = {
+      ...worktree,
+      availability: {
+        status: "unavailable" as const,
+        message: "Not installed",
+      },
+    };
+    expect(
+      resolveNewThreadHostEnvironmentProvider({
+        currentProviderId: worktree.id,
+        providers: [checkout, unavailableWorktree],
+      }),
+    ).toBe(checkout);
+    expect(
+      resolveNewThreadHostEnvironmentProvider({
+        currentProviderId: worktree.id,
+        providers: [unavailableWorktree],
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("root-compose project file routing", () => {
   it("keeps primary-host routing when a persisted opener omits a host", () => {
     expect(
       resolveRootComposeProjectFileRouting({
@@ -74,6 +112,22 @@ describe("root-compose project file routing", () => {
         selectedHostId: "host_selected",
       }),
     ).toEqual({ environmentId: null, hostId: null });
+  });
+
+  it("keeps a persisted opener's host after compose context changes", () => {
+    expect(
+      resolveRootComposeProjectFileRouting({
+        fileOpenerSource: {
+          kind: "workspace",
+          threadId: null,
+          environmentId: null,
+          experimental_hostId: "host_opened",
+          projectId: "proj_opened",
+        },
+        selectedEnvironmentId: "env_selected",
+        selectedHostId: "host_selected",
+      }),
+    ).toEqual({ environmentId: null, hostId: "host_opened" });
   });
 
   it("retains live routing for a native project file tab", () => {
@@ -153,12 +207,12 @@ describe("resolveNewThreadProjectDefaultsState", () => {
 
 describe("resolveNewThreadSubmitDisabledReason", () => {
   const readyState = {
-    branchMutationBlockerTitle: null,
+    environmentProviderInputsBlocker: null,
+    environmentSetupRequiredReason: null,
     isCopyingAttachments: false,
     isLoadingModels: false,
     isSubmitting: false,
     isUploading: false,
-    managedWorktreeUnavailableReason: null,
     modelLoadError: null,
     projectDefaultsStatus: "resolved",
     projectDefaultsUnavailable: false,
@@ -187,9 +241,10 @@ describe("resolveNewThreadSubmitDisabledReason", () => {
         modelLoadError: {
           providerId: "codex",
           code: "auth_required",
+          detail: null,
         },
       },
-      "Could not load models for Codex. Authentication is required.",
+      "Could not load models for Codex. Not signed in.",
     ],
     [
       "project-default failure",
@@ -205,17 +260,21 @@ describe("resolveNewThreadSubmitDisabledReason", () => {
       "Select an environment.",
     ],
     [
-      "an unavailable worktree",
+      "an environment provider whose inputs are incomplete",
       {
-        managedWorktreeUnavailableReason:
-          "Project source has no commits. Create an initial commit before creating a worktree",
+        environmentProviderInputsBlocker: "Configure Docker container",
+        submissionEnvironmentUnavailable: true,
       },
-      "Project source has no commits. Create an initial commit before creating a worktree",
+      "Configure Docker container",
     ],
     [
-      "a blocked branch checkout",
-      { branchMutationBlockerTitle: "Checkout blocked by uncommitted changes" },
-      "Checkout blocked by uncommitted changes",
+      "an environment provider whose plugin registered no inputs control",
+      {
+        environmentProviderInputsBlocker:
+          "Docker container needs its plugin's control",
+        submissionEnvironmentUnavailable: true,
+      },
+      "Docker container needs its plugin's control",
     ],
     [
       "an empty prompt",
@@ -228,6 +287,42 @@ describe("resolveNewThreadSubmitDisabledReason", () => {
     ).toBe(reason);
   });
 
+  it.each<
+    [
+      change: Partial<ResolveNewThreadSubmitDisabledReasonArgs>,
+      reason: string | null,
+    ]
+  >([
+    [{ isLoadingModels: true }, null],
+    [{ promptInputEmpty: true }, null],
+    [
+      {
+        modelLoadError: {
+          providerId: "codex",
+          code: "missing_executable",
+          detail: null,
+        },
+      },
+      "agent_missing",
+    ],
+    [
+      {
+        modelLoadError: {
+          providerId: "codex",
+          code: "auth_required",
+          detail: null,
+        },
+      },
+      "sign_in",
+    ],
+    [{ selectedThreadModel: "" }, "model_selection"],
+    [{ submissionEnvironmentUnavailable: true }, "project_setup"],
+  ])("classifies blocker %o as %s", (change, reason) => {
+    expect(resolveNewThreadBlocker({ ...readyState, ...change })?.reason).toBe(
+      reason,
+    );
+  });
+
   it("returns no reason when every submission requirement is ready", () => {
     expect(resolveNewThreadSubmitDisabledReason(readyState)).toBeNull();
   });
@@ -236,7 +331,11 @@ describe("resolveNewThreadSubmitDisabledReason", () => {
     expect(
       resolveNewThreadSubmitDisabledReason({
         ...readyState,
-        modelLoadError: { providerId: "claude-code", code: "timeout" },
+        modelLoadError: {
+          providerId: "claude-code",
+          code: "timeout",
+          detail: null,
+        },
       }),
     ).toBeNull();
   });
@@ -267,161 +366,196 @@ function makeProjectSource(hostId = "host_1"): ProjectSource {
   };
 }
 
+function makeProjectProvider(id: string): SystemEnvironmentProvider {
+  return {
+    machineProviderId: null,
+    id,
+    displayName: id,
+    description: "Prepare a workspace for this thread.",
+    icon: "Folder",
+    logoUrl: null,
+    pluginId: id,
+    acceptsEmptyInputs: true,
+    machineAvailability: {},
+    availability: null,
+    requires: {
+      projectCheckout: true,
+      gitCheckout: id === "git-worktree",
+      gitRemote: false,
+      projectless: false,
+    },
+    inputs: null,
+  };
+}
+
+function makeProjectlessProvider(
+  id: string,
+  projectless: boolean,
+): SystemEnvironmentProvider {
+  return {
+    machineProviderId: null,
+    id,
+    displayName: id,
+    description: "Prepare a workspace for this thread.",
+    icon: "Folder",
+    logoUrl: null,
+    pluginId: id,
+    acceptsEmptyInputs: true,
+    machineAvailability: {},
+    availability: null,
+    requires: {
+      projectCheckout: false,
+      gitCheckout: false,
+      gitRemote: false,
+      projectless,
+    },
+    inputs: null,
+  };
+}
+
 function makeReuseThreadOption(environmentId: string): ReuseThreadOption {
   return {
     environmentId,
     branchName: "feature",
     name: null,
+    path: null,
+    environmentProviderId: "git-worktree",
     threads: [{ id: "thr_1", title: "Thread" }],
   };
 }
 
 function makeThread(args: MakeThreadArgs): ThreadListEntry {
-  return {
+  return makeThreadListEntry({
     id: args.id,
     projectId: args.projectId,
-    environmentId: null,
-    providerId: "codex",
     title: args.id,
     titleFallback: args.id,
-    sectionId: null,
-    status: "idle",
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    archivedAt: null,
-    pinnedAt: null,
-    pinSortKey: null,
-    deletedAt: null,
-    lastReadAt: 100,
-    latestAttentionAt: 100,
     createdAt: 100,
-    updatedAt: 100,
-    activity: {
-      activeWorkflowCount: 0,
-      activeBackgroundAgentCount: 0,
-      activeBackgroundCommandCount: 0,
-      activePlanModeCount: 0,
-      activeGoalCount: 0,
-    },
-    hasPendingInteraction: false,
-    environmentHostId: null,
-    environmentName: null,
-    environmentBranchName: null,
-    environmentWorkspaceDisplayKind: "other",
-    runtime: {
-      displayStatus: "idle",
-      hostReconnectGraceExpiresAt: null,
-    },
-  };
+  });
 }
 
 function makeProject(args: MakeProjectArgs): ProjectWithThreadsResponse {
-  return {
+  return makeProjectWithThreadsResponse({
     id: args.id,
     kind: args.kind,
     name: args.name,
-    gitRemoteUrl: null,
-    sources: [],
     threads: [...args.threads],
-    defaultExecutionOptions: null,
     createdAt: 1,
     updatedAt: 1,
-  };
+  });
 }
 
 function makeTerminalSession(
   overrides: Partial<TerminalSession>,
 ): TerminalSession {
-  return {
+  return makeTerminalSessionFixture({
     id: "term_1",
     threadId: null,
     environmentId: null,
     hostId: "host_1",
-    title: "Terminal",
     initialCwd: "/repo",
-    cols: 100,
-    rows: 30,
-    status: "running",
-    exitCode: null,
-    closeReason: null,
     createdAt: 1,
     updatedAt: 1,
-    lastUserInputAt: null,
     ...overrides,
-  };
-}
-
-function makeProjectBranchesResponse(
-  overrides: Partial<ProjectBranchesResponse>,
-): ProjectBranchesResponse {
-  return {
-    branches: [],
-    branchesTruncated: false,
-    checkout: { kind: "branch", branchName: "main", headSha: null },
-    defaultBranch: "main",
-    defaultBranchRelation: "equal",
-    defaultWorktreeBaseBranch: "main",
-    hasUncommittedChanges: false,
-    operation: { kind: "none" },
-    originDefaultBranch: "main",
-    remoteBranches: [],
-    remoteBranchesTruncated: false,
-    selectedBranch: null,
-    ...overrides,
-  };
+  });
 }
 
 describe("buildMobileRecentThreads", () => {
-  it("filters tagged threads across personal and project recents", () => {
-    const sidebarNavigation: SidebarBootstrapResponse = {
-      sections: [],
-      personalProject: makeProject({
-        id: PERSONAL_PROJECT_ID,
-        kind: "personal",
-        name: "Personal",
-        threads: [
-          makeThread({
-            id: "thr_personal",
-            projectId: PERSONAL_PROJECT_ID,
+  it("includes projectless and every project thread", () => {
+    const sidebarNavigation: SidebarBootstrapResponse =
+      makeSidebarBootstrapResponse({
+        personalProject: makeProject({
+          id: PERSONAL_PROJECT_ID,
+          kind: "personal",
+          name: "Personal",
+          threads: [
+            makeThread({
+              id: "thr_personal",
+              projectId: PERSONAL_PROJECT_ID,
+            }),
+          ],
+        }),
+        projects: [
+          makeProject({
+            id: "proj_app",
+            kind: "standard",
+            name: "App",
+            threads: [
+              makeThread({
+                id: "thr_app",
+                projectId: "proj_app",
+              }),
+            ],
           }),
-          makeThread({
-            id: "thr_personal_automation",
-            projectId: PERSONAL_PROJECT_ID,
+          makeProject({
+            id: "proj_docs",
+            kind: "standard",
+            name: "Docs",
+            threads: [
+              makeThread({
+                id: "thr_docs",
+                projectId: "proj_docs",
+              }),
+            ],
           }),
         ],
-      }),
-      projects: [
-        makeProject({
-          id: "proj_app",
-          kind: "standard",
-          name: "App",
+      });
+
+    const threadIds = buildMobileRecentThreads({
+      sidebarNavigation,
+      automationTaggedThreadIds: [],
+    }).map((thread) => thread.id);
+
+    expect(threadIds).toEqual(["thr_personal", "thr_app", "thr_docs"]);
+  });
+
+  it("filters tagged threads across personal and project recents", () => {
+    const sidebarNavigation: SidebarBootstrapResponse =
+      makeSidebarBootstrapResponse({
+        personalProject: makeProject({
+          id: PERSONAL_PROJECT_ID,
+          kind: "personal",
+          name: "Personal",
           threads: [
-            {
-              ...makeThread({ id: "thr_app", projectId: "proj_app" }),
-              parentThreadId: "thr_app_automation",
-            },
             makeThread({
-              id: "thr_app_automation",
-              projectId: "proj_app",
+              id: "thr_personal",
+              projectId: PERSONAL_PROJECT_ID,
+            }),
+            makeThread({
+              id: "thr_personal_automation",
+              projectId: PERSONAL_PROJECT_ID,
             }),
           ],
         }),
-        makeProject({
-          id: "proj_docs",
-          kind: "standard",
-          name: "Docs",
-          threads: [
-            makeThread({
-              id: "thr_docs",
-              projectId: "proj_docs",
-            }),
-          ],
-        }),
-      ],
-    };
+        projects: [
+          makeProject({
+            id: "proj_app",
+            kind: "standard",
+            name: "App",
+            threads: [
+              {
+                ...makeThread({ id: "thr_app", projectId: "proj_app" }),
+                parentThreadId: "thr_app_automation",
+              },
+              makeThread({
+                id: "thr_app_automation",
+                projectId: "proj_app",
+              }),
+            ],
+          }),
+          makeProject({
+            id: "proj_docs",
+            kind: "standard",
+            name: "Docs",
+            threads: [
+              makeThread({
+                id: "thr_docs",
+                projectId: "proj_docs",
+              }),
+            ],
+          }),
+        ],
+      });
 
     const threadIds = buildMobileRecentThreads({
       sidebarNavigation,
@@ -436,149 +570,33 @@ describe("buildMobileRecentThreads", () => {
 });
 
 describe("readInitialPromptFromLocationState", () => {
-  it("returns the initialPrompt string seeded by navigation state", () => {
+  it("returns a structured seed and rejects one with a malformed mention", () => {
+    const seed = {
+      text: "Open @/repo/a.ts",
+      mentions: [
+        {
+          start: 5,
+          end: 16,
+          resource: {
+            kind: "path",
+            source: "workspace",
+            entryKind: "file",
+            path: "/repo/a.ts",
+            label: "a.ts",
+          },
+        },
+      ],
+    };
+    expect(readInitialPromptFromLocationState({ initialPrompt: seed })).toEqual(
+      seed,
+    );
     expect(
       readInitialPromptFromLocationState({
-        focusPrompt: true,
-        initialPrompt: "Create a new bb automation to ",
+        initialPrompt: {
+          ...seed,
+          mentions: [{ start: 5, end: 16, resource: { kind: "path" } }],
+        },
       }),
-    ).toBe("Create a new bb automation to ");
-  });
-
-  it("returns null when no usable initialPrompt is present", () => {
-    expect(readInitialPromptFromLocationState(null)).toBeNull();
-    expect(readInitialPromptFromLocationState({})).toBeNull();
-    expect(
-      readInitialPromptFromLocationState({ initialPrompt: "" }),
-    ).toBeNull();
-    expect(
-      readInitialPromptFromLocationState({ initialPrompt: 42 }),
-    ).toBeNull();
-  });
-});
-
-describe("shouldReplaceInitialPromptFromLocationState", () => {
-  it("returns true only for explicit replacement seed intents", () => {
-    expect(
-      shouldReplaceInitialPromptFromLocationState({
-        initialPrompt: "Create a new bb skill to review PRs.",
-        replaceInitialPrompt: true,
-      }),
-    ).toBe(true);
-    expect(
-      shouldReplaceInitialPromptFromLocationState({
-        initialPrompt: "Create a new bb skill to review PRs.",
-      }),
-    ).toBe(false);
-    expect(shouldReplaceInitialPromptFromLocationState(null)).toBe(false);
-  });
-});
-
-describe("readSectionIdFromLocationState", () => {
-  it("returns a trimmed section id seeded by navigation state", () => {
-    expect(readSectionIdFromLocationState({ sectionId: " sec_work " })).toBe(
-      "sec_work",
-    );
-  });
-
-  it("returns null when no usable section id is present", () => {
-    expect(readSectionIdFromLocationState(null)).toBeNull();
-    expect(readSectionIdFromLocationState({})).toBeNull();
-    expect(readSectionIdFromLocationState({ sectionId: "" })).toBeNull();
-    expect(readSectionIdFromLocationState({ sectionId: 42 })).toBeNull();
-  });
-});
-
-describe("readRootComposeSectionTargetFromLocationState", () => {
-  it("returns a section target when navigation provides a section id", () => {
-    expect(
-      readRootComposeSectionTargetFromLocationState({
-        sectionId: " sec_work ",
-      }),
-    ).toEqual({ sectionId: "sec_work", kind: "set" });
-  });
-
-  it("clears the section target for plain new-thread focus navigation", () => {
-    expect(
-      readRootComposeSectionTargetFromLocationState({ focusPrompt: true }),
-    ).toEqual({ kind: "clear" });
-  });
-
-  it("clears the section target for an unusable section id", () => {
-    expect(
-      readRootComposeSectionTargetFromLocationState({ sectionId: "" }),
-    ).toEqual({ kind: "clear" });
-  });
-
-  it("returns null when no section target instruction is present", () => {
-    expect(readRootComposeSectionTargetFromLocationState(null)).toBeNull();
-    expect(readRootComposeSectionTargetFromLocationState({})).toBeNull();
-  });
-});
-
-describe("mergeMissingPromptDraftAttachments", () => {
-  it("restores attachments that disappeared during option changes", () => {
-    expect(
-      mergeMissingPromptDraftAttachments(
-        [
-          {
-            type: "localFile",
-            path: "notes.md",
-            name: "notes.md",
-            mimeType: "text/markdown",
-            sizeBytes: 32,
-          },
-        ],
-        [
-          {
-            type: "localImage",
-            path: "screenshot.png",
-            name: "screenshot.png",
-            mimeType: "image/png",
-            sizeBytes: 64,
-          },
-        ],
-      ),
-    ).toEqual([
-      {
-        type: "localFile",
-        path: "notes.md",
-        name: "notes.md",
-        mimeType: "text/markdown",
-        sizeBytes: 32,
-      },
-      {
-        type: "localImage",
-        path: "screenshot.png",
-        name: "screenshot.png",
-        mimeType: "image/png",
-        sizeBytes: 64,
-      },
-    ]);
-  });
-
-  it("leaves attachments alone when the preserved paths are still present", () => {
-    expect(
-      mergeMissingPromptDraftAttachments(
-        [
-          {
-            type: "localImage",
-            path: "screenshot.png",
-            name: "screenshot.png",
-            mimeType: "image/png",
-            sizeBytes: 64,
-          },
-        ],
-        [
-          {
-            type: "localImage",
-            path: "screenshot.png",
-            name: "screenshot.png",
-            mimeType: "image/png",
-            sizeBytes: 64,
-          },
-        ],
-      ),
     ).toBeNull();
   });
 });
@@ -669,41 +687,54 @@ describe("restorePromptDraftAfterOptionChange", () => {
     });
   });
 
-  it("merges missing attachments without replacing new draft text", () => {
+  it("appends missing attachments without replacing new draft text or attachments", () => {
+    const notes = {
+      type: "localFile" as const,
+      path: "notes.md",
+      name: "notes.md",
+      mimeType: "text/markdown",
+      sizeBytes: 32,
+    };
+    const screenshot = {
+      type: "localImage" as const,
+      path: "screenshot.png",
+      name: "screenshot.png",
+      mimeType: "image/png",
+      sizeBytes: 64,
+    };
+
     expect(
       restorePromptDraftAfterOptionChange({
         currentDraft: {
           text: "newer text",
           mentions: [],
-          attachments: [],
+          attachments: [notes],
         },
         preservedDraft: {
           text: "older text",
           mentions: [],
-          attachments: [
-            {
-              type: "localImage",
-              path: "screenshot.png",
-              name: "screenshot.png",
-              mimeType: "image/png",
-              sizeBytes: 64,
-            },
-          ],
+          attachments: [screenshot],
         },
       }),
     ).toEqual({
       text: "newer text",
       mentions: [],
-      attachments: [
-        {
-          type: "localImage",
-          path: "screenshot.png",
-          name: "screenshot.png",
-          mimeType: "image/png",
-          sizeBytes: 64,
-        },
-      ],
+      attachments: [notes, screenshot],
     });
+    expect(
+      restorePromptDraftAfterOptionChange({
+        currentDraft: {
+          text: "newer text",
+          mentions: [],
+          attachments: [screenshot],
+        },
+        preservedDraft: {
+          text: "older text",
+          mentions: [],
+          attachments: [screenshot],
+        },
+      }),
+    ).toBeNull();
   });
 
   it("does not rewrite an unchanged draft", () => {
@@ -722,228 +753,101 @@ describe("restorePromptDraftAfterOptionChange", () => {
   });
 });
 
-describe("hasPromptOptionValueChanged", () => {
-  it("treats unchanged prompt option values as no-ops", () => {
-    expect(hasPromptOptionValueChanged("codex", "codex")).toBe(false);
-    expect(hasPromptOptionValueChanged(undefined, undefined)).toBe(false);
-  });
-
-  it("detects changed prompt option values", () => {
-    expect(hasPromptOptionValueChanged("codex", "claude")).toBe(true);
-    expect(hasPromptOptionValueChanged(undefined, "auto")).toBe(true);
-  });
-});
-
-describe("hasPromptBranchSelectionChanged", () => {
-  it("treats the same branch selection as a no-op", () => {
-    expect(
-      hasPromptBranchSelectionChanged(
-        { name: "main", isNew: false },
-        { name: "main", isNew: false },
-      ),
-    ).toBe(false);
-    expect(hasPromptBranchSelectionChanged(null, null)).toBe(false);
-  });
-
-  it("detects changed branch selections", () => {
-    expect(
-      hasPromptBranchSelectionChanged(
-        { name: "main", isNew: false },
-        { name: "main", isNew: true },
-      ),
-    ).toBe(true);
-    expect(
-      hasPromptBranchSelectionChanged({ name: "main", isNew: false }, null),
-    ).toBe(true);
-    expect(
-      hasPromptBranchSelectionChanged(null, { name: "develop", isNew: false }),
-    ).toBe(true);
-  });
-});
-
 describe("hasSingleUseRootComposeTargetState", () => {
-  it("treats section targets as single-use navigation state", () => {
-    expect(hasSingleUseRootComposeTargetState({ sectionId: "sec_work" })).toBe(
-      true,
-    );
-  });
-
-  it("treats plain new-thread navigation as single-use target state", () => {
-    expect(hasSingleUseRootComposeTargetState({ focusPrompt: true })).toBe(
-      true,
-    );
-  });
-
-  it("treats handoff seeds as single-use target state", () => {
+  it("prioritizes environment reuse over a new-environment machine", () => {
     expect(
-      hasSingleUseRootComposeTargetState({
-        [THREAD_HANDOFF_CREATE_SEED_LOCATION_STATE_KEY]: {
-          environmentId: "env_source",
-          projectId: "proj_source",
-          sourceThreadId: "thr_source",
-          sourceThreadTitle: "Source thread",
-        },
+      readRootComposeEnvironmentTargetFromLocationState({
+        reuseEnvironmentId: "env_existing",
+        newEnvironmentHostId: "host_homelab",
       }),
-    ).toBe(true);
-  });
-
-  it("ignores non-target state", () => {
-    expect(hasSingleUseRootComposeTargetState(null)).toBe(false);
-  });
-});
-
-describe("shouldStartComposingFromLocationState", () => {
-  it("treats sidebar new-thread focus navigation as a compose request", () => {
-    expect(shouldStartComposingFromLocationState({ focusPrompt: true })).toBe(
-      true,
-    );
-  });
-
-  it("ignores non-focus navigation state", () => {
-    expect(shouldStartComposingFromLocationState(null)).toBe(false);
-    expect(shouldStartComposingFromLocationState({})).toBe(false);
-    expect(shouldStartComposingFromLocationState({ focusPrompt: false })).toBe(
-      false,
-    );
-  });
-});
-
-describe("shouldNavigateAfterThreadCreate", () => {
-  it("follows the preference for ordinary new threads", () => {
-    expect(
-      shouldNavigateAfterThreadCreate({
-        isForkDraft: false,
-        navigateToThreadAfterCreate: false,
-      }),
-    ).toBe(false);
-    expect(
-      shouldNavigateAfterThreadCreate({
-        isForkDraft: false,
-        navigateToThreadAfterCreate: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("always navigates for submitted fork drafts", () => {
-    expect(
-      shouldNavigateAfterThreadCreate({
-        isForkDraft: true,
-        navigateToThreadAfterCreate: false,
-      }),
-    ).toBe(true);
-  });
-});
-
-describe("resolveProjectSourceWorktreeDisabledReason", () => {
-  it("explains why non-git and commitless sources cannot create worktrees", () => {
-    expect(resolveProjectSourceWorktreeDisabledReason(undefined)).toBeNull();
-    expect(
-      resolveProjectSourceWorktreeDisabledReason(
-        makeProjectBranchesResponse({}),
-      ),
-    ).toBeNull();
-    expect(
-      resolveProjectSourceWorktreeDisabledReason(
-        makeProjectBranchesResponse({
-          checkout: {
-            kind: "unknown",
-            reason: "Path is not a git repository",
-          },
-          defaultBranch: null,
-          defaultBranchRelation: null,
-          defaultWorktreeBaseBranch: null,
-          originDefaultBranch: null,
-        }),
-      ),
-    ).toBe("New worktrees require a Git repository with at least one commit");
-    expect(
-      resolveProjectSourceWorktreeDisabledReason(
-        makeProjectBranchesResponse({
-          checkout: { kind: "unborn", branchName: "main" },
-          defaultBranch: null,
-          defaultBranchRelation: null,
-          defaultWorktreeBaseBranch: null,
-          originDefaultBranch: null,
-        }),
-      ),
-    ).toBe(
-      "Project source has no commits. Create an initial commit before creating a worktree",
-    );
-  });
-});
-
-describe("resolveComposeHostId", () => {
-  it("keys provider-CLI eligibility to the selected remote host, not the primary", () => {
-    expect(
-      resolveComposeHostId(
-        parseEnvironmentValue("host:host_remote:worktree"),
-        "host_primary",
-      ),
-    ).toBe("host_remote");
-  });
-
-  it("falls back to the primary host when no host is selected", () => {
-    expect(
-      resolveComposeHostId(
-        parseEnvironmentValue("reuse:env_1"),
-        "host_primary",
-      ),
-    ).toBe("host_primary");
-    expect(resolveComposeHostId(parseEnvironmentValue(""), null)).toBeNull();
-  });
-});
-
-describe("resolveRootComposeProjectRouting", () => {
-  it("propagates the selected host or environment to project workspace calls", () => {
-    expect(
-      resolveRootComposeProjectRouting(
-        parseEnvironmentValue("host:host_remote:worktree"),
-        "host_primary",
-      ),
-    ).toEqual({ hostId: "host_remote" });
-    expect(
-      resolveRootComposeProjectRouting(
-        parseEnvironmentValue("reuse:env_remote"),
-        "host_primary",
-      ),
-    ).toEqual({ environmentId: "env_remote" });
+    ).toEqual({ kind: "reuse", environmentId: "env_existing" });
   });
 });
 
 describe("resolveRootComposeEffectiveEnvironmentValue", () => {
-  it("keeps host mode but rewrites the host id to the active project source host", () => {
+  const checkoutProvider = makeProjectProvider("project-checkout");
+  const worktreeProvider = makeProjectProvider("git-worktree");
+
+  it("falls back to the checkout on the primary host for a project with a source there", () => {
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "host:stale_host:worktree",
+        environmentSelectionValue: "",
+        environmentProviders: [checkoutProvider, worktreeProvider],
         isProjectless: false,
         primaryHostId: "host_1",
         projectSources: [makeProjectSource("host_1")],
         reuseThreadOptions: [],
         reuseThreadOptionsLoading: false,
       }),
-    ).toBe("host:host_1:worktree");
+    ).toBe("provider:project-checkout");
   });
 
-  it("does not invent a host workspace for a standard project without a source", () => {
+  it("does not invent a checkout for a standard project without a source on the primary host", () => {
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
-        knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "host:stale_host:local",
+        selectedReuseEnvironment: null,
+        knownHostIds: new Set(["host_1", "host_2"]),
+        environmentSelectionValue: "",
+        environmentProviders: [checkoutProvider],
         isProjectless: false,
         primaryHostId: "host_1",
-        projectSources: [],
+        projectSources: [makeProjectSource("host_2")],
         reuseThreadOptions: [],
         reuseThreadOptionsLoading: false,
       }),
     ).toBe("");
   });
 
+  it("holds the selection until the provider list has loaded", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "provider:git-worktree",
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("");
+  });
+
+  it("keeps a registered provider the user picked and drops one that is gone", () => {
+    const args = {
+      knownHostIds: new Set(["host_1"]),
+      environmentProviders: [checkoutProvider, worktreeProvider],
+      isProjectless: false,
+      primaryHostId: "host_1",
+      projectSources: [makeProjectSource("host_1")],
+      reuseThreadOptions: [],
+      reuseThreadOptionsLoading: false,
+    };
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
+        ...args,
+        environmentSelectionValue: "provider:git-worktree",
+      }),
+    ).toBe("provider:git-worktree");
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
+        ...args,
+        environmentSelectionValue: "provider:gone",
+      }),
+    ).toBe("provider:project-checkout");
+  });
+
   it("keeps a reuse environment only when it belongs to the selected project", () => {
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
         environmentSelectionValue: "reuse:env_current",
+        environmentProviders: [checkoutProvider],
         isProjectless: false,
         primaryHostId: "host_1",
         projectSources: [makeProjectSource("host_1")],
@@ -954,163 +858,228 @@ describe("resolveRootComposeEffectiveEnvironmentValue", () => {
 
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
         environmentSelectionValue: "reuse:env_stale",
+        environmentProviders: [checkoutProvider],
         isProjectless: false,
         primaryHostId: "host_1",
         projectSources: [makeProjectSource("host_1")],
         reuseThreadOptions: [makeReuseThreadOption("env_current")],
         reuseThreadOptionsLoading: false,
       }),
-    ).toBe("host:host_1:local");
+    ).toBe("provider:project-checkout");
   });
 
-  it("holds specific reuse values as incomplete while project worktrees load", () => {
+  it("keeps a seeded environment that no live thread points at", () => {
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: {
+          environmentId: "env_seeded",
+          status: "available",
+        },
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "reuse:env_seeded",
+        environmentProviders: [checkoutProvider],
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("reuse:env_seeded");
+  });
+
+  it("holds a seeded environment while its lookup is still pending", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: {
+          environmentId: "env_seeded",
+          status: "pending",
+        },
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "reuse:env_seeded",
+        environmentProviders: [checkoutProvider],
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("reuse:env_seeded");
+  });
+
+  it("falls back when the seeded environment is gone", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: {
+          environmentId: "env_seeded",
+          status: "missing",
+        },
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "reuse:env_seeded",
+        environmentProviders: [checkoutProvider],
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("provider:project-checkout");
+  });
+
+  it("ignores a seeded lookup for a different environment than the selection", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: {
+          environmentId: "env_other",
+          status: "available",
+        },
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "reuse:env_stale",
+        environmentProviders: [checkoutProvider],
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("provider:project-checkout");
+  });
+
+  it("holds reuse mode before an environment is picked, including with nothing to reuse", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "reuse",
+        environmentProviders: [checkoutProvider],
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("reuse");
+
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "reuse",
+        environmentProviders: [checkoutProvider],
+        isProjectless: false,
+        primaryHostId: "host_1",
+        projectSources: [makeProjectSource("host_1")],
+        reuseThreadOptions: [makeReuseThreadOption("env_current")],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("reuse");
+  });
+
+  it("holds a specific reuse selection while project worktrees load", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
         environmentSelectionValue: "reuse:env_pending",
+        environmentProviders: [checkoutProvider],
         isProjectless: false,
         primaryHostId: "host_1",
         projectSources: [makeProjectSource("host_1")],
         reuseThreadOptions: [],
         reuseThreadOptionsLoading: true,
       }),
-    ).toBe("reuse");
+    ).toBe("reuse:env_pending");
   });
 
-  it("uses the primary host for projectless threads without requiring project sources", () => {
+  it("keeps a projectless reuse selection when the environment is one of its own", () => {
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "host:stale_host:worktree",
-        isProjectless: true,
-        primaryHostId: "host_1",
-        projectSources: [],
-        reuseThreadOptions: [],
-        reuseThreadOptionsLoading: false,
-      }),
-    ).toBe("host:host_1:local");
-  });
-
-  it("keeps a non-primary host selection when that host has a source", () => {
-    expect(
-      resolveRootComposeEffectiveEnvironmentValue({
-        knownHostIds: new Set(["host_1", "host_2"]),
-        environmentSelectionValue: "host:host_2:worktree",
-        isProjectless: false,
-        primaryHostId: "host_1",
-        projectSources: [
-          makeProjectSource("host_1"),
-          makeProjectSource("host_2"),
+        environmentSelectionValue: "reuse:env_personal",
+        environmentProviders: [
+          makeProjectlessProvider("personal-workspace", true),
         ],
-        reuseThreadOptions: [],
-        reuseThreadOptionsLoading: false,
-      }),
-    ).toBe("host:host_2:worktree");
-  });
-
-  it("falls back to the primary host when the selected host is gone", () => {
-    expect(
-      resolveRootComposeEffectiveEnvironmentValue({
-        knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "host:host_gone:worktree",
-        isProjectless: false,
-        primaryHostId: "host_1",
-        projectSources: [makeProjectSource("host_1")],
-        reuseThreadOptions: [],
-        reuseThreadOptionsLoading: false,
-      }),
-    ).toBe("host:host_1:worktree");
-  });
-
-  it("keeps a projectless machine selection normalized to local mode", () => {
-    expect(
-      resolveRootComposeEffectiveEnvironmentValue({
-        knownHostIds: new Set(["host_1", "host_2"]),
-        environmentSelectionValue: "host:host_2:worktree",
         isProjectless: true,
         primaryHostId: "host_1",
         projectSources: [],
-        reuseThreadOptions: [],
+        reuseThreadOptions: [makeReuseThreadOption("env_personal")],
         reuseThreadOptionsLoading: false,
       }),
-    ).toBe("host:host_2:local");
+    ).toBe("reuse:env_personal");
   });
 
-  it("falls back to the primary host for a stale projectless machine selection", () => {
+  it("drops a projectless reuse selection whose environment is not among its own", () => {
     expect(
       resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "host:host_gone:local",
-        isProjectless: true,
-        primaryHostId: "host_1",
-        projectSources: [],
-        reuseThreadOptions: [],
-        reuseThreadOptionsLoading: false,
-      }),
-    ).toBe("host:host_1:local");
-  });
-
-  it("falls back to the primary host when the selected host lacks a source", () => {
-    expect(
-      resolveRootComposeEffectiveEnvironmentValue({
-        knownHostIds: new Set(["host_1", "host_2"]),
-        environmentSelectionValue: "host:host_2:local",
-        isProjectless: false,
-        primaryHostId: "host_1",
-        projectSources: [makeProjectSource("host_1")],
-        reuseThreadOptions: [],
-        reuseThreadOptionsLoading: false,
-      }),
-    ).toBe("host:host_1:local");
-  });
-});
-
-describe("resolveRootComposeProviderRouting", () => {
-  it("routes discovery through the effective selected host", () => {
-    expect(
-      resolveRootComposeProviderRouting({
-        knownHostIds: new Set(["host_1", "host_2"]),
-        environmentSelectionValue: "host:host_2:worktree",
-        isProjectless: false,
-        primaryHostId: "host_1",
-        projectSources: [
-          makeProjectSource("host_1"),
-          makeProjectSource("host_2"),
+        environmentSelectionValue: "reuse:env_gone",
+        environmentProviders: [
+          makeProjectlessProvider("personal-workspace", true),
         ],
+        isProjectless: true,
+        primaryHostId: "host_1",
+        projectSources: [],
+        reuseThreadOptions: [makeReuseThreadOption("env_personal")],
+        reuseThreadOptionsLoading: false,
+      }),
+    ).toBe("provider:personal-workspace");
+  });
+
+  it("preselects the projectless-only provider once a projectless thread has a choice", () => {
+    expect(
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
+        knownHostIds: new Set(["host_1"]),
+        environmentSelectionValue: "",
+        environmentProviders: [
+          makeProjectlessProvider("alpha-sandbox", true),
+          makeProjectlessProvider("personal-workspace", true),
+        ],
+        isProjectless: true,
+        primaryHostId: "host_1",
+        projectSources: [],
         reuseThreadOptions: [],
         reuseThreadOptionsLoading: false,
       }),
-    ).toEqual({ hostId: "host_2" });
+    ).toBe("provider:personal-workspace");
   });
 
-  it("routes stale selections through the effective primary fallback", () => {
+  it("replaces a provider a projectless thread cannot use", () => {
     expect(
-      resolveRootComposeProviderRouting({
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "host:host_gone:local",
-        isProjectless: false,
+        environmentSelectionValue: "provider:modal-sandbox",
+        environmentProviders: [
+          makeProjectlessProvider("modal-sandbox", false),
+          makeProjectlessProvider("personal-workspace", true),
+        ],
+        isProjectless: true,
         primaryHostId: "host_1",
-        projectSources: [makeProjectSource("host_1")],
+        projectSources: [],
         reuseThreadOptions: [],
         reuseThreadOptionsLoading: false,
       }),
-    ).toEqual({ hostId: "host_1" });
+    ).toBe("provider:personal-workspace");
   });
 
-  it("routes reusable worktrees by environment", () => {
+  it("selects nothing for a projectless thread until its providers have loaded", () => {
     expect(
-      resolveRootComposeProviderRouting({
+      resolveRootComposeEffectiveEnvironmentValue({
+        selectedReuseEnvironment: null,
         knownHostIds: new Set(["host_1"]),
-        environmentSelectionValue: "reuse:env_remote",
-        isProjectless: false,
+        environmentSelectionValue: "provider:personal-workspace",
+        isProjectless: true,
         primaryHostId: "host_1",
-        projectSources: [makeProjectSource("host_1")],
-        reuseThreadOptions: [makeReuseThreadOption("env_remote")],
+        projectSources: [],
+        reuseThreadOptions: [],
         reuseThreadOptionsLoading: false,
       }),
-    ).toEqual({ environmentId: "env_remote" });
+    ).toBe("");
   });
 });
 
@@ -1158,6 +1127,30 @@ describe("buildRootComposeTerminalSessions", () => {
         },
       }),
     ).toEqual([matching]);
+  });
+});
+
+describe("isRootComposeTerminalSession", () => {
+  it("accepts only threadless terminals of the root environment", () => {
+    const target = { kind: "environment" as const, environmentId: "env_1" };
+    expect(
+      isRootComposeTerminalSession(
+        makeTerminalSession({ environmentId: "env_1" }),
+        target,
+      ),
+    ).toBe(true);
+    expect(
+      isRootComposeTerminalSession(
+        makeTerminalSession({ environmentId: "env_1", threadId: "thr_1" }),
+        target,
+      ),
+    ).toBe(false);
+    expect(
+      isRootComposeTerminalSession(
+        makeTerminalSession({ environmentId: "env_2" }),
+        target,
+      ),
+    ).toBe(false);
   });
 });
 
@@ -1234,4 +1227,19 @@ describe("canCreateRootComposeTerminal", () => {
       }),
     ).toBe(false);
   });
+});
+
+it("offers a core-owned directory attachment for reuse", () => {
+  const thread = makeThreadListEntry({
+    environmentId: "env_attachment",
+    environmentProviderId: null,
+    environmentPath: "/tmp/attached",
+  });
+  expect(buildReuseThreadOptions([thread])).toEqual([
+    expect.objectContaining({
+      environmentId: "env_attachment",
+      environmentProviderId: null,
+      path: "/tmp/attached",
+    }),
+  ]);
 });

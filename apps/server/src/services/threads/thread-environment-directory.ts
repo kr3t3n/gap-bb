@@ -1,28 +1,34 @@
+import { assertEnvironmentPathAvailable } from "../environments/path-admission.js";
 import { z } from "zod";
 import {
+  getLatestThreadSequence,
   createEnvironment,
+  type EnvironmentRow,
   createEventId,
   findProjectEnvironmentByHostPath,
   getEnvironment,
   getThread,
   updateThread,
 } from "@bb/db";
-import { turnScope } from "@bb/domain";
-import type {
-  DynamicTool,
-  Environment,
-  Thread,
-  ToolCallResponse,
+import {
+  canonicalizeHostPath,
+  isAbsoluteHostPath,
+  isHostPathRoot,
+  turnScope,
 } from "@bb/domain";
+import type { DynamicTool, Thread, ToolCallResponse } from "@bb/domain";
 import type { AppDeps } from "../../types.js";
-import { runLiveHostCommand } from "../hosts/live-command.js";
+import { runTrackedEnvironmentAttach } from "../environments/environment-engine.js";
 import { appendThreadEventInTransaction } from "./thread-events.js";
 import { buildEnvironmentProvisionCommand } from "./thread-create-helpers.js";
 import { findHostDataDir } from "../lib/entity-lookup.js";
-import { unmanagedAttachRefusal } from "./workspace-path-claims.js";
+import { suppliedWorkspacePathRefusal } from "./workspace-path-claims.js";
 
 export const UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME =
   "update_environment_directory";
+
+export const ENVIRONMENT_DIRECTORY_UPDATE_OPERATION =
+  "environment_directory_update";
 
 const UPDATE_ENVIRONMENT_DIRECTORY_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -35,7 +41,7 @@ const updateEnvironmentDirectoryInputSchema = z
 export const UPDATE_ENVIRONMENT_DIRECTORY_TOOL: DynamicTool = {
   name: UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
   description:
-    "Move this bb thread to a different working directory for subsequent turns. Use this when the user asks to switch to a new checkout, worktree, or local directory. The path must be an absolute existing directory on the current host. The tool reuses this project's existing bb environment for that host/path, otherwise it creates an unmanaged environment after validating the path. Another project may hold its own environment for the same directory; that is allowed, except for a bb-managed worktree owned by another project, which this tool refuses. After a successful switch, stop the current turn because the running provider cwd will not change until the next turn.",
+    "Move this bb thread to a different working directory for subsequent turns. Use this when the user asks to switch directories, or when you create a worktree or center this task's work in a different checkout or repository so bb's working directory and Changes view match where you are working. The path must be an absolute existing directory on the current host. The tool reuses this project's existing bb environment for that host/path, otherwise it creates an unmanaged environment after validating the path. Another project may hold its own environment for the same directory; that is allowed, except for a bb-managed worktree owned by another project, which this tool refuses. After a successful switch, end the current turn because the running provider cwd will not change until the next turn; bb then starts the next turn in the new directory automatically so you can continue the task there.",
   inputSchema: {
     type: "object",
     properties: {
@@ -55,16 +61,17 @@ export const UPDATE_ENVIRONMENT_DIRECTORY_TOOL: DynamicTool = {
     },
     icon: { glyph: "FolderOpen" },
   },
+  alwaysListed: true,
 };
 
 interface HandleUpdateEnvironmentDirectoryToolCallArgs {
-  currentEnvironment: Environment;
+  currentEnvironment: EnvironmentRow;
   input: unknown;
   thread: Thread;
   turnId: string;
 }
 
-type ReadyEnvironment = Environment & { path: string; status: "ready" };
+type ReadyEnvironment = EnvironmentRow & { path: string; status: "ready" };
 
 type AttachEnvironmentResult =
   | { kind: "attached"; changed: boolean }
@@ -90,18 +97,14 @@ function toolCallSuccess(text: string): ToolCallResponse {
 }
 
 function normalizeDirectoryPath(path: string): string {
-  const trimmed = path.trim();
-  if (trimmed === "/") {
-    return trimmed;
-  }
-  return trimmed.replace(/\/+$/u, "");
+  return canonicalizeHostPath(path.trim());
 }
 
 function validateDirectoryPath(path: string): string | null {
-  if (!path.startsWith("/")) {
+  if (!isAbsoluteHostPath(path)) {
     return "Path must be an absolute path on the current host.";
   }
-  if (path === "/") {
+  if (isHostPathRoot(path)) {
     return "Path must name a project directory, not the filesystem root.";
   }
   if (path.includes("\0")) {
@@ -110,7 +113,7 @@ function validateDirectoryPath(path: string): string | null {
   return null;
 }
 
-function threadWritableFailure(thread: Thread): string | null {
+export function threadWritableFailure(thread: Thread): string | null {
   if (thread.deletedAt !== null) {
     return "Cannot update the environment directory for a deleted thread.";
   }
@@ -121,7 +124,7 @@ function threadWritableFailure(thread: Thread): string | null {
 }
 
 function resolveReadyEnvironment(
-  environment: Environment,
+  environment: EnvironmentRow,
 ): ReadyEnvironment | { failure: string } {
   if (environment.status !== "ready") {
     return {
@@ -141,13 +144,13 @@ function resolveReadyEnvironment(
 }
 
 function successMessage(path: string): string {
-  return `Environment directory updated to ${path}. This applies to future turns; stop work in this turn so the next turn can run from the updated directory.`;
+  return `Environment directory updated to ${path}. This applies to future turns; end this turn now and bb will start the next turn in the updated directory so you can continue the task there.`;
 }
 
 function attachReadyEnvironment(
   deps: Pick<AppDeps, "db" | "hub">,
   args: {
-    currentEnvironment: Environment;
+    currentEnvironment: EnvironmentRow;
     createdEnvironment: boolean;
     targetEnvironment: ReadyEnvironment;
     thread: Thread;
@@ -186,7 +189,7 @@ function attachReadyEnvironment(
         type: "system/operation",
         scope: turnScope(args.turnId),
         data: {
-          operation: "environment_directory_update",
+          operation: ENVIRONMENT_DIRECTORY_UPDATE_OPERATION,
           operationId: createEventId(),
           status: "completed",
           message: `Updated environment directory to ${args.targetEnvironment.path}`,
@@ -196,8 +199,6 @@ function attachReadyEnvironment(
             previousPath: args.currentEnvironment.path,
             nextEnvironmentId: args.targetEnvironment.id,
             nextPath: args.targetEnvironment.path,
-            workspaceProvisionType:
-              args.targetEnvironment.workspaceProvisionType,
           },
         },
       });
@@ -208,6 +209,9 @@ function attachReadyEnvironment(
 
   if (result.kind === "attached" && result.changed) {
     deps.hub.notifyThread(args.thread.id, ["events-appended"], {
+      timelineSequence: getLatestThreadSequence(deps.db, {
+        threadId: args.thread.id,
+      }),
       eventTypes: ["system/operation"],
     });
   }
@@ -218,7 +222,7 @@ function attachReadyEnvironment(
 async function provisionUnmanagedEnvironmentForPath(
   deps: AppDeps,
   args: {
-    currentEnvironment: Environment;
+    currentEnvironment: EnvironmentRow;
     path: string;
     thread: Thread;
   },
@@ -226,12 +230,11 @@ async function provisionUnmanagedEnvironmentForPath(
   const environment = createEnvironment(deps.db, deps.hub, {
     projectId: args.thread.projectId,
     hostId: args.currentEnvironment.hostId,
-    workspaceProvisionType: "unmanaged",
-    managed: false,
+    providerOwnsPath: false,
     status: "provisioning",
+    environmentProvider: null,
   });
   const command = buildEnvironmentProvisionCommand({
-    workspaceProvisionType: "unmanaged",
     environmentId: environment.id,
     hostId: args.currentEnvironment.hostId,
     initiator: null,
@@ -239,7 +242,7 @@ async function provisionUnmanagedEnvironmentForPath(
   });
 
   try {
-    await runLiveHostCommand(deps, {
+    await runTrackedEnvironmentAttach(deps, {
       hostId: args.currentEnvironment.hostId,
       command,
       timeoutMs: UPDATE_ENVIRONMENT_DIRECTORY_TIMEOUT_MS,
@@ -284,23 +287,24 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
     return toolCallFailure(writableFailure);
   }
 
-  if (args.currentEnvironment.path === normalizedPath) {
-    return toolCallSuccess(
-      `This thread is already using ${normalizedPath} as its environment directory.`,
+  try {
+    assertEnvironmentPathAvailable(deps, {
+      hostId: args.currentEnvironment.hostId,
+      path: normalizedPath,
+      threadId: args.thread.id,
+    });
+  } catch (error) {
+    return toolCallFailure(
+      error instanceof Error ? error.message : String(error),
     );
   }
 
-  // The claim is project-scoped, but attaching in place to another project's
-  // bb-managed worktree is unsafe: its cleanup deletes the directory.
-  const refusal = unmanagedAttachRefusal(deps.db, {
-    checksOutBranch: false,
-    dataDir: findHostDataDir(deps, args.currentEnvironment.hostId),
-    hostId: args.currentEnvironment.hostId,
-    path: normalizedPath,
-    projectId: args.thread.projectId,
-  });
-  if (refusal) {
-    return toolCallFailure(`${refusal.message}. Use a different directory.`);
+  if (
+    getEnvironment(deps.db, args.currentEnvironment.id)?.path === normalizedPath
+  ) {
+    return toolCallSuccess(
+      `This thread is already using ${normalizedPath} as its environment directory.`,
+    );
   }
 
   const existingEnvironment = findProjectEnvironmentByHostPath(
@@ -313,12 +317,30 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
   let targetEnvironment: ReadyEnvironment;
 
   if (existingEnvironment) {
+    if (
+      existingEnvironment.heldBy !== null &&
+      existingEnvironment.heldBy.startsWith("plugin:")
+    ) {
+      return toolCallFailure(
+        `${normalizedPath} belongs to environment ${existingEnvironment.id}, which is held by ${existingEnvironment.heldBy.slice("plugin:".length)}. Use a different directory.`,
+      );
+    }
     const ready = resolveReadyEnvironment(existingEnvironment);
     if ("failure" in ready) {
       return toolCallFailure(ready.failure);
     }
     targetEnvironment = ready;
   } else {
+    const dataDir = findHostDataDir(deps, args.currentEnvironment.hostId);
+    const refusal = suppliedWorkspacePathRefusal(deps.db, {
+      dataDir,
+      hostId: args.currentEnvironment.hostId,
+      path: normalizedPath,
+      projectId: args.thread.projectId,
+    });
+    if (refusal !== null) {
+      return toolCallFailure(`${refusal}. Use a different directory.`);
+    }
     const provisionedEnvironment = await provisionUnmanagedEnvironmentForPath(
       deps,
       {
@@ -335,13 +357,24 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
     createdEnvironment = true;
   }
 
-  const attachResult = attachReadyEnvironment(deps, {
-    currentEnvironment: args.currentEnvironment,
-    createdEnvironment,
-    targetEnvironment,
-    thread: args.thread,
-    turnId: args.turnId,
-  });
+  let attachResult: AttachEnvironmentResult;
+  try {
+    assertEnvironmentPathAvailable(deps, {
+      ...targetEnvironment,
+      threadId: args.thread.id,
+    });
+    attachResult = attachReadyEnvironment(deps, {
+      currentEnvironment: args.currentEnvironment,
+      createdEnvironment,
+      targetEnvironment,
+      thread: args.thread,
+      turnId: args.turnId,
+    });
+  } catch (error) {
+    return toolCallFailure(
+      error instanceof Error ? error.message : String(error),
+    );
+  }
 
   switch (attachResult.kind) {
     case "attached":

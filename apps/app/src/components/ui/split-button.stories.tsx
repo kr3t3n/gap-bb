@@ -3,7 +3,11 @@ import finderIcon from "@/assets/workspace-open-target-icons/finder.png";
 import terminalIcon from "@/assets/workspace-open-target-icons/terminal.png";
 import vscodeIcon from "@/assets/workspace-open-target-icons/vscode.png";
 import zedIcon from "@/assets/workspace-open-target-icons/zed.png";
-import { SplitButton, type SplitButtonAction } from "./split-button";
+import {
+  SplitButton,
+  type SplitButtonAction,
+  type SplitButtonMenuAction,
+} from "./split-button";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 
 export default {
@@ -28,26 +32,24 @@ function EditorIcon({ src, alt }: EditorIconProps) {
   );
 }
 
-// Mirrors ThreadDetailHeader (useThreadGitActions): "Commit" primary, "Squash
-// merge" secondary. Plain text actions, no grouping in the real app.
 const commitAction: SplitButtonAction = {
   label: "Commit",
   onSelect: noop,
 };
 
-const gitSecondaries: SplitButtonAction[] = [
-  { label: "Squash merge", onSelect: noop },
+const gitSecondaries: SplitButtonMenuAction[] = [
+  { id: "amend", label: "Amend commit", onSelect: noop },
 ];
 
-// Representative icon-only split button: icon primary + icon+label secondaries.
 const openInVSCodeAction: SplitButtonAction = {
-  label: "Open workspace in VS Code",
+  label: "Open folder in VS Code",
   onSelect: noop,
   content: <EditorIcon src={vscodeIcon} alt="VS Code" />,
 };
 
-const editorSecondaries: SplitButtonAction[] = [
+const editorSecondaries: SplitButtonMenuAction[] = [
   {
+    id: "vs-code",
     label: "VS Code",
     onSelect: noop,
     content: (
@@ -58,6 +60,7 @@ const editorSecondaries: SplitButtonAction[] = [
     ),
   },
   {
+    id: "cursor",
     label: "Cursor",
     onSelect: noop,
     content: (
@@ -68,6 +71,7 @@ const editorSecondaries: SplitButtonAction[] = [
     ),
   },
   {
+    id: "zed",
     label: "Zed",
     onSelect: noop,
     content: (
@@ -78,6 +82,7 @@ const editorSecondaries: SplitButtonAction[] = [
     ),
   },
   {
+    id: "finder",
     label: "Finder",
     onSelect: noop,
     content: (
@@ -88,6 +93,7 @@ const editorSecondaries: SplitButtonAction[] = [
     ),
   },
   {
+    id: "terminal",
     label: "Terminal",
     onSelect: noop,
     content: (
@@ -115,9 +121,9 @@ export function Overview() {
           primaryTooltip="Open in VS Code"
           secondaryActions={editorSecondaries}
           className="px-1"
-          triggerLabel="Choose another app to open workspace"
+          triggerLabel="Choose another app to open folder"
           triggerTooltip="Choose another app"
-          mobileTitle="Open Workspace"
+          mobileTitle="Open Folder"
         />
       </StoryRow>
       <StoryRow label="disabled">
@@ -134,9 +140,9 @@ export function Overview() {
           primaryTooltip="Open in VS Code"
           secondaryActions={editorSecondaries}
           className="px-1"
-          triggerLabel="Choose another app to open workspace"
+          triggerLabel="Choose another app to open folder"
           triggerTooltip="Choose another app"
-          mobileTitle="Open Workspace"
+          mobileTitle="Open Folder"
           defaultOpen
           modal={false}
         />

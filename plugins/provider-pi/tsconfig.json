@@ -4,22 +4,25 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": [
-      "ES2022",
-      "DOM"
-    ],
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM"],
+    "esModuleInterop": true,
     "noEmit": true,
     "skipLibCheck": true,
     "paths": {
-      "@get-bb/plugin-sdk": [
-        "../../packages/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts"
+      "@/components/ui/icon": [
+        "../../packages/plugin-registry/flavors/components/ui/icon.tsx"
       ],
-      "@get-bb/plugin-sdk/app": [
-        "../../packages/plugin-sdk/bundled-types/bb-plugin-sdk-app.d.ts"
-      ]
-    }
+      "@/*": ["../../packages/shared-ui/src/*"]
+    },
+    "types": ["node"]
   },
   "include": [
-    "server.ts"
+    "server.ts",
+    "server.test.ts",
+    "src",
+    "app.tsx",
+    "app.test.tsx",
+    "vitest.config.ts"
   ]
 }

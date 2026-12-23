@@ -4,11 +4,10 @@ import { providerInfoSchema } from "../src/provider-types.js";
 describe("provider info schema", () => {
   const baseProviderInfo = {
     id: "codex",
+    pluginId: "provider-codex",
     displayName: "Codex",
     logoUrl: null,
-    experimental_providerHealth: true,
-    experimental_providerUsage: true,
-    experimental_providerInstallation: false,
+    maintenance: { health: true, usage: true, installation: false },
     capabilities: {
       supportsThreadArchive: true,
       supportsThreadRename: true,
@@ -16,8 +15,10 @@ describe("provider info schema", () => {
       supportsNativeUserQuestion: false,
       supportsFork: true,
       supportsSessionRewind: true,
+      modelCatalogScope: "workspace",
       permissionModes: ["accept-edits", "auto", "full"],
     },
+    completedTurnDisplay: "collapse",
     available: true,
   };
 
@@ -55,12 +56,6 @@ describe("provider info schema", () => {
   });
 
   it("validates action-specific fields", () => {
-    expect(() =>
-      providerInfoSchema.parse({
-        ...baseProviderInfo,
-        composerActions: [{ kind: "skills", trigger: "$" }],
-      }),
-    ).toThrow();
     expect(() =>
       providerInfoSchema.parse({
         ...baseProviderInfo,

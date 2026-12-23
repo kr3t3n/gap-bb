@@ -159,7 +159,10 @@ describe("RootComposeMobileRecents", () => {
 
     expect(
       screen.getAllByRole("link").map((link) => link.getAttribute("aria-label")),
-    ).toEqual(["Open Newer", "Open Older"]);
+    ).toEqual([
+      "Open Newer — Unread thread succeeded",
+      "Open Older — Unread thread succeeded",
+    ]);
     expect(
       screen.getByRole("link", { name: /^Open Older/ }).closest("li")
         ?.className,

@@ -44,6 +44,7 @@ overrides:
   xcode>uuid: ^11.1.1
   node-forge@^1: ^1.4.4
   tar@^7: ^7.5.24
+  "@ladle/react>vite": 6.4.6
   cross-spawn@^7: ^7.1.2
   ws@^8: ^8.23.1
   ws@^7: ^7.5.14

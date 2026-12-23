@@ -1,11 +1,8 @@
 // @vitest-environment jsdom
 
-// ProseMirror reads `navigator` once, while its module loads, to set
-// `browser.safari` and `browser.ios`. The sibling suite mocks `navigator` per
-// test, which lands too late to turn those flags on. So this file claims the
-// iPad identity in a hoisted block, before any import runs, and it is the only
-// suite that exercises ProseMirror's real iOS Enter path.
 import { vi } from "vitest";
+import { registerComposerPlugin } from "@/test/fixtures/composer-plugin";
+import { ComposerTestProviders } from "@/test/fixtures/composer-test-providers";
 
 vi.hoisted(() => {
   Object.defineProperty(navigator, "vendor", {
@@ -34,16 +31,25 @@ import {
   act,
   cleanup,
   fireEvent,
-  render,
+  render as renderWithoutRouter,
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ControlledComposerBox } from "@/test/fixtures/controlled-composer-box";
 import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  PromptBoxInternal,
-} from "./PromptBoxInternal";
+  setComposerSearchResults,
+  testTypeaheadConfig,
+} from "@/test/fixtures/composer-search";
 
-// ProseMirror waits this long before it replays a swallowed iOS Enter.
+vi.mock("@/hooks/usePromptMentions", async () =>
+  (await import("@/test/fixtures/composer-search")).fakePromptMentionsModule(),
+);
+vi.mock("@/hooks/useCommandSuggestions", async () =>
+  (
+    await import("@/test/fixtures/composer-search")
+  ).fakeCommandSuggestionsModule(),
+);
+
 const IOS_ENTER_REPLAY_MS = 200;
 
 function getPromptEditorElement(): HTMLElement {
@@ -74,7 +80,13 @@ afterEach(() => {
   cleanup();
 });
 
-describe("PromptBoxInternal on a real iPadOS ProseMirror build", () => {
+const render = (ui: Parameters<typeof renderWithoutRouter>[0]) =>
+  renderWithoutRouter(ui, { wrapper: ComposerTestProviders });
+beforeEach(async () => {
+  await registerComposerPlugin();
+});
+
+describe("ComposerBox on a real iPadOS ProseMirror build", () => {
   it("applies typeahead before submitting a Magic Keyboard Enter", async () => {
     const changes = vi.fn();
     const onSubmit = vi.fn();
@@ -85,7 +97,8 @@ describe("PromptBoxInternal on a real iPadOS ProseMirror build", () => {
         [],
       );
       return (
-        <PromptBoxInternal
+        <ControlledComposerBox
+          surface="thread"
           value={value}
           mentionRanges={mentionRanges}
           onChange={(nextValue, nextMentions) => {
@@ -95,37 +108,24 @@ describe("PromptBoxInternal on a real iPadOS ProseMirror build", () => {
           }}
           onSubmit={onSubmit}
           mentionMenuPlacement="bottom"
-          typeahead={{
-            mention: {
-              suggestions: [],
-              isLoading: false,
-              isError: false,
-              onQueryChange: vi.fn(),
-            },
-            command: {
-              trigger: "/",
-              suggestions: [
-                {
-                  kind: "command",
-                  name: "review",
-                  source: "skill",
-                  origin: "user",
-                  description: null,
-                  argumentHint: null,
-                },
-              ],
-              isLoading: false,
-              isError: false,
-              hasMore: false,
-              isLoadingMore: false,
-              loadMore: vi.fn(),
-              onQueryChange: vi.fn(),
-            },
-          }}
+          typeahead={testTypeaheadConfig({ commandTriggers: ["/"] })}
         />
       );
     }
 
+    setComposerSearchResults({
+      commandSuggestions: [
+        {
+          kind: "command",
+          name: "review",
+          source: "skill",
+          origin: "user",
+          description: null,
+          argumentHint: null,
+          submitOnSelect: false,
+        },
+      ],
+    });
     render(<Harness />);
     await act(async () => {});
     expect(screen.getByRole("button", { name: "review" })).toBeTruthy();
@@ -154,21 +154,14 @@ describe("PromptBoxInternal on a real iPadOS ProseMirror build", () => {
     const onChange = vi.fn();
     const onSubmit = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
+        surface="thread"
         value="Run this"
         mentionRanges={[]}
         onChange={onChange}
         onSubmit={onSubmit}
         mentionMenuPlacement="bottom"
-        typeahead={{
-          mention: {
-            suggestions: [],
-            isLoading: false,
-            isError: false,
-            onQueryChange: vi.fn(),
-          },
-          command: INERT_TYPEAHEAD_COMMAND_CONFIG,
-        }}
+        typeahead={testTypeaheadConfig()}
       />,
     );
 
@@ -180,8 +173,6 @@ describe("PromptBoxInternal on a real iPadOS ProseMirror build", () => {
 
     expect(onSubmit).toHaveBeenCalledOnce();
 
-    // The hook handles the event, so ProseMirror never arms its iOS fallback.
-    // If it ever does, the replay would submit a second time.
     act(() => {
       vi.advanceTimersByTime(IOS_ENTER_REPLAY_MS * 2);
     });
@@ -193,35 +184,23 @@ describe("PromptBoxInternal on a real iPadOS ProseMirror build", () => {
     const onChange = vi.fn();
     const onSubmit = vi.fn();
     render(
-      <PromptBoxInternal
+      <ControlledComposerBox
+        surface="thread"
         value="First line"
         mentionRanges={[]}
         onChange={onChange}
         onSubmit={onSubmit}
         mentionMenuPlacement="bottom"
-        typeahead={{
-          mention: {
-            suggestions: [],
-            isLoading: false,
-            isError: false,
-            onQueryChange: vi.fn(),
-          },
-          command: INERT_TYPEAHEAD_COMMAND_CONFIG,
-        }}
+        typeahead={testTypeaheadConfig()}
       />,
     );
 
-    // The iPad software keyboard reports an empty `code`, so the hook declines
-    // the event and ProseMirror swallows it into its 200 ms fallback.
     fireEvent.keyDown(getPromptEditorElement(), {
       key: "Enter",
       code: "",
       keyCode: 13,
     });
 
-    // Nothing has happened yet. That delay is itself the proof that
-    // ProseMirror's iOS branch is live in this suite: off that branch,
-    // ProseMirror would have inserted the newline synchronously.
     expect(onSubmit).not.toHaveBeenCalled();
     expect(onChange).not.toHaveBeenCalled();
 

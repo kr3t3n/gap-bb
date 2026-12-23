@@ -11,22 +11,32 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { DiscoveredSkill } from "@bb/host-daemon-contract";
-import { discoverSkills } from "../command-discovery.js";
-import { CommandDispatchError } from "../command-dispatch-support.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  ProviderNativeRoot,
+  ProviderNativeRootSet,
+  ProviderNativeRoots,
+} from "@bb/domain";
+import type {
+  DiscoveredSkill,
+  HostNativeRootScan,
+} from "@bb/host-daemon-contract";
+import { discoverSkills, type SkillScanRoot } from "../command-discovery.js";
+import {
+  CommandDispatchError,
+  type CommandDispatchOptions,
+} from "../command-dispatch-support.js";
 import {
   deleteHostSkill,
+  listHostSkills,
   resolveSkillScanRoots,
   writeHostSkill,
 } from "./list-skills.js";
 
 interface WorkspaceFixture {
   cwd: string;
-  builtinSkillsRootPath: string;
   dataDir: string;
   homeDir: string;
-  codexHome: string;
 }
 
 let tempRoot: string;
@@ -42,29 +52,54 @@ async function writeSkill(filePath: string, name: string): Promise<void> {
 
 async function makeWorkspaceFixture(): Promise<WorkspaceFixture> {
   const cwd = path.join(tempRoot, "workspace");
-  const builtinSkillsRootPath = path.join(tempRoot, "builtin-skills");
   const dataDir = path.join(tempRoot, "bb-data");
   const homeDir = path.join(tempRoot, "home");
-  const codexHome = path.join(homeDir, ".codex");
   await mkdir(cwd, { recursive: true });
-  await mkdir(builtinSkillsRootPath, { recursive: true });
   await mkdir(dataDir, { recursive: true });
   await mkdir(homeDir, { recursive: true });
-  await mkdir(codexHome, { recursive: true });
-  return { cwd, builtinSkillsRootPath, dataDir, homeDir, codexHome };
+  return { cwd, dataDir, homeDir };
 }
+
+function declared(
+  rootPath: string,
+  options: Partial<Omit<ProviderNativeRoot, "path">> = {},
+): ProviderNativeRoot {
+  return {
+    path: rootPath,
+    recursive: false,
+    ancestors: false,
+    namePrefix: "",
+    ...options,
+  };
+}
+
+function skillRoots(
+  skills: Partial<ProviderNativeRoots>,
+): ProviderNativeRootSet {
+  return {
+    skills: { user: [], project: [], ...skills },
+    commands: { user: [], project: [] },
+    resolved: { skills: [], commands: [] },
+  };
+}
+
+const AGENT_SKILL_ROOTS = skillRoots({
+  project: [declared(".agent/skills")],
+  user: [declared(".agent/skills")],
+});
 
 async function listSkills(
   fixture: WorkspaceFixture,
-  providerId: "claude-code" | "codex",
   cwd: string | null,
+  nativeRoots: ProviderNativeRootSet,
+  providerId = "test-provider",
 ): Promise<DiscoveredSkill[]> {
   return discoverSkills({
     roots: await resolveSkillScanRoots({
       providerId,
       cwd,
       homeDir: fixture.homeDir,
-      codexHome: fixture.codexHome,
+      nativeRoots,
     }),
   });
 }
@@ -84,29 +119,227 @@ afterEach(async () => {
   await rm(tempRoot, { recursive: true, force: true });
 });
 
-describe("resolveSkillScanRoots + discoverSkills (claude-code)", () => {
-  it("classifies host-owned project and provider roots only", async () => {
+type PluginHost = NonNullable<CommandDispatchOptions["pluginHost"]>;
+
+function listingOptions(pluginHost: PluginHost | undefined): {
+  options: Pick<CommandDispatchOptions, "logger" | "pluginHost">;
+  warn: ReturnType<typeof vi.fn>;
+} {
+  const warn = vi.fn();
+  return {
+    options: {
+      logger: { debug: vi.fn(), warn },
+      ...(pluginHost === undefined ? {} : { pluginHost }),
+    },
+    warn,
+  };
+}
+
+function scan(
+  providerId: string,
+  roots: Partial<ProviderNativeRoots>,
+  resolverPluginId: string | null = null,
+): HostNativeRootScan {
+  return {
+    providerId,
+    declaredRoots: {
+      skills: { user: [], project: [], ...roots },
+      commands: { user: [], project: [] },
+    },
+    resolver:
+      resolverPluginId === null
+        ? null
+        : {
+            pluginId: resolverPluginId,
+            generation: "gen-1",
+            artifact: { digest: "a".repeat(64), byteLength: 1 },
+          },
+  };
+}
+
+describe("listHostSkills", () => {
+  it("lists the bb project root once, the shared roots, and each provider's roots in one call", async () => {
+    const fixture = await makeWorkspaceFixture();
+    vi.stubEnv("HOME", fixture.homeDir);
+    vi.stubEnv("USERPROFILE", fixture.homeDir);
+    const vendorRoot = path.join(fixture.homeDir, ".vendor", "skills");
+    await writeSkill(
+      path.join(fixture.cwd, ".bb", "skills", "proj-bb", "SKILL.md"),
+      "proj-bb",
+    );
+    await writeSkill(
+      path.join(fixture.homeDir, ".agents", "skills", "shared", "SKILL.md"),
+      "shared",
+    );
+    await writeSkill(
+      path.join(fixture.homeDir, ".one", "skills", "one", "SKILL.md"),
+      "one",
+    );
+    await writeSkill(path.join(vendorRoot, "vendor", "SKILL.md"), "vendor");
+    const call = vi.fn<PluginHost["call"]>(async () => ({
+      output: {
+        skills: [
+          {
+            path: vendorRoot,
+            origin: "user",
+            recursive: false,
+            ancestors: false,
+            namePrefix: "",
+            shape: "skills",
+          },
+        ],
+        commands: [],
+      },
+    }));
+    const { options } = listingOptions({ call, cancel: vi.fn() });
+
+    try {
+      const result = await listHostSkills(
+        {
+          type: "host.list_skills",
+          cwd: fixture.cwd,
+          providers: [
+            scan("one", { user: [declared(".one/skills")] }),
+            scan("resolving", {}, "provider-resolving"),
+          ],
+          sharedRoots: { user: [declared(".agents/skills")], project: [] },
+          resolution: { contributedEnv: [], timeoutMs: 5_000 },
+        },
+        options,
+        new AbortController().signal,
+      );
+
+      expect(result.workspaceSkills.map((skill) => skill.name)).toEqual([
+        "proj-bb",
+      ]);
+      expect(result.workspaceSkills[0]?.rootKind).toBe("bb-project");
+      expect(result.sharedSkills.map((skill) => skill.rootKind)).toEqual([
+        "shared-user",
+      ]);
+      expect(
+        result.providers.map((provider) => ({
+          providerId: provider.providerId,
+          names: provider.skills.map((skill) => skill.name),
+        })),
+      ).toEqual([
+        { providerId: "one", names: ["one"] },
+        { providerId: "resolving", names: ["vendor"] },
+      ]);
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(call.mock.calls[0]?.[0]).toMatchObject({
+        type: "plugin.host.call",
+        pluginId: "provider-resolving",
+        generation: "gen-1",
+        method: "resolveNativeRoots",
+        input: { providerId: "resolving", cwd: fixture.cwd },
+        timeoutMs: 5_000,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("scans the declared roots only, and warns, when the resolver fails, answers malformed roots, or has no runtime", async () => {
+    const fixture = await makeWorkspaceFixture();
+    await writeSkill(
+      path.join(fixture.cwd, ".resolving", "skills", "declared", "SKILL.md"),
+      "declared",
+    );
+    const command = {
+      type: "host.list_skills" as const,
+      cwd: fixture.cwd,
+      providers: [
+        scan(
+          "resolving",
+          { project: [declared(".resolving/skills")] },
+          "provider-resolving",
+        ),
+      ],
+      sharedRoots: { user: [], project: [] },
+      resolution: { contributedEnv: [], timeoutMs: 5_000 },
+    };
+    const answers: Array<PluginHost | undefined> = [
+      {
+        call: async () => {
+          throw new Error("plugin.json is not valid JSON");
+        },
+        cancel: vi.fn(),
+      },
+      {
+        call: async () => ({
+          output: { skills: [{ path: "relative/skills", origin: "user" }] },
+        }),
+        cancel: vi.fn(),
+      },
+      undefined,
+    ];
+    for (const pluginHost of answers) {
+      const { options, warn } = listingOptions(pluginHost);
+      const result = await listHostSkills(
+        command,
+        options,
+        new AbortController().signal,
+      );
+      expect(result.providers[0]?.skills.map((skill) => skill.name)).toEqual([
+        "declared",
+      ]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toMatchObject({
+        pluginId: "provider-resolving",
+        providerId: "resolving",
+      });
+    }
+  });
+
+  it("cancels the resolver call when the listing is cancelled", async () => {
+    const fixture = await makeWorkspaceFixture();
+    const abort = new AbortController();
+    const cancel = vi.fn<PluginHost["cancel"]>(() => ({ cancelled: true }));
+    const call = vi.fn<PluginHost["call"]>(async () => {
+      abort.abort();
+      return { output: { skills: [], commands: [] } };
+    });
+    const { options } = listingOptions({ call, cancel });
+
+    await listHostSkills(
+      {
+        type: "host.list_skills",
+        cwd: fixture.cwd,
+        providers: [scan("resolving", {}, "provider-resolving")],
+        sharedRoots: { user: [], project: [] },
+        resolution: { contributedEnv: [], timeoutMs: 5_000 },
+      },
+      options,
+      abort.signal,
+    );
+
+    expect(cancel).toHaveBeenCalledWith({
+      type: "plugin.host.cancel",
+      pluginId: "provider-resolving",
+      generation: "gen-1",
+      callId: call.mock.calls[0]?.[0].callId,
+    });
+  });
+});
+
+describe("resolveSkillScanRoots + discoverSkills", () => {
+  it("classifies the declared provider roots only, leaving the bb project root to the workspace listing", async () => {
     const fixture = await makeWorkspaceFixture();
     const files = {
       "proj-bb": path.join(fixture.cwd, ".bb", "skills", "proj-bb", "SKILL.md"),
       "data-bb": path.join(fixture.dataDir, "skills", "data-bb", "SKILL.md"),
-      "builtin-bb": path.join(
-        fixture.builtinSkillsRootPath,
-        "builtin-bb",
-        "SKILL.md",
-      ),
-      "proj-claude": path.join(
+      "proj-agent": path.join(
         fixture.cwd,
-        ".claude",
+        ".agent",
         "skills",
-        "proj-claude",
+        "proj-agent",
         "SKILL.md",
       ),
-      "user-claude": path.join(
+      "user-agent": path.join(
         fixture.homeDir,
-        ".claude",
+        ".agent",
         "skills",
-        "user-claude",
+        "user-agent",
         "SKILL.md",
       ),
     };
@@ -114,58 +347,33 @@ describe("resolveSkillScanRoots + discoverSkills (claude-code)", () => {
       await writeSkill(filePath, name);
     }
 
-    const skills = await listSkills(fixture, "claude-code", fixture.cwd);
+    const skills = await listSkills(fixture, fixture.cwd, AGENT_SKILL_ROOTS);
 
-    expect(byName(skills, "proj-bb")).toEqual({
-      id: expect.stringMatching(/^skill_[a-f0-9]{64}$/u),
-      name: "proj-bb",
-      description: "proj-bb skill",
-      filePath: files["proj-bb"],
-      rootKind: "bb-project",
-      linked: false,
-    });
+    expect(byName(skills, "proj-bb")).toBeUndefined();
     expect(byName(skills, "data-bb")).toBeUndefined();
-    expect(byName(skills, "builtin-bb")).toBeUndefined();
-    expect(byName(skills, "proj-claude")?.rootKind).toBe("provider-project");
-    expect(byName(skills, "user-claude")?.rootKind).toBe("provider-user");
-    // Every record carries its absolute SKILL.md path.
-    expect(byName(skills, "user-claude")?.filePath).toBe(files["user-claude"]);
+    expect(byName(skills, "proj-agent")?.rootKind).toBe("provider-project");
+    expect(byName(skills, "user-agent")?.rootKind).toBe("provider-user");
+    expect(byName(skills, "user-agent")?.filePath).toBe(files["user-agent"]);
   });
 
-  it("keeps native skill IDs stable when the workspace root moves", async () => {
-    const firstRoot = path.join(tempRoot, "checkout-a", ".bb", "skills");
-    const secondRoot = path.join(tempRoot, "checkout-b", ".bb", "skills");
-    await writeSkill(path.join(firstRoot, "review", "SKILL.md"), "review");
-    await writeSkill(path.join(secondRoot, "review", "SKILL.md"), "review");
-
-    const [first] = await discoverSkills({
-      roots: [
-        {
-          rootPath: firstRoot,
-          shape: "skill",
-          namePrefix: "",
-          source: "skill",
-          origin: "project",
-          identitySeed: "bb-project",
-          rootKind: "bb-project",
-        },
-      ],
-    });
-    const [second] = await discoverSkills({
-      roots: [
-        {
-          rootPath: secondRoot,
-          shape: "skill",
-          namePrefix: "",
-          source: "skill",
-          origin: "project",
-          identitySeed: "bb-project",
-          rootKind: "bb-project",
-        },
-      ],
-    });
-
-    expect(first?.id).toBe(second?.id);
+  it("keeps a declared provider skill's ID stable when the workspace root moves", async () => {
+    const roots = skillRoots({ project: [declared(".agent/skills")] });
+    const ids: string[] = [];
+    for (const checkout of ["checkout-a", "checkout-b"]) {
+      const cwd = path.join(tempRoot, checkout);
+      await writeSkill(
+        path.join(cwd, ".agent", "skills", "review", "SKILL.md"),
+        "review",
+      );
+      const skills = await listSkills(
+        { cwd, dataDir: "", homeDir: path.join(tempRoot, "home") },
+        cwd,
+        roots,
+      );
+      ids.push(byName(skills, "review")?.id ?? "");
+    }
+    expect(ids[0]).toMatch(/^skill_/u);
+    expect(ids[0]).toBe(ids[1]);
   });
 
   it("drops project roots when cwd is null", async () => {
@@ -175,42 +383,20 @@ describe("resolveSkillScanRoots + discoverSkills (claude-code)", () => {
       "proj-bb",
     );
     await writeSkill(
-      path.join(fixture.dataDir, "skills", "data-bb", "SKILL.md"),
-      "data-bb",
-    );
-
-    const skills = await listSkills(fixture, "claude-code", null);
-
-    expect(byName(skills, "proj-bb")).toBeUndefined();
-    expect(byName(skills, "data-bb")).toBeUndefined();
-  });
-});
-
-describe("resolveSkillScanRoots + discoverSkills (codex)", () => {
-  it("classifies codex project/user roots", async () => {
-    const fixture = await makeWorkspaceFixture();
-    await writeSkill(
-      path.join(fixture.cwd, ".codex", "skills", "proj-codex", "SKILL.md"),
-      "proj-codex",
+      path.join(fixture.cwd, ".agent", "skills", "proj-agent", "SKILL.md"),
+      "proj-agent",
     );
     await writeSkill(
-      path.join(fixture.codexHome, "skills", "user-codex", "SKILL.md"),
-      "user-codex",
-    );
-    await writeSkill(
-      path.join(fixture.cwd, ".bb", "skills", "proj-bb", "SKILL.md"),
-      "proj-bb",
+      path.join(fixture.homeDir, ".agent", "skills", "user-agent", "SKILL.md"),
+      "user-agent",
     );
 
-    const skills = await listSkills(fixture, "codex", fixture.cwd);
+    const skills = await listSkills(fixture, null, AGENT_SKILL_ROOTS);
 
-    expect(byName(skills, "proj-codex")?.rootKind).toBe("provider-project");
-    expect(byName(skills, "user-codex")?.rootKind).toBe("provider-user");
-    // bb roots are shared across providers.
-    expect(byName(skills, "proj-bb")?.rootKind).toBe("bb-project");
+    expect(skills.map((skill) => skill.name)).toEqual(["user-agent"]);
   });
 
-  it("classifies repository and nested .agents roots as codex project skills", async () => {
+  it("classifies repository and nested ancestor roots as provider project skills with distinct IDs", async () => {
     const fixture = await makeWorkspaceFixture();
     const cwd = path.join(fixture.cwd, "packages", "app");
     await mkdir(path.join(fixture.cwd, ".git"), { recursive: true });
@@ -229,20 +415,6 @@ describe("resolveSkillScanRoots + discoverSkills (codex)", () => {
       path.join(cwd, ".agents", "skills", "nested-skill", "SKILL.md"),
       "nested-skill",
     );
-
-    const skills = await listSkills(fixture, "codex", cwd);
-
-    expect(byName(skills, "repository-skill")?.rootKind).toBe(
-      "provider-project",
-    );
-    expect(byName(skills, "nested-skill")?.rootKind).toBe("provider-project");
-  });
-
-  it("gives same-named .agents skills in different roots distinct IDs", async () => {
-    const fixture = await makeWorkspaceFixture();
-    const cwd = path.join(fixture.cwd, "packages", "app");
-    await mkdir(path.join(fixture.cwd, ".git"), { recursive: true });
-    await mkdir(cwd, { recursive: true });
     await writeSkill(
       path.join(fixture.cwd, ".agents", "skills", "review", "SKILL.md"),
       "review",
@@ -252,44 +424,94 @@ describe("resolveSkillScanRoots + discoverSkills (codex)", () => {
       "review",
     );
 
-    const skills = (await listSkills(fixture, "codex", cwd)).filter(
-      (skill) => skill.name === "review",
+    const skills = await listSkills(
+      fixture,
+      cwd,
+      skillRoots({
+        project: [declared(".agents/skills", { ancestors: true })],
+      }),
     );
 
-    expect(skills).toHaveLength(2);
-    expect(new Set(skills.map((skill) => skill.id)).size).toBe(2);
+    expect(byName(skills, "repository-skill")?.rootKind).toBe(
+      "provider-project",
+    );
+    expect(byName(skills, "nested-skill")?.rootKind).toBe("provider-project");
+    const reviews = skills.filter((skill) => skill.name === "review");
+    expect(reviews).toHaveLength(2);
+    expect(new Set(reviews.map((skill) => skill.id)).size).toBe(2);
   });
 
-  it("marks followed user skill directory and SKILL.md symlinks as linked", async () => {
+  it.each([false, true])(
+    "marks followed user skill directory and SKILL.md symlinks as linked (recursive: %s)",
+    async (recursive) => {
+      const fixture = await makeWorkspaceFixture();
+      const skillsRoot = path.join(fixture.homeDir, ".agent", "skills");
+      const linkedDirectoryTarget = path.join(tempRoot, "linked-skill-target");
+      await writeSkill(
+        path.join(linkedDirectoryTarget, "SKILL.md"),
+        "linked-directory",
+      );
+      await mkdir(skillsRoot, { recursive: true });
+      await symlink(
+        linkedDirectoryTarget,
+        path.join(skillsRoot, "linked-directory"),
+      );
+
+      const linkedFileTarget = path.join(tempRoot, "linked-skill-file.md");
+      await writeSkill(linkedFileTarget, "linked-file");
+      const linkedFileRoot = path.join(skillsRoot, "linked-file");
+      await mkdir(linkedFileRoot, { recursive: true });
+      await symlink(linkedFileTarget, path.join(linkedFileRoot, "SKILL.md"));
+      await writeSkill(path.join(skillsRoot, "plain", "SKILL.md"), "plain");
+
+      const skills = await listSkills(
+        fixture,
+        fixture.cwd,
+        skillRoots({ user: [declared(".agent/skills", { recursive })] }),
+      );
+
+      expect(byName(skills, "linked-directory")).toMatchObject({
+        filePath: path.join(skillsRoot, "linked-directory", "SKILL.md"),
+        linked: true,
+      });
+      expect(byName(skills, "linked-file")?.linked).toBe(true);
+      expect(byName(skills, "plain")?.linked).toBe(false);
+    },
+  );
+
+  it("classifies a prefixed declared root as a plugin root", async () => {
     const fixture = await makeWorkspaceFixture();
-    const skillsRoot = path.join(fixture.codexHome, "skills");
-    const linkedDirectoryTarget = path.join(tempRoot, "linked-skill-target");
     await writeSkill(
-      path.join(linkedDirectoryTarget, "SKILL.md"),
-      "linked-directory",
-    );
-    await mkdir(skillsRoot, { recursive: true });
-    await symlink(
-      linkedDirectoryTarget,
-      path.join(skillsRoot, "linked-directory"),
+      path.join(fixture.homeDir, "tools", "skills", "release", "SKILL.md"),
+      "release",
     );
 
-    const linkedFileTarget = path.join(tempRoot, "linked-skill-file.md");
-    await writeSkill(linkedFileTarget, "linked-file");
-    const linkedFileRoot = path.join(skillsRoot, "linked-file");
-    await mkdir(linkedFileRoot, { recursive: true });
-    await symlink(linkedFileTarget, path.join(linkedFileRoot, "SKILL.md"));
+    const skills = await listSkills(
+      fixture,
+      fixture.cwd,
+      skillRoots({
+        user: [declared("tools/skills", { namePrefix: "release-tools:" })],
+      }),
+    );
 
-    const skills = await listSkills(fixture, "codex", fixture.cwd);
-
-    expect(byName(skills, "linked-directory")?.linked).toBe(true);
-    expect(byName(skills, "linked-file")?.linked).toBe(true);
+    expect(byName(skills, "release-tools:release")).toMatchObject({
+      rootKind: "plugin",
+      filePath: path.join(
+        fixture.homeDir,
+        "tools",
+        "skills",
+        "release",
+        "SKILL.md",
+      ),
+    });
   });
-});
 
-describe("resolveSkillScanRoots + discoverSkills (shared roots)", () => {
-  it("classifies configured shared user and project roots", async () => {
+  it("classifies configured shared user and project roots without the bb project root", async () => {
     const fixture = await makeWorkspaceFixture();
+    await writeSkill(
+      path.join(fixture.cwd, ".bb", "skills", "bb-project-skill", "SKILL.md"),
+      "bb-project-skill",
+    );
     await writeSkill(
       path.join(
         fixture.homeDir,
@@ -305,21 +527,19 @@ describe("resolveSkillScanRoots + discoverSkills (shared roots)", () => {
       "project-shared",
     );
 
-    const skills = await discoverSkills({
-      roots: await resolveSkillScanRoots({
-        providerId: "bb-shared",
-        cwd: fixture.cwd,
-        homeDir: fixture.homeDir,
-        codexHome: fixture.codexHome,
-        nativeSkillRoots: {
-          user: [".agents/skills"],
-          project: [".agents/skills"],
-        },
+    const skills = await listSkills(
+      fixture,
+      fixture.cwd,
+      skillRoots({
+        user: [declared(".agents/skills")],
+        project: [declared(".agents/skills")],
       }),
-    });
+      "bb-shared",
+    );
 
     expect(byName(skills, "project-shared")?.rootKind).toBe("shared-project");
     expect(byName(skills, "user-shared")?.rootKind).toBe("shared-user");
+    expect(byName(skills, "bb-project-skill")).toBeUndefined();
   });
 
   it("discovers a project skill through a symlinked shared root", async () => {
@@ -335,28 +555,20 @@ describe("resolveSkillScanRoots + discoverSkills (shared roots)", () => {
       "dir",
     );
 
-    const skills = await discoverSkills({
-      roots: await resolveSkillScanRoots({
-        providerId: "bb-shared",
-        cwd: fixture.cwd,
-        homeDir: fixture.homeDir,
-        codexHome: fixture.codexHome,
-        nativeSkillRoots: {
-          user: [],
-          project: [".shared/skills"],
-        },
-      }),
-    });
+    const skills = await listSkills(
+      fixture,
+      fixture.cwd,
+      skillRoots({ project: [declared(".shared/skills")] }),
+      "bb-shared",
+    );
 
     expect(byName(skills, "linked-root")).toMatchObject({
       rootKind: "shared-project",
       linked: true,
     });
   });
-});
 
-describe("resolveSkillScanRoots + discoverSkills (acp-cursor)", () => {
-  it("classifies a skill through a symlinked .cursor/skills root", async () => {
+  it("classifies a skill through a symlinked recursive .cursor/skills root", async () => {
     const fixture = await makeWorkspaceFixture();
     await writeSkill(
       path.join(fixture.cwd, ".agents", "skills", "impeccable", "SKILL.md"),
@@ -369,14 +581,13 @@ describe("resolveSkillScanRoots + discoverSkills (acp-cursor)", () => {
       "dir",
     );
 
-    const skills = await discoverSkills({
-      roots: await resolveSkillScanRoots({
-        providerId: "acp-cursor",
-        cwd: fixture.cwd,
-        homeDir: fixture.homeDir,
-        codexHome: fixture.codexHome,
+    const skills = await listSkills(
+      fixture,
+      fixture.cwd,
+      skillRoots({
+        project: [declared(".cursor/skills", { recursive: true })],
       }),
-    });
+    );
 
     expect(skills.filter((skill) => skill.name === "impeccable")).toHaveLength(
       1,
@@ -392,6 +603,165 @@ describe("resolveSkillScanRoots + discoverSkills (acp-cursor)", () => {
         "SKILL.md",
       ),
     });
+  });
+});
+
+describe("discoverSkills marks the linked flag per root shape", () => {
+  const USER_SKILL_ROOT = {
+    namePrefix: "",
+    source: "skill",
+    origin: "user",
+    identitySeed: "provider-user",
+    rootKind: "provider-user",
+  } as const;
+
+  async function writeSkillTarget(name: string): Promise<string> {
+    const target = path.join(tempRoot, "targets", `${name}.md`);
+    await writeSkill(target, name);
+    return target;
+  }
+
+  async function discoverRoot(
+    root: SkillScanRoot,
+  ): Promise<[name: string, linked: boolean, filePath: string][]> {
+    const skills = await discoverSkills({ roots: [root] });
+    return skills.map((skill) => [skill.name, skill.linked, skill.filePath]);
+  }
+
+  it("skill-directory: the root directory or its SKILL.md being a symlink", async () => {
+    const plainRoot = path.join(tempRoot, "plain-dir");
+    await writeSkill(path.join(plainRoot, "SKILL.md"), "plain-dir");
+    const linkedRoot = path.join(tempRoot, "linked-dir");
+    await symlink(plainRoot, linkedRoot, "dir");
+    const fileLinkedRoot = path.join(tempRoot, "file-linked-dir");
+    await mkdir(fileLinkedRoot, { recursive: true });
+    await symlink(
+      await writeSkillTarget("file-linked-dir"),
+      path.join(fileLinkedRoot, "SKILL.md"),
+    );
+
+    for (const [rootPath, linked] of [
+      [plainRoot, false],
+      [linkedRoot, true],
+      [fileLinkedRoot, true],
+    ] as const) {
+      expect(
+        await discoverRoot({
+          ...USER_SKILL_ROOT,
+          shape: "skill-directory",
+          rootPath,
+        }),
+      ).toEqual([
+        [path.basename(rootPath), linked, path.join(rootPath, "SKILL.md")],
+      ]);
+    }
+  });
+
+  it("skill-file: the SKILL.md itself being a symlink", async () => {
+    const plainFile = path.join(tempRoot, "plugin", "SKILL.md");
+    await writeSkill(plainFile, "plain-plugin");
+    const linkedFile = path.join(tempRoot, "plugin-linked", "SKILL.md");
+    await mkdir(path.dirname(linkedFile), { recursive: true });
+    await symlink(await writeSkillTarget("linked-plugin"), linkedFile);
+
+    for (const [filePath, name, linked] of [
+      [plainFile, "plain-plugin", false],
+      [linkedFile, "linked-plugin", true],
+    ] as const) {
+      expect(
+        await discoverRoot({
+          ...USER_SKILL_ROOT,
+          shape: "skill-file",
+          filePath,
+          fallbackName: "unused-fallback",
+        }),
+      ).toEqual([[name, linked, filePath]]);
+    }
+  });
+
+  it("skill-recursive: the root or a followed nested link being a symlink", async () => {
+    const plainRoot = path.join(tempRoot, "recursive");
+    await writeSkill(
+      path.join(plainRoot, "category", "nested", "SKILL.md"),
+      "nested",
+    );
+    await writeSkill(
+      path.join(tempRoot, "nested-link-target", "SKILL.md"),
+      "through-nested-link",
+    );
+    await symlink(
+      path.join(tempRoot, "nested-link-target"),
+      path.join(plainRoot, "linked-category"),
+      "dir",
+    );
+    const linkedRoot = path.join(tempRoot, "recursive-linked");
+    await symlink(plainRoot, linkedRoot, "dir");
+
+    for (const [rootPath, linked] of [
+      [plainRoot, false],
+      [linkedRoot, true],
+    ] as const) {
+      expect(
+        await discoverRoot({
+          ...USER_SKILL_ROOT,
+          shape: "skill-recursive",
+          rootPath,
+        }),
+      ).toEqual([
+        [
+          "nested",
+          linked,
+          path.join(rootPath, "category", "nested", "SKILL.md"),
+        ],
+        [
+          "linked-category",
+          true,
+          path.join(rootPath, "linked-category", "SKILL.md"),
+        ],
+      ]);
+    }
+  });
+
+  it("skill: the root, the skill entry, or its SKILL.md being a symlink", async () => {
+    const rootPath = path.join(tempRoot, "skills");
+    await writeSkill(path.join(rootPath, "plain", "SKILL.md"), "plain");
+    await writeSkill(
+      path.join(tempRoot, "entry-target", "SKILL.md"),
+      "entry-linked",
+    );
+    await symlink(
+      path.join(tempRoot, "entry-target"),
+      path.join(rootPath, "entry-linked"),
+      "dir",
+    );
+    await mkdir(path.join(rootPath, "file-linked"), { recursive: true });
+    await symlink(
+      await writeSkillTarget("file-linked"),
+      path.join(rootPath, "file-linked", "SKILL.md"),
+    );
+    const linkedRoot = path.join(tempRoot, "skills-linked");
+    await symlink(rootPath, linkedRoot, "dir");
+
+    expect(
+      await discoverRoot({ ...USER_SKILL_ROOT, shape: "skill", rootPath }),
+    ).toEqual([
+      ["entry-linked", true, path.join(rootPath, "entry-linked", "SKILL.md")],
+      ["file-linked", true, path.join(rootPath, "file-linked", "SKILL.md")],
+      ["plain", false, path.join(rootPath, "plain", "SKILL.md")],
+    ]);
+    expect(
+      (
+        await discoverRoot({
+          ...USER_SKILL_ROOT,
+          shape: "skill",
+          rootPath: linkedRoot,
+        })
+      ).map(([name, linked]) => [name, linked]),
+    ).toEqual([
+      ["entry-linked", true],
+      ["file-linked", true],
+      ["plain", true],
+    ]);
   });
 });
 
@@ -473,10 +843,8 @@ describe("deleteHostSkill", () => {
 
   it("refuses a skill symlinked outside the bb root after realpath", async () => {
     const fixture = await makeWorkspaceFixture();
-    // A real skill dir living outside any bb root.
     const outside = path.join(tempRoot, "outside", "secret");
     await writeSkill(path.join(outside, "SKILL.md"), "secret");
-    // A symlink inside the bb-user root pointing at it.
     const skillsRoot = path.join(fixture.dataDir, "skills");
     await mkdir(skillsRoot, { recursive: true });
     await symlink(outside, path.join(skillsRoot, "link"));
@@ -493,7 +861,6 @@ describe("deleteHostSkill", () => {
         { dataDir: fixture.dataDir },
       ),
     ).rejects.toMatchObject({ code: "skill_outside_root" });
-    // The real target survives the refusal.
     expect(
       await stat(path.join(outside, "SKILL.md")).catch(() => null),
     ).not.toBeNull();
@@ -502,7 +869,6 @@ describe("deleteHostSkill", () => {
   it("refuses a skill symlinked to a sibling inside the same root", async () => {
     const fixture = await makeWorkspaceFixture();
     const skillsRoot = path.join(fixture.dataDir, "skills");
-    // A real sibling skill, and a symlink that resolves to it.
     await writeSkill(path.join(skillsRoot, "real", "SKILL.md"), "real");
     await symlink(
       path.join(skillsRoot, "real"),
@@ -521,7 +887,6 @@ describe("deleteHostSkill", () => {
         { dataDir: fixture.dataDir },
       ),
     ).rejects.toMatchObject({ code: "skill_outside_root" });
-    // The sibling the alias pointed at is untouched.
     expect(
       await stat(path.join(skillsRoot, "real", "SKILL.md")).catch(() => null),
     ).not.toBeNull();

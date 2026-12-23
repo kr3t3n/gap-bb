@@ -1,34 +1,45 @@
+import { AppPanelTabsPublisher } from "@/lib/app-panel-tabs";
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useState,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { atom, useAtom, useAtomValue, useStore } from "jotai";
+import { atom, useAtom } from "jotai";
 import { atomFamily } from "jotai-family";
-import type { Host, JsonValue } from "@bb/domain";
-import { jsonValueSchema } from "@bb/domain";
-import type { ExperimentalPluginFixedTabDeclaration } from "@get-bb/plugin-sdk";
+import type { Host } from "@bb/domain";
+import { PluginTabScope, usePluginTabs } from "./PluginTabs";
+import type { PluginNavTabSlot } from "@/lib/plugin-slots";
+import {
+  createPanelActionDestination,
+  runPluginPanelAction,
+} from "./PluginPanelActions";
 import { Button } from "@bb/shared-ui/button";
-import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@bb/shared-ui/chrome-style-tokens";
-import { COARSE_POINTER_HEADER_ICON_BUTTON_CLASS } from "@bb/shared-ui/coarse-pointer-sizing";
+import { cn } from "@bb/shared-ui/lib/utils";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { Icon } from "@bb/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@bb/shared-ui/tooltip";
-import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
-import { PluginIcon } from "@/components/plugin/PluginIcon";
-import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
-import { getRightPanelToggleIconName } from "@/components/secondary-panel/panelToggleControlState";
+import {
+  useAppCommandFocusedPluginPage,
+  useAppCommandHandler,
+} from "@/components/commands/AppCommandProvider";
+import { PluginItemIcon } from "@/components/plugin/PluginIcon";
+import {
+  RIGHT_PANEL_TOGGLE_BUTTON_CLASS,
+  RIGHT_PANEL_TOGGLE_ICON_NAME,
+} from "@/components/secondary-panel/panelToggleControlState";
 import { SecondaryPanelLayout } from "@/components/secondary-panel/SecondaryPanelLayout";
+import { getPluginPageSecondaryPanelWidthPercentAtom } from "@/components/secondary-panel/threadSecondaryPanelAtoms";
 import {
   LazyBrowserTabDeck,
   LazyHostScopedFilePreviewTabContent,
   LazyNewTabPage,
   LazyThreadSecondaryPanel,
+  preloadThreadSecondaryPanel,
   LazyThreadStorageFilePreviewTabContent,
+  LazyAttachmentFilePreviewTabContent,
   LazyThreadTerminalPanel,
   LazyWorkspaceFilePreviewTabContent,
 } from "@/components/secondary-panel/lazySecondaryPanelComponents";
@@ -42,46 +53,48 @@ import {
   useReconciledFixedPanelTabsState,
   useUpdateFixedPanelTabsState,
 } from "@/lib/fixed-panel-tabs";
-import type { TerminalCreateTarget } from "@bb/server-contract";
 import {
   createPluginPageFixedPanelTab,
-  createTerminalFixedPanelTab,
   type PluginPageFixedPanelTab,
   type SecondaryFileFixedPanelTab,
   type TerminalFixedPanelTab,
 } from "@/lib/fixed-panel-tabs-state";
-import { createFileOpenerOriginalTab } from "./file-opener-tabs";
+import {
+  createFileOpenerOriginalTab,
+  type FileOpenerOriginalTab,
+} from "./file-opener-tabs";
 import { activateSecondaryPanelTabInState } from "@bb/client-core";
 import {
-  useCloseTerminal,
-  useCreateTerminal,
+  terminalQueryScopeForTarget,
   useTerminals,
 } from "@/hooks/queries/thread-terminal-queries";
+import { usePanelBrowser } from "@/components/secondary-panel/usePanelBrowser";
+import { usePanelFiles } from "@/components/secondary-panel/usePanelFiles";
+import { usePanelTerminals } from "@/components/secondary-panel/usePanelTerminals";
+import { usePendingTerminalIds } from "@/components/thread/terminal/pending-terminals";
 import { useHosts } from "@/hooks/queries/host-queries";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import {
-  getDesktopBrowserApi,
   isDesktopBrowserAvailable,
+  MACOS_TITLE_BAR_TRAILING_TOGGLE_CLASS,
 } from "@/lib/bb-desktop";
-import { getBrowserUrlHost } from "@/lib/browser-url";
-import { isRoutePath } from "@/lib/route-paths";
+import { useIsSidebarFramed } from "@/components/ui/sidebar.js";
 import { UrlOpenRoutingProvider } from "@/lib/url-open-routing";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
+import { usePluginSlotKind } from "@/lib/plugin-slots";
 import {
-  AppNavigationHostProvider,
-  type AppFilePreviewIntent,
+  AppNavigationHostCapture,
+  AppNavigationSurfaceProvider,
+  useAppNavigationHostRef,
 } from "@/lib/app-navigation-host";
+import { useBindPluginActionContext } from "@/lib/plugin-action-context-provider";
 import {
-  AppFixedTabTargetProvider,
+  FixedTabTargetScope,
   getPluginFixedTabOwnerId,
-  openAppFixedTabFromDestinations,
+  useAppPanelController,
+  useSetFixedTabTarget,
   type AppFixedTabDestination,
-  type AppFixedTabTargetState,
 } from "@/lib/app-fixed-tab-navigation";
-import {
-  normalizeExperimentalFileOpenOptions,
-  toFilePreviewLineRange,
-} from "@/lib/live-file-navigation";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import {
   resolveTerminalHost,
@@ -89,27 +102,22 @@ import {
 } from "@/components/secondary-panel/TerminalHostSelector";
 import { getPluginPagePanelStateId } from "./plugin-page-panel-state";
 import { PluginPanelTabContent } from "./PluginPanelActions";
+import { PluginDetailRouteNavigationProvider } from "@/components/ui/app-route-anchor";
+import { PluginDetailTabContent } from "./plugin-detail-navigation";
+import {
+  NO_WORKSPACE_TAGS,
+  usePanelTabPresenter,
+} from "@/components/secondary-panel/usePanelTabPresenter";
 
-const TERMINAL_COLS = 100;
-const TERMINAL_ROWS = 30;
 const EMPTY_TERMINAL_HOSTS: readonly Host[] = [];
-const RIGHT_PANEL_TOGGLE_CLASS = `${COARSE_POINTER_HEADER_ICON_BUTTON_CLASS} ${CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS}`;
 
 const compactDrawerOpenAtomFamily = atomFamily((_panelStateId: string) =>
   atom(false),
-);
-interface FixedTabSessionTarget {
-  sequence: number;
-  target: JsonValue;
-}
-const fixedTabTargetAtomFamily = atomFamily((_targetId: string) =>
-  atom<FixedTabSessionTarget | null>(null),
 );
 
 function PluginFixedTabContent({
   fixedTabOwnerId,
   isOpen,
-  panelGeneration,
   panelId,
   panelStateId,
   pluginId,
@@ -118,53 +126,64 @@ function PluginFixedTabContent({
 }: {
   fixedTabOwnerId: string;
   isOpen: boolean;
-  panelGeneration: number;
   panelId: string;
   panelStateId: string;
   pluginId: string;
-  registration: ExperimentalPluginFixedTabDeclaration;
+  registration: Extract<PluginNavTabSlot, { availability: "fixed" }>;
   subPath: string;
 }) {
-  const targetStore = useStore();
-  const targetAtom = fixedTabTargetAtomFamily(
-    `${panelStateId}\0${registration.id}`,
-  );
-  const targetSnapshot = useAtomValue(targetAtom);
-  const targetState = useMemo<AppFixedTabTargetState | null>(() => {
-    if (targetSnapshot === null) return null;
-    const { sequence } = targetSnapshot;
-    return {
-      ...targetSnapshot,
-      ownerId: fixedTabOwnerId,
-      tabId: registration.id,
-      clear: () => {
-        targetStore.set(targetAtom, (current) =>
-          current?.sequence === sequence ? null : current,
-        );
-      },
-    };
-  }, [
-    fixedTabOwnerId,
-    registration.id,
-    targetAtom,
-    targetSnapshot,
-    targetStore,
-  ]);
   if (!isOpen) return null;
   const FixedTabComponent = registration.component;
   return (
-    <PluginSlotMount
-      key={`${pluginId}/${panelId}/${registration.id}/${panelGeneration}`}
-      pluginId={pluginId}
-      slotKind="navPanelFixedTab"
-      slotId={registration.id}
-      instanceId={panelId}
+    <PluginTabScope
+      slot={registration}
+      instanceId={`nav-panel/${pluginId}/${panelId}`}
     >
-      <AppFixedTabTargetProvider state={targetState}>
+      <FixedTabTargetScope
+        ownerId={fixedTabOwnerId}
+        tabId={registration.id}
+        targetKey={`${panelStateId}\0${registration.id}`}
+      >
         <FixedTabComponent subPath={subPath} />
-      </AppFixedTabTargetProvider>
-    </PluginSlotMount>
+      </FixedTabTargetScope>
+    </PluginTabScope>
   );
+}
+
+function renderFileOpenerOriginalTabContent(
+  tab: FileOpenerOriginalTab,
+  isOpen: boolean,
+): ReactNode {
+  switch (tab.kind) {
+    case "workspace-file-preview":
+      return tab.environmentId === null ? null : (
+        <LazyWorkspaceFilePreviewTabContent
+          activePath={tab.path}
+          environmentId={tab.environmentId}
+          isPanelOpen={isOpen}
+          lineRange={tab.lineRange}
+          source={tab.source}
+        />
+      );
+    case "host-file-preview":
+      return tab.hostId === null ? null : (
+        <LazyHostScopedFilePreviewTabContent
+          activePath={tab.path}
+          hostId={tab.hostId}
+          isPanelOpen={isOpen}
+          lineRange={tab.lineRange}
+        />
+      );
+    case "thread-storage-file-preview":
+      return tab.threadId === null ? null : (
+        <LazyThreadStorageFilePreviewTabContent
+          activePath={tab.path}
+          isPanelOpen={isOpen}
+          lineRange={tab.lineRange}
+          threadId={tab.threadId}
+        />
+      );
+  }
 }
 
 function findPluginRightPanelTogglePortal(
@@ -183,15 +202,6 @@ function findPluginRightPanelTogglePortal(
   return null;
 }
 
-function terminalScope(target: TerminalCreateTarget | null) {
-  if (target?.kind !== "host_path") return target;
-  return {
-    kind: "host_path" as const,
-    hostId: target.hostId,
-    ...(target.cwd === null ? {} : { cwd: target.cwd }),
-  };
-}
-
 export function PluginPanelRightPanelHost({
   children,
   panelPath,
@@ -207,12 +217,42 @@ export function PluginPanelRightPanelHost({
   flushPageInsets?: boolean;
   paneId?: string;
 }) {
-  const { navPanels } = usePluginSlots();
+  const navPanels = usePluginSlotKind("navPanels");
   const panel =
     navPanels.find(
       (candidate) =>
         candidate.pluginId === pluginId && candidate.path === panelPath,
     ) ?? null;
+  const awaitedPluginIds = useMemo(() => [pluginId], [pluginId]);
+  const registeredTabs = usePluginTabs(
+    panel === null
+      ? null
+      : { kind: "nav-panel", panelId: panel.id, pluginId, subPath },
+    awaitedPluginIds,
+  );
+  const pageTabs = useMemo(
+    () =>
+      registeredTabs.slots.filter(
+        (tab): tab is PluginNavTabSlot => tab.context.kind === "nav-panel",
+      ),
+    [registeredTabs.slots],
+  );
+  const pageFixedTabs = useMemo(
+    () =>
+      pageTabs.filter(
+        (tab): tab is Extract<PluginNavTabSlot, { availability: "fixed" }> =>
+          tab.availability === "fixed",
+      ),
+    [pageTabs],
+  );
+  const pageActions = useMemo(
+    () =>
+      pageTabs.filter(
+        (tab): tab is Extract<PluginNavTabSlot, { availability: "action" }> =>
+          tab.availability === "action",
+      ),
+    [pageTabs],
+  );
   const paneContext = useOptionalPaneContext();
   const isFocused = paneContext?.isFocused ?? true;
   const isHostedBySplitWorkspace = paneContext?.secondaryPanelHost != null;
@@ -225,27 +265,31 @@ export function PluginPanelRightPanelHost({
   });
   const fixedViewTabs = useMemo<readonly PluginPageFixedPanelTab[]>(
     () =>
-      (panel?.experimental_fixedTabs ?? []).map((fixedTab) =>
+      pageFixedTabs.map((fixedTab) =>
         createPluginPageFixedPanelTab({
           fixedTabId: fixedTab.id,
           pageId: panel?.id ?? panelPath,
           pluginId,
         }),
       ),
-    [panel, panelPath, pluginId],
+    [pageFixedTabs, panel, panelPath, pluginId],
   );
   const panelState = useReconciledFixedPanelTabsState({
     fixedTabs: fixedViewTabs,
-    isAuthoritative: panel !== null,
+    isAuthoritative: registeredTabs.isReady,
     openFirstFixedTabWhenEmpty: true,
     panelStateId,
     syncThreadId: null,
   });
   const updatePanelState = useUpdateFixedPanelTabsState(panelStateId, null);
   const closePersistedPanel = useCloseFixedSecondaryPanel(panelStateId, null);
+  const [isPanelFullPage, setIsPanelFullPage] = useState(false);
   const [isCompactDrawerOpen, setCompactDrawerOpen] = useAtom(
     compactDrawerOpenAtomFamily(panelStateId),
   );
+  const closeCompactDrawer = useCallback(() => {
+    setCompactDrawerOpen(false);
+  }, [setCompactDrawerOpen]);
   const isCompactViewport = useIsCompactViewport();
   const isOpen = isCompactViewport
     ? isCompactDrawerOpen
@@ -254,16 +298,17 @@ export function PluginPanelRightPanelHost({
     panelState.secondary.tabs.find(
       (tab) => tab.id === panelState.secondary.activeTabId,
     ) ?? null;
+  const isPluginDetailActive = activeTab?.kind === "plugin-detail";
   const activeTerminalTab: TerminalFixedPanelTab | null =
     activeTab?.kind === "terminal" && activeTab.target !== undefined
       ? activeTab
       : null;
   const activeTerminalTarget = activeTerminalTab?.target ?? null;
   const activeTerminalQuery = useTerminals(
-    terminalScope(activeTerminalTarget),
-    {
-      enabled: isOpen && activeTerminalTarget !== null,
-    },
+    activeTerminalTarget === null
+      ? null
+      : terminalQueryScopeForTarget(activeTerminalTarget),
+    { enabled: isOpen },
   );
   const terminalSessions = activeTerminalQuery.data?.sessions;
   const terminalsById = useMemo(
@@ -271,13 +316,18 @@ export function PluginPanelRightPanelHost({
       new Map((terminalSessions ?? []).map((session) => [session.id, session])),
     [terminalSessions],
   );
+  const pendingTerminalIds = usePendingTerminalIds();
   const {
     activateTab,
     activeBrowserTab,
     browserTabs,
     closeTab,
     openTab,
+    openPluginDetail,
+    openPluginPanel,
     orderedSecondaryFileTabs,
+    renamePluginDetailTab,
+    reopenClosedTab,
     reorderTab,
     updateBrowserTab,
   } = useThreadFileTabs({
@@ -285,12 +335,11 @@ export function PluginPanelRightPanelHost({
     syncThreadId: null,
     environmentId: null,
     fileOwnerThreadId: null,
+    onCloseLastTab: closeCompactDrawer,
     preserveWorkspaceTabsAcrossContexts: true,
     storageFiles: undefined,
     terminalSessions: undefined,
   });
-  const createTerminal = useCreateTerminal();
-  const { mutateAsync: closeTerminal } = useCloseTerminal();
   const hostsQuery = useHosts();
   const primaryHostId = useSystemConfig().data?.primaryHostId ?? null;
   const [preferredTerminalHostId, setPreferredTerminalHostId] = useState<
@@ -313,7 +362,8 @@ export function PluginPanelRightPanelHost({
       activeTerminalQuery.isLoading ||
       activeTerminalQuery.error !== null ||
       terminalSessions === undefined ||
-      terminalsById.has(activeTerminalTab.terminalId)
+      terminalsById.has(activeTerminalTab.terminalId) ||
+      pendingTerminalIds.starting.has(activeTerminalTab.terminalId)
     ) {
       return;
     }
@@ -323,13 +373,14 @@ export function PluginPanelRightPanelHost({
     activeTerminalQuery.isLoading,
     activeTerminalTab,
     closeTab,
+    pendingTerminalIds,
     terminalSessions,
     terminalsById,
   ]);
 
   useEffect(() => {
-    setCompactDrawerOpen(false);
-  }, [setCompactDrawerOpen, subPath]);
+    closeCompactDrawer();
+  }, [closeCompactDrawer, subPath]);
 
   const revealPanel = useCallback(() => {
     if (isCompactViewport) {
@@ -341,14 +392,22 @@ export function PluginPanelRightPanelHost({
       secondary: { ...state.secondary, isOpen: true },
     }));
   }, [isCompactViewport, setCompactDrawerOpen, updatePanelState]);
-  const targetStore = useStore();
+  const openPluginDetailTab = useCallback(
+    (detailKey: string) => {
+      openPluginDetail({ detailKey, title: detailKey });
+      revealPanel();
+      return true;
+    },
+    [openPluginDetail, revealPanel],
+  );
+  const setFixedTabTarget = useSetFixedTabTarget();
   const fixedTabOwnerId = getPluginFixedTabOwnerId(
     pluginId,
     panel?.id ?? panelPath,
   );
   const fixedTabDestinations = useMemo<readonly AppFixedTabDestination[]>(
     () =>
-      (panel?.experimental_fixedTabs ?? []).flatMap((registration) => {
+      pageFixedTabs.flatMap((registration) => {
         const tab = fixedViewTabs.find(
           (candidate) => candidate.fixedTabId === registration.id,
         );
@@ -359,32 +418,17 @@ export function PluginPanelRightPanelHost({
               ownerId: fixedTabOwnerId,
               tabId: registration.id,
             },
+            panelTabId: () => tab.id,
             open: (target) => {
-              if (target !== undefined) {
-                const result = jsonValueSchema.safeParse(target);
-                if (
-                  !result.success ||
-                  registration.experimental_target === undefined
-                ) {
-                  return false;
-                }
-                try {
-                  if (!registration.experimental_target.validate(result.data)) {
-                    return false;
-                  }
-                } catch {
-                  return false;
-                }
-                targetStore.set(
-                  fixedTabTargetAtomFamily(
-                    `${panelStateId}\0${registration.id}`,
-                  ),
-                  (current) => ({
-                    sequence: (current?.sequence ?? 0) + 1,
-                    target: result.data,
-                  }),
-                );
-              }
+              if (
+                target !== undefined &&
+                !setFixedTabTarget(
+                  `${panelStateId}\0${registration.id}`,
+                  registration.experimental_target,
+                  target,
+                )
+              )
+                return false;
               updatePanelState((state) =>
                 activateSecondaryPanelTabInState(state, tab.id),
               );
@@ -398,85 +442,130 @@ export function PluginPanelRightPanelHost({
       fixedViewTabs,
       fixedTabOwnerId,
       panelStateId,
-      panel?.experimental_fixedTabs,
+      pageFixedTabs,
       revealPanel,
-      targetStore,
+      setFixedTabTarget,
       updatePanelState,
     ],
   );
-  const openFixedTab = useCallback(
-    (intent: Parameters<typeof openAppFixedTabFromDestinations>[1]) =>
-      openAppFixedTabFromDestinations(fixedTabDestinations, intent),
-    [fixedTabDestinations],
-  );
-  const openFilePreview = useCallback(
-    (intent: AppFilePreviewIntent) => {
-      const normalized = normalizeExperimentalFileOpenOptions(intent);
-      if (normalized === null || panel === null) return false;
-      const lineRange = toFilePreviewLineRange(normalized.location);
-      const { target } = normalized;
-      const tab =
-        target.kind === "workspace"
-          ? openTab(
-              {
-                kind: "workspace-file-preview",
-                environmentId: target.environmentId,
-                tab: {
-                  lineRange,
-                  path: target.path,
-                  source: { kind: "working-tree" },
-                  statusLabel: null,
-                },
-              },
-              { viewer: intent.viewer },
-            )
-          : target.kind === "host"
-            ? openTab(
-                {
-                  kind: "host-file-preview",
-                  hostId: target.hostId,
-                  tab: { lineRange, path: target.path },
-                },
-                { viewer: intent.viewer },
-              )
-            : openTab(
-                {
-                  kind: "thread-storage-file-preview",
-                  threadId: target.threadId,
-                  tab: { lineRange, path: target.path },
-                },
-                { viewer: intent.viewer },
-              );
-      if (tab === null) return false;
-      revealPanel();
-      return true;
-    },
-    [openTab, panel, revealPanel],
-  );
-  const navigationCapabilities = useMemo(
-    () => ({ openFilePreview, openFixedTab }),
-    [openFilePreview, openFixedTab],
+  const panelDestinations = useMemo(
+    () => [
+      ...fixedTabDestinations,
+      ...pageActions.map((action) => ({
+        ...createPanelActionDestination({
+          action,
+          openPluginPanel: (args) => {
+            openPluginPanel(args);
+            revealPanel();
+          },
+        }),
+        tab: { ownerId: fixedTabOwnerId, tabId: action.id },
+      })),
+    ],
+    [
+      fixedTabDestinations,
+      pageActions,
+      openPluginPanel,
+      revealPanel,
+      fixedTabOwnerId,
+    ],
   );
   const hidePanel = useCallback(() => {
+    setIsPanelFullPage(false);
     if (isCompactViewport) {
-      setCompactDrawerOpen(false);
+      closeCompactDrawer();
       return;
     }
     closePersistedPanel();
-  }, [closePersistedPanel, isCompactViewport, setCompactDrawerOpen]);
+  }, [closeCompactDrawer, closePersistedPanel, isCompactViewport]);
+  const tabContext = useMemo(
+    () => ({ kind: "nav-panel" as const, panelId: panel?.id ?? panelPath }),
+    [panel?.id, panelPath],
+  );
+  const panelController = useAppPanelController({
+    activeTabId: isOpen ? (activeTab?.id ?? null) : null,
+    close: hidePanel,
+    destinations: panelDestinations,
+  });
+  const surfaceHost = useAppNavigationHostRef();
+  const bindPluginActionContext = useBindPluginActionContext();
+  const pluginActions = useMemo(
+    () =>
+      pageActions.map((action) => ({
+        id: `plugin-action:${action.pluginId}:${action.id}`,
+        pluginId: action.pluginId,
+        icon: action.icon,
+        title: action.title,
+        tooltip: action.tooltip,
+        onSelect: () => {
+          if (panel === null) return;
+          runPluginPanelAction({
+            action,
+            context: {
+              kind: "nav-panel",
+              pluginId,
+              panelId: panel.id,
+              subPath,
+            },
+            actionContext: bindPluginActionContext(
+              action.pluginId,
+              () => surfaceHost.current,
+            ),
+          });
+        },
+      })),
+    [
+      bindPluginActionContext,
+      pageActions,
+      panel,
+      pluginId,
+      subPath,
+      surfaceHost,
+    ],
+  );
+  const panelFiles = usePanelFiles({
+    available: panel !== null,
+    openTab,
+    reveal: revealPanel,
+    scope: null,
+  });
+  const openLiveFilePreview = panelFiles.openFilePreview;
+  const acceptsSession = () => panel !== null;
+  const terminals = usePanelTerminals({
+    panelStateId,
+    syncThreadId: null,
+    createTarget:
+      panel !== null && selectedTerminalHost?.status === "connected"
+        ? { kind: "host_path", hostId: selectedTerminalHost.id, cwd: null }
+        : null,
+    isFocused,
+    acceptsSession,
+    tabsCarryTarget: true,
+    reveal: revealPanel,
+    onCloseLastTab: closeCompactDrawer,
+  });
+  const navigationCapabilities = useMemo(
+    () => ({
+      openFilePreview: openLiveFilePreview,
+      panel: panelController,
+      openTerminal: terminals.open,
+    }),
+    [panelController, openLiveFilePreview, terminals.open],
+  );
   const openNewTab = useCallback(() => {
     openTab({ kind: "new-tab" });
     revealPanel();
   }, [openTab, revealPanel]);
   const togglePanel = useCallback(() => {
     if (isOpen) {
-      hidePanel();
+      panelController.close();
       return;
     }
     if (activeTab === null) openTab({ kind: "new-tab" });
     revealPanel();
-  }, [activeTab, hidePanel, isOpen, openTab, revealPanel]);
+  }, [activeTab, isOpen, openTab, panelController, revealPanel]);
 
+  useAppCommandFocusedPluginPage(pluginId, isFocused && panel !== null);
   useAppCommandHandler("panel.toggle", () => {
     if (!isFocused || panel === null) return false;
     togglePanel();
@@ -487,139 +576,63 @@ export function PluginPanelRightPanelHost({
     openNewTab();
     return true;
   });
-
-  const [togglePortalTarget, setTogglePortalTarget] =
-    useState<HTMLElement | null>(null);
-  useLayoutEffect(() => {
-    setTogglePortalTarget(findPluginRightPanelTogglePortal(panelStateId));
-  }, [panel, panelStateId]);
-
-  const openBrowser = useCallback(
-    (url = "") => {
-      if (!isDesktopBrowserAvailable()) return;
-      openTab({ kind: "browser", url });
-      revealPanel();
-    },
-    [openTab, revealPanel],
-  );
-  const browserTabIds = useMemo(
-    () => new Set(browserTabs.map((tab) => tab.id)),
-    [browserTabs],
-  );
-  useEffect(() => {
-    const browserApi = getDesktopBrowserApi();
-    if (browserApi === null) return;
-    if (browserApi.onScopedOpenTab) {
-      return browserApi.onScopedOpenTab(({ tabId, url }) => {
-        if (browserTabIds.has(tabId)) openBrowser(url);
-      });
-    }
-    if (activeBrowserTab === null || !isFocused) return;
-    return browserApi.onOpenTab(({ url }) => {
-      if (!isRoutePath({ path: url })) openBrowser(url);
-    });
-  }, [activeBrowserTab, browserTabIds, isFocused, openBrowser]);
-
-  const startTerminal = useCallback(
-    (target: TerminalCreateTarget, replaceNewTabId?: string) => {
-      if (createTerminal.isPending) return;
-      void createTerminal
-        .mutateAsync({
-          cols: TERMINAL_COLS,
-          rows: TERMINAL_ROWS,
-          target,
-        })
-        .then((session) => {
-          const tab = createTerminalFixedPanelTab({
-            terminalId: session.id,
-            target,
-          });
-          updatePanelState((state) => {
-            const tabs = state.secondary.tabs.filter(
-              (candidate) =>
-                candidate.id !==
-                  (replaceNewTabId ?? state.secondary.activeTabId) ||
-                candidate.kind !== "new-tab",
-            );
-            return {
-              ...state,
-              secondary: {
-                ...state.secondary,
-                tabs: [...tabs, tab],
-                activeTabId: tab.id,
-                isOpen: isCompactViewport ? state.secondary.isOpen : true,
-              },
-            };
-          });
-          revealPanel();
-        })
-        .catch(() => undefined);
-    },
-    [createTerminal, isCompactViewport, revealPanel, updatePanelState],
-  );
-  const startSelectedTerminal = useCallback(
-    (replaceNewTabId?: string) => {
-      if (selectedTerminalHost?.status !== "connected") return;
-      startTerminal(
-        {
-          kind: "host_path",
-          hostId: selectedTerminalHost.id,
-          cwd: null,
-        },
-        replaceNewTabId,
-      );
-    },
-    [selectedTerminalHost, startTerminal],
-  );
-
-  useAppCommandHandler("terminal.open", () => {
-    if (
-      !isFocused ||
-      panel === null ||
-      createTerminal.isPending ||
-      selectedTerminalHost?.status !== "connected"
-    ) {
-      return false;
-    }
-    startSelectedTerminal();
+  useAppCommandHandler("panel.reopenClosedTab", () => {
+    if (!isFocused || panel === null || !reopenClosedTab()) return false;
+    revealPanel();
     return true;
   });
 
-  const closeTerminalTab = useCallback(
-    (tab: TerminalFixedPanelTab) => {
-      void closeTerminal({ mode: "force", terminalId: tab.terminalId })
-        .then(() => closeTab(tab.id))
-        .catch(() => undefined);
-    },
-    [closeTab, closeTerminal],
+  const isSidebarFramed = useIsSidebarFramed();
+  const [togglePortalTarget, setTogglePortalTarget] =
+    useState<HTMLElement | null>(null);
+  const findTogglePortalTarget = (node: HTMLDivElement | null) => {
+    setTogglePortalTarget(
+      node === null || panel === null
+        ? null
+        : findPluginRightPanelTogglePortal(panelStateId),
+    );
+  };
+
+  const panelBrowser = usePanelBrowser({
+    available: isDesktopBrowserAvailable(),
+    browserTabs,
+    isFocused,
+    openTab,
+    reveal: revealPanel,
+  });
+  const openBrowser = panelBrowser.open;
+  const openBrowserUrl = panelBrowser.openUrl;
+  const handleOpenPanelLink = useCallback<MarkdownPreviewLinkHandler>(
+    ({ href }) => openBrowserUrl(href),
+    [openBrowserUrl],
   );
 
   const fixedTabs = useMemo<readonly SecondaryPanelFixedTab[]>(
     () =>
-      (panel?.experimental_fixedTabs ?? []).flatMap((registration) => {
+      pageFixedTabs.flatMap((registration) => {
         const tab = fixedViewTabs.find(
           (candidate) => candidate.fixedTabId === registration.id,
         );
         if (tab === undefined) return [];
         return [
           {
-            ariaLabel: registration.title,
+            ariaLabel: registration.tooltip ?? registration.title,
             contentFillsRegion: registration.layout === "flush",
             label: registration.title,
             leadingVisual: (
-              <PluginIcon
+              <PluginItemIcon
                 pluginId={pluginId}
                 icon={registration.icon}
                 className="size-3.5"
               />
             ),
             onSelect: () => {
-              openFixedTab({
-                surface: { kind: "current" },
+              panelController.openTab({
                 tab: {
                   ownerId: fixedTabOwnerId,
                   tabId: registration.id,
                 },
+                availability: "fixed",
               });
             },
             renderContent: () =>
@@ -627,7 +640,6 @@ export function PluginPanelRightPanelHost({
                 <PluginFixedTabContent
                   fixedTabOwnerId={fixedTabOwnerId}
                   isOpen={isOpen}
-                  panelGeneration={panel.generation}
                   panelId={panel.id}
                   panelStateId={panelStateId}
                   pluginId={pluginId}
@@ -636,15 +648,16 @@ export function PluginPanelRightPanelHost({
                 />
               ),
             tab,
-            title: registration.title,
+            title: registration.tooltip ?? registration.title,
           },
         ];
       }),
     [
       fixedViewTabs,
+      pageFixedTabs,
       fixedTabOwnerId,
       isOpen,
-      openFixedTab,
+      panelController,
       panel,
       panelStateId,
       pluginId,
@@ -653,22 +666,26 @@ export function PluginPanelRightPanelHost({
   );
 
   const renderPanelTabContent = useCallback(
-    function renderTabContent(tab: SecondaryFileFixedPanelTab): ReactNode {
+    (tab: SecondaryFileFixedPanelTab): ReactNode => {
       switch (tab.kind) {
+        case "plugin-detail":
+          return <PluginDetailTabContent detailKey={tab.detailKey} />;
         case "browser":
           return null;
         case "terminal":
           if (tab.target === undefined) return null;
           return (
             <LazyThreadTerminalPanel
-              canCreateTerminal
-              fixedPanelTarget={tab.target}
-              fixedTerminalId={tab.terminalId}
+              autoFocus={tab.terminalId === terminals.autoFocusTerminalId}
               isPanelOpen={isOpen}
               isPanelPersistedOpen={panelState.secondary.isOpen}
-              panelStateId={panelStateId}
-              syncThreadId={null}
+              onAutoFocusHandled={terminals.handleAutoFocusHandled}
+              onCloseStart={() => terminals.close(tab.terminalId)}
+              onOpenLink={handleOpenPanelLink}
+              onRetryStart={() => terminals.retryStart(tab.terminalId)}
+              onSelectionAddToChat={null}
               target={tab.target}
+              terminalId={tab.terminalId}
             />
           );
         case "new-tab":
@@ -681,25 +698,22 @@ export function PluginPanelRightPanelHost({
               onAutoFocusHandled={() => undefined}
               onSelect={() => undefined}
               onOpenBrowser={
-                isDesktopBrowserAvailable()
-                  ? () => {
+                openBrowser === null
+                  ? undefined
+                  : () => {
                       activateTab(tab.id);
-                      openBrowser();
+                      openBrowser?.();
                     }
-                  : undefined
               }
               onStartTerminal={() => {
                 activateTab(tab.id);
-                startSelectedTerminal(tab.id);
+                terminals.start();
               }}
+              pluginActions={pluginActions}
               showFileSearch={false}
-              startTerminalDisabled={
-                createTerminal.isPending ||
-                selectedTerminalHost?.status !== "connected"
-              }
+              startTerminalDisabled={!terminals.canStart}
               startTerminalTrailing={
                 <TerminalHostSelector
-                  disabled={createTerminal.isPending}
                   hosts={terminalHosts}
                   isLoading={hostsQuery.isLoading}
                   onChange={setPreferredTerminalHostId}
@@ -709,32 +723,16 @@ export function PluginPanelRightPanelHost({
             />
           );
         case "workspace-file-preview":
-          return tab.environmentId === null ? null : (
-            <LazyWorkspaceFilePreviewTabContent
-              activePath={tab.path}
-              environmentId={tab.environmentId}
-              isPanelOpen={isOpen}
-              lineRange={tab.lineRange}
-              source={tab.source}
-              statusLabel={tab.statusLabel}
-            />
-          );
         case "host-file-preview":
-          return tab.hostId === null ? null : (
-            <LazyHostScopedFilePreviewTabContent
-              activePath={tab.path}
-              hostId={tab.hostId}
-              isPanelOpen={isOpen}
-              lineRange={tab.lineRange}
-            />
-          );
         case "thread-storage-file-preview":
-          return tab.threadId === null ? null : (
-            <LazyThreadStorageFilePreviewTabContent
-              activePath={tab.path}
+          return renderFileOpenerOriginalTabContent(tab, isOpen);
+        case "attachment-file-preview":
+          return (
+            <LazyAttachmentFilePreviewTabContent
               isPanelOpen={isOpen}
-              lineRange={tab.lineRange}
-              threadId={tab.threadId}
+              name={tab.name}
+              path={tab.path}
+              projectId={tab.projectId}
             />
           );
         case "plugin-panel": {
@@ -742,9 +740,16 @@ export function PluginPanelRightPanelHost({
           return (
             <PluginPanelTabContent
               tab={tab}
-              context={{ kind: "new-thread", projectId: null }}
+              context={{
+                kind: "nav-panel",
+                pluginId,
+                panelId: panel?.id ?? panelPath,
+                subPath,
+              }}
               fileOpenerOriginal={
-                originalTab === null ? undefined : renderTabContent(originalTab)
+                originalTab === null
+                  ? undefined
+                  : renderFileOpenerOriginalTabContent(originalTab, isOpen)
               }
             />
           );
@@ -753,120 +758,64 @@ export function PluginPanelRightPanelHost({
     },
     [
       activateTab,
-      createTerminal.isPending,
+      handleOpenPanelLink,
+      pluginActions,
+      panel,
+      panelPath,
+      pluginId,
+      subPath,
       hostsQuery.isLoading,
       isOpen,
       openBrowser,
       panelState.secondary.isOpen,
-      panelStateId,
       selectedTerminalHost,
-      startSelectedTerminal,
       terminalHosts,
+      terminals,
     ],
   );
+  const presentPanelTab = usePanelTabPresenter({
+    tabs: orderedSecondaryFileTabs,
+    terminalsById,
+    pluginActions: pageActions,
+    workspaceTags: NO_WORKSPACE_TAGS,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
+  });
   const panelTabs = useMemo<readonly SecondaryPanelRenderableTab[]>(
     () =>
       orderedSecondaryFileTabs.flatMap((tab): SecondaryPanelRenderableTab[] => {
-        const shared = {
-          onSelect: () => {
-            activateTab(tab.id);
-            revealPanel();
+        if (tab.kind === "terminal" && tab.target === undefined) return [];
+        const presentation = presentPanelTab(tab);
+        return [
+          {
+            ...presentation,
+            contentFillsRegion:
+              presentation.contentFillsRegion ||
+              tab.kind === "terminal" ||
+              tab.kind === "plugin-panel",
+            tab,
+            renderContent: () => renderPanelTabContent(tab),
+            onSelect:
+              tab.kind === "terminal"
+                ? () => terminals.select(tab.terminalId, tab.target)
+                : () => {
+                    activateTab(tab.id);
+                    revealPanel();
+                  },
+            onClose:
+              tab.kind === "terminal"
+                ? () => terminals.close(tab.terminalId)
+                : () => closeTab(tab.id),
           },
-          renderContent: () => renderPanelTabContent(tab),
-          tab,
-        };
-        switch (tab.kind) {
-          case "browser": {
-            const label =
-              tab.title ??
-              (tab.url.length > 0 ? getBrowserUrlHost(tab.url) : "");
-            return [
-              {
-                ...shared,
-                label: label || "Browser",
-                leadingVisual: <Icon name="Globe" className="size-3.5" />,
-                statusLabel: null,
-                onClose: () => closeTab(tab.id),
-              },
-            ];
-          }
-          case "terminal": {
-            if (tab.target === undefined) return [];
-            const session = terminalsById.get(tab.terminalId);
-            return [
-              {
-                ...shared,
-                contentFillsRegion: true,
-                label: session?.title ?? "Terminal",
-                leadingVisual: <Icon name="Terminal" className="size-3.5" />,
-                statusLabel:
-                  session === undefined || session.status === "running"
-                    ? null
-                    : session.status,
-                onClose: () => closeTerminalTab(tab),
-              },
-            ];
-          }
-          case "new-tab":
-            return [
-              {
-                ...shared,
-                label: "New tab",
-                leadingVisual: <Icon name="NewTab" className="size-3.5" />,
-                statusLabel: null,
-                onClose: () => closeTab(tab.id),
-              },
-            ];
-          case "workspace-file-preview":
-          case "host-file-preview":
-          case "thread-storage-file-preview":
-            return [
-              {
-                ...shared,
-                isPinned:
-                  tab.kind === "thread-storage-file-preview" && tab.isPinned,
-                label: tab.path.split(/[\\/]/u).at(-1) ?? tab.path,
-                leadingVisual: <Icon name="File" className="size-3.5" />,
-                statusLabel:
-                  tab.kind === "workspace-file-preview"
-                    ? tab.statusLabel
-                    : null,
-                onClose: () => closeTab(tab.id),
-              },
-            ];
-          case "plugin-panel":
-            return [
-              {
-                ...shared,
-                // PluginPanelTabContent owns the complete body frame for every
-                // plugin tab: padded actions provide their own padded scroll
-                // container, while flush actions and file openers provide their
-                // own full-bleed layout. Letting the file-preview shell frame a
-                // padded action adds a second scroll container and an extra
-                // bottom gutter.
-                contentFillsRegion: true,
-                label: tab.title,
-                leadingVisual: (
-                  <PluginIcon
-                    pluginId={tab.pluginId}
-                    icon={null}
-                    className="size-3.5"
-                  />
-                ),
-                statusLabel: null,
-                onClose: () => closeTab(tab.id),
-              },
-            ];
-        }
+        ];
       }),
     [
       activateTab,
       closeTab,
-      closeTerminalTab,
       orderedSecondaryFileTabs,
+      presentPanelTab,
       renderPanelTabContent,
       revealPanel,
-      terminalsById,
+      terminals,
     ],
   );
 
@@ -874,6 +823,8 @@ export function PluginPanelRightPanelHost({
     ({
       presentation,
       canShowNativeBrowserView,
+      isMainCollapsed,
+      onToggleMainCollapse,
       resizablePanelId,
     }: {
       presentation: "inline" | "drawer";
@@ -891,12 +842,17 @@ export function PluginPanelRightPanelHost({
           <LazyBrowserTabDeck
             browserTabs={browserTabs}
             activeBrowserTabId={activeBrowserTabId}
+            addressFocusRequest={panelBrowser.addressFocusRequest}
+            onAddressFocusRequestConsumed={
+              panelBrowser.handleAddressFocusRequestConsumed
+            }
             environmentId={null}
             canShowNativeBrowserView={canShowNativeBrowserView}
             canHandleBrowserCommands={canHandleBrowserCommands}
             onNativeFocus={onNativeFocus}
             threadId={panelStateId}
             onUpdate={updateBrowserTab}
+            onOpenInNewTab={panelBrowser.open}
           />
         );
       const drawerFallback = renderDeck(
@@ -907,8 +863,7 @@ export function PluginPanelRightPanelHost({
         <LazyThreadSecondaryPanel
           drawerFallback={drawerFallback}
           activeTab={activeTab}
-          canUseGitUi={false}
-          metadataContent={null}
+          threadInfo={null}
           tabs={panelTabs}
           splitPanelStateId={panelStateId}
           onTabReorder={reorderTab}
@@ -921,14 +876,15 @@ export function PluginPanelRightPanelHost({
           }
           isOpen={isOpen}
           fixedTabs={fixedTabs}
-          showConversationCollapseControl={false}
-          showNewTabButton
+          areFixedTabsReady={registeredTabs.isReady}
+          showConversationCollapseControl={isPluginDetailActive}
+          showNewTabButton={!isPluginDetailActive}
           onPanelFocus={() => undefined}
-          onCollapse={hidePanel}
-          onClose={hidePanel}
+          onCollapse={panelController.close}
+          onClose={panelController.close}
           onOpenNewTab={openNewTab}
-          isConversationCollapsed={false}
-          onToggleConversationCollapse={() => undefined}
+          isConversationCollapsed={isMainCollapsed}
+          onToggleConversationCollapse={onToggleMainCollapse}
           renderAsDrawer={presentation === "drawer"}
           resizablePanelId={resizablePanelId}
         />
@@ -937,22 +893,28 @@ export function PluginPanelRightPanelHost({
     [
       activeBrowserTab,
       activeTab,
+      isPluginDetailActive,
+      panelBrowser.addressFocusRequest,
       browserTabs,
       fixedTabs,
-      hidePanel,
+      registeredTabs.isReady,
+      panelBrowser.handleAddressFocusRequestConsumed,
+      panelBrowser.open,
+      panelController,
       isOpen,
       openNewTab,
-      panelTabs,
       panelStateId,
       reorderTab,
+      panelTabs,
       updateBrowserTab,
     ],
   );
 
   const toggleLabel = isOpen ? "Hide right panel" : "Show right panel";
-  const toggleIconName = getRightPanelToggleIconName(isCompactViewport);
+  const toggleIconName = RIGHT_PANEL_TOGGLE_ICON_NAME;
   const page = (
     <div
+      ref={findTogglePortalTarget}
       className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
         flushPageInsets
           ? "-m-4 h-[calc(100%+2rem)] md:-m-5 md:h-[calc(100%+2.5rem)]"
@@ -962,51 +924,87 @@ export function PluginPanelRightPanelHost({
       <SecondaryPanelLayout
         open={isOpen}
         onToggle={togglePanel}
-        onClose={hidePanel}
+        onSwipeOpen={togglePanel}
+        onClose={panelController.close}
         panelGroupKey={`plugin-panel-host:${panelHostId}`}
         resetKey={panelStateId}
         contentKey={panelStateId}
         drawerLabel="Right panel"
         drawerFallback={null}
         mainPanelId={`plugin-panel-main-${panelHostId}`}
+        collapse={{
+          active: isPanelFullPage,
+          onToggle: () => setIsPanelFullPage((current) => !current),
+        }}
         main={children}
         composerHost={null}
         renderPanel={renderPanel}
+        widthPercentAtom={getPluginPageSecondaryPanelWidthPercentAtom({
+          panelPath,
+          pluginId,
+        })}
       />
     </div>
   );
 
+  const routedPage = (
+    <>
+      {panel !== null &&
+      togglePortalTarget !== null &&
+      !isOpen &&
+      !isHostedBySplitWorkspace
+        ? createPortal(
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={cn(
+                    RIGHT_PANEL_TOGGLE_BUTTON_CLASS,
+                    isSidebarFramed && MACOS_TITLE_BAR_TRAILING_TOGGLE_CLASS,
+                  )}
+                  aria-label={toggleLabel}
+                  aria-pressed={isOpen}
+                  onPointerEnter={preloadThreadSecondaryPanel}
+                  onFocus={preloadThreadSecondaryPanel}
+                  onPointerDown={preloadThreadSecondaryPanel}
+                  onClick={togglePanel}
+                >
+                  <Icon name={toggleIconName} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{toggleLabel}</TooltipContent>
+            </Tooltip>,
+            togglePortalTarget,
+          )
+        : null}
+      {page}
+    </>
+  );
+
   return (
-    <UrlOpenRoutingProvider
-      openInAppBrowser={isDesktopBrowserAvailable() ? openBrowser : null}
-    >
-      <AppNavigationHostProvider capabilities={navigationCapabilities}>
-        {panel !== null &&
-        togglePortalTarget !== null &&
-        !isOpen &&
-        !isHostedBySplitWorkspace
-          ? createPortal(
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={RIGHT_PANEL_TOGGLE_CLASS}
-                    aria-label={toggleLabel}
-                    aria-pressed={isOpen}
-                    onClick={togglePanel}
-                  >
-                    <Icon name={toggleIconName} />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{toggleLabel}</TooltipContent>
-              </Tooltip>,
-              togglePortalTarget,
-            )
-          : null}
-        {page}
-      </AppNavigationHostProvider>
+    <UrlOpenRoutingProvider openInAppBrowser={openBrowser}>
+      <AppNavigationSurfaceProvider
+        capabilities={navigationCapabilities}
+        isFocused={isFocused && panel !== null}
+      >
+        <AppNavigationHostCapture hostRef={surfaceHost} />
+        <AppPanelTabsPublisher
+          publish={panelController.publishTabs}
+          activeTabId={activeTab?.id ?? null}
+          actionContext={tabContext}
+          fixedTabs={fixedTabs}
+          isOpen={isOpen}
+          tabs={panelTabs}
+        />
+        <PluginDetailRouteNavigationProvider
+          onOpenPluginDetail={openPluginDetailTab}
+        >
+          {registeredTabs.observers}
+          {routedPage}
+        </PluginDetailRouteNavigationProvider>
+      </AppNavigationSurfaceProvider>
     </UrlOpenRoutingProvider>
   );
 }

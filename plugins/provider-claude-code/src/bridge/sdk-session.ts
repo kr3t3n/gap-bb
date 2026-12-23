@@ -1,12 +1,17 @@
-import { spawn } from "node:child_process";
+import { experimental_spawnHostProcess as spawn } from "@get-bb/plugin-sdk/process";
 import {
   query,
   type CanUseTool,
+  type McpHttpServerConfig,
   type McpSdkServerConfigWithInstance,
+  type McpServerStatus,
+  type OnElicitation,
   type Options,
   type Query,
+  type Settings,
   type SDKMessage,
   type SDKUserMessage,
+  type SlashCommand,
   type SpawnedProcess,
   type SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -29,22 +34,23 @@ export interface SdkSessionOptions {
   effort?: Options["effort"];
   sessionId?: string;
   permissionMode?: ClaudePermissionMode;
-  sandbox?: Options["sandbox"];
+  allowBypassPermissions: boolean;
+  sandbox?: Options["sandbox"] & Settings["sandbox"];
   hooks?: Options["hooks"];
-  mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
+  mcpServers?: Record<
+    string,
+    McpSdkServerConfigWithInstance | McpHttpServerConfig
+  >;
   allowedTools?: string[];
   disallowedTools?: string[];
   canUseTool?: CanUseTool;
+  onElicitation?: OnElicitation;
   env?: NodeJS.ProcessEnv;
   pathToClaudeCodeExecutable?: Options["pathToClaudeCodeExecutable"];
   plugins?: Options["plugins"];
   thinking?: Options["thinking"];
-  /** Flag-tier settings (highest user-controlled tier); BB owns this layer. */
   settings?: Options["settings"];
-  /**
-   * The bb thread this session serves, read when the CLI is spawned. Record
-   * mode scopes the CLI's stdio recording to it; absent otherwise.
-   */
+  extraArgs?: Options["extraArgs"];
   recordThreadId?: () => string;
 }
 
@@ -55,16 +61,13 @@ export type ClaudeSdkReasoningEffort =
   | "xhigh"
   | "max";
 
-export interface ClaudeMutableFlagSettings {
+export type ClaudeMutableFlagSettings = {
   autoMemoryEnabled: boolean;
   enableWorkflows: boolean;
   effortLevel?: ClaudeSdkReasoningEffort;
   ultracode: boolean;
-}
-
-interface ClaudeMutableSettingsQueryBoundary {
-  applyFlagSettings(settings: ClaudeMutableFlagSettings): Promise<void>;
-}
+  fastMode: boolean;
+};
 
 type SdkSessionMessageHandler = (message: SDKMessage) => void;
 type SdkSessionDoneHandler = (error?: unknown) => void;
@@ -81,6 +84,7 @@ interface SdkPermissionOptions {
 }
 
 interface BuildSdkPermissionOptionsArgs {
+  allowBypassPermissions: boolean;
   permissionMode: ClaudePermissionMode | undefined;
 }
 
@@ -96,8 +100,8 @@ interface BuildSdkDoneErrorMessageArgs {
 
 const SDK_STDERR_TAIL_MAX_CHARS = 4_000;
 
-function isCurrentProcessRoot(): boolean {
-  return process.getuid?.() === 0;
+export function isBypassPermissionsAvailable(): boolean {
+  return process.getuid?.() !== 0;
 }
 
 function appendBoundedText(args: AppendBoundedTextArgs): string {
@@ -124,14 +128,6 @@ function buildSdkDoneErrorMessage(args: BuildSdkDoneErrorMessageArgs): string {
   return `${errorMessage}\n\nClaude Code stderr:\n${stderrTail}`;
 }
 
-/**
- * Record mode's spawn of the Claude CLI. The Agent SDK owns the CLI pipe, so
- * the only way to tee it is to spawn the process ourselves through the SDK's
- * `spawnClaudeCodeProcess` seam — a byte-for-byte copy of its default spawn
- * (piped stdio, stderr forwarded to the session's tail) plus the recorder.
- * Used only when `BB_PROVIDER_BRIDGE_RECORD_DIR` is set; the default path is
- * untouched otherwise.
- */
 function spawnRecordedClaudeProcess(args: {
   onStderr: (data: string) => void;
   spawnOptions: SpawnOptions;
@@ -142,7 +138,6 @@ function spawnRecordedClaudeProcess(args: {
     env: args.spawnOptions.env,
     signal: args.spawnOptions.signal,
     stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
   });
   child.stderr?.setEncoding("utf8").on("data", (data: string) => {
     args.onStderr(data);
@@ -155,15 +150,15 @@ function buildSdkPermissionOptions(
   args: BuildSdkPermissionOptionsArgs,
 ): SdkPermissionOptions {
   const permissionMode = args.permissionMode ?? "default";
-  if (permissionMode !== "bypassPermissions") {
+  if (!args.allowBypassPermissions) {
     return { permissionMode };
   }
 
-  // Claude Code refuses dangerous permission skipping under root. Keep bb's
-  // logical bypass policy in the bridge canUseTool handler, but avoid sending
-  // the SDK flags that make the CLI exit before the session starts.
-  if (isCurrentProcessRoot()) {
-    return { permissionMode: "default" };
+  if (!isBypassPermissionsAvailable()) {
+    return {
+      permissionMode:
+        permissionMode === "bypassPermissions" ? "default" : permissionMode,
+    };
   }
 
   return {
@@ -203,17 +198,44 @@ export class SdkSession {
     return !this.inputDone;
   }
 
-  /**
-   * Change the permission mode of the live session. Used to leave Plan mode
-   * once the user approves a plan. The new mode is also recorded on the
-   * session options so a later resume rebuilds the session with it.
-   *
-   * Only streaming-input sessions accept the control request, and only while
-   * the query is open, so a closed session records the mode and returns.
-   */
+  async waitForInitialization(): Promise<void> {
+    const query = this.query;
+    if (!query) {
+      throw new Error("Claude SDK input stream is closed");
+    }
+    try {
+      await query.initializationResult();
+    } catch (error) {
+      throw new Error(
+        buildSdkDoneErrorMessage({ error, stderrTail: this.stderrTail }),
+      );
+    }
+  }
+
   async setPermissionMode(mode: ClaudePermissionMode): Promise<void> {
-    this.options.permissionMode = mode;
     await this.query?.setPermissionMode(mode);
+    this.options.permissionMode = mode;
+  }
+
+  async applyPermissionSettings(
+    settings: Pick<Settings, "sandbox" | "permissions">,
+  ): Promise<void> {
+    await this.query?.applyFlagSettings(settings);
+  }
+
+  async supportedCommands(): Promise<SlashCommand[]> {
+    return this.query ? this.query.supportedCommands() : [];
+  }
+
+  async mcpServerStatus(): Promise<McpServerStatus[]> {
+    return this.query ? this.query.mcpServerStatus() : [];
+  }
+
+  async stopTask(taskId: string): Promise<void> {
+    if (!this.query) {
+      throw new Error("Claude SDK session is not running");
+    }
+    await this.query.stopTask(taskId);
   }
 
   async setModel(model: string | undefined): Promise<void> {
@@ -225,12 +247,7 @@ export class SdkSession {
     effort: ClaudeSdkReasoningEffort | undefined;
     settings: ClaudeMutableFlagSettings;
   }): Promise<void> {
-    // Claude CLI accepts `max` through apply_flag_settings (and reports max
-    // from its hook context), but Agent SDK 0.3.197's Settings type omits it.
-    // Keep the compatibility assertion at this external SDK boundary.
-    await (
-      this.query as ClaudeMutableSettingsQueryBoundary | undefined
-    )?.applyFlagSettings(args.settings);
+    await this.query?.applyFlagSettings(args.settings);
     this.options.effort = args.effort;
     const { effortLevel: _effortLevel, ...sessionSettings } = args.settings;
     const currentSettings =
@@ -250,6 +267,7 @@ export class SdkSession {
 
     this.stderrTail = "";
     const permissionOptions = buildSdkPermissionOptions({
+      allowBypassPermissions: this.options.allowBypassPermissions,
       permissionMode: this.options.permissionMode,
     });
     const onStderr = (data: string): void => {
@@ -275,10 +293,6 @@ export class SdkSession {
           }
         : {}),
       includePartialMessages: true,
-      // Mirror the Claude CLI cascade so the SDK loads both the user's global
-      // configuration (~/.claude/settings.json, ~/.claude/CLAUDE.md) and the
-      // workspace's project and local settings. Restricting this to "project"
-      // hid global home configuration from bb-managed sessions.
       settingSources: ["user", "project", "local"],
       persistSession: true,
       env: this.options.env ?? process.env,
@@ -294,6 +308,9 @@ export class SdkSession {
         : {}),
       ...(this.options.canUseTool
         ? { canUseTool: this.options.canUseTool }
+        : {}),
+      ...(this.options.onElicitation
+        ? { onElicitation: this.options.onElicitation }
         : {}),
       ...(this.options.sandbox ? { sandbox: this.options.sandbox } : {}),
       ...(this.options.hooks ? { hooks: this.options.hooks } : {}),
@@ -314,6 +331,10 @@ export class SdkSession {
       ...(this.options.plugins ? { plugins: this.options.plugins } : {}),
       ...(this.options.thinking ? { thinking: this.options.thinking } : {}),
       ...(this.options.settings ? { settings: this.options.settings } : {}),
+      extraArgs: {
+        ...this.options.extraArgs,
+        "replay-user-messages": null,
+      },
     };
 
     try {
@@ -379,16 +400,17 @@ export class SdkSession {
   async closeGracefully(timeoutMs: number): Promise<void> {
     this.inputDone = true;
     this.rejectQueuedInputs("Claude SDK session closed before input consumed");
-    this.resolveInputDone();
 
-    if (!this.query) {
+    const query = this.query;
+    if (!query) {
+      this.resolveInputDone();
       return;
     }
 
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        this.completion,
+        this.interruptAndDrain(query),
         new Promise<void>((_, reject) => {
           timeout = setTimeout(() => {
             reject(
@@ -406,6 +428,12 @@ export class SdkSession {
         clearTimeout(timeout);
       }
     }
+  }
+
+  private async interruptAndDrain(query: Query): Promise<void> {
+    await query.interrupt();
+    this.resolveInputDone();
+    await this.completion;
   }
 
   private createInputIterable(): AsyncIterable<SDKUserMessage> {
@@ -464,9 +492,13 @@ export class SdkSession {
     const q = this.query;
     if (!q) return;
 
+    let sessionAnnounced = false;
     try {
       for await (const message of q) {
-        this.captureSessionId(message);
+        if (message.type === "system" && message.subtype === "init") {
+          sessionAnnounced = true;
+        }
+        if (sessionAnnounced) this.captureSessionId(message);
         this.onMessage(message);
       }
       this.onDone();

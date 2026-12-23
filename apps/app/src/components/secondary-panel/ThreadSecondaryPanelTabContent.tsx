@@ -1,94 +1,58 @@
-import { useEffect } from "react";
-import type { DiffPresentation } from "@/components/code/code-rendering";
-import type { WorkspaceDiffTarget } from "@bb/domain";
-import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
-import { Skeleton } from "@bb/shared-ui/skeleton";
-import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
+import { useMemo, type ReactNode } from "react";
+import type { UseQueryResult } from "@tanstack/react-query";
+import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { useEnvironmentFilePreview } from "@/hooks/queries/file-preview-queries";
 import {
-  useEnvironmentDiffFiles,
-  useEnvironmentFilePreview,
-} from "@/hooks/queries/environment-queries";
-import { useProjectFilePreview } from "@/hooks/queries/project-queries";
+  useProjectAttachmentPreview,
+  useProjectFilePreview,
+} from "@/hooks/queries/file-preview-queries";
+import { useThreadStorageLocation } from "@/hooks/queries/thread-panel-queries";
 import {
   useThreadHostFilePreview,
   useThreadStorageFilePreview,
-} from "@/hooks/queries/thread-queries";
+} from "@/hooks/queries/file-preview-queries";
 import { useHostFilePreview } from "@/hooks/queries/host-file-preview-query";
+import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
+import { TerminalHostSelector } from "./TerminalHostSelector";
 import {
-  buildRawFilesystemHtmlContentUrl,
-  buildThreadWorktreeRawContentUrl,
+  buildEnvironmentFileContentUrl,
+  buildProjectFileContentUrl,
+  buildThreadHostFileContentUrl,
+  buildThreadStorageRawContentUrl,
 } from "@/lib/file-content-urls";
-import type {
-  EnvironmentFilePreviewSource,
-  FilePreviewLineRange,
-  WorkspaceFilePreviewStatusLabel,
-} from "@bb/client-core";
-import { cn } from "@bb/shared-ui/lib/utils";
-import { DiffFilesPanel } from "./git-diff/DiffFilesPanel";
-import { clearDiffFileCardStates } from "./git-diff/diffFilesStore";
-import { buildGitDiffIdentity } from "./git-diff/gitDiffPanelHelpers";
-import { useDiffFileContentsRequester } from "./git-diff/useDiffFileContentsRequester";
 import {
-  SecondaryPanelFilePreview,
-  ThreadStorageFilePreview,
-} from "./ThreadStorageFilePreview";
-
-const GIT_DIFF_SKELETON_FILE_COUNT = 3;
-const PANEL_SCROLL_SLOT_CLASS =
-  "min-h-0 flex-1 overflow-x-auto overflow-y-auto";
-
-interface GitDiffTabContentProps {
-  environmentId?: string;
-  target: WorkspaceDiffTarget | undefined;
-  isDiffPanelActive: boolean;
-  /**
-   * Whether the secondary panel is currently open. The body stays mounted
-   * while the panel is closed so reopening is instant, but its TOC / patch
-   * fetches pause: realtime workspace events keep invalidating the diff cache,
-   * and refetching into an off-screen panel is wasted network and diff work.
-   */
-  isPanelOpen: boolean;
-  gitDiffPresentation: DiffPresentation;
-  onClearPendingGitDiffIntent?: () => void;
-  onOpenFileInEditor?: (path: string) => void;
-  onOpenFilePreview?: (path: string) => void;
-  onSelectionAddToChat?: (text: string) => void;
-  pendingGitDiffScrollPath?: string | null;
-  workspaceRootPath?: string | null;
-}
+  getEnvironmentFilePreviewSourceRef,
+  type EnvironmentFilePreviewSource,
+  type FilePreview,
+  type FilePreviewLineRange,
+} from "@bb/client-core";
+import { SecondaryPanelFilePreview } from "./ThreadStorageFilePreview";
+import { buildMarkdownFileRouting } from "@/components/ui/markdown-file-routing";
+import { useAppNavigationHost } from "@/lib/app-navigation-host";
+import {
+  useLocalFileLinkOpener,
+  useThreadFileLinkOpener,
+} from "@/hooks/useLocalFileLinkOpener";
+import {
+  getAbsoluteDirname,
+  isAbsoluteFilePathWithinRoot,
+} from "@bb/shared-ui/lib/absolute-file-path";
+import { buildHostFileContentUrl } from "@/lib/file-content-urls";
 
 interface WorkspaceFilePreviewTabContentProps {
   activePath: string;
-  /**
-   * Whether the secondary panel is open. The preview stays mounted while the
-   * panel is closed (retained drawer content / desktop subtree), but its
-   * content query pauses: every workspace write invalidates the preview cache,
-   * and a live observer would refetch and remount the highlighted file into an
-   * off-screen panel. A closed panel keeps its cached preview and refetches
-   * once on reopen.
-   */
   isPanelOpen: boolean;
   copyPath?: string | null;
   environmentId?: string | null;
   lineRange: FilePreviewLineRange | null;
-  markdownLinkRouting?: MarkdownLinkRouting;
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   source: EnvironmentFilePreviewSource | null;
-  statusLabel: WorkspaceFilePreviewStatusLabel | null;
   threadId?: string | null;
 }
 
 interface ProjectFilePreviewTabContentProps {
   activePath: string;
-  /**
-   * Whether the secondary panel is open. The preview stays mounted while the
-   * panel is closed (retained drawer content / desktop subtree), but its
-   * content query pauses: every workspace write invalidates the preview cache,
-   * and a live observer would refetch and remount the highlighted file into an
-   * off-screen panel. A closed panel keeps its cached preview and refetches
-   * once on reopen.
-   */
   isPanelOpen: boolean;
   copyPath?: string | null;
   environmentId: string | null;
@@ -97,23 +61,16 @@ interface ProjectFilePreviewTabContentProps {
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   projectId: string;
+  rootPath?: string | null;
+  threadId?: string | null;
 }
 
 interface HostFilePreviewTabContentProps {
   activePath: string;
-  /**
-   * Whether the secondary panel is open. The preview stays mounted while the
-   * panel is closed (retained drawer content / desktop subtree), but its
-   * content query pauses: every workspace write invalidates the preview cache,
-   * and a live observer would refetch and remount the highlighted file into an
-   * off-screen panel. A closed panel keeps its cached preview and refetches
-   * once on reopen.
-   */
   isPanelOpen: boolean;
   copyPath: string;
   environmentId?: string | null;
   lineRange: FilePreviewLineRange | null;
-  markdownLinkRouting?: MarkdownLinkRouting;
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   threadId: string;
@@ -122,233 +79,40 @@ interface HostFilePreviewTabContentProps {
 interface HostScopedFilePreviewTabContentProps {
   activePath: string;
   hostId: string;
-  /**
-   * Whether the secondary panel is open. The retained panel body stays
-   * mounted while closed, but its host read must pause until it is visible.
-   */
   isPanelOpen: boolean;
   lineRange: FilePreviewLineRange | null;
   onOpenInEditor?: (path: string) => void;
+  onSelectionAddToChat?: (text: string) => void;
+  onSwitchHost?: (hostId: string) => void;
+}
+
+interface AttachmentFilePreviewTabContentProps {
+  isPanelOpen: boolean;
+  name: string;
+  onSelectionAddToChat?: (text: string) => void;
+  path: string;
+  projectId: string;
 }
 
 interface ThreadStorageFilePreviewTabContentProps {
   activePath: string;
-  /**
-   * Whether the secondary panel is open. The preview stays mounted while the
-   * panel is closed (retained drawer content / desktop subtree), but its
-   * content query pauses: every workspace write invalidates the preview cache,
-   * and a live observer would refetch and remount the highlighted file into an
-   * off-screen panel. A closed panel keeps its cached preview and refetches
-   * once on reopen.
-   */
   isPanelOpen: boolean;
   copyPath?: string | null;
   lineRange: FilePreviewLineRange | null;
-  markdownLinkRouting?: MarkdownLinkRouting;
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   threadId: string;
 }
 
-function ThreadDiffSkeleton() {
-  return (
-    <div className="space-y-2 pt-2">
-      {Array.from({ length: GIT_DIFF_SKELETON_FILE_COUNT }).map((_, index) => (
-        <div
-          key={`git-diff-skeleton-${index}`}
-          className="rounded-lg border border-border bg-surface-raised"
-        >
-          <div className="border-b border-border bg-surface-recessed px-3 py-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                <Skeleton className="size-4 shrink-0 rounded-sm" />
-                <Skeleton className="h-3 w-48 max-w-full rounded-sm" />
-              </div>
-              <Skeleton className="h-3 w-14 shrink-0 rounded-sm" />
-            </div>
-          </div>
-          <div className="space-y-1.5 px-2.5 py-2">
-            <Skeleton className="h-3 w-full rounded-sm" />
-            <Skeleton className="h-3 w-[94%] rounded-sm" />
-            <Skeleton className="h-3 w-[90%] rounded-sm" />
-            <Skeleton className="h-3 w-[86%] rounded-sm" />
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/**
- * The diff tab body. Fetches the diff's table of contents
- * ({@link useEnvironmentDiffFiles}) and renders it through the virtualized
- * {@link DiffFilesPanel}, which fetches per-file patches on demand as rows
- * scroll into view. Handles the TOC's loading / empty / `not_applicable` /
- * `unavailable` states; per-file patch errors surface as retryable card errors
- * inside the panel.
- */
-export function GitDiffTabContent({
-  environmentId,
-  target,
-  isDiffPanelActive,
-  isPanelOpen,
-  gitDiffPresentation,
-  onClearPendingGitDiffIntent,
-  onOpenFileInEditor,
-  onOpenFilePreview,
-  onSelectionAddToChat,
-  pendingGitDiffScrollPath,
-  workspaceRootPath,
-}: GitDiffTabContentProps) {
-  const isQueryEnabled =
-    isDiffPanelActive &&
-    isPanelOpen &&
-    Boolean(environmentId) &&
-    target !== undefined;
-  const {
-    data: diffFilesResponse,
-    dataUpdatedAt: diffFilesUpdatedAt,
-    isLoading: isDiffFilesLoading,
-    isPlaceholderData: isDiffFilesPlaceholder,
-    error: diffFilesError,
-  } = useEnvironmentDiffFiles(environmentId ?? "", {
-    enabled: isQueryEnabled,
-    target,
-  });
-
-  const mergeBaseRef =
-    diffFilesResponse?.outcome === "available"
-      ? diffFilesResponse.mergeBaseRef
-      : null;
-  const diffIdentity = buildGitDiffIdentity({
-    environmentId,
-    mergeBaseRef,
-    target,
-  });
-  const onRequestFileContents = useDiffFileContentsRequester({
-    environmentId,
-    target,
-    mergeBaseRef,
-  });
-
-  // Drop per-card UI state belonging to any other diff slice once a new target
-  // / environment resolves, so collapse defaults are re-derived fresh rather
-  // than inheriting a previous diff's choices at a shared path.
-  useEffect(() => {
-    clearDiffFileCardStates(diffIdentity);
-  }, [diffIdentity]);
-
-  const isPreparing =
-    isQueryEnabled &&
-    (isDiffFilesLoading ||
-      (diffFilesResponse === undefined && diffFilesError === null));
-
-  if (isPreparing) {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <ThreadDiffSkeleton />
-      </div>
-    );
-  }
-
-  if (diffFilesError) {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <div className="rounded-lg border border-surface-destructive-border bg-surface-destructive px-3 py-2 text-xs text-destructive">
-          <p>
-            {diffFilesError instanceof Error
-              ? diffFilesError.message
-              : "Failed to load git diff"}
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (diffFilesResponse === undefined) {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <EmptyStatePanel className="rounded-lg">
-          No diff to display.
-        </EmptyStatePanel>
-      </div>
-    );
-  }
-
-  if (diffFilesResponse.outcome === "unavailable") {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <div className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-muted-foreground">
-          <p className="font-medium text-foreground">Workspace unavailable</p>
-          <p className="mt-1 leading-5">{diffFilesResponse.failure.message}</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (diffFilesResponse.outcome === "not_applicable") {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <div className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-muted-foreground">
-          <p className="mt-1 leading-5">{diffFilesResponse.message}</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (diffFilesResponse.files.length === 0) {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <EmptyStatePanel className="rounded-lg">
-          No diff to display.
-        </EmptyStatePanel>
-      </div>
-    );
-  }
-
-  // The panel needs a concrete target to drive its patch fetches; `isQueryEnabled`
-  // above already guarantees both once an `available` outcome resolved.
-  if (!environmentId || target === undefined) {
-    return (
-      <div className={cn(PANEL_SCROLL_SLOT_CLASS, "px-4 pb-3")}>
-        <EmptyStatePanel className="rounded-lg">
-          No diff to display.
-        </EmptyStatePanel>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {diffFilesResponse.truncated ? (
-        <div
-          role="status"
-          className="mx-4 mb-2 rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-muted-foreground"
-        >
-          Showing the first {diffFilesResponse.files.length} changed files.
-          Additional changes are omitted.
-        </div>
-      ) : null}
-      <DiffFilesPanel
-        environmentId={environmentId}
-        target={target}
-        diffIdentity={diffIdentity}
-        files={diffFilesResponse.files}
-        initialPatches={diffFilesResponse.initialPatches}
-        filesUpdatedAt={diffFilesUpdatedAt}
-        presentation={gitDiffPresentation}
-        filePathRoot={workspaceRootPath}
-        isPanelOpen={isPanelOpen}
-        isPlaceholderData={isDiffFilesPlaceholder}
-        scrollToPath={pendingGitDiffScrollPath}
-        onScrolledToPath={onClearPendingGitDiffIntent}
-        onOpenFileInEditor={onOpenFileInEditor}
-        onOpenFilePreview={onOpenFilePreview}
-        onRequestFileContents={onRequestFileContents}
-        onSelectionAddToChat={onSelectionAddToChat}
-      />
-    </div>
-  );
+function filePreviewQueryProps(query: UseQueryResult<FilePreview>) {
+  return {
+    contentUpdatedAt: query.dataUpdatedAt,
+    error: query.error,
+    filePreview: query.data,
+    isLoading: query.isLoading,
+    isRefreshing: query.isRefetching,
+    onRefresh: () => void query.refetch(),
+  };
 }
 
 export function WorkspaceFilePreviewTabContent({
@@ -357,42 +121,66 @@ export function WorkspaceFilePreviewTabContent({
   environmentId,
   isPanelOpen,
   lineRange,
-  markdownLinkRouting,
   onSelectionAddToChat,
   onOpenInEditor,
   source,
-  statusLabel,
   threadId,
 }: WorkspaceFilePreviewTabContentProps) {
-  const {
-    data: workspaceFilePreview,
-    error: workspaceFilePreviewError,
-    isFetching: isWorkspaceFilePreviewFetching,
-    isLoading: isWorkspaceFilePreviewLoading,
-    refetch: refetchWorkspaceFilePreview,
-  } = useEnvironmentFilePreview(environmentId, activePath, source, {
-    enabled: isPanelOpen,
+  const navigation = useAppNavigationHost();
+  const environmentQuery = useEnvironment(environmentId ?? null, {
+    staleTime: 5_000,
   });
+  const workspaceFilePreviewQuery = useEnvironmentFilePreview(
+    environmentId,
+    activePath,
+    source,
+    { enabled: isPanelOpen },
+  );
+  const environmentHostId = environmentQuery.data?.hostId ?? null;
+  const environmentRootPath = environmentQuery.data?.path ?? null;
+  const { openLink } = useThreadFileLinkOpener({
+    environment: environmentQuery.data,
+    openFilePreview: navigation.openFilePreview,
+    threadId: threadId ?? undefined,
+  });
+  const markdownLinkRouting = useMemo(() => {
+    if (source === null || !environmentId) return undefined;
+    return buildMarkdownFileRouting({
+      hostId: environmentHostId,
+      path: activePath,
+      rootPath: environmentRootPath,
+      threadId: threadId ?? null,
+      resolveRelativeSrc: (path) =>
+        buildEnvironmentFileContentUrl(environmentId, source, path),
+      openLink,
+    });
+  }, [
+    activePath,
+    environmentHostId,
+    environmentId,
+    environmentRootPath,
+    openLink,
+    source,
+    threadId,
+  ]);
 
   return (
     <SecondaryPanelFilePreview
+      {...filePreviewQueryProps(workspaceFilePreviewQuery)}
       activePath={activePath}
       copyPath={copyPath}
-      error={workspaceFilePreviewError}
-      filePreview={workspaceFilePreview}
       htmlPreviewUrl={
-        threadId && source?.kind === "working-tree"
-          ? buildThreadWorktreeRawContentUrl(threadId, activePath)
+        environmentId && source?.kind === "working-tree"
+          ? buildEnvironmentFileContentUrl(environmentId, source, activePath)
           : null
       }
-      isLoading={isWorkspaceFilePreviewLoading}
-      isRefreshing={isWorkspaceFilePreviewFetching}
       lineRange={lineRange}
       markdownLinkRouting={markdownLinkRouting}
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
-      onRefresh={() => void refetchWorkspaceFilePreview()}
-      statusLabel={statusLabel}
+      statusLabel={
+        source === null ? null : getEnvironmentFilePreviewSourceRef(source)
+      }
     />
   );
 }
@@ -407,32 +195,44 @@ export function ProjectFilePreviewTabContent({
   onSelectionAddToChat,
   onOpenInEditor,
   projectId,
+  rootPath = null,
+  threadId = null,
 }: ProjectFilePreviewTabContentProps) {
-  const {
-    data: projectFilePreview,
-    error: projectFilePreviewError,
-    isFetching: isProjectFilePreviewFetching,
-    isLoading: isProjectFilePreviewLoading,
-    refetch: refetchProjectFilePreview,
-  } = useProjectFilePreview(
+  const projectFilePreviewQuery = useProjectFilePreview(
     projectId,
     activePath,
     { environmentId, hostId },
     { enabled: isPanelOpen },
   );
+  const markdownLinkRouting = useMemo(
+    () =>
+      buildMarkdownFileRouting({
+        hostId,
+        path: activePath,
+        rootPath,
+        threadId,
+        resolveRelativeSrc: (path) =>
+          buildProjectFileContentUrl(projectId, path, {
+            environmentId,
+            hostId,
+          }),
+      }),
+    [activePath, environmentId, hostId, projectId, rootPath, threadId],
+  );
 
   return (
     <SecondaryPanelFilePreview
+      {...filePreviewQueryProps(projectFilePreviewQuery)}
       activePath={activePath}
       copyPath={copyPath}
-      error={projectFilePreviewError}
-      filePreview={projectFilePreview}
-      isLoading={isProjectFilePreviewLoading}
-      isRefreshing={isProjectFilePreviewFetching}
+      htmlPreviewUrl={buildProjectFileContentUrl(projectId, activePath, {
+        environmentId,
+        hostId,
+      })}
       lineRange={lineRange}
+      markdownLinkRouting={markdownLinkRouting}
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
-      onRefresh={() => void refetchProjectFilePreview()}
       statusLabel={null}
     />
   );
@@ -444,66 +244,149 @@ export function HostFilePreviewTabContent({
   environmentId,
   isPanelOpen,
   lineRange,
-  markdownLinkRouting,
   onSelectionAddToChat,
   onOpenInEditor,
   threadId,
 }: HostFilePreviewTabContentProps) {
-  const {
-    data: hostFilePreview,
-    error: hostFilePreviewError,
-    isFetching: isHostFilePreviewFetching,
-    isLoading: isHostFilePreviewLoading,
-    refetch: refetchHostFilePreview,
-  } = useThreadHostFilePreview(threadId, environmentId, activePath, {
-    enabled: isPanelOpen,
+  const navigation = useAppNavigationHost();
+  const environment = useEnvironment(environmentId ?? null, {
+    staleTime: 5_000,
+  }).data;
+  const { openLink } = useThreadFileLinkOpener({
+    environment,
+    openFilePreview: navigation.openFilePreview,
+    threadId,
   });
+  const hostFilePreviewQuery = useThreadHostFilePreview(
+    threadId,
+    environmentId,
+    activePath,
+    { enabled: isPanelOpen },
+  );
+  const environmentHostId = environment?.hostId ?? null;
+  const workspaceRootPath = environment?.path ?? null;
+  const markdownLinkRouting = useMemo(() => {
+    return buildMarkdownFileRouting({
+      hostId: environmentHostId,
+      path: activePath,
+      rootPath:
+        workspaceRootPath !== null &&
+        isAbsoluteFilePathWithinRoot({
+          candidatePath: activePath,
+          rootPath: workspaceRootPath,
+        })
+          ? workspaceRootPath
+          : getAbsoluteDirname({ path: activePath }),
+      threadId,
+      resolveRelativeSrc: (_relativePath, path) =>
+        buildThreadHostFileContentUrl(threadId, path),
+      openLink,
+    });
+  }, [activePath, environmentHostId, openLink, threadId, workspaceRootPath]);
 
   return (
     <SecondaryPanelFilePreview
+      {...filePreviewQueryProps(hostFilePreviewQuery)}
       activePath={activePath}
       copyPath={copyPath}
-      error={hostFilePreviewError}
-      filePreview={hostFilePreview}
-      htmlPreviewUrl={buildRawFilesystemHtmlContentUrl(threadId, activePath)}
-      isLoading={isHostFilePreviewLoading}
-      isRefreshing={isHostFilePreviewFetching}
+      htmlPreviewUrl={buildThreadHostFileContentUrl(threadId, activePath)}
       lineRange={lineRange}
       markdownLinkRouting={markdownLinkRouting}
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
-      onRefresh={() => void refetchHostFilePreview()}
       statusLabel={null}
     />
   );
 }
 
+function SwitchableHostScopedFilePreview({
+  onSwitchHost,
+  ...props
+}: HostScopedFilePreviewTabContentProps & {
+  onSwitchHost: (hostId: string) => void;
+}) {
+  const hostsQuery = useHosts();
+  const hosts = selectHosts(hostsQuery.data, "persistent");
+  const hostName =
+    hosts.find((host) => host.id === props.hostId)?.name ?? "this machine";
+  return (
+    <HostScopedFilePreview
+      {...props}
+      headerAccessory={
+        <TerminalHostSelector
+          hosts={hosts}
+          isLoading={hostsQuery.isLoading}
+          onChange={(nextHostId) => {
+            if (nextHostId !== props.hostId) onSwitchHost(nextHostId);
+          }}
+          selectedHostId={props.hostId}
+        />
+      }
+      notFoundMessage={`Not found on ${hostName}. Pick another machine above.`}
+    />
+  );
+}
+
 export function HostScopedFilePreviewTabContent({
+  onSwitchHost,
+  ...props
+}: HostScopedFilePreviewTabContentProps) {
+  return onSwitchHost === undefined ? (
+    <HostScopedFilePreview {...props} />
+  ) : (
+    <SwitchableHostScopedFilePreview {...props} onSwitchHost={onSwitchHost} />
+  );
+}
+
+function HostScopedFilePreview({
   activePath,
+  headerAccessory = null,
   hostId,
   isPanelOpen,
   lineRange,
+  notFoundMessage,
   onOpenInEditor,
-}: HostScopedFilePreviewTabContentProps) {
-  const {
-    data: hostFilePreview,
-    error,
-    isFetching,
-    isLoading,
-    refetch,
-  } = useHostFilePreview(hostId, activePath, { enabled: isPanelOpen });
+  onSelectionAddToChat,
+}: Omit<HostScopedFilePreviewTabContentProps, "onSwitchHost"> & {
+  headerAccessory?: ReactNode;
+  notFoundMessage?: string;
+}) {
+  const hostFilePreviewQuery = useHostFilePreview(hostId, activePath, {
+    enabled: isPanelOpen,
+  });
+  const navigation = useAppNavigationHost();
+  const { openLink } = useLocalFileLinkOpener({
+    canOpenInEditor: true,
+    hostId,
+    openFilePreview: navigation.openFilePreview,
+    threadStorage: null,
+    workspace: null,
+  });
+  const markdownLinkRouting = useMemo(
+    () =>
+      buildMarkdownFileRouting({
+        hostId,
+        path: activePath,
+        rootPath: getAbsoluteDirname({ path: activePath }),
+        threadId: null,
+        resolveRelativeSrc: (_relativePath, path) =>
+          buildHostFileContentUrl(hostId, path),
+        openLink,
+      }),
+    [activePath, hostId, openLink],
+  );
   return (
     <SecondaryPanelFilePreview
+      {...filePreviewQueryProps(hostFilePreviewQuery)}
       activePath={activePath}
       copyPath={activePath}
-      error={error}
-      filePreview={hostFilePreview}
-      htmlPreviewUrl={hostFilePreview?.url ?? null}
-      isLoading={isLoading}
-      isRefreshing={isFetching}
+      headerAccessory={headerAccessory}
+      htmlPreviewUrl={hostFilePreviewQuery.data?.url ?? null}
       lineRange={lineRange}
+      markdownLinkRouting={markdownLinkRouting}
+      {...(notFoundMessage === undefined ? {} : { notFoundMessage })}
       onOpenInEditor={onOpenInEditor}
-      onRefresh={() => void refetch()}
+      onSelectionAddToChat={onSelectionAddToChat}
       statusLabel={null}
     />
   );
@@ -514,35 +397,78 @@ export function ThreadStorageFilePreviewTabContent({
   copyPath = null,
   isPanelOpen,
   lineRange,
-  markdownLinkRouting,
   onSelectionAddToChat,
   onOpenInEditor,
   threadId,
 }: ThreadStorageFilePreviewTabContentProps) {
-  const {
-    data: threadStorageFilePreview,
-    error: threadStorageFilePreviewError,
-    isFetching: isThreadStorageFilePreviewFetching,
-    isLoading: isThreadStorageFilePreviewLoading,
-    refetch: refetchThreadStorageFilePreview,
-  } = useThreadStorageFilePreview(threadId, activePath, {
-    enabled: isPanelOpen,
+  const navigation = useAppNavigationHost();
+  const storageLocation = useThreadStorageLocation(threadId).data;
+  const storageHostId = storageLocation?.hostId ?? null;
+  const storageRootPath = storageLocation?.storageRootPath ?? null;
+  const { openLink } = useLocalFileLinkOpener({
+    canOpenInEditor: true,
+    hostId: storageHostId,
+    openFilePreview: navigation.openFilePreview,
+    threadStorage:
+      storageRootPath === null ? null : { rootPath: storageRootPath, threadId },
+    workspace: null,
   });
+  const threadStorageFilePreviewQuery = useThreadStorageFilePreview(
+    threadId,
+    activePath,
+    { enabled: isPanelOpen },
+  );
+  const markdownLinkRouting = useMemo(
+    () =>
+      buildMarkdownFileRouting({
+        hostId: storageHostId,
+        path: activePath,
+        rootPath: storageRootPath,
+        threadId,
+        resolveRelativeSrc: (path) =>
+          buildThreadStorageRawContentUrl(threadId, path),
+        openLink,
+      }),
+    [activePath, openLink, storageHostId, storageRootPath, threadId],
+  );
 
   return (
-    <ThreadStorageFilePreview
+    <SecondaryPanelFilePreview
+      {...filePreviewQueryProps(threadStorageFilePreviewQuery)}
       activePath={activePath}
       copyPath={copyPath}
-      error={threadStorageFilePreviewError}
-      filePreview={threadStorageFilePreview}
-      isLoading={isThreadStorageFilePreviewLoading}
-      isRefreshing={isThreadStorageFilePreviewFetching}
+      htmlPreviewUrl={buildThreadStorageRawContentUrl(threadId, activePath)}
       lineRange={lineRange}
       markdownLinkRouting={markdownLinkRouting}
       onSelectionAddToChat={onSelectionAddToChat}
       onOpenInEditor={onOpenInEditor}
-      onRefresh={() => void refetchThreadStorageFilePreview()}
-      threadId={threadId}
+      statusLabel={null}
+    />
+  );
+}
+
+export function AttachmentFilePreviewTabContent({
+  isPanelOpen,
+  name,
+  onSelectionAddToChat,
+  path,
+  projectId,
+}: AttachmentFilePreviewTabContentProps) {
+  const attachmentPreviewQuery = useProjectAttachmentPreview(
+    projectId,
+    path,
+    name,
+    { enabled: isPanelOpen },
+  );
+
+  return (
+    <SecondaryPanelFilePreview
+      {...filePreviewQueryProps(attachmentPreviewQuery)}
+      activePath={name}
+      copyPath={null}
+      lineRange={null}
+      onSelectionAddToChat={onSelectionAddToChat}
+      statusLabel={null}
     />
   );
 }

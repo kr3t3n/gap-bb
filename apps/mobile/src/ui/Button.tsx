@@ -1,7 +1,7 @@
 import { cva, type VariantProps } from "class-variance-authority";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, View, type PressableProps } from "react-native";
-import { haptic, hapticKindForButton, type ButtonHaptic } from "@/lib/haptics";
+import { withAlpha } from "@/theme/colors";
 import { useTheme } from "@/theme/ThemeProvider";
 import type { NativeThemeTokens } from "@/theme/theme.native";
 import { cn } from "./cn";
@@ -9,61 +9,41 @@ import { Icon, type IconName } from "./Icon";
 import { Spinner } from "./Spinner";
 import { Text } from "./Text";
 
-/*
- * Mirrors packages/shared-ui/src/components/ui/button.tsx (variant and size
- * names), with the coarse-pointer heights as the base: default 40, sm 36,
- * lg 48, icon 40×40. `active:` replaces web `hover:`.
- */
-const buttonVariants = cva(
-  "flex-row items-center justify-center gap-2 rounded-md",
+const IS_IOS = process.env.EXPO_OS === "ios";
+
+const androidButtonVariants = cva(
+  "flex-row items-center justify-center gap-2 rounded-full",
   {
     variants: {
       variant: {
         default: "bg-foreground active:bg-foreground/90",
-        destructive: "bg-destructive active:bg-destructive/90",
         outline: "border border-input bg-transparent active:bg-state-hover",
-        secondary: "bg-secondary active:bg-secondary/80",
         ghost: "active:bg-state-hover",
         link: "",
       },
       size: {
-        default: "h-10 px-4",
+        default: "h-12 px-4",
         sm: "h-9 px-3",
-        lg: "h-12 px-8",
-        icon: "h-10 w-10",
-      },
-      pressed: {
-        true: "",
-        false: "",
       },
     },
-    compoundVariants: [
-      { variant: "ghost", pressed: true, class: "bg-state-active" },
-      { variant: "outline", pressed: true, class: "bg-state-active" },
-    ],
     defaultVariants: {
       variant: "default",
       size: "default",
-      pressed: false,
     },
   },
 );
 
-const buttonTextVariants = cva("font-medium", {
+const androidTextVariants = cva("font-medium", {
   variants: {
     variant: {
       default: "text-background",
-      destructive: "text-destructive-foreground",
       outline: "text-foreground",
-      secondary: "text-secondary-foreground",
       ghost: "text-foreground",
       link: "text-primary underline",
     },
     size: {
       default: "text-sm",
       sm: "text-xs",
-      lg: "text-sm",
-      icon: "text-sm",
     },
   },
   defaultVariants: {
@@ -73,48 +53,97 @@ const buttonTextVariants = cva("font-medium", {
 });
 
 export type ButtonVariant = NonNullable<
-  VariantProps<typeof buttonVariants>["variant"]
+  VariantProps<typeof androidButtonVariants>["variant"]
 >;
 export type ButtonSize = NonNullable<
-  VariantProps<typeof buttonVariants>["size"]
+  VariantProps<typeof androidButtonVariants>["size"]
 >;
 
-export type { ButtonHaptic };
+type IosAppearance = "filled" | "tinted" | "plain";
+
+const IOS_APPEARANCE: Record<ButtonVariant, IosAppearance> = {
+  default: "filled",
+  outline: "tinted",
+  ghost: "plain",
+  link: "plain",
+};
+
+const iosButtonVariants = cva(
+  "flex-row items-center justify-center gap-2 rounded-full",
+  {
+    variants: {
+      appearance: {
+        filled: "bg-primary",
+        tinted: "",
+        plain: "",
+      },
+      size: {
+        default: "h-11 px-5",
+        sm: "h-9 px-3.5",
+      },
+    },
+    defaultVariants: {
+      appearance: "filled",
+      size: "default",
+    },
+  },
+);
+
+const iosTextVariants = cva("", {
+  variants: {
+    appearance: {
+      filled: "font-semibold text-primary-foreground",
+      tinted: "font-semibold text-primary",
+      plain: "text-primary",
+    },
+    size: {
+      default: "text-base",
+      sm: "text-sm",
+    },
+  },
+  defaultVariants: {
+    appearance: "filled",
+    size: "default",
+  },
+});
 
 export interface ButtonProps
   extends
     Omit<PressableProps, "children" | "style" | "onPress">,
-    Omit<VariantProps<typeof buttonVariants>, "pressed"> {
-  /** A string renders as themed text; any other node renders as-is. */
+    VariantProps<typeof androidButtonVariants> {
   children?: ReactNode;
-  /** Leading glyph (from ICON_MAP); trailing when `iconPosition="right"`. */
   icon?: IconName;
   iconPosition?: "left" | "right";
-  /** Shows a spinner in place of the icon and disables the button. */
   loading?: boolean;
-  /** Toggle-style pressed state (web `aria-pressed`). */
-  pressed?: boolean;
-  /** Fire haptic feedback on press. */
-  haptic?: ButtonHaptic | boolean;
   onPress?: () => void;
   className?: string;
 }
 
-const TEXT_TOKEN: Record<ButtonVariant, keyof NativeThemeTokens> = {
+const ANDROID_TEXT_TOKEN: Record<ButtonVariant, keyof NativeThemeTokens> = {
   default: "background",
-  destructive: "destructiveForeground",
   outline: "foreground",
-  secondary: "secondaryForeground",
   ghost: "foreground",
   link: "primary",
 };
 
-const ICON_SIZE: Record<ButtonSize, number> = {
+const IOS_TEXT_TOKEN: Record<IosAppearance, keyof NativeThemeTokens> = {
+  filled: "primaryForeground",
+  tinted: "primary",
+  plain: "primary",
+};
+
+const ANDROID_ICON_SIZE: Record<ButtonSize, number> = {
   default: 18,
   sm: 16,
-  lg: 20,
-  icon: 20,
 };
+
+const IOS_ICON_SIZE: Record<ButtonSize, number> = {
+  default: 20,
+  sm: 16,
+};
+
+const TINT_ALPHA = 0.15;
+const PRESS_OPACITY = 0.6;
 
 export function Button({
   variant: variantProp,
@@ -123,10 +152,10 @@ export function Button({
   icon,
   iconPosition = "left",
   loading = false,
-  pressed = false,
-  haptic: hapticProp = false,
   disabled,
   onPress,
+  onPressIn,
+  onPressOut,
   className,
   accessibilityRole = "button",
   ...props
@@ -134,35 +163,64 @@ export function Button({
   const variant = variantProp ?? "default";
   const size = sizeProp ?? "default";
   const { tokens } = useTheme();
+  const [pressing, setPressing] = useState(false);
   const isDisabled = disabled || loading;
-  const contentColor = tokens[TEXT_TOKEN[variant]];
+  const appearance = IOS_APPEARANCE[variant];
+  const contentColor = IS_IOS
+    ? tokens[IOS_TEXT_TOKEN[appearance]]
+    : tokens[ANDROID_TEXT_TOKEN[variant]];
   const glyph = loading ? (
     <Spinner size="small" color={contentColor} />
   ) : icon ? (
-    <Icon name={icon} size={ICON_SIZE[size]} color={contentColor} />
+    <Icon
+      name={icon}
+      size={IS_IOS ? IOS_ICON_SIZE[size] : ANDROID_ICON_SIZE[size]}
+      color={contentColor}
+    />
   ) : null;
+
+  const iosStyle = IS_IOS
+    ? [
+        { borderCurve: "continuous" as const },
+        appearance === "tinted"
+          ? { backgroundColor: withAlpha(tokens.primary, TINT_ALPHA) }
+          : null,
+        pressing ? { opacity: PRESS_OPACITY } : null,
+      ]
+    : undefined;
 
   return (
     <Pressable
       accessibilityRole={accessibilityRole}
-      accessibilityState={{ disabled: !!isDisabled, selected: pressed }}
+      accessibilityState={{ disabled: !!isDisabled, selected: false }}
       disabled={isDisabled}
-      onPress={() => {
-        // Honors the Settings → Haptics toggle (see @/lib/haptics).
-        if (hapticProp) haptic(hapticKindForButton(hapticProp));
-        onPress?.();
+      onPress={() => onPress?.()}
+      onPressIn={(event) => {
+        if (IS_IOS) setPressing(true);
+        onPressIn?.(event);
+      }}
+      onPressOut={(event) => {
+        if (IS_IOS) setPressing(false);
+        onPressOut?.(event);
       }}
       className={cn(
-        buttonVariants({ variant, size, pressed }),
+        IS_IOS
+          ? iosButtonVariants({ appearance, size })
+          : androidButtonVariants({ variant, size }),
         isDisabled && "opacity-50",
         className,
       )}
+      style={iosStyle}
       {...props}
     >
       {iconPosition === "left" ? glyph : null}
       {typeof children === "string" ? (
         <Text
-          className={cn(buttonTextVariants({ variant, size }))}
+          className={cn(
+            IS_IOS
+              ? iosTextVariants({ appearance, size })
+              : androidTextVariants({ variant, size }),
+          )}
           numberOfLines={1}
         >
           {children}

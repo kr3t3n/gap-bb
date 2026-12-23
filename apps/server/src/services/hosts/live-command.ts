@@ -4,11 +4,13 @@ import {
   type HostDaemonCommandResult,
   type HostDaemonSettledCommandType,
 } from "@bb/host-daemon-contract";
-import { ApiError } from "../../errors.js";
+import { ApiError, HostConnectionLostApiError } from "../../errors.js";
 import {
   buildCommandResultSettlementDeps,
   type CommandResultPostCommitAction,
+  type CommandResultSettlementDeps,
   type CommandResultSideEffectsDeps,
+  type CommandResultSideEffectsResult,
   type HostDaemonCommandExecutionRecord,
   type HostDaemonCommandForType,
   type LiveHostCommandFailureResultReportForType,
@@ -16,7 +18,15 @@ import {
 } from "../../internal/command-result-side-effects.js";
 import { handleLiveCommandResultSideEffects } from "../../internal/command-results.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
-import { callHostOnlineRpc } from "./online-rpc.js";
+import {
+  callHostOnlineRpcForWork,
+  isHostUnavailableApiError,
+} from "./online-rpc.js";
+import {
+  noteTurnTraceCommandFailed,
+  noteTurnTraceCommandSent,
+  noteTurnTraceCommandSettled,
+} from "../system/turn-trace.js";
 
 export const LIVE_DAEMON_COMMAND_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
@@ -24,6 +34,7 @@ interface RunLiveHostCommandArgs<TType extends HostDaemonSettledCommandType> {
   command: Extract<HostDaemonCommand, { type: TType }>;
   execution?: HostDaemonCommandExecutionRecord;
   hostId: string;
+  preserveOnHostUnavailable?: boolean;
   timeoutMs: number;
 }
 
@@ -44,7 +55,6 @@ interface StartLiveHostCommandArgs<
   TType extends HostDaemonSettledCommandType,
 > extends RunLiveHostCommandArgs<TType> {
   onError?: LiveHostCommandErrorHandler<TType>;
-  onExpectedError?: LiveHostCommandErrorHandler<TType>;
   onSettled?: () => void | Promise<void>;
 }
 
@@ -96,7 +106,19 @@ interface LiveHostCommandBaseLogFields {
 
 const EXPECTED_LIVE_HOST_COMMAND_ERROR_CODES = new Set(["provision_cancelled"]);
 
+export const HOST_CONNECTION_LOST_ERROR_CODE = "host_connection_lost";
+
+export function isHostUnavailableReportCode(errorCode: string): boolean {
+  return (
+    errorCode === "host_unavailable" ||
+    errorCode === HOST_CONNECTION_LOST_ERROR_CODE
+  );
+}
+
 function commandFailureCode(error: Error): string {
+  if (error instanceof HostConnectionLostApiError) {
+    return HOST_CONNECTION_LOST_ERROR_CODE;
+  }
   if (error instanceof ApiError) {
     return error.body.code;
   }
@@ -133,7 +155,7 @@ export function expectedLiveHostCommandErrorLogFields(
   };
 }
 
-function buildLiveHostCommandFailureReport<
+export function buildLiveHostCommandFailureReport<
   TType extends HostDaemonSettledCommandType,
 >(
   args: BuildLiveHostCommandFailureReportArgs<TType>,
@@ -148,7 +170,7 @@ function buildLiveHostCommandFailureReport<
   };
 }
 
-function buildLiveHostCommandSuccessReport<
+export function buildLiveHostCommandSuccessReport<
   TType extends HostDaemonSettledCommandType,
 >(
   args: BuildLiveHostCommandSuccessReportArgs<TType>,
@@ -171,27 +193,37 @@ async function runPostCommitActions(
   }
 }
 
+export async function runLiveHostCommandSettlement(
+  deps: CommandResultSideEffectsDeps,
+  settle: (
+    settlementDeps: CommandResultSettlementDeps,
+  ) => CommandResultSideEffectsResult,
+): Promise<void> {
+  const notificationBuffer = new NotificationBuffer();
+  const sideEffects = deps.db.transaction(
+    (tx) =>
+      settle(
+        buildCommandResultSettlementDeps({
+          db: tx,
+          deps,
+          hub: notificationBuffer,
+        }),
+      ),
+    { behavior: "immediate" },
+  );
+  notificationBuffer.flushInto(deps.hub);
+  await runPostCommitActions(deps, sideEffects.postCommitActions);
+}
+
 async function applyLiveHostCommandReport<
   TType extends HostDaemonSettledCommandType,
 >(
   deps: CommandResultSideEffectsDeps,
   args: ApplyLiveHostCommandReportArgs<TType>,
 ): Promise<void> {
-  const notificationBuffer = new NotificationBuffer();
-  const sideEffects = deps.db.transaction(
-    (tx) =>
-      handleLiveCommandResultSideEffects(
-        buildCommandResultSettlementDeps({
-          db: tx,
-          deps,
-          hub: notificationBuffer,
-        }),
-        args,
-      ),
-    { behavior: "immediate" },
+  await runLiveHostCommandSettlement(deps, (settlementDeps) =>
+    handleLiveCommandResultSideEffects(settlementDeps, args),
   );
-  notificationBuffer.flushInto(deps.hub);
-  await runPostCommitActions(deps, sideEffects.postCommitActions);
 }
 
 export function createLiveHostCommandExecution(
@@ -213,11 +245,15 @@ export async function runLiveHostCommand<
   const execution =
     args.execution ?? createLiveHostCommandExecution(args.hostId);
   try {
-    const result = await callHostOnlineRpc(deps, {
+    const call = callHostOnlineRpcForWork;
+    const sourceCommand: HostDaemonCommand = args.command;
+    noteTurnTraceCommandSent({ command: sourceCommand, hostId: args.hostId });
+    const result = await call(deps, {
       command: args.command,
       hostId: args.hostId,
       timeoutMs: args.timeoutMs,
     });
+    noteTurnTraceCommandSettled({ command: sourceCommand, result });
     await applyLiveHostCommandReport(deps, {
       command: args.command,
       execution,
@@ -232,29 +268,52 @@ export async function runLiveHostCommand<
   } catch (error) {
     const normalized =
       error instanceof Error ? error : new Error(String(error));
-    const failureReport = buildLiveHostCommandFailureReport({
-      command: args.command,
-      completedAt: Date.now(),
-      error: normalized,
-      execution,
-    });
-    try {
-      await applyLiveHostCommandReport(deps, {
-        command: args.command,
-        execution,
-        report: failureReport,
-      });
-    } catch (settlementError) {
-      deps.logger.error(
-        {
-          err: settlementError,
-          commandType: args.command.type,
-          originalError: normalized,
-        },
-        "Live command failure settlement failed",
-      );
+    noteTurnTraceCommandFailed(args.command);
+    if (
+      args.preserveOnHostUnavailable === true &&
+      isHostUnavailableApiError(normalized)
+    ) {
+      throw normalized;
     }
+    await settleLiveHostCommandFailure(deps, {
+      command: args.command,
+      execution,
+      error: normalized,
+    });
     throw normalized;
+  }
+}
+
+export async function settleLiveHostCommandFailure<
+  TType extends HostDaemonSettledCommandType,
+>(
+  deps: CommandResultSideEffectsDeps,
+  args: {
+    command: HostDaemonCommandForType<TType>;
+    execution: HostDaemonCommandExecutionRecord;
+    error: Error;
+  },
+): Promise<void> {
+  try {
+    await applyLiveHostCommandReport(deps, {
+      command: args.command,
+      execution: args.execution,
+      report: buildLiveHostCommandFailureReport({
+        command: args.command,
+        completedAt: Date.now(),
+        error: args.error,
+        execution: args.execution,
+      }),
+    });
+  } catch (settlementError) {
+    deps.logger.error(
+      {
+        err: settlementError,
+        commandType: args.command.type,
+        originalError: args.error,
+      },
+      "Live command failure settlement failed",
+    );
   }
 }
 
@@ -266,8 +325,10 @@ export function startLiveHostCommand<
 ): void {
   const execution =
     args.execution ?? createLiveHostCommandExecution(args.hostId);
-  void runLiveHostCommand(deps, { ...args, execution })
-    .catch((error) => {
+  void (async () => {
+    try {
+      await runLiveHostCommand(deps, { ...args, execution });
+    } catch (error) {
       const normalized =
         error instanceof Error ? error : new Error(String(error));
       const handlerArgs: LiveHostCommandErrorHandlerArgs<TType> = {
@@ -286,12 +347,10 @@ export function startLiveHostCommand<
           },
           "Expected live host command failure",
         );
-        args.onExpectedError?.(handlerArgs);
         return;
       }
       args.onError?.(handlerArgs);
-    })
-    .finally(async () => {
+    } finally {
       try {
         await args.onSettled?.();
       } catch (error) {
@@ -300,5 +359,6 @@ export function startLiveHostCommand<
           "Live command settled callback failed",
         );
       }
-    });
+    }
+  })();
 }

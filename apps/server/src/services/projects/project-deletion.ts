@@ -1,41 +1,36 @@
-import { eq, isNotNull } from "drizzle-orm";
+import {
+  requestEnvironmentRemoval,
+  sweepProviderEnvironment,
+} from "../environments/environment-engine.js";
+import { cancelAbandonedProviderCreations } from "../threads/thread-environment-providers.js";
 import {
   deleteProject,
   getProject,
+  getEnvironment,
+  hasProjectThreads,
+  listDeletedProjectIds,
   listEnvironments,
+  listProjectDeletionThreads,
   markProjectDeleted,
   markThreadDeleted,
-  projects,
-  threads,
-  type DbQueryConnection,
+  type ProjectDeletionThreadRow,
 } from "@bb/db";
-import type { Environment, Thread, ThreadStatus } from "@bb/domain";
+import type { Thread } from "@bb/domain";
 import type {
   AppDeps,
   LoggedPendingInteractionWorkSessionDeps,
 } from "../../types.js";
 import { deleteProjectAttachments } from "./attachments.js";
-import {
-  requestEnvironmentCleanup,
-  runEnvironmentCleanupAdvance,
-} from "../environments/environment-cleanup-internal.js";
 import { deferAfterResponse } from "../lib/response-deferral.js";
 import {
   finalizeStoppedThread,
-  requestActiveRuntimeThreadStopIfNeeded,
+  requestThreadStorageDeletion,
 } from "../threads/thread-lifecycle.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { emitPluginThreadDeleted } from "../plugins/plugin-thread-events.js";
 
 interface ProjectDeletionArgs {
   projectId: string;
-}
-
-interface ProjectDeletionThread {
-  deletedAt: number | null;
-  environmentId: string | null;
-  id: string;
-  status: ThreadStatus;
 }
 
 type ProjectDeletionDeps = LoggedPendingInteractionWorkSessionDeps &
@@ -48,26 +43,10 @@ function isProjectDeletionActive(
   return getProject(deps.db, projectId)?.deletedAt !== null;
 }
 
-function listProjectDeletionThreads(
-  db: DbQueryConnection,
-  args: ProjectDeletionArgs,
-): ProjectDeletionThread[] {
-  return db
-    .select({
-      deletedAt: threads.deletedAt,
-      environmentId: threads.environmentId,
-      id: threads.id,
-      status: threads.status,
-    })
-    .from(threads)
-    .where(eq(threads.projectId, args.projectId))
-    .all();
-}
-
 function tombstoneProjectThreadsForDeletion(
-  deps: Pick<AppDeps, "db" | "hub">,
+  deps: ProjectDeletionDeps,
   args: ProjectDeletionArgs,
-): { deletedThreads: Thread[]; projectThreads: ProjectDeletionThread[] } {
+): { deletedThreads: Thread[]; projectThreads: ProjectDeletionThreadRow[] } {
   const notificationBuffer = new NotificationBuffer();
   const result = deps.db.transaction(
     (tx) => {
@@ -90,27 +69,11 @@ function tombstoneProjectThreadsForDeletion(
     { behavior: "immediate" },
   );
   notificationBuffer.flushInto(deps.hub);
-  for (const thread of result.deletedThreads) emitPluginThreadDeleted(thread);
+  for (const thread of result.deletedThreads) {
+    emitPluginThreadDeleted(thread);
+    cancelAbandonedProviderCreations(deps, thread.id);
+  }
   return result;
-}
-
-function hasRemainingProjectThreads(
-  deps: Pick<AppDeps, "db">,
-  projectId: string,
-): boolean {
-  return (
-    deps.db
-      .select({ id: threads.id })
-      .from(threads)
-      .where(eq(threads.projectId, projectId))
-      .get() !== undefined
-  );
-}
-
-function hasRemainingManagedEnvironments(environments: Environment[]): boolean {
-  return environments.some(
-    (environment) => environment.managed && environment.status !== "destroyed",
-  );
 }
 
 export function beginProjectDeletion(
@@ -121,20 +84,31 @@ export function beginProjectDeletion(
     return;
   }
 
-  const projectEnvironments = listEnvironments(deps.db, args.projectId);
+  const projectEnvironments = listEnvironments(deps.db, {
+    projectId: args.projectId,
+  });
   const environmentsById = new Map(
     projectEnvironments.map((environment) => [environment.id, environment]),
   );
   const { projectThreads } = tombstoneProjectThreadsForDeletion(deps, args);
   for (const thread of projectThreads) {
     const environment = thread.environmentId
-      ? (environmentsById.get(thread.environmentId) ?? null)
+      ? (environmentsById.get(thread.environmentId) ??
+        getEnvironment(deps.db, thread.environmentId))
       : null;
-    if (environment) {
-      // Project deletion finalization owns non-runtime cleanup; only active
-      // runtime work needs a daemon stop request here.
-      requestActiveRuntimeThreadStopIfNeeded(deps, thread, environment);
-    }
+    requestProjectThreadStorageDeletion(deps, thread, environment);
+  }
+}
+
+function requestProjectThreadStorageDeletion(
+  deps: ProjectDeletionDeps,
+  thread: ProjectDeletionThreadRow,
+  environment: { hostId: string; id: string } | null,
+): void {
+  if (thread.storageDeletedAt === null) {
+    requestThreadStorageDeletion(deps, thread, environment);
+  } else if (thread.purgeRequestedAt === null) {
+    finalizeStoppedThread(deps, { fence: false, threadId: thread.id });
   }
 }
 
@@ -167,7 +141,9 @@ export async function advanceProjectDeletion(
     return true;
   }
 
-  const projectEnvironments = listEnvironments(deps.db, args.projectId);
+  const projectEnvironments = listEnvironments(deps.db, {
+    projectId: args.projectId,
+  });
   const environmentsById = new Map(
     projectEnvironments.map((environment) => [environment.id, environment]),
   );
@@ -176,7 +152,8 @@ export async function advanceProjectDeletion(
   });
   for (const thread of projectThreads) {
     const environment = thread.environmentId
-      ? (environmentsById.get(thread.environmentId) ?? null)
+      ? (environmentsById.get(thread.environmentId) ??
+        getEnvironment(deps.db, thread.environmentId))
       : null;
 
     if (thread.deletedAt === null) {
@@ -185,38 +162,22 @@ export async function advanceProjectDeletion(
       });
       if (deletedThread) emitPluginThreadDeleted(deletedThread);
     }
+    cancelAbandonedProviderCreations(deps, thread.id);
     deps.terminalSessions.closeDeletedThreadTerminals({ threadId: thread.id });
-    if (environment) {
-      // Project deletion finalization owns non-runtime cleanup; only active
-      // runtime work needs a daemon stop request here.
-      requestActiveRuntimeThreadStopIfNeeded(deps, thread, environment);
-    }
-    finalizeStoppedThread(deps, {
-      threadId: thread.id,
-    });
+    requestProjectThreadStorageDeletion(deps, thread, environment);
   }
 
-  for (const environment of projectEnvironments) {
-    if (!environment.managed || environment.status === "destroyed") {
-      continue;
-    }
-
-    requestEnvironmentCleanup(deps, {
-      environmentId: environment.id,
-    });
-    await runEnvironmentCleanupAdvance(deps, {
-      environmentId: environment.id,
-    });
-  }
-
-  const refreshedEnvironments = listEnvironments(deps.db, args.projectId);
-  if (
-    hasRemainingProjectThreads(deps, args.projectId) ||
-    hasRemainingManagedEnvironments(refreshedEnvironments)
-  ) {
+  if (hasProjectThreads(deps.db, args.projectId)) {
     return false;
   }
 
+  for (const environment of projectEnvironments) {
+    if (environment.environmentProviderId === null) continue;
+    if (!requestEnvironmentRemoval(deps, environment.id)) return false;
+    await sweepProviderEnvironment(deps, environment.id);
+    const current = getEnvironment(deps.db, environment.id);
+    if (current !== null && current.teardownStatus !== "removed") return false;
+  }
   deleteProject(deps.db, deps.hub, args.projectId);
   await deleteProjectAttachments(deps.config.dataDir, args.projectId);
   return true;
@@ -225,10 +186,5 @@ export async function advanceProjectDeletion(
 export function listProjectsPendingDeletion(
   deps: Pick<AppDeps, "db">,
 ): string[] {
-  return deps.db
-    .select({ id: projects.id })
-    .from(projects)
-    .where(isNotNull(projects.deletedAt))
-    .all()
-    .map((project) => project.id);
+  return listDeletedProjectIds(deps.db);
 }

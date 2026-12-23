@@ -1,54 +1,113 @@
-import type { ApplyThreadLifecycleEventOutcome } from "@bb/db";
-import type { Thread } from "@bb/domain";
+import type { EnvironmentRemoval } from "@bb/domain";
+import type { HostRow } from "@bb/db";
+import type { PendingInteraction, Thread } from "@bb/domain";
+import type { ThreadQueuedMessage } from "@bb/domain";
 import type { PluginThreadEventEmitter } from "./plugin-service.js";
 
-/**
- * Module-level bridge from the thread lifecycle seams to the plugin service
- * (design §4.5). The lifecycle choke points (`lifecycle-outcome.ts`,
- * `createThreadRecord`) receive narrow `{ db, hub, logger }` deps assembled
- * long before the plugin service exists, so instead of threading a
- * pluginService reference through every deps object, createApp registers the
- * one emitter here. Unset (tests that never build an app) every call is a
- * no-op; with no handlers registered the emitter itself is a cheap no-op.
- */
+const pendingThreadEvents = new Map<string, ReturnType<typeof setTimeout>>();
+
 let emitter: PluginThreadEventEmitter | undefined;
 
 export function setPluginThreadEventEmitter(
   next: PluginThreadEventEmitter | undefined,
 ): void {
+  for (const timer of pendingThreadEvents.values()) clearTimeout(timer);
+  pendingThreadEvents.clear();
   emitter = next;
 }
 
-/** Called after a thread row is inserted (createThreadRecord). */
 export function emitPluginThreadCreated(thread: Thread): void {
   emitter?.emitThreadCreated(thread);
 }
 
-/** Called after a thread is archived (archiveThreadWithLifecycleEffects). */
+/**
+ * Called after a thread is archived (archiveThreadWithLifecycleEffects),
+ * including cascade archives.
+ */
 export function emitPluginThreadArchived(thread: Thread): void {
   emitter?.emitThreadArchived(thread);
 }
 
-/** Called after a thread is soft-deleted. */
+export function emitPluginThreadUnarchived(thread: Thread): void {
+  emitter?.emitThreadUnarchived(thread);
+}
+
+/**
+ * Called after a thread's parent changed, from the ownership seam shared by
+ * `threads.update` and the release of an archived thread's children.
+ */
+export function emitPluginThreadParentChanged(
+  thread: Thread,
+  previousParentThreadId: string | null,
+): void {
+  emitter?.emitThreadParentChanged(thread, previousParentThreadId);
+}
+
 export function emitPluginThreadDeleted(thread: Thread): void {
   emitter?.emitThreadDeleted(thread);
 }
 
-/**
- * Called with every lifecycle-event outcome; forwards applied transitions
- * into `active`/`idle`/`error` as their curated plugin lifecycle events.
- * Those statuses have no self-transitions in THREAD_LIFECYCLE, so an applied
- * outcome landing there always means the thread just entered the state.
- */
-export function emitPluginThreadLifecycleOutcome(
-  outcome: ApplyThreadLifecycleEventOutcome,
+export function emitPluginThreadRead(threadId: string): void {
+  emitter?.emitThreadRead(threadId);
+}
+
+export function emitPluginInteractionPending(
+  thread: Thread,
+  interaction: PendingInteraction,
 ): void {
-  if (emitter === undefined || !outcome.applied) return;
-  if (outcome.thread.status === "active") {
-    emitter.emitThreadActive(outcome.thread);
-  } else if (outcome.thread.status === "idle") {
-    emitter.emitThreadIdle(outcome.thread);
-  } else if (outcome.thread.status === "error") {
-    emitter.emitThreadFailed(outcome.thread);
+  emitter?.emitInteractionPending(thread, interaction);
+}
+
+/** Called after a dispatch attempt is queued as a row (recordQueuedMessageWait). */
+export function emitPluginMessageQueued(entry: ThreadQueuedMessage): void {
+  emitter?.emitMessageQueued(entry);
+}
+
+/** Called after a queued row's waits cleared and it dispatched. */
+export function emitPluginMessageDispatched(entry: ThreadQueuedMessage): void {
+  emitter?.emitMessageDispatched(entry);
+}
+
+export function emitPluginMessageCancelled(entry: ThreadQueuedMessage): void {
+  emitter?.emitMessageCancelled(entry);
+}
+
+export function emitPluginTurnFailed(threadId: string): void {
+  emitter?.emitTurnFailed(threadId);
+}
+
+export function emitPluginThreadStatusEntered(thread: Thread): void {
+  if (thread.status === "active") {
+    emitter?.emitThreadActive(thread);
+  } else if (thread.status === "idle") {
+    emitter?.emitThreadIdle(thread);
+  } else if (thread.status === "error") {
+    emitter?.emitThreadFailed(thread);
   }
+}
+
+export function emitPluginThreadEvents(threadId: string): void {
+  if (emitter === undefined || pendingThreadEvents.has(threadId)) return;
+  const timer = setTimeout(() => {
+    pendingThreadEvents.delete(threadId);
+    emitter?.emitThreadEvents(threadId);
+  }, 1_000);
+  timer.unref?.();
+  pendingThreadEvents.set(threadId, timer);
+}
+
+export function emitPluginTerminalInput(
+  terminal: import("@bb/server-contract").TerminalSession,
+): void {
+  emitter?.emitTerminalInput(terminal);
+}
+
+export function emitPluginHostDeleted(host: HostRow): void {
+  emitter?.emitHostDeleted(host);
+}
+
+export function emitPluginEnvironmentRemoved(
+  removal: EnvironmentRemoval,
+): void {
+  emitter?.emitEnvironmentRemoved(removal);
 }

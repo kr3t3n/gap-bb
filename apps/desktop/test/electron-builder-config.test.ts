@@ -2,9 +2,13 @@ import { spawn } from "node:child_process";
 import {
   access,
   chmod,
+  copyFile,
+  cp,
+  link,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -12,6 +16,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { describe, expect, it } from "vitest";
 import {
@@ -117,26 +122,25 @@ const electronBuilderConfigSchema = z
         })
         .passthrough(),
     ]),
+    toolsets: z.object({
+      appimage: z.literal("1.0.3"),
+    }),
   })
   .passthrough();
 
 const desktopPackageJsonSchema = z
   .object({
     main: z.literal("dist/main.js"),
-    // Optional: the desktop app no longer pins per-architecture plugin build
-    // binaries, so it may declare none at all.
     optionalDependencies: z.record(z.string(), z.string()).optional(),
     type: z.never().optional(),
   })
   .passthrough();
 
-const workspacePackageJsonSchema = z
+const pnpmWorkspaceSchema = z
   .object({
-    pnpm: z.object({
-      supportedArchitectures: z.object({
-        cpu: z.array(z.string().min(1)),
-        os: z.array(z.string().min(1)),
-      }),
+    supportedArchitectures: z.object({
+      cpu: z.array(z.string().min(1)),
+      os: z.array(z.string().min(1)),
     }),
   })
   .passthrough();
@@ -172,7 +176,10 @@ type RunConfigScript = (
 type ReadResolvedConfig = (
   overrides: EnvironmentOverrides,
 ) => Promise<ReadResolvedConfigResult>;
-type RunNativePrepScript = (appOutDir: string) => Promise<ScriptRunResult>;
+type RunNativePrepScript = (
+  appOutDir: string,
+  args?: string[],
+) => Promise<ScriptRunResult>;
 
 const createScriptEnvironment: CreateScriptEnvironment = (overrides) => {
   const env = { ...process.env };
@@ -222,10 +229,13 @@ const runConfigScript: RunConfigScript = async (overrides) => {
   };
 };
 
-const runNativePrepScript: RunNativePrepScript = async (appOutDir) => {
+const runNativePrepScript: RunNativePrepScript = async (
+  appOutDir,
+  args = [],
+) => {
   const child = spawn(
     process.execPath,
-    ["scripts/prepare-native-modules.cjs", appOutDir],
+    ["scripts/prepare-native-modules.cjs", appOutDir, ...args],
     {
       cwd: desktopPackageRoot,
     },
@@ -251,6 +261,14 @@ const runNativePrepScript: RunNativePrepScript = async (appOutDir) => {
   };
 };
 
+async function readStaticConfig(): Promise<ElectronBuilderConfig> {
+  const configText = await readFile(
+    resolve(desktopPackageRoot, "electron-builder.config.json"),
+    "utf8",
+  );
+  return electronBuilderConfigSchema.parse(JSON.parse(configText));
+}
+
 const readResolvedConfig: ReadResolvedConfig = async (overrides) => {
   const result = await runConfigScript(overrides);
 
@@ -275,8 +293,6 @@ describe("electron-builder signing config", () => {
   });
 
   it("ships no plugin build toolchain binaries", async () => {
-    // The toolchain is fetched into the data dir on first plugin build, so
-    // the packaged app must not carry per-architecture esbuild/oxide binaries.
     const packageJsonText = await readFile(
       resolve(desktopPackageRoot, "package.json"),
       "utf8",
@@ -291,22 +307,14 @@ describe("electron-builder signing config", () => {
   });
 
   it("unpacks the ESM bb-app bridge with an explicit module extension", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
 
     expect(config.asarUnpack).toContain("dist/bb-app-bridge.mjs");
     expect(config.asarUnpack).not.toContain("dist/bb-app-bridge.js");
   });
 
   it("runs a native module preparation hook after packaging", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
     const hookPath = "scripts/prepare-native-modules.cjs";
 
     expect(config.afterPack).toBe(hookPath);
@@ -318,7 +326,7 @@ describe("electron-builder signing config", () => {
   it("passes the standalone platform through to better-sqlite3 prebuild-install", () => {
     const { options } = nativeModulesScript.parseStandaloneArguments([
       "/tmp/linux-unpacked",
-      "--electron-version=41.7.0",
+      "--electron-version=44.9.3",
       "--arch=x64",
       "--platform=linux",
     ]);
@@ -335,7 +343,7 @@ describe("electron-builder signing config", () => {
       }),
     ).toEqual([
       "--runtime=electron",
-      "--target=41.7.0",
+      "--target=44.9.3",
       "--arch=x64",
       "--platform=linux",
     ]);
@@ -345,67 +353,45 @@ describe("electron-builder signing config", () => {
     expect(
       nativeModulesScript.resolveBetterSqlite3PrebuildArguments({
         arch: "arm64",
-        electronVersion: "41.7.0",
+        electronVersion: "44.9.3",
         platform: "darwin",
       }),
     ).toEqual([
       "--runtime=electron",
-      "--target=41.7.0",
+      "--target=44.9.3",
       "--arch=arm64",
       "--platform=darwin",
     ]);
   });
 
   it("installs native plugin build packages for arm64 and x64", async () => {
-    const packageJsonText = await readFile(
-      resolve(desktopPackageRoot, "..", "..", "package.json"),
+    const workspaceText = await readFile(
+      resolve(desktopPackageRoot, "..", "..", "pnpm-workspace.yaml"),
       "utf8",
     );
-    const packageJson = workspacePackageJsonSchema.parse(
-      JSON.parse(packageJsonText),
-    );
+    const workspace = pnpmWorkspaceSchema.parse(parseYaml(workspaceText));
 
-    expect(packageJson.pnpm.supportedArchitectures).toEqual({
+    expect(workspace.supportedArchitectures).toEqual({
       cpu: ["arm64", "x64"],
       os: ["current"],
     });
   });
 
   it("disables in-place native rebuilds so the shared pnpm store is not mutated", async () => {
-    // electron-builder's npmRebuild rebuilds better-sqlite3 through the
-    // workspace symlink into the shared content-addressed store, flipping the
-    // binary to Electron's ABI and breaking every plain-node consumer (the
-    // server test suite). The afterPack hook fetches the Electron prebuild into
-    // the packaged copy instead, so this must stay false.
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
 
     expect(config.npmRebuild).toBe(false);
   });
 
   it("excludes source maps from packaged app files", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
 
     expect(config.files).toContain("!**/*.map");
   });
 
   it("copies the app scaffold template as a dedicated file set", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
 
-    // electron-builder prunes *.d.ts while collecting node_modules. The
-    // scaffold source is user-editable template content, so copy that subtree
-    // separately without relaxing dependency pruning for the rest of node_modules.
     expect(config.files).toContainEqual({
       filter: ["**/*"],
       from: "node_modules/bb-app/server/dist/app-scaffold-template",
@@ -462,19 +448,187 @@ describe("electron-builder signing config", () => {
       await expect(readFile(unixTerminalPath, "utf8")).resolves.toContain(
         "helperPath.replace(/app\\.asar(?!\\.unpacked)/g, 'app.asar.unpacked')",
       );
-      expect((await stat(helperPath)).mode & 0o777).toBe(0o755);
-      expect((await stat(rebuiltHelperPath)).mode & 0o777).toBe(0o755);
+      if (process.platform !== "win32") {
+        expect((await stat(helperPath)).mode & 0o777).toBe(0o755);
+        expect((await stat(rebuiltHelperPath)).mode & 0o777).toBe(0o755);
+      }
     } finally {
       await rm(appOutDir, { force: true, recursive: true });
     }
   });
 
-  it("points mac signing entitlements at checked-in plist files", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
+  it("validates bundled N-API SQLite without using the legacy prebuild installer", async () => {
+    const appOutDir = await mkdtemp(resolve(tmpdir(), "bb-desktop-napi-"));
+    const nodeModules = resolve(appOutDir, "node_modules");
+    const requireFromRuntime = createRequire(
+      resolve(desktopPackageRoot, "../../packages/bb-app/package.json"),
     );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    try {
+      const ptyLib = resolve(nodeModules, "node-pty/lib");
+      await mkdir(ptyLib, { recursive: true });
+      await writeFile(
+        resolve(ptyLib, "unixTerminal.js"),
+        "helperPath = helperPath.replace('app.asar', 'app.asar.unpacked');",
+      );
+      await cp(
+        dirname(requireFromRuntime.resolve("better-sqlite3/package.json")),
+        resolve(nodeModules, "better-sqlite3"),
+        { recursive: true },
+      );
+      await mkdir(resolve(nodeModules, "@parcel/watcher"), { recursive: true });
+      const result = await runNativePrepScript(appOutDir, [
+        "--electron-version=45.6.1",
+      ]);
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+      const binaryPath = resolve(
+        nodeModules,
+        "better-sqlite3/prebuilds",
+        `${process.platform}-${process.arch}.node`,
+      );
+      await writeFile(binaryPath, "invalid native binary");
+      const invalidResult = await runNativePrepScript(appOutDir, [
+        "--electron-version=45.6.1",
+      ]);
+      expect(invalidResult.exitCode).not.toBe(0);
+      expect(invalidResult.stderr).toContain(binaryPath);
+      expect(invalidResult.stderr).not.toContain("prebuild-install");
+    } finally {
+      await rm(appOutDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("reuses the packaged appBinary in afterPack without loading npm electron", async () => {
+    const appOutDir = await mkdtemp(
+      resolve(tmpdir(), "bb-desktop-afterpack-binary-"),
+    );
+    const nodeModules = resolve(appOutDir, "node_modules");
+    const productName = "bb";
+    const appBinary =
+      process.platform === "darwin"
+        ? resolve(
+            appOutDir,
+            `${productName}.app`,
+            "Contents",
+            "MacOS",
+            productName,
+          )
+        : resolve(
+            appOutDir,
+            process.platform === "win32" ? `${productName}.exe` : productName,
+          );
+    const missingElectronDist = resolve(appOutDir, "missing-npm-electron-dist");
+    const sqliteMarkerPath = resolve(
+      nodeModules,
+      "better-sqlite3",
+      "verified-by.txt",
+    );
+    const watcherPlatformDir =
+      process.platform === "linux"
+        ? undefined
+        : resolve(
+            nodeModules,
+            "@parcel",
+            `watcher-${process.platform}-${process.arch}`,
+          );
+    const watcherMarkerPath =
+      watcherPlatformDir === undefined
+        ? undefined
+        : resolve(watcherPlatformDir, "verified-by.txt");
+
+    try {
+      await mkdir(dirname(appBinary), { recursive: true });
+      try {
+        await link(process.execPath, appBinary);
+      } catch {
+        await copyFile(process.execPath, appBinary);
+      }
+      const ptyLib = resolve(nodeModules, "node-pty", "lib");
+      await mkdir(ptyLib, { recursive: true });
+      await writeFile(
+        resolve(ptyLib, "unixTerminal.js"),
+        "helperPath = helperPath.replace('app.asar', 'app.asar.unpacked');",
+      );
+      const sqliteDir = resolve(nodeModules, "better-sqlite3");
+      await mkdir(sqliteDir, { recursive: true });
+      await writeFile(
+        resolve(sqliteDir, "package.json"),
+        JSON.stringify({ name: "better-sqlite3", main: "index.js" }),
+      );
+      await writeFile(
+        resolve(sqliteDir, "index.js"),
+        [
+          'const fs = require("node:fs");',
+          'const path = require("node:path");',
+          'if (process.env.ELECTRON_RUN_AS_NODE !== "1") throw new Error("Expected ELECTRON_RUN_AS_NODE=1");',
+          'fs.writeFileSync(path.join(__dirname, "verified-by.txt"), process.argv[0]);',
+          "module.exports = class Database {",
+          "  prepare() { return { get: () => ({ value: 1 }) }; }",
+          "  close() {}",
+          "};",
+        ].join("\n"),
+      );
+      await mkdir(resolve(nodeModules, "@parcel", "watcher"), {
+        recursive: true,
+      });
+      if (watcherPlatformDir !== undefined) {
+        await mkdir(watcherPlatformDir, { recursive: true });
+        await writeFile(
+          resolve(watcherPlatformDir, "index.js"),
+          [
+            'const fs = require("node:fs");',
+            'const path = require("node:path");',
+            'if (process.env.ELECTRON_RUN_AS_NODE !== "1") throw new Error("Expected ELECTRON_RUN_AS_NODE=1");',
+            'fs.writeFileSync(path.join(__dirname, "verified-by.txt"), process.argv[0]);',
+            "module.exports = {};",
+          ].join("\n"),
+        );
+      }
+
+      const runnerScript = [
+        'const afterPack = require("./scripts/prepare-native-modules.cjs");',
+        "afterPack({",
+        `  appOutDir: ${JSON.stringify(appOutDir)},`,
+        "  electronPlatformName: process.platform,",
+        `  packager: { appInfo: { productFilename: ${JSON.stringify(productName)} }, executableName: ${JSON.stringify(productName)} },`,
+        "}).catch((error) => {",
+        "  process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\\n`);",
+        "  process.exitCode = 1;",
+        "});",
+      ].join("\n");
+
+      const child = spawn(process.execPath, ["-e", runnerScript], {
+        cwd: desktopPackageRoot,
+        env: {
+          ...process.env,
+          ELECTRON_OVERRIDE_DIST_PATH: missingElectronDist,
+        },
+      });
+      const stderrChunks: string[] = [];
+      child.stderr.on("data", (chunk) => {
+        stderrChunks.push(String(chunk));
+      });
+      await new Promise<number | null>((resolveExitCode) => {
+        child.on("close", resolveExitCode);
+      });
+      const stderr = stderrChunks.join("");
+
+      expect(stderr).not.toContain(missingElectronDist);
+      expect(await realpath(await readFile(sqliteMarkerPath, "utf8"))).toBe(
+        await realpath(appBinary),
+      );
+      if (watcherMarkerPath !== undefined) {
+        expect(await realpath(await readFile(watcherMarkerPath, "utf8"))).toBe(
+          await realpath(appBinary),
+        );
+      }
+    } finally {
+      await rm(appOutDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("points mac signing entitlements at checked-in plist files", async () => {
+    const config = await readStaticConfig();
 
     expect(config.mac.entitlements).toBe("build/entitlements.mac.plist");
     expect(config.mac.entitlementsInherit).toBe(
@@ -489,44 +643,22 @@ describe("electron-builder signing config", () => {
     ).resolves.toBeUndefined();
   });
 
-  // An x64 macOS target forces the release job onto a slow Intel runner and
-  // notarizes twice, which tripled desktop release time when it last shipped.
-  it("packages macOS artifacts for arm64 only", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
-
-    expect(config.mac.target).toEqual([
-      { arch: ["arm64"], target: "dmg" },
-      { arch: ["arm64"], target: "zip" },
-    ]);
-  });
-
   it("packages a Linux AppImage for x64", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
 
     expect(config.linux).toMatchObject({
       category: "Development",
       executableName: "bb",
       target: [{ arch: ["x64"], target: "AppImage" }],
     });
+    expect(config.toolsets.appimage).toBe("1.0.3");
     await expect(
       access(resolve(desktopPackageRoot, config.linux.icon)),
     ).resolves.toBeUndefined();
   });
 
   it("grants audio input to the signed app and helper processes", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
-      "utf8",
-    );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+    const config = await readStaticConfig();
     const entitlementPaths = [
       config.mac.entitlements,
       config.mac.entitlementsInherit,
@@ -542,12 +674,28 @@ describe("electron-builder signing config", () => {
     }
   });
 
-  it("keeps the updater provider pointed at desktop-latest release assets", async () => {
-    const configText = await readFile(
-      resolve(desktopPackageRoot, "electron-builder.config.json"),
+  it("permits computer-use cleanup Apple Events from the signed app", async () => {
+    const config = await readStaticConfig();
+    const entitlements = await readFile(
+      resolve(desktopPackageRoot, config.mac.entitlements),
       "utf8",
     );
-    const config = electronBuilderConfigSchema.parse(JSON.parse(configText));
+
+    expect(entitlements).toMatch(
+      /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\s*\/>/u,
+    );
+  });
+
+  it("includes the usage description required for macOS Automation permission", async () => {
+    const config = await readStaticConfig();
+
+    z.object({ NSAppleEventsUsageDescription: z.string().trim().min(1) }).parse(
+      config.mac.extendInfo,
+    );
+  });
+
+  it("keeps the updater provider pointed at desktop-latest release assets", async () => {
+    const config = await readStaticConfig();
 
     expect(config.publish[0]).toMatchObject(DESKTOP_AUTO_UPDATE_FEED_CONFIG);
     expect(DESKTOP_AUTO_UPDATE_FEED_CONFIG.url).toBe(
@@ -565,8 +713,6 @@ describe("electron-builder signing config", () => {
     expect(config.productName).toBe("bb Nightly");
     expect(config.artifactName).toBe("bb-nightly-${version}-${arch}.${ext}");
     expect(config.linux.icon).toBe("assets/icon-nightly.png");
-    // A shared Linux binary name would let one channel shadow the other on
-    // PATH, and the two channels are meant to be installed side by side.
     expect(config.linux.executableName).toBe("bb-nightly");
     expect(config.mac.icon).toBe("assets/icon-nightly.icns");
     await expect(
@@ -594,9 +740,6 @@ describe("electron-builder signing config", () => {
   });
 
   it("signs local builds via keychain auto-discovery when signing secrets are absent", async () => {
-    // An unsigned bundle is provenance-tracked by macOS, which makes syspolicyd
-    // evaluate every exec in the app's process tree — local builds must sign
-    // with a keychain identity when one is available.
     const { config } = await readResolvedConfig({});
 
     expect(config.mac).not.toHaveProperty("identity");

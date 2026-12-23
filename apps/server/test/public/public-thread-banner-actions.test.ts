@@ -1,11 +1,17 @@
-import { getThread, listEvents } from "@bb/db";
+import { getLastStoredProviderThreadId, getThread } from "@bb/db";
 import {
   encodeClientTurnRequestIdNumber,
   threadScope,
   turnScope,
+  type PromptInput,
 } from "@bb/domain";
-import { describe, expect, it } from "vitest";
-import { registerHostRpcResponder } from "../helpers/host-rpc.js";
+import { describe, expect, it, vi } from "vitest";
+import { groupHostDaemonEvents } from "@bb/host-daemon-contract";
+import { internalAuthHeaders } from "../helpers/commands.js";
+import {
+  registerHostRpcResponder,
+  EMPTY_WORKSPACE_AGENT_CONTEXT,
+} from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
@@ -17,6 +23,7 @@ import {
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 interface BannerFixture {
   environmentId: string;
@@ -24,6 +31,30 @@ interface BannerFixture {
   projectId: string;
   sessionId: string;
   threadId: string;
+}
+
+function clearCommandInput(): PromptInput[] {
+  return [
+    {
+      type: "text",
+      text: "/clear",
+      mentions: [
+        {
+          start: 0,
+          end: 6,
+          resource: {
+            kind: "command",
+            trigger: "/",
+            name: "clear",
+            source: "command",
+            origin: "builtin",
+            label: "clear",
+            argumentHint: null,
+          },
+        },
+      ],
+    },
+  ];
 }
 
 function seedBannerFixture(
@@ -120,7 +151,11 @@ function seedActivePlan(harness: TestAppHarness, fixture: BannerFixture): void {
   });
 }
 
-function seedActiveGoal(harness: TestAppHarness, fixture: BannerFixture): void {
+function seedGoal(
+  harness: TestAppHarness,
+  fixture: BannerFixture,
+  status: "active" | "paused",
+): void {
   seedThreadRuntimeState(harness.deps, {
     environmentId: fixture.environmentId,
     providerThreadId: "provider-thread-1",
@@ -137,7 +172,7 @@ function seedActiveGoal(harness: TestAppHarness, fixture: BannerFixture): void {
     data: {
       providerThreadId: "provider-thread-1",
       objective: "Verify authoritative Goal cancellation",
-      status: "active",
+      status,
       tokenBudget: null,
       tokensUsed: 100,
       timeUsedSeconds: 10,
@@ -148,60 +183,238 @@ function seedActiveGoal(harness: TestAppHarness, fixture: BannerFixture): void {
 async function readBannerActivity(
   harness: TestAppHarness,
   fixture: BannerFixture,
-): Promise<{ activeGoalCount: number; activePlanModeCount: number }> {
+): Promise<{ activePlanModeCount: number }> {
   const response = await harness.app.request(
     `/api/v1/threads?projectId=${fixture.projectId}`,
   );
   expect(response.status).toBe(200);
   const threads = (await readJson(response)) as Array<{
     id: string;
-    activity: { activeGoalCount: number; activePlanModeCount: number };
+    activity: { activePlanModeCount: number };
   }>;
   const thread = threads.find((entry) => entry.id === fixture.threadId);
   if (!thread) throw new Error(`Missing thread ${fixture.threadId}`);
   return thread.activity;
 }
 
+async function readTimelineGoalStatus(
+  harness: TestAppHarness,
+  fixture: BannerFixture,
+): Promise<string | null> {
+  const response = await harness.app.request(
+    `/api/v1/threads/${fixture.threadId}/timeline`,
+  );
+  expect(response.status).toBe(200);
+  const timeline = (await readJson(response)) as {
+    extensionStates: Record<string, { status: string } | undefined>;
+  };
+  return timeline.extensionStates["provider-codex/goal"]?.status ?? null;
+}
+
 describe("public thread banner actions", () => {
-  it("persists a successful Plan cancellation and returns zero after refetch", async () => {
+  it("routes standalone built-in /clear to a same-thread context boundary", async () => {
     await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "active" });
-      seedActivePlan(harness, fixture);
+      const fixture = seedBannerFixture(harness, { status: "idle" });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: fixture.environmentId,
+        providerThreadId: "provider-thread-1",
+        threadId: fixture.threadId,
+      });
       const responder = registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
         sessionId: fixture.sessionId,
         handle: ({ command }) => {
           expect(command).toMatchObject({
-            type: "thread.plan.cancel",
+            type: "thread.stop",
             threadId: fixture.threadId,
-            expectedTurnId: "turn-plan-1",
           });
-          return { ok: true, result: { cancelled: true } };
+          return { ok: true, result: { providerCheckpointId: null } };
         },
       });
 
       const response = await harness.app.request(
-        `/api/v1/threads/${fixture.threadId}/plan/cancel`,
-        { method: "POST" },
+        `/api/v1/threads/${fixture.threadId}/send`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "start",
+            input: clearCommandInput(),
+          }),
+        },
       );
 
-      expect(
-        response.status,
-        JSON.stringify(await readJson(response.clone())),
-      ).toBe(200);
+      expect(response.status).toBe(200);
       expect(responder.requests).toHaveLength(1);
-      await expect(readBannerActivity(harness, fixture)).resolves.toMatchObject(
-        {
-          activePlanModeCount: 0,
-        },
-      );
-      await expect(readBannerActivity(harness, fixture)).resolves.toMatchObject(
-        {
-          activePlanModeCount: 0,
-        },
-      );
+      expect(
+        getLastStoredProviderThreadId(harness.db, fixture.threadId),
+      ).toBeNull();
+      const events = listEvents(harness.db, { threadId: fixture.threadId });
+      expect(
+        events.filter((event) => event.type === "client/turn/requested"),
+      ).toHaveLength(1);
+      expect(
+        events.filter((event) => event.type === "system/thread/interrupted"),
+      ).toHaveLength(0);
+      expect(
+        events.find((event) => event.type === "system/operation"),
+      ).toMatchObject({
+        data: expect.stringContaining('"operation":"context_clear"'),
+      });
     });
   });
+
+  it("rejects /clear while a thread is active", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedBannerFixture(harness, { status: "active" });
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${fixture.threadId}/send`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "queue-if-active",
+            input: clearCommandInput(),
+          }),
+        },
+      );
+
+      expect(response.status).toBe(409);
+      expect(
+        listEvents(harness.db, { threadId: fixture.threadId }),
+      ).toHaveLength(0);
+    });
+  });
+
+  it("rejects a send while an in-place context clear is in flight", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedBannerFixture(harness, { status: "idle" });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: fixture.environmentId,
+        providerThreadId: "provider-thread-1",
+        threadId: fixture.threadId,
+      });
+      let finishStop: () => void = () => {};
+      const stopPending = new Promise<void>((resolve) => {
+        finishStop = resolve;
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: fixture.hostId,
+        sessionId: fixture.sessionId,
+        handle: async ({ command }) => {
+          expect(command).toMatchObject({
+            type: "thread.stop",
+            threadId: fixture.threadId,
+          });
+          await stopPending;
+          return { ok: true, result: { providerCheckpointId: null } };
+        },
+      });
+
+      const clearResponsePending = harness.app.request(
+        `/api/v1/threads/${fixture.threadId}/context/clear`,
+        { method: "POST" },
+      );
+      await vi.waitFor(() => {
+        expect(responder.requests).toHaveLength(1);
+      });
+
+      const sendResponse = await harness.app.request(
+        `/api/v1/threads/${fixture.threadId}/send`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "start",
+            input: [{ type: "text", text: "race the clear", mentions: [] }],
+          }),
+        },
+      );
+      expect(sendResponse.status).toBe(409);
+      expect(await readJson(sendResponse)).toMatchObject({
+        message: "Thread context is being cleared",
+      });
+
+      finishStop();
+      expect((await clearResponsePending).status).toBe(200);
+      expect(
+        getLastStoredProviderThreadId(harness.db, fixture.threadId),
+      ).toBeNull();
+    });
+  });
+
+  it.each([false, true])(
+    "settles Plan cancellation with an early completion event: %s",
+    async (earlyCompletion) => {
+      await withTestHarness(async (harness) => {
+        const fixture = seedBannerFixture(harness, { status: "active" });
+        seedActivePlan(harness, fixture);
+        const responder = registerHostRpcResponder(harness, {
+          hostId: fixture.hostId,
+          sessionId: fixture.sessionId,
+          handle: async ({ command }) => {
+            expect(command).toMatchObject({
+              type: "thread.plan.cancel",
+              threadId: fixture.threadId,
+              expectedTurnId: "turn-plan-1",
+            });
+            if (earlyCompletion) {
+              const completion = await harness.app.request(
+                "/internal/session/events",
+                {
+                  method: "POST",
+                  headers: internalAuthHeaders(harness),
+                  body: JSON.stringify({
+                    sessionId: fixture.sessionId,
+                    eventGroups: groupHostDaemonEvents([
+                      {
+                        threadId: fixture.threadId,
+                        event: {
+                          type: "turn/completed",
+                          threadId: fixture.threadId,
+                          providerThreadId: "provider-thread-1",
+                          scope: turnScope("turn-plan-1"),
+                          status: "interrupted",
+                        },
+                      },
+                    ]),
+                  }),
+                },
+              );
+              expect(completion.status).toBe(200);
+              expect(getThread(harness.db, fixture.threadId)?.status).toBe(
+                "idle",
+              );
+            }
+            return { ok: true, result: { cancelled: true } };
+          },
+        });
+
+        const response = await harness.app.request(
+          `/api/v1/threads/${fixture.threadId}/plan/cancel`,
+          { method: "POST" },
+        );
+
+        expect(
+          response.status,
+          JSON.stringify(await readJson(response.clone())),
+        ).toBe(200);
+        expect(responder.requests).toHaveLength(1);
+        expect(getThread(harness.db, fixture.threadId)?.status).toBe("idle");
+        await expect(
+          readBannerActivity(harness, fixture),
+        ).resolves.toMatchObject({
+          activePlanModeCount: 0,
+        });
+        await expect(
+          readBannerActivity(harness, fixture),
+        ).resolves.toMatchObject({
+          activePlanModeCount: 0,
+        });
+      });
+    },
+  );
 
   it("keeps Plan active when provider cancellation fails", async () => {
     await withTestHarness(async (harness) => {
@@ -350,85 +563,31 @@ describe("public thread banner actions", () => {
     });
   });
 
-  it("persists a successful Goal clear and returns zero after refetch", async () => {
+  it("refuses to clear a Goal on a thread that has none, whatever its provider", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedBannerFixture(harness, { status: "idle" });
-      seedActiveGoal(harness, fixture);
-      const responder = registerHostRpcResponder(harness, {
-        hostId: fixture.hostId,
-        sessionId: fixture.sessionId,
-        handle: ({ command }) => {
-          if (command.type === "host.list_files") {
-            return { ok: true, result: { files: [], truncated: false } };
-          }
-          if (command.type === "host.read_file") {
-            return {
-              ok: false,
-              errorCode: "ENOENT",
-              errorMessage: `Path does not exist: ${command.path}`,
-            };
-          }
-          expect(command).toMatchObject({
-            type: "thread.goal.clear",
-            threadId: fixture.threadId,
-          });
-          seedEvent(harness.deps, {
-            threadId: fixture.threadId,
-            environmentId: fixture.environmentId,
-            providerThreadId: "provider-thread-1",
-            sequence: 4,
-            type: "thread/goal/cleared",
-            scope: threadScope(),
-            data: { providerThreadId: "provider-thread-1" },
-          });
-          return { ok: true, result: { cleared: true } };
-        },
-      });
-
       const response = await harness.app.request(
         `/api/v1/threads/${fixture.threadId}/goal/clear`,
         { method: "POST" },
       );
-
-      expect(
-        response.status,
-        JSON.stringify(await readJson(response.clone())),
-      ).toBe(200);
-      expect(
-        responder.requests.some(
-          ({ command }) => command.type === "thread.goal.clear",
-        ),
-      ).toBe(true);
-      await expect(readBannerActivity(harness, fixture)).resolves.toMatchObject(
-        {
-          activeGoalCount: 0,
-        },
-      );
-      await expect(readBannerActivity(harness, fixture)).resolves.toMatchObject(
-        {
-          activeGoalCount: 0,
-        },
-      );
+      expect(response.status).toBe(409);
+      expect(await readJson(response)).toMatchObject({
+        code: "invalid_request",
+        message: "No Goal to clear",
+      });
     });
   });
 
   it("accepts a stale Goal clear result after provider events persist the clear", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedBannerFixture(harness, { status: "idle" });
-      seedActiveGoal(harness, fixture);
+      seedGoal(harness, fixture, "active");
       registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
         sessionId: fixture.sessionId,
         handle: ({ command }) => {
-          if (command.type === "host.list_files") {
-            return { ok: true, result: { files: [], truncated: false } };
-          }
-          if (command.type === "host.read_file") {
-            return {
-              ok: false,
-              errorCode: "ENOENT",
-              errorMessage: `Path does not exist: ${command.path}`,
-            };
+          if (command.type === "host.read_workspace_agent_context") {
+            return { ok: true, result: EMPTY_WORKSPACE_AGENT_CONTEXT };
           }
           expect(command).toMatchObject({
             type: "thread.goal.clear",
@@ -456,31 +615,47 @@ describe("public thread banner actions", () => {
         response.status,
         JSON.stringify(await readJson(response.clone())),
       ).toBe(200);
-      await expect(readBannerActivity(harness, fixture)).resolves.toMatchObject(
-        {
-          activeGoalCount: 0,
-        },
+      await expect(
+        readTimelineGoalStatus(harness, fixture),
+      ).resolves.toBeNull();
+    });
+  });
+
+  it("serves the Codex plugin's latest Goal state to its app through the timeline", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedBannerFixture(harness, { status: "idle" });
+      seedGoal(harness, fixture, "paused");
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${fixture.threadId}/timeline`,
       );
+
+      expect(response.status).toBe(200);
+      const timeline = (await readJson(response)) as {
+        extensionStates: Record<string, unknown>;
+      };
+      expect(timeline.extensionStates).toEqual({
+        "provider-codex/goal": {
+          objective: "Verify authoritative Goal cancellation",
+          status: "paused",
+          tokenBudget: null,
+          tokensUsed: 100,
+          timeUsedSeconds: 10,
+        },
+      });
     });
   });
 
   it("keeps Goal active when provider cancellation fails", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedBannerFixture(harness, { status: "idle" });
-      seedActiveGoal(harness, fixture);
+      seedGoal(harness, fixture, "active");
       const responder = registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
         sessionId: fixture.sessionId,
         handle: ({ command }) => {
-          if (command.type === "host.list_files") {
-            return { ok: true, result: { files: [], truncated: false } };
-          }
-          if (command.type === "host.read_file") {
-            return {
-              ok: false,
-              errorCode: "ENOENT",
-              errorMessage: `Path does not exist: ${command.path}`,
-            };
+          if (command.type === "host.read_workspace_agent_context") {
+            return { ok: true, result: EMPTY_WORKSPACE_AGENT_CONTEXT };
           }
           return { ok: true, result: { cleared: false } };
         },
@@ -500,10 +675,8 @@ describe("public thread banner actions", () => {
           ({ command }) => command.type === "thread.goal.clear",
         ),
       ).toBe(true);
-      await expect(readBannerActivity(harness, fixture)).resolves.toMatchObject(
-        {
-          activeGoalCount: 1,
-        },
+      await expect(readTimelineGoalStatus(harness, fixture)).resolves.toBe(
+        "active",
       );
     });
   });

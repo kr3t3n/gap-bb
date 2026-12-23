@@ -7,8 +7,6 @@ import {
 } from "../../helpers/test-app.js";
 
 describe("builtin Keep Awake plugin", () => {
-  // This intentionally boots an HTTP server and a real plugin worker. Keep
-  // the assertion waits strict while allowing startup on a loaded runner.
   it("owns its configuration and reconciles it without a core adapter", async () => {
     const server = await startTestServer();
     try {
@@ -18,6 +16,9 @@ describe("builtin Keep Awake plugin", () => {
         hostId: host.id,
         sessionId: session.id,
         handle(request) {
+          if (request.command.type === "plugin.host.dispose") {
+            return { ok: true, result: { disposed: true } };
+          }
           if (request.command.type !== "plugin.host.call") {
             throw new Error(`unexpected command ${request.command.type}`);
           }
@@ -42,6 +43,7 @@ describe("builtin Keep Awake plugin", () => {
       await vi.waitFor(() => expect(responder.requests).toHaveLength(1));
       expect(responder.requests[0]?.command).toMatchObject({
         type: "plugin.host.call",
+        contributedEnv: [],
         pluginId: "keep-awake",
         method: "setEnabled",
         input: { enabled: false },
@@ -62,10 +64,38 @@ describe("builtin Keep Awake plugin", () => {
       await vi.waitFor(() => expect(responder.requests).toHaveLength(2));
       expect(responder.requests[1]?.command).toMatchObject({
         type: "plugin.host.call",
+        contributedEnv: [],
         pluginId: "keep-awake",
         method: "setEnabled",
         input: { enabled: true },
       });
+      const current = responder.requests[1].command;
+      if (current.type !== "plugin.host.call")
+        throw new Error("Expected enabled call");
+      await server.pluginService.reload("keep-awake");
+      await vi.waitFor(() => expect(responder.requests).toHaveLength(4));
+      expect(responder.requests[2].command).toMatchObject({
+        type: "plugin.host.dispose",
+        generation: current.generation,
+      });
+      const reloaded = responder.requests[3].command;
+      if (reloaded.type !== "plugin.host.call")
+        throw new Error("Expected reconciliation after reload");
+      expect(reloaded.generation).not.toBe(current.generation);
+      expect(reloaded.input).toEqual({ enabled: true });
+      await server.pluginService.setEnabled("keep-awake", false);
+      expect(responder.requests[4].command).toMatchObject({
+        type: "plugin.host.dispose",
+        generation: reloaded.generation,
+      });
+      await server.pluginService.setEnabled("keep-awake", true);
+      await vi.waitFor(() =>
+        expect(responder.requests[5]?.command).toMatchObject({
+          type: "plugin.host.call",
+          method: "setEnabled",
+          input: { enabled: true },
+        }),
+      );
     } finally {
       await server.pluginService.stop();
       await server.close();

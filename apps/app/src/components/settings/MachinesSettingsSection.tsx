@@ -1,58 +1,56 @@
-import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { SettingsPage } from "@/components/settings/SettingsPage";
+import { useMemo, useState, type ReactNode } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import type { Host, PermissionMode } from "@bb/domain";
-import { RETRY_ACTION_ICON } from "@bb/domain/update-state";
+import type { SystemMachineProvider } from "@bb/server-contract";
 import type { HostPlatform } from "@bb/host-daemon-contract";
 import { Button } from "@bb/shared-ui/button";
-import {
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@bb/shared-ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@bb/shared-ui/dropdown-menu";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { ResourceRowDetailChevron } from "@bb/shared-ui/resource-list";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@bb/shared-ui/tooltip";
+  ResourceOverflowMenu,
+  ResourceRowDetailChevron,
+  targetsResourceAction,
+} from "@bb/shared-ui/resource-list";
 import { AddMachineDialog } from "@/components/dialogs/AddMachineDialog";
-import { ConfirmDeleteDialog } from "@/components/dialogs/ConfirmDeleteDialog";
+import { AttentionBanner } from "@/components/ui/attention-banner";
 import { appToast } from "@/components/ui/app-toast";
+import { machineActions } from "@/components/machines/machine-actions";
+import { MachineReconnectDialog } from "@/components/machines/MachineReconnectDialog";
+import { MachineRemoveDialog } from "@/components/machines/MachineRemoveDialog";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
+import { MoveServerDialog } from "@/components/machines/MoveServerDialog";
+import {
+  machineStatusLabel,
+  machineStatusTone,
+} from "@/components/machines/machine-status";
+import { canMoveServerHere } from "@/components/machines/server-move";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
+import { MachineLabel } from "@/components/machines/MachineLabel";
 import {
   SettingsBadge,
   SettingsRow,
   SettingsRowList,
   SettingsSection,
-} from "@/components/ui/settings-section";
+} from "@bb/shared-ui/settings-section";
 import {
-  useRemoveHost,
   useRenameHost,
+  useResumeHost,
+  useRetryHostCleanup,
   useRetryHostUpdate,
+  useSuspendHost,
 } from "@/hooks/mutations/host-mutations";
 import { useHosts } from "@/hooks/queries/host-queries";
+import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
+import { useServerMoveStatus } from "@/hooks/queries/server-move-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
+import { machineAttentionIssue } from "@/hooks/useMachineAttention";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getSettingsMachineRoutePath } from "@/lib/route-paths";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { formatRelativeTime } from "@/lib/relative-time";
-import {
-  formatHostUpdateStatus,
-  hostCanRetryUpdate,
-} from "@/lib/host-update-status";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { SettingsInfoNote } from "./SettingsInfoNote";
 
 const PERMISSION_MODE_PRESENTATION: Record<
   PermissionMode,
@@ -61,17 +59,11 @@ const PERMISSION_MODE_PRESENTATION: Record<
   PERMISSION_MODE_OPTIONS.map((option) => [option.value, option]),
 ) as Record<PermissionMode, (typeof PERMISSION_MODE_OPTIONS)[number]>;
 
-const MACHINES_SECTION_DESCRIPTION =
-  "Computers that can run your tasks. Pair a machine to run projects and threads on it.";
-
-const PRIMARY_REMOVE_DISABLED_REASON = "bb's primary machine can't be removed.";
-
-const MACHINE_MENU_ITEM_CLASS = "min-h-9 px-2.5 py-2";
-
 const PLATFORM_LABELS: Record<HostPlatform, string | null> = {
   darwin: "macOS",
   linux: "Linux",
   wsl: "WSL",
+  win32: "Windows",
   unknown: null,
 };
 
@@ -79,176 +71,163 @@ interface MachineRowProps {
   host: Host;
   isPrimary: boolean;
   isThisMachine: boolean;
-  showPrimaryBadge: boolean;
+  showServerBadge: boolean;
   platformLabel: string | null;
   projectCount: number;
   now: number;
   onRename: () => void;
   onRemove: () => void;
+  onReconnect: () => void;
   onRetryUpdate: () => void;
+  onSuspend: () => void;
+  onResume: () => void;
+  onRetryCleanup: () => void;
+  canMoveServerHere: boolean;
+  onMoveServerHere: () => void;
+  serverMoveEnabled: boolean;
+  lifecycleActionPending: boolean;
   retryUpdatePending: boolean;
+  machineProvider: SystemMachineProvider | null;
 }
 
-function MachineRow({
+export function MachineRowContent({
   host,
   isPrimary,
   isThisMachine,
-  showPrimaryBadge,
+  showServerBadge,
   platformLabel,
   projectCount,
   now,
   onRename,
   onRemove,
+  onReconnect,
   onRetryUpdate,
+  onSuspend,
+  onResume,
+  onRetryCleanup,
+  canMoveServerHere,
+  onMoveServerHere,
+  serverMoveEnabled,
+  lifecycleActionPending,
   retryUpdatePending,
+  machineProvider,
 }: MachineRowProps) {
+  const navigate = useNavigate();
+  const detailPath = getSettingsTargetPath({ machineId: host.id });
   const permission = PERMISSION_MODE_PRESENTATION[host.maxPermissionMode];
   const projectLabel = `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
-  const connectionLabel =
-    host.status === "connected"
-      ? "Online"
-      : host.lastSeenAt === null
-        ? "Offline"
-        : `Offline · last seen ${formatRelativeTime({ timestamp: host.lastSeenAt, now })}`;
-  const updateStatus = formatHostUpdateStatus(host);
-  const removeItem = (
-    <DropdownMenuItem
-      variant="destructive"
-      aria-disabled={isPrimary || undefined}
-      className={cn(
-        MACHINE_MENU_ITEM_CLASS,
-        isPrimary && "cursor-not-allowed focus:bg-transparent",
-      )}
-      onSelect={(event) => {
-        if (isPrimary) {
-          event.preventDefault();
-          return;
-        }
-        onRemove();
-      }}
-    >
-      <Icon name="Trash2" aria-hidden />
-      <span className="min-w-0 truncate">Remove machine</span>
-    </DropdownMenuItem>
-  );
+  const connectionLabel = machineStatusLabel({ host, now });
 
   return (
     <SettingsRow>
-      <div
-        data-machine-row
-        className="group group/machine -mx-2 flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 transition-colors hover:bg-state-hover focus-within:bg-state-hover"
-      >
-        <Link
-          to={getSettingsMachineRoutePath(host.id)}
-          aria-label={`Open ${host.name}`}
-          className="flex min-w-0 flex-1 items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      <div className="flex min-w-0 flex-1 flex-col gap-2">
+        <div
+          data-machine-row
+          className="group group/machine -mx-2 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-2 transition-colors hover:bg-state-hover focus-within:bg-state-hover"
+          onClick={(event) => {
+            if (targetsResourceAction(event)) return;
+            void navigate(detailPath);
+          }}
         >
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate text-sm font-medium text-foreground">
-                {host.name}
-              </span>
-              {isThisMachine ? (
-                <SettingsBadge>this machine</SettingsBadge>
-              ) : null}
-              {showPrimaryBadge ? <SettingsBadge>primary</SettingsBadge> : null}
-            </div>
-            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
-              <span className="inline-flex shrink-0 items-center gap-1.5">
-                <MachineStatusDot connected={host.status === "connected"} />
-                {connectionLabel}
-              </span>
-              {platformLabel === null ? null : (
-                <span className="truncate">{platformLabel}</span>
-              )}
-              <span className="shrink-0">{projectLabel}</span>
-              <span
-                className={cn(
-                  "shrink-0",
-                  permission.tone === "warning" && "text-warning-text",
-                )}
-              >
-                {permission.label}
-              </span>
-              {updateStatus === null ? null : (
-                <span className="min-w-0 text-warning-text">
-                  {updateStatus}
-                </span>
-              )}
-            </div>
-          </div>
-        </Link>
-        <div className="flex shrink-0 items-center gap-1">
-          <TooltipProvider delayDuration={250}>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 shrink-0 data-[state=open]:bg-state-active data-[state=open]:text-foreground"
-                  aria-label={`${host.name} actions`}
-                >
-                  <Icon name="MoreHorizontal" className="size-4" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-max min-w-0">
-                <DropdownMenuItem
-                  className={MACHINE_MENU_ITEM_CLASS}
-                  onSelect={onRename}
-                >
-                  <Icon name="Edit" aria-hidden />
-                  <span className="min-w-0 truncate">Rename</span>
-                </DropdownMenuItem>
-                {hostCanRetryUpdate(host) ? (
-                  <DropdownMenuItem
-                    className={MACHINE_MENU_ITEM_CLASS}
-                    disabled={retryUpdatePending}
-                    onSelect={onRetryUpdate}
-                  >
-                    <Icon name={RETRY_ACTION_ICON} aria-hidden />
-                    <span className="min-w-0 truncate">
-                      {retryUpdatePending ? "Retrying update…" : "Retry update"}
-                    </span>
-                  </DropdownMenuItem>
+          <Link
+            to={getSettingsTargetPath({ machineId: host.id })}
+            aria-label={`Open ${host.name}`}
+            className="flex min-w-0 flex-1 items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <MachineLabel
+                  host={host}
+                  machineProvider={machineProvider}
+                  nameClassName="text-sm font-medium text-foreground"
+                />
+                {isThisMachine ? (
+                  <SettingsBadge>this machine</SettingsBadge>
                 ) : null}
-                {isPrimary ? (
-                  <Tooltip>
-                    <TooltipTrigger asChild>{removeItem}</TooltipTrigger>
-                    <TooltipContent side="left">
-                      {PRIMARY_REMOVE_DISABLED_REASON}
-                    </TooltipContent>
-                  </Tooltip>
-                ) : (
-                  removeItem
+                {showServerBadge ? <SettingsBadge>server</SettingsBadge> : null}
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <MachineStatusDot tone={machineStatusTone(host)} />
+                  <span className="min-w-0 truncate">{connectionLabel}</span>
+                </span>
+                {host.status === "connected" && host.route !== null ? (
+                  <span className="truncate">via {host.route.displayName}</span>
+                ) : null}
+                {platformLabel === null ? null : (
+                  <span className="truncate">{platformLabel}</span>
                 )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </TooltipProvider>
-          <ResourceRowDetailChevron />
+                <span className="shrink-0">{projectLabel}</span>
+                <span
+                  className={cn(
+                    "shrink-0",
+                    permission.tone === "warning" && "text-warning-text",
+                  )}
+                >
+                  {permission.label}
+                </span>
+              </div>
+            </div>
+          </Link>
+          <div className="flex shrink-0 items-center gap-1">
+            <ResourceOverflowMenu
+              label={`${host.name} actions`}
+              items={machineActions({
+                host,
+                machineProvider,
+                isPrimary,
+                canMoveServerHere,
+                serverMoveEnabled,
+                lifecycleActionPending,
+                retryUpdatePending,
+                onRename,
+                onReconnect,
+                onRetryUpdate,
+                onSuspend,
+                onResume,
+                onRetryCleanup,
+                onMoveServerHere,
+                onRemove,
+              })}
+            />
+            <ResourceRowDetailChevron />
+          </div>
         </div>
       </div>
     </SettingsRow>
   );
 }
 
-/**
- * Settings → Machines (multi-machine plan §4.3, Mockup C): the live host
- * list with rename/remove management and the add-a-machine pairing flow.
- */
-export function MachinesSettingsSection() {
+export function MachinesSettingsSection({
+  children,
+}: {
+  children?: ReactNode;
+}) {
   const systemConfig = useSystemConfig();
-  const hostsQuery = useHosts();
+  const [openedAt] = useState(Date.now);
+  const hostsQuery = useHosts({ includeCreating: true });
+  const { providers: machineProviders } = useSystemMachineProviders();
   const { localDaemonHostId, platform: localDaemonPlatform } = useHostDaemon();
   const sidebarNavigationQuery = useSidebarNavigation();
   const renameHost = useRenameHost();
-  const removeHost = useRemoveHost();
   const retryHostUpdate = useRetryHostUpdate();
+  const suspendHost = useSuspendHost();
+  const resumeHost = useResumeHost();
+  const retryHostCleanup = useRetryHostCleanup();
+  const serverMoveStatus = useServerMoveStatus();
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [showAllMachines, setShowAllMachines] = useState(false);
   const [renameTarget, setRenameTarget] = useState<Host | null>(null);
   const [removeTarget, setRemoveTarget] = useState<Host | null>(null);
+  const [reconnectTargetId, setReconnectTargetId] = useState<string | null>(
+    null,
+  );
+  const [moveServerTarget, setMoveServerTarget] = useState<Host | null>(null);
 
   const hosts = hostsQuery.data;
   const serverPrimaryHostId = systemConfig.data?.primaryHostId ?? null;
+  const serverMoveEnabled = systemConfig.data?.experiments.serverMove ?? false;
+  const serverMove = serverMoveStatus.data?.move ?? null;
   const projects = sidebarNavigationQuery.data?.projects;
   const projectCountByHostId = useMemo(() => {
     const counts = new Map<string, number>();
@@ -261,85 +240,225 @@ export function MachinesSettingsSection() {
     return counts;
   }, [projects]);
 
-  const now = Date.now();
+  const now = Math.max(openedAt, hostsQuery.dataUpdatedAt);
   const primaryHostPlatform = systemConfig.data?.primaryHostPlatform ?? null;
-  const showMachineIdentityBadges = (hosts?.length ?? 0) > 1;
+  const persistentHosts = hosts?.filter((host) => host.type === "persistent");
+  const attentionHosts = (hosts ?? []).flatMap((host) => {
+    const issue = machineAttentionIssue(host);
+    return issue === null ? [] : [{ host, issue }];
+  });
+  const allAttentionHostsOffline = attentionHosts.every(
+    ({ issue }) => issue.offline,
+  );
+  const [firstAttentionHost] = attentionHosts;
+  const singleAttentionHost =
+    attentionHosts.length === 1 ? firstAttentionHost : undefined;
+  const sandboxHosts = hosts?.filter((host) => host.type === "ephemeral");
+  const visibleHosts =
+    showAllMachines && sandboxHosts !== undefined
+      ? [...(persistentHosts ?? []), ...sandboxHosts]
+      : (persistentHosts ?? []);
+  const showThisMachineBadge = (persistentHosts?.length ?? 0) > 1;
+  const hasMachineRows =
+    persistentHosts !== undefined && persistentHosts.length > 0;
+  const machineProviderById = useMemo(
+    () =>
+      new Map(
+        (machineProviders ?? []).map((provider) => [provider.id, provider]),
+      ),
+    [machineProviders],
+  );
+  const renderMachineRows = (rows: readonly Host[]) => (
+    <SettingsRowList>
+      {rows.map((host) => (
+        <MachineRowContent
+          key={host.id}
+          host={host}
+          isPrimary={host.id === serverPrimaryHostId}
+          isThisMachine={showThisMachineBadge && host.id === localDaemonHostId}
+          showServerBadge={host.id === serverPrimaryHostId}
+          platformLabel={
+            host.id === localDaemonHostId && localDaemonPlatform !== null
+              ? PLATFORM_LABELS[localDaemonPlatform]
+              : host.id === serverPrimaryHostId && primaryHostPlatform !== null
+                ? PLATFORM_LABELS[primaryHostPlatform]
+                : null
+          }
+          projectCount={projectCountByHostId.get(host.id) ?? 0}
+          now={now}
+          onRename={() => {
+            renameHost.reset();
+            setRenameTarget(host);
+          }}
+          onRemove={() => {
+            setRemoveTarget(host);
+          }}
+          onReconnect={() => {
+            setReconnectTargetId(host.id);
+          }}
+          onRetryUpdate={() =>
+            retryHostUpdate.mutate(host.id, {
+              onSuccess: () => {
+                appToast.success(`Update retry requested for ${host.name}`);
+              },
+            })
+          }
+          retryUpdatePending={
+            retryHostUpdate.isPending && retryHostUpdate.variables === host.id
+          }
+          onSuspend={() =>
+            suspendHost.mutate(host.id, {
+              onSuccess: () => appToast.success(`${host.name} suspended`),
+            })
+          }
+          onResume={() =>
+            resumeHost.mutate(host.id, {
+              onSuccess: () => appToast.success(`${host.name} resumed`),
+            })
+          }
+          onRetryCleanup={() =>
+            retryHostCleanup.mutate(host.id, {
+              onSuccess: () =>
+                appToast.success(`Cleanup retried for ${host.name}`),
+            })
+          }
+          canMoveServerHere={
+            systemConfig.data !== undefined &&
+            canMoveServerHere({
+              host,
+              primaryHostId: serverPrimaryHostId,
+              move: serverMove,
+              serverMoveEnabled,
+            })
+          }
+          onMoveServerHere={() => setMoveServerTarget(host)}
+          serverMoveEnabled={serverMoveEnabled}
+          lifecycleActionPending={
+            (suspendHost.isPending && suspendHost.variables === host.id) ||
+            (resumeHost.isPending && resumeHost.variables === host.id) ||
+            (retryHostCleanup.isPending &&
+              retryHostCleanup.variables === host.id)
+          }
+          machineProvider={
+            host.machineProviderId === null
+              ? null
+              : (machineProviderById.get(host.machineProviderId) ?? null)
+          }
+        />
+      ))}
+    </SettingsRowList>
+  );
 
   return (
-    <>
-      <SettingsSection
-        title="Machines"
-        description={MACHINES_SECTION_DESCRIPTION}
-        action={
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setAddDialogOpen(true)}
+    <SettingsPage
+      section="machines"
+      action={
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setAddDialogOpen(true)}
+        >
+          <Icon name="Plus" className="size-3.5" />
+          Add a machine
+        </Button>
+      }
+    >
+      <SettingsSection bodyClassName="space-y-3 border-0 bg-transparent p-0">
+        {attentionHosts.length > 0 ? (
+          <AttentionBanner
+            title={
+              singleAttentionHost !== undefined
+                ? singleAttentionHost.issue.label
+                : allAttentionHostsOffline
+                  ? `${attentionHosts.length} machines are offline`
+                  : `${attentionHosts.length} machines need attention`
+            }
           >
-            <Icon name="Plus" className="size-3.5" />
-            Add a machine
-          </Button>
-        }
-      >
-        {hosts === undefined ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
-        ) : hosts.length === 0 ? (
-          <p className="text-sm text-subtle-foreground">No machines yet.</p>
-        ) : (
-          <SettingsRowList>
-            {hosts.map((host) => (
-              <MachineRow
-                key={host.id}
-                host={host}
-                isPrimary={host.id === serverPrimaryHostId}
-                isThisMachine={
-                  showMachineIdentityBadges && host.id === localDaemonHostId
-                }
-                showPrimaryBadge={
-                  showMachineIdentityBadges && host.id === serverPrimaryHostId
-                }
-                platformLabel={
-                  host.id === localDaemonHostId && localDaemonPlatform !== null
-                    ? PLATFORM_LABELS[localDaemonPlatform]
-                    : host.id === serverPrimaryHostId &&
-                        primaryHostPlatform !== null
-                      ? PLATFORM_LABELS[primaryHostPlatform]
-                      : null
-                }
-                projectCount={projectCountByHostId.get(host.id) ?? 0}
-                now={now}
-                onRename={() => {
-                  renameHost.reset();
-                  setRenameTarget(host);
-                }}
-                onRemove={() => {
-                  removeHost.reset();
-                  setRemoveTarget(host);
-                }}
-                onRetryUpdate={() =>
-                  retryHostUpdate.mutate(host.id, {
-                    onSuccess: () => {
-                      appToast.success(
-                        `Update retry requested for ${host.name}`,
-                      );
-                    },
-                  })
-                }
-                retryUpdatePending={
-                  retryHostUpdate.isPending &&
-                  retryHostUpdate.variables === host.id
-                }
+            {singleAttentionHost !== undefined ? (
+              singleAttentionHost.issue.offline ||
+              singleAttentionHost.host.lifecycle.message === null ? null : (
+                <p className="line-clamp-3 whitespace-pre-wrap text-xs text-muted-foreground">
+                  {singleAttentionHost.host.lifecycle.message}
+                </p>
+              )
+            ) : (
+              <ul className="space-y-2">
+                {attentionHosts.map(({ host, issue }) => (
+                  <li key={host.id} className="min-w-0">
+                    <p className="font-medium">{host.name}</p>
+                    {allAttentionHostsOffline ? null : (
+                      <p className="line-clamp-2 whitespace-pre-wrap text-xs text-muted-foreground">
+                        {issue.offline
+                          ? "Offline"
+                          : host.lifecycle.message === null
+                            ? "Cleanup failed"
+                            : `Cleanup failed: ${host.lifecycle.message}`}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </AttentionBanner>
+        ) : null}
+        <SettingsInfoNote
+          ariaLabel="About the bb server"
+          title="How machines connect"
+        >
+          <p>
+            All your machines connect to one central bb server, where your
+            threads and settings are stored. Choose a machine that can stay
+            awake and online to run the server.
+          </p>
+          {serverMoveEnabled ? (
+            <p>
+              To change which machine runs the server, open the ⋯ menu on
+              another machine below and choose{" "}
+              <span className="font-medium text-foreground">
+                Move server here
+              </span>
+              .
+            </p>
+          ) : null}
+        </SettingsInfoNote>
+        <div
+          className={cn(
+            "rounded-lg border border-border bg-card px-4 py-3.5",
+            hasMachineRows && "py-2",
+          )}
+        >
+          {hosts === undefined ? (
+            <p className="text-sm text-muted-foreground">Loading…</p>
+          ) : visibleHosts.length === 0 ? (
+            <p className="text-sm text-subtle-foreground">No machines yet.</p>
+          ) : (
+            renderMachineRows(visibleHosts)
+          )}
+          {sandboxHosts !== undefined && sandboxHosts.length > 0 ? (
+            <button
+              type="button"
+              aria-expanded={showAllMachines}
+              onClick={() => setShowAllMachines((previous) => !previous)}
+              className="-ml-1 inline-flex items-center gap-1.5 self-start rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+            >
+              <Icon
+                name="ChevronDown"
+                className={cn(
+                  "size-3.5 transition-transform",
+                  showAllMachines && "rotate-180",
+                )}
+                aria-hidden
               />
-            ))}
-          </SettingsRowList>
-        )}
+              <span>
+                {showAllMachines ? "Show fewer machines" : "Show all machines"}
+              </span>
+            </button>
+          ) : null}
+        </div>
       </SettingsSection>
+      {children}
 
-      <AddMachineDialog
-        open={addDialogOpen}
-        onOpenChange={setAddDialogOpen}
-        serverUrl={systemConfig.data?.serverUrl ?? null}
-      />
+      <AddMachineDialog open={addDialogOpen} onOpenChange={setAddDialogOpen} />
 
       <MachineRenameDialog
         target={renameTarget}
@@ -363,48 +482,26 @@ export function MachinesSettingsSection() {
         }
       />
 
-      <ConfirmDeleteDialog
-        open={removeTarget !== null}
+      <MachineReconnectDialog
+        target={hosts?.find((host) => host.id === reconnectTargetId) ?? null}
         onOpenChange={(open) => {
-          if (!open && !removeHost.isPending) setRemoveTarget(null);
+          if (!open) setReconnectTargetId(null);
         }}
-      >
-        {removeTarget ? (
-          <>
-            <DialogHeader>
-              <DialogTitle>Remove {removeTarget.name}?</DialogTitle>
-              <DialogDescription>
-                This revokes {removeTarget.name}'s access to this server.
-                Project checkouts stay on its disk, but its environments become
-                read-only history and it can't run new work until it's paired
-                again.
-              </DialogDescription>
-            </DialogHeader>
-            {removeHost.isError ? (
-              <p className="text-sm text-destructive" role="alert">
-                {getMutationErrorMessage({
-                  error: removeHost.error,
-                  fallbackMessage: `Couldn't remove ${removeTarget.name}.`,
-                })}
-              </p>
-            ) : null}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={removeHost.isPending}
-                onClick={() =>
-                  removeHost.mutate(removeTarget.id, {
-                    onSuccess: () => setRemoveTarget(null),
-                  })
-                }
-              >
-                Remove machine
-              </Button>
-            </DialogFooter>
-          </>
-        ) : null}
-      </ConfirmDeleteDialog>
-    </>
+      />
+
+      <MachineRemoveDialog
+        target={removeTarget}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+      />
+
+      <MoveServerDialog
+        target={moveServerTarget}
+        onOpenChange={(open) => {
+          if (!open) setMoveServerTarget(null);
+        }}
+      />
+    </SettingsPage>
   );
 }

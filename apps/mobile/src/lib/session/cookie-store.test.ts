@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { installSessionCookie, sessionCookieSpec } from "./cookie-store";
+import { deviceBrowserCookieSpec, sessionCookieSpec } from "./cookie-store";
 
 const session = {
   cookie: {
@@ -19,10 +19,8 @@ describe("sessionCookieSpec", () => {
       path: "/",
       secure: true,
       httpOnly: true,
-      expires: "2026-08-18T11:00:00.000Z",
+      expires: "2026-08-18T11:00:00.000+00:00",
     });
-    // A plain-http gate (local stub) must not get a Secure cookie: the jar
-    // would never send it and every request would look unauthenticated.
     expect(
       sessionCookieSpec(
         { cookie: { ...session.cookie, domain: "127.0.0.1" } },
@@ -32,16 +30,12 @@ describe("sessionCookieSpec", () => {
   });
 
   it("rejects a cookie domain the server host does not domain-match", () => {
-    // iOS's cookie manager only substring-checks the domain against the URL
-    // host, so a rogue gate at a host that merely contains `getbb.app` could
-    // otherwise plant cookies for real profiles in the shared jars.
     const rogue = "https://bee.getbb.app.evil.example";
     for (const domain of ["bee.getbb.app", ".getbb.app", "getbb.app"]) {
       expect(() =>
         sessionCookieSpec({ cookie: { ...session.cookie, domain } }, rogue),
       ).toThrow(/does not match bee\.getbb\.app\.evil\.example/u);
     }
-    // A sibling host is not a match either, dot or no dot.
     expect(() =>
       sessionCookieSpec(
         { cookie: { ...session.cookie, domain: "ant.getbb.app" } },
@@ -72,21 +66,28 @@ describe("sessionCookieSpec", () => {
       ).toMatchObject({ domain });
     }
   });
+});
 
-  it("installs into the shared jar and the WebKit store", async () => {
-    const calls: { url: string; secure: boolean; useWebKit: boolean }[] = [];
-    await installSessionCookie(
-      {
-        set: async (url, cookie, useWebKit) => {
-          calls.push({ url, secure: cookie.secure, useWebKit });
-        },
-      },
-      "https://bee.getbb.app",
-      session,
-    );
-    expect(calls).toEqual([
-      { url: "https://bee.getbb.app", secure: true, useWebKit: false },
-      { url: "https://bee.getbb.app", secure: true, useWebKit: true },
-    ]);
+describe("deviceBrowserCookieSpec", () => {
+  it("scopes the WebView's short session to the server host, its own expiry, and Secure only for https", () => {
+    const session = {
+      token: "bbs_child",
+      cookieName: "bb_session_38886",
+      expiresAt: Date.UTC(2026, 10, 19, 13),
+    };
+    expect(
+      deviceBrowserCookieSpec(session, "http://192.168.1.20:38886"),
+    ).toEqual({
+      name: "bb_session_38886",
+      value: "bbs_child",
+      domain: "192.168.1.20",
+      path: "/",
+      secure: false,
+      httpOnly: true,
+      expires: "2026-11-19T13:00:00.000+00:00",
+    });
+    expect(
+      deviceBrowserCookieSpec(session, "https://mac.tail.ts.net"),
+    ).toMatchObject({ domain: "mac.tail.ts.net", secure: true });
   });
 });

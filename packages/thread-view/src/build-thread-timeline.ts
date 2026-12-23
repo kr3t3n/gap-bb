@@ -1,5 +1,7 @@
 import type {
+  ProviderCommand,
   ThreadContextWindowUsage,
+  ThreadTimelineSessionOption,
   TimelineActivityIntent,
   TimelineConversationAttachments,
   TimelineFileChange,
@@ -10,38 +12,45 @@ import type {
   TimelineSourceRow,
   TimelineSystemOperationKind,
   TimelineSystemRow,
-  TimelineTurnRow,
   TimelineUserConversationRow,
   TimelineWorkflowWorkRow,
 } from "@bb/server-contract";
 import {
   isBackgroundAgentTaskType,
-  readTerminalOutputLines,
+  isBackgroundScriptTaskType,
   type ActiveThinking,
+  type CompletedTurnDisplay,
+  type JsonValue,
   type Thread,
+  type ThreadEventItemPresentation,
   type ThreadTimelineActivePromptMode,
-  type ThreadTimelineGoal,
   type ThreadTimelineModelFallback,
   type ThreadTimelinePendingTodos,
 } from "@bb/domain";
+import {
+  getFileChangeDiffStats,
+  readTerminalOutputLines,
+} from "@bb/text-utils";
 import type {
-  EventProjectionErrorMessage,
+  BuildEventProjectionMessagesOptions,
   EventProjectionFileEditChange,
   EventProjectionMessage,
   EventProjection,
   EventProjectionProvisioningTranscriptEntry,
   EventProjectionToolParsedIntent,
-  EventProjectionTurn,
+  EventProjectionUserMessage,
 } from "./event-projection-types.js";
 import { assertNever } from "./assert-never.js";
 import {
   durationToCompactString,
   getMessageStartedAt,
 } from "./format-helpers.js";
-import { getFileChangeDiffStats } from "./file-change-summary.js";
 import { getEventProjectionMessageScopeTurnId } from "./message-scope.js";
 import {
   buildEventProjection,
+  finishEventProjectionFold,
+  startEventProjectionFold,
+  type EventProjectionFold,
   buildEventProjectionEntries,
   type ThreadEventWithMeta,
 } from "./build-event-projection.js";
@@ -55,72 +64,79 @@ import {
   parseRejectedUsersFromClientRequest,
 } from "./user-message-parsing.js";
 import { getOrderedThreadEvents } from "./group-event-projection-turns.js";
-import {
-  groupCompletedTurnMessages,
-  type CompletedTurnSummaryItem,
-} from "./completed-turn-grouping.js";
+import { planTimelineRows, type TimelineRowPlan } from "./timeline-row-plan.js";
 import { extractThreadContextWindowUsage } from "./thread-context-window-usage.js";
 import {
   extractThreadTimelineActivePromptMode,
   type PlanCommand,
 } from "./active-prompt-mode-extraction.js";
-import { extractThreadTimelineGoal } from "./goal-snapshot-extraction.js";
+import {
+  extractThreadExtensionStates,
+  extractThreadProviderCommands,
+  extractThreadSessionOptions,
+} from "./provider-state-extraction.js";
 import { extractThreadTimelineModelFallback } from "./model-fallback-extraction.js";
 import { extractThreadTimelinePendingTodos } from "./todo-snapshot-extraction.js";
 import { buildTimelineErrorDisplay } from "./error-display.js";
 
-type ThreadTimelineTurnMessageDetail = "summary" | "full";
-
 interface ThreadTimelineFromEventsBaseOptions {
-  contextOnlyToolCallIds?: ReadonlySet<string>;
-  includeProviderUnhandledOperations: boolean;
-  /**
-   * Tail-only state (`pendingTodos`) is only meaningful on the latest page —
-   * this snapshot describes current head state, not historical state. Caller
-   * passes false on older-page requests so projections can skip extraction work
-   * entirely instead of computing it and discarding.
-   */
+  completedTurnDisplay: CompletedTurnDisplay;
+  includeDiagnosticOperations: boolean;
   isLatestPage: boolean;
-  /**
-   * Current thread provider. Needed for provider-specific prompt modes that are
-   * encoded in command pills on the accepted request.
-   */
   providerId?: string;
-  /**
-   * Display name for the current provider, supplied by the server for dynamic
-   * providers that are not in thread-view's static provider table.
-   */
   providerDisplayName?: string;
-  /**
-   * The provider's declared `plan` composer command, or null/absent when it
-   * declares none. Plan-mode eligibility and the command syntax both come from
-   * the declaration rather than from a provider id list in this package.
-   */
   planCommand?: PlanCommand | null;
+  extensionStateKinds?: readonly string[];
+  summarizeShellCommands: boolean;
   threadStatus: Thread["status"];
-  /**
-   * Display name of the thread, used by operation rows that describe a
-   * relationship to another thread. Empty string when the thread is unnamed.
-   */
   threadName: string;
-  /**
-   * Absolute path of the thread's workspace root, used to relativize the
-   * absolute file paths persisted by provider file-edit tool calls. Null when
-   * the thread has no environment (the path is then left as-is).
-   */
   workspaceRoot: string | null;
 }
 
 interface ThreadTimelineFromEventsOptions extends ThreadTimelineFromEventsBaseOptions {
   includeNestedRows: boolean;
-  turnMessageDetail: ThreadTimelineTurnMessageDetail;
+  omitSettledDelegationChildRows: boolean;
 }
 
 interface BuildThreadTimelineFromEventsArgs {
   acceptedClientRequestContext: AcceptedClientRequestContext;
   contextWindowEvents: ThreadEventWithMeta[];
   events: ThreadEventWithMeta[];
+  fold?: EventProjectionFold;
   options: ThreadTimelineFromEventsOptions;
+}
+
+type ThreadTimelineProjectionOptions = Parameters<
+  typeof buildEventProjection
+>[1];
+
+function threadTimelineProjectionOptions(
+  acceptedClientRequestContext: AcceptedClientRequestContext,
+  options: ThreadTimelineFromEventsOptions,
+): ThreadTimelineProjectionOptions {
+  return {
+    acceptedClientRequestContext,
+    includeDiagnosticOperations: options.includeDiagnosticOperations,
+    providerDisplayName: options.providerDisplayName,
+    threadStatus: options.threadStatus,
+    threadName: options.threadName,
+    turnMessageDetail: "full",
+  };
+}
+
+export function startThreadTimelineProjectionFold(
+  args: Pick<
+    BuildThreadTimelineFromEventsArgs,
+    "acceptedClientRequestContext" | "events" | "options"
+  >,
+): EventProjectionFold {
+  return startEventProjectionFold(
+    args.events,
+    threadTimelineProjectionOptions(
+      args.acceptedClientRequestContext,
+      args.options,
+    ),
+  );
 }
 
 export interface ThreadTimelineFromEventsResult {
@@ -129,24 +145,24 @@ export interface ThreadTimelineFromEventsResult {
   activeWorkflows: TimelineWorkflowWorkRow[];
   activeBackgroundCommands: TimelineWorkflowWorkRow[];
   contextWindowUsage: ThreadContextWindowUsage | null;
-  goal: ThreadTimelineGoal | null;
+  extensionStates: Record<string, JsonValue>;
   modelFallback: ThreadTimelineModelFallback | null;
+  pendingSteers: TimelineUserConversationRow[];
   pendingTodos: ThreadTimelinePendingTodos | null;
+  providerCommands: ProviderCommand[] | null;
+  sessionOptions: ThreadTimelineSessionOption[] | null;
   rows: TimelineRow[];
 }
 
-interface ThreadTimelineSourceSeqRange {
-  sourceSeqEnd: number;
+interface BuildThreadTimelineTurnDetailsFromEventsOptions {
+  completedTurnDisplay: CompletedTurnDisplay;
+  includeDiagnosticOperations: boolean;
   sourceSeqStart: number;
-}
-
-interface BuildThreadTimelineTurnDetailsFromEventsOptions extends ThreadTimelineSourceSeqRange {
-  includeProviderUnhandledOperations: boolean;
+  summarizeShellCommands: boolean;
+  turnId: string;
   providerDisplayName?: string;
   threadStatus: Thread["status"];
-  /** See {@link ThreadTimelineFromEventsBaseOptions.threadName}. */
   threadName: string;
-  /** See {@link ThreadTimelineFromEventsBaseOptions.workspaceRoot}. */
   workspaceRoot: string | null;
 }
 
@@ -168,43 +184,12 @@ type ThreadTimelineTurnDetailsFromEventsResult =
       rows: TimelineRow[];
     };
 
-interface BuildTurnRowsArgs {
-  includeNestedRows: boolean;
-  rowIdPrefix: string;
-  turn: EventProjectionTurn;
-  workspaceRoot: string | null;
-}
-
-interface TimelineMessageBounds {
-  createdAt: number;
-  sourceSeqEnd: number;
-  sourceSeqStart: number;
-  startedAt: number;
-}
-
-interface BuildTurnSummaryRowArgs {
-  completedAt: number | null;
-  includeNestedRows: boolean;
-  rowIdPrefix: string;
-  segmentIndex: number | null;
-  sourceMessages: EventProjectionMessage[];
-  sourceRows: TimelineRow[];
-  startedAt: number;
-  summaryCount: number;
-  turn: EventProjectionTurn;
-}
-
-interface BuildCompletedTurnSummaryRowsArgs {
-  includeNestedRows: boolean;
-  rowIdPrefix: string;
-  summaryItems: CompletedTurnSummaryItem[];
-  turn: EventProjectionTurn;
-  workspaceRoot: string | null;
-}
-
 interface BuildTimelineRowsOptions {
+  completedTurnDisplay: CompletedTurnDisplay;
   includeNestedRows: boolean;
+  omitSettledDelegationChildRows: boolean;
   rowIdPrefix: string;
+  summarizeShellCommands: boolean;
   workspaceRoot: string | null;
 }
 
@@ -240,6 +225,7 @@ function operationKindForMessage(
   parentChange: TimelineParentChange | null,
 ): TimelineSystemOperationKind {
   switch (message.opType) {
+    case "reasoning":
     case "compaction":
     case "context-clear":
     case "thread-provisioning":
@@ -248,6 +234,8 @@ function operationKindForMessage(
     case "warning":
     case "deprecation":
       return message.opType;
+    case "provider-environment":
+      return "generic";
     case "operation":
       return parentChange !== null ? "parent-change" : "generic";
     default:
@@ -296,6 +284,7 @@ function buildGenericOperationSystemRow({
     kind: "system",
     systemKind: "operation",
     operationKind,
+    ...(operationKind === "reasoning" ? { reasoningId: message.id } : {}),
     title: message.title,
     detail: buildTimelineOperationDetail(message),
     status: message.status ?? null,
@@ -344,8 +333,6 @@ function buildWorkflowWorkRow(
   message: TimelineWorkflowMessage,
   rowIdPrefix: string,
 ): TimelineWorkflowWorkRow | null {
-  // Ambient/housekeeping tasks stay out of both the inline transcript and the
-  // prompt-stack workflow banner.
   if (message.skipTranscript) {
     return null;
   }
@@ -360,11 +347,25 @@ function buildWorkflowWorkRow(
     description: message.description,
     model: message.model,
     taskStatus: message.taskStatus,
+    stoppable: message.stoppable,
     workflow: message.workflow,
     usage: message.usage,
     summary: message.summary,
     error: message.error,
+    script:
+      message.script === null
+        ? null
+        : {
+            jobId: message.script.jobId,
+            startedAt: message.script.startedAt ?? null,
+            currentCall: message.script.currentCall ?? null,
+            lastNotice: message.script.lastNotice ?? null,
+            outputTail: message.script.outputTail ?? null,
+            outputBytes: message.script.outputBytes ?? 0,
+            result: message.script.result ?? null,
+          },
     completedAt: message.completedAt,
+    ...rowPresentation(message),
   };
 }
 
@@ -372,18 +373,38 @@ function isDelegationLifecycleChildRow(row: TimelineRow): boolean {
   return (
     row.kind === "work" &&
     row.workKind === "workflow" &&
-    isBackgroundAgentTaskType(row.taskType)
+    (isBackgroundAgentTaskType(row.taskType) ||
+      isBackgroundScriptTaskType(row.taskType))
   );
+}
+
+/**
+ * The background script a call went on as: the script's task hangs under
+ * the call, and the call's row stands for it, so the task has no row of
+ * its own there.
+ */
+function findBackgroundScriptOfCall(
+  projection: EventProjection,
+): TimelineWorkflowMessage | null {
+  let found: TimelineWorkflowMessage | null = null;
+  for (const entry of projection.entries) {
+    const messages =
+      entry.kind === "turn" ? (entry.turn.messages ?? []) : [entry.message];
+    for (const message of messages) {
+      if (
+        message.kind === "workflow" &&
+        isBackgroundScriptTaskType(message.taskType) &&
+        message.script !== null
+      ) {
+        found = message;
+      }
+    }
+  }
+  return found;
 }
 
 function filterDelegationChildRows(childRows: TimelineRow[]): TimelineRow[] {
   return childRows.filter((row) => !isDelegationLifecycleChildRow(row));
-}
-
-function isReconnectErrorMessage(
-  message: EventProjectionErrorMessage,
-): boolean {
-  return message.reconnectAttempt !== undefined || message.willRetry === true;
 }
 
 function toConversationAttachments(
@@ -399,7 +420,14 @@ function toConversationAttachments(
     imageUrls: attachments.imageUrls ?? [],
     localImagePaths: attachments.localImagePaths ?? [],
     localFilePaths: attachments.localFilePaths ?? [],
+    localFileDetails: attachments.localFileDetails ?? [],
   };
+}
+
+function rowPresentation(message: {
+  presentation?: ThreadEventItemPresentation;
+}): { presentation?: ThreadEventItemPresentation } {
+  return message.presentation ? { presentation: message.presentation } : {};
 }
 
 function convertActivityIntent(
@@ -436,15 +464,6 @@ function convertActivityIntent(
   }
 }
 
-/**
- * File-edit tool calls persist the path the provider reported, which is
- * absolute (e.g. `/Users/.../worktrees/env_x/bb/src/app.ts`). The timeline
- * contract promises a workspace-relative path so it matches the repo-relative
- * names produced by `git diff` in the diff panel, lets `open-file-diff` focus
- * the right card, and keeps the inline diff header readable. Relativize once
- * here at the projection boundary so every downstream consumer sees one
- * canonical workspace-relative path.
- */
 function relativizeWorkspacePath(
   path: string,
   workspaceRoot: string | null,
@@ -470,7 +489,7 @@ function toTimelineFileChange(
         ? null
         : relativizeWorkspacePath(change.movePath, workspaceRoot),
     diff: change.diff ?? null,
-    diffStats: getFileChangeDiffStats(change),
+    diffStats: change.truncation?.diffStats ?? getFileChangeDiffStats(change),
   };
 }
 
@@ -557,11 +576,13 @@ function convertMessage(
 ): TimelineSourceRow[] {
   switch (message.kind) {
     case "user":
+      if (isSuppressedSystemMessage(message)) return [];
       return [
         {
           ...buildTimelineRowBase(message, options.rowIdPrefix),
           kind: "conversation",
           role: "user",
+          messageSeq: message.messageSeq,
           text: message.text,
           mentions: message.mentions,
           attachments: toConversationAttachments(message.attachments),
@@ -578,6 +599,7 @@ function convertMessage(
           ...buildTimelineRowBase(message, options.rowIdPrefix),
           kind: "conversation",
           role: "assistant",
+          messageSeq: message.sourceSeqEnd,
           text: message.text,
           attachments: null,
           turnRequest: null,
@@ -592,13 +614,17 @@ function convertMessage(
           status: message.status,
           callId: message.callId,
           command: message.command,
+          description: message.description,
           cwd: message.cwd,
           source: message.source,
           output: message.output,
           exitCode: message.exitCode,
           completedAt: message.completedAt,
           approvalStatus: message.approvalStatus,
-          activityIntents: message.parsedIntents.map(convertActivityIntent),
+          activityIntents: options.summarizeShellCommands
+            ? message.parsedIntents.map(convertActivityIntent)
+            : [],
+          ...rowPresentation(message),
         },
       ];
     case "tool-call":
@@ -611,13 +637,10 @@ function convertMessage(
           callId: message.callId,
           toolName: message.toolName,
           toolArgs: message.toolArgs,
-          ...(message.statusLabels
-            ? { statusLabels: message.statusLabels }
-            : {}),
           output: message.output,
           completedAt: message.completedAt,
           approvalStatus: message.approvalStatus,
-          activityIntents: message.parsedIntents.map(convertActivityIntent),
+          ...rowPresentation(message),
         },
       ];
     case "file-edit":
@@ -652,6 +675,7 @@ function convertMessage(
           stdout: message.stdout ?? null,
           stderr: message.stderr ?? null,
           approvalStatus: message.approvalStatus,
+          ...rowPresentation(message),
         };
       });
     case "web-search":
@@ -664,6 +688,7 @@ function convertMessage(
           callId: message.callId,
           queries: message.queries,
           completedAt: message.completedAt,
+          ...rowPresentation(message),
         },
       ];
     case "web-fetch":
@@ -678,6 +703,7 @@ function convertMessage(
           prompt: message.prompt,
           pattern: message.pattern,
           completedAt: message.completedAt,
+          ...rowPresentation(message),
         },
       ];
     case "image-view":
@@ -690,10 +716,98 @@ function convertMessage(
           callId: message.callId,
           path: message.path,
           completedAt: message.completedAt,
+          ...rowPresentation(message),
+        },
+      ];
+    case "image-generation":
+      return [
+        {
+          ...buildTimelineRowBase(message, options.rowIdPrefix),
+          kind: "work",
+          workKind: "image-generation",
+          status: message.status,
+          callId: message.callId,
+          prompt: message.prompt,
+          path: message.path,
+          error: message.error,
+          transparentBackground: message.transparentBackground,
+          completedAt: message.completedAt,
+          ...rowPresentation(message),
+        },
+      ];
+    case "file-read":
+      return [
+        {
+          ...buildTimelineRowBase(message, options.rowIdPrefix),
+          kind: "work",
+          workKind: "file-read",
+          status: message.status,
+          callId: message.callId,
+          path: message.path,
+          cmd: message.cmd,
+          completedAt: message.completedAt,
+          ...rowPresentation(message),
+        },
+      ];
+    case "search":
+      return [
+        {
+          ...buildTimelineRowBase(message, options.rowIdPrefix),
+          kind: "work",
+          workKind: "search",
+          status: message.status,
+          callId: message.callId,
+          mode: message.mode,
+          query: message.query,
+          path: message.path,
+          cmd: message.cmd,
+          completedAt: message.completedAt,
+          ...rowPresentation(message),
+        },
+      ];
+    case "plan-steps":
+      return [
+        {
+          ...buildTimelineRowBase(message, options.rowIdPrefix),
+          kind: "work",
+          workKind: "plan-steps",
+          status: message.status,
+          callId: message.callId,
+          steps: message.steps,
+          explanation: message.explanation,
+          completedAt: message.completedAt,
+          ...rowPresentation(message),
+        },
+      ];
+    case "extension":
+      return [
+        {
+          ...buildTimelineRowBase(message, options.rowIdPrefix),
+          kind: "work",
+          workKind: "extension",
+          status: message.status,
+          callId: message.callId,
+          extensionKind: message.extensionKind,
+          payload: message.payload,
+          completedAt: message.completedAt,
+          presentation: message.presentation,
         },
       ];
     case "delegation": {
       const base = buildTimelineRowBase(message, options.rowIdPrefix);
+      const childOptions: BuildTimelineRowsOptions = {
+        completedTurnDisplay: options.completedTurnDisplay,
+        includeNestedRows: true,
+        omitSettledDelegationChildRows: options.omitSettledDelegationChildRows,
+        rowIdPrefix: `${base.id}:child:`,
+        summarizeShellCommands: options.summarizeShellCommands,
+        workspaceRoot: options.workspaceRoot,
+      };
+      const omitChildRows =
+        options.omitSettledDelegationChildRows &&
+        base.turnId !== null &&
+        message.status !== "pending";
+      const script = findBackgroundScriptOfCall(message.childProjection);
       return [
         {
           ...base,
@@ -702,17 +816,32 @@ function convertMessage(
           status: message.status,
           callId: message.callId,
           toolName: message.toolName,
+          childRef: message.childRef,
+          background: message.background,
           subagentType: message.subagentType ?? null,
           description: message.description ?? null,
-          output: message.output,
+          ...(message.toolArgs === undefined
+            ? {}
+            : { toolArgs: message.toolArgs }),
+          output: script?.script?.result ?? message.output,
           completedAt: message.completedAt,
-          childRows: filterDelegationChildRows(
-            buildTimelineRows(message.childProjection, {
-              includeNestedRows: true,
-              rowIdPrefix: `${base.id}:child:`,
-              workspaceRoot: options.workspaceRoot,
-            }),
-          ),
+          backgroundScript:
+            script === null || script.script === null
+              ? null
+              : {
+                  itemId: script.itemId,
+                  jobId: script.script.jobId,
+                  status: script.status,
+                  completedAt: script.completedAt,
+                },
+          childRows: omitChildRows
+            ? hasDelegationChildRows(message.childProjection, childOptions)
+              ? null
+              : []
+            : filterDelegationChildRows(
+                buildTimelineRows(message.childProjection, childOptions, []),
+              ),
+          ...rowPresentation(message),
         },
       ];
     }
@@ -749,6 +878,23 @@ function convertMessage(
           statusReason: message.statusReason,
         },
       ];
+    case "plugin-form-lifecycle":
+      return [
+        {
+          ...buildTimelineRowBase(message, options.rowIdPrefix),
+          kind: "work",
+          workKind: "form",
+          status: message.status,
+          interactionId: message.interactionId,
+          lifecycle: message.lifecycle,
+          pluginId: message.pluginId,
+          rendererId: message.rendererId,
+          title: message.title,
+          statusReason: message.statusReason,
+          presentation: message.presentation,
+          payload: message.payload,
+        },
+      ];
     case "operation": {
       const parentChange = parentChangeForMessage(message);
       const operationKind = operationKindForMessage(message, parentChange);
@@ -780,7 +926,7 @@ function convertMessage(
     }
     case "error": {
       const errorDisplay = buildTimelineErrorDisplay(message);
-      const isReconnect = isReconnectErrorMessage(message);
+      const isReconnect = message.willRetry === true;
       return [
         {
           ...buildTimelineRowBase(message, options.rowIdPrefix),
@@ -788,10 +934,6 @@ function convertMessage(
           systemKind: isReconnect ? "reconnect" : "error",
           title: errorDisplay.title,
           detail: errorDisplay.detail,
-          // Reconnect rows are transient informational markers, not in-progress
-          // work, so they carry no lifecycle status. That keeps them from
-          // shimmering or lingering as "pending" once an attempt is superseded
-          // by the next one or by a terminal failure.
           status: isReconnect ? null : "error",
         },
       ];
@@ -799,6 +941,16 @@ function convertMessage(
     default:
       return assertNever(message);
   }
+}
+
+function isSuppressedSystemMessage(
+  message: EventProjectionUserMessage,
+): boolean {
+  return (
+    message.initiator === "system" &&
+    message.systemMessageSubject?.kind === "tool-call" &&
+    message.systemMessageSubject.suppress
+  );
 }
 
 function convertSteerMessage(
@@ -812,6 +964,7 @@ function convertSteerMessage(
     ...buildTimelineRowBase(message, rowIdPrefix),
     kind: "conversation",
     role: "user",
+    messageSeq: message.messageSeq,
     text: message.text,
     mentions: message.mentions,
     attachments: toConversationAttachments(message.attachments),
@@ -823,11 +976,11 @@ function convertSteerMessage(
   };
 }
 
-function buildPendingSteerRowsFromEvents(
+export function buildPendingSteerMessagesFromEvents(
   acceptedClientRequestContext: AcceptedClientRequestContext,
   events: ThreadEventWithMeta[],
-  options: ThreadTimelineFromEventsBaseOptions,
-): TimelineUserConversationRow[] {
+  options: BuildEventProjectionMessagesOptions,
+): EventProjectionUserMessage[] {
   const orderedEvents = getOrderedThreadEvents(events);
   const acceptedClientRequestById = buildAcceptedClientRequestById({
     context: acceptedClientRequestContext,
@@ -887,7 +1040,7 @@ function buildPendingSteerRowsFromEvents(
     }
     explicitRejectionNeedsCompanionError = false;
   }
-  const pendingSteerRows: TimelineUserConversationRow[] = [];
+  const pendingSteerMessages: EventProjectionUserMessage[] = [];
 
   for (const { event, meta } of orderedEvents) {
     if (
@@ -913,14 +1066,13 @@ function buildPendingSteerRowsFromEvents(
       acceptedClientRequest === undefined &&
       rejectedMeta
     ) {
-      pendingSteerRows.push(
+      pendingSteerMessages.push(
         ...parseRejectedUsersFromClientRequest({
           decoded: event,
+          requestMeta: meta,
           meta: rejectedMeta,
           options,
-        }).map((rejectedSteer) =>
-          convertSteerMessage(rejectedSteer, ROOT_TIMELINE_ROW_ID_PREFIX),
-        ),
+        }),
       );
       continue;
     }
@@ -929,14 +1081,13 @@ function buildPendingSteerRowsFromEvents(
       acceptedClientRequest === undefined &&
       legacyRejectedMeta
     ) {
-      pendingSteerRows.push(
+      pendingSteerMessages.push(
         ...parseRejectedUsersFromClientRequest({
           decoded: event,
+          requestMeta: meta,
           meta: legacyRejectedMeta,
           options,
-        }).map((rejectedSteer) =>
-          convertSteerMessage(rejectedSteer, ROOT_TIMELINE_ROW_ID_PREFIX),
-        ),
+        }),
       );
       continue;
     }
@@ -949,14 +1100,10 @@ function buildPendingSteerRowsFromEvents(
     if (pendingSteers.length === 0) {
       continue;
     }
-    pendingSteerRows.push(
-      ...pendingSteers.map((pendingSteer) =>
-        convertSteerMessage(pendingSteer, ROOT_TIMELINE_ROW_ID_PREFIX),
-      ),
-    );
+    pendingSteerMessages.push(...pendingSteers);
   }
 
-  return pendingSteerRows;
+  return pendingSteerMessages;
 }
 
 function isReconnectSystemRow(row: TimelineRow): boolean {
@@ -997,8 +1144,6 @@ function appendRows(target: TimelineRow[], rows: readonly TimelineRow[]): void {
       isReconnectSystemRow(previous) &&
       isReconnectSystemRow(row)
     ) {
-      // Reconnect attempts are one transient status, so update the progress row
-      // in place instead of flooding the timeline with every retry attempt.
       target[target.length - 1] = row;
       continue;
     }
@@ -1009,323 +1154,144 @@ function appendRows(target: TimelineRow[], rows: readonly TimelineRow[]): void {
   }
 }
 
-function getTimelineMessageBounds(
+function isRootOwnedHumanSteerRow(row: TimelineRow): boolean {
+  return (
+    row.kind === "conversation" &&
+    row.role === "user" &&
+    row.initiator === "user" &&
+    row.turnRequest?.kind === "steer"
+  );
+}
+
+function materializeTimelineMessages(
   messages: readonly EventProjectionMessage[],
-): TimelineMessageBounds {
-  const firstMessage = messages[0];
-  if (!firstMessage) {
-    throw new Error("Cannot build timeline bounds from an empty message list");
-  }
-
-  let sourceSeqStart = firstMessage.sourceSeqStart;
-  let sourceSeqEnd = firstMessage.sourceSeqEnd;
-  let startedAt = getMessageStartedAt(firstMessage);
-  let createdAt = firstMessage.createdAt;
-
-  for (const message of messages.slice(1)) {
-    sourceSeqStart = Math.min(sourceSeqStart, message.sourceSeqStart);
-    sourceSeqEnd = Math.max(sourceSeqEnd, message.sourceSeqEnd);
-    startedAt = Math.min(startedAt, getMessageStartedAt(message));
-    createdAt = Math.min(createdAt, message.createdAt);
-  }
-
-  return {
-    createdAt,
-    sourceSeqEnd,
-    sourceSeqStart,
-    startedAt,
-  };
-}
-
-function getTimelineMessageCompletedAt(
-  messages: readonly EventProjectionMessage[],
-): number | null {
-  if (messages.length === 0) {
-    return null;
-  }
-  let completedAt = messages[0].createdAt;
-  for (const message of messages.slice(1)) {
-    completedAt = Math.max(completedAt, message.createdAt);
-  }
-  return completedAt;
-}
-
-function getTurnBounds(turn: EventProjectionTurn): TimelineMessageBounds {
-  return {
-    createdAt: turn.createdAt,
-    sourceSeqEnd: turn.sourceSeqEnd,
-    sourceSeqStart: turn.sourceSeqStart,
-    startedAt: turn.startedAt,
-  };
-}
-
-function buildTurnSummaryRow({
-  completedAt,
-  includeNestedRows,
-  rowIdPrefix,
-  segmentIndex,
-  sourceMessages,
-  sourceRows,
-  startedAt,
-  summaryCount,
-  turn,
-}: BuildTurnSummaryRowArgs): TimelineTurnRow | null {
-  if (summaryCount === 0 && sourceRows.length === 0) {
-    return null;
-  }
-
-  const bounds =
-    segmentIndex === null || sourceMessages.length === 0
-      ? getTurnBounds(turn)
-      : getTimelineMessageBounds(sourceMessages);
-  const rowId =
-    segmentIndex === null
-      ? `${rowIdPrefix}${turn.threadId}:${turn.turnId}:turn`
-      : `${rowIdPrefix}${turn.threadId}:${turn.turnId}:turn:${segmentIndex}`;
-  const resolvedCompletedAt =
-    completedAt ?? getTimelineMessageCompletedAt(sourceMessages);
-
-  return {
-    id: rowId,
-    threadId: turn.threadId,
-    turnId: turn.turnId,
-    sourceSeqStart: bounds.sourceSeqStart,
-    sourceSeqEnd: bounds.sourceSeqEnd,
-    startedAt,
-    createdAt: bounds.createdAt,
-    kind: "turn",
-    status: turn.status,
-    summaryCount,
-    completedAt: resolvedCompletedAt,
-    children: includeNestedRows ? sourceRows : null,
-  };
-}
-
-function buildCompletedTurnSummaryRows({
-  includeNestedRows,
-  rowIdPrefix,
-  summaryItems,
-  turn,
-  workspaceRoot,
-}: BuildCompletedTurnSummaryRowsArgs): TimelineRow[] {
+  options: BuildTimelineRowsOptions,
+): TimelineRow[] {
   const rows: TimelineRow[] = [];
-  for (const item of summaryItems) {
-    if (item.kind === "ungrouped-message") {
-      rows.push(
-        ...convertMessage(item.message, {
-          includeNestedRows,
-          rowIdPrefix,
-          workspaceRoot,
-        }),
-      );
-      continue;
-    }
-
-    const sourceRows = includeNestedRows
-      ? item.sourceMessages.flatMap((message) =>
-          convertMessage(message, {
-            includeNestedRows,
-            rowIdPrefix,
-            workspaceRoot,
-          }),
-        )
-      : [];
-    const turnRow = buildTurnSummaryRow({
-      completedAt: item.completedAt,
-      includeNestedRows,
-      rowIdPrefix,
-      segmentIndex: item.segmentIndex,
-      sourceMessages: item.sourceMessages,
-      sourceRows,
-      startedAt: item.startedAt,
-      summaryCount: item.summaryCount,
-      turn,
-    });
-    if (turnRow) {
-      rows.push(turnRow);
-    }
+  for (const message of messages) {
+    appendRows(rows, convertMessage(message, options));
   }
   return rows;
 }
 
-function buildTurnRows({
-  includeNestedRows,
-  rowIdPrefix,
-  turn,
-  workspaceRoot,
-}: BuildTurnRowsArgs): TimelineRow[] {
-  const messages = turn.messages ?? [];
-  const isCompletedTurn =
-    turn.status !== "pending" && turn.completedAt !== null;
-
-  if (!isCompletedTurn) {
-    return messages.flatMap((message) =>
-      convertMessage(message, {
-        includeNestedRows,
-        rowIdPrefix,
-        workspaceRoot,
-      }),
-    );
-  }
-
-  const { summaryItems, terminalMessages, trailingMessages } =
-    groupCompletedTurnMessages(turn);
-  const terminalRows = terminalMessages.flatMap((message) =>
-    convertMessage(message, { includeNestedRows, rowIdPrefix, workspaceRoot }),
-  );
-  const trailingRows = trailingMessages.flatMap((message) =>
-    convertMessage(message, { includeNestedRows, rowIdPrefix, workspaceRoot }),
-  );
-  const summaryRows = buildCompletedTurnSummaryRows({
-    includeNestedRows,
-    rowIdPrefix,
-    summaryItems,
-    turn,
-    workspaceRoot,
-  });
-  return [...summaryRows, ...terminalRows, ...trailingRows];
-}
-
-type TimelineTurnSummaryRow = Extract<TimelineRow, { kind: "turn" }>;
-
-function findMatchingTurnSummaryRow(
-  rows: TimelineRow[],
-  range: ThreadTimelineSourceSeqRange,
-): TimelineTurnSummaryRow | null {
-  return (
-    rows.find(
-      (row): row is TimelineTurnSummaryRow =>
-        row.kind === "turn" &&
-        row.sourceSeqStart === range.sourceSeqStart &&
-        row.sourceSeqEnd === range.sourceSeqEnd,
-    ) ?? null
-  );
-}
-
-function hasTurnSummaryRows(rows: TimelineRow[]): boolean {
-  return rows.some((row) => row.kind === "turn");
-}
-
-function collectExternalUserBoundarySeqs(
-  projection: EventProjection,
-): number[] {
-  const boundarySeqs = new Set<number>();
-  for (const entry of projection.entries) {
-    if (entry.kind !== "turn") {
-      continue;
-    }
-    for (const seq of entry.turn.externalUserBoundarySeqs ?? []) {
-      boundarySeqs.add(seq);
-    }
-  }
-  return [...boundarySeqs].sort((left, right) => left - right);
-}
-
-function compareTimelineRowsBySource(
-  left: TimelineRow,
-  right: TimelineRow,
-): number {
-  if (left.sourceSeqStart !== right.sourceSeqStart) {
-    return left.sourceSeqStart - right.sourceSeqStart;
-  }
-  if (left.sourceSeqEnd !== right.sourceSeqEnd) {
-    return left.sourceSeqEnd - right.sourceSeqEnd;
-  }
-  return 0;
-}
-
-function orderRowsAfterExternalUserBoundary(
-  rows: TimelineRow[],
-  boundarySeqs: readonly number[],
+function materializeTimelinePlan(
+  item: TimelineRowPlan,
+  options: BuildTimelineRowsOptions,
 ): TimelineRow[] {
-  const firstBoundarySeq = boundarySeqs[0];
-  if (firstBoundarySeq === undefined) {
-    return rows;
+  if (item.kind === "message") return convertMessage(item.message, options);
+  return [
+    options.includeNestedRows
+      ? {
+          ...item.row,
+          children: materializeTimelineMessages(item.messages, options),
+        }
+      : item.row,
+  ];
+}
+
+function hasDelegationChildRows(
+  projection: EventProjection,
+  options: BuildTimelineRowsOptions,
+): boolean {
+  const rows: TimelineRow[] = [];
+  for (const entry of projection.entries) {
+    for (const item of planTimelineRows(
+      { ...projection, entries: [entry] },
+      options.completedTurnDisplay,
+      options.rowIdPrefix,
+    )) {
+      const from = Math.max(0, rows.length - 1);
+      appendRows(rows, materializeTimelinePlan(item, options));
+      for (let index = from; index < rows.length; index += 1) {
+        if (!isDelegationLifecycleChildRow(rows[index]!)) return true;
+      }
+    }
   }
-
-  const suffixStartIndex = rows.findIndex(
-    (row) => row.sourceSeqStart >= firstBoundarySeq,
-  );
-  if (suffixStartIndex === -1) {
-    return rows;
-  }
-
-  // Keep pre-boundary rows in their established projection order. A global
-  // source sort moves thread provisioning under initial turn summaries because
-  // those summaries inherit the accepted request's source range.
-  const suffix = rows.slice(suffixStartIndex);
-  const orderedSuffix = suffix
-    .map((row, index) => ({ index, row }))
-    .sort((left, right) => {
-      const sourceOrder = compareTimelineRowsBySource(left.row, right.row);
-      return sourceOrder === 0 ? left.index - right.index : sourceOrder;
-    })
-    .map(({ row }) => row);
-
-  return [...rows.slice(0, suffixStartIndex), ...orderedSuffix];
+  return false;
 }
 
 function buildTimelineRows(
   projection: EventProjection,
   options: BuildTimelineRowsOptions,
+  steerRows: readonly TimelineRow[],
 ): TimelineRow[] {
-  const { includeNestedRows } = options;
+  const planned = [
+    ...planTimelineRows(
+      projection,
+      options.completedTurnDisplay,
+      options.rowIdPrefix,
+    ).flatMap((item) => materializeTimelinePlan(item, options)),
+    ...steerRows,
+  ];
   const rows: TimelineRow[] = [];
-
-  for (const entry of projection.entries) {
-    switch (entry.kind) {
-      case "projected-message":
-        appendRows(rows, convertMessage(entry.message, options));
-        break;
-      case "turn":
-        appendRows(
-          rows,
-          buildTurnRows({
-            turn: entry.turn,
-            includeNestedRows,
-            rowIdPrefix: options.rowIdPrefix,
-            workspaceRoot: options.workspaceRoot,
-          }),
-        );
-        break;
-      default:
-        assertNever(entry);
-    }
-  }
-
-  return orderRowsAfterExternalUserBoundary(
+  appendRows(
     rows,
-    collectExternalUserBoundarySeqs(projection),
+    planned
+      .map((row, index) => ({ index, row }))
+      .sort(
+        (left, right) =>
+          left.row.sourceSeqStart - right.row.sourceSeqStart ||
+          left.index - right.index,
+      )
+      .map(({ row }) => row),
   );
+  return rows;
+}
+
+export function projectThreadTimelineEvents(
+  args: Pick<
+    BuildThreadTimelineFromEventsArgs,
+    "acceptedClientRequestContext" | "events" | "fold" | "options"
+  >,
+): EventProjection {
+  return args.fold === undefined
+    ? buildEventProjection(
+        args.events,
+        threadTimelineProjectionOptions(
+          args.acceptedClientRequestContext,
+          args.options,
+        ),
+      )
+    : finishEventProjectionFold(args.fold, args.events);
 }
 
 export function buildThreadTimelineFromEvents(
   args: BuildThreadTimelineFromEventsArgs,
 ): ThreadTimelineFromEventsResult {
-  const projectionOptions = {
-    acceptedClientRequestContext: args.acceptedClientRequestContext,
-    includeProviderUnhandledOperations:
-      args.options.includeProviderUnhandledOperations,
-    contextOnlyToolCallIds: args.options.contextOnlyToolCallIds,
-    providerDisplayName: args.options.providerDisplayName,
-    threadStatus: args.options.threadStatus,
-    threadName: args.options.threadName,
-    turnMessageDetail: args.options.turnMessageDetail,
-  } satisfies Parameters<typeof buildEventProjection>[1];
-  const projection = buildEventProjection(args.events, projectionOptions);
+  return buildThreadTimelineFromProjection({
+    ...args,
+    projection: projectThreadTimelineEvents(args),
+  });
+}
 
-  const rows = [
-    ...buildTimelineRows(projection, {
+export function buildThreadTimelineFromProjection(
+  args: Omit<BuildThreadTimelineFromEventsArgs, "fold"> & {
+    projection: EventProjection;
+  },
+): ThreadTimelineFromEventsResult {
+  const { projection } = args;
+  const steerRows = buildPendingSteerMessagesFromEvents(
+    args.acceptedClientRequestContext,
+    args.events,
+    args.options,
+  )
+    .filter((message) => !isSuppressedSystemMessage(message))
+    .map((message) =>
+      convertSteerMessage(message, ROOT_TIMELINE_ROW_ID_PREFIX),
+    );
+  const rows = buildTimelineRows(
+    projection,
+    {
+      completedTurnDisplay: args.options.completedTurnDisplay,
       includeNestedRows: args.options.includeNestedRows,
+      omitSettledDelegationChildRows:
+        args.options.omitSettledDelegationChildRows,
       rowIdPrefix: ROOT_TIMELINE_ROW_ID_PREFIX,
+      summarizeShellCommands: args.options.summarizeShellCommands,
       workspaceRoot: args.options.workspaceRoot,
-    }),
-    ...buildPendingSteerRowsFromEvents(
-      args.acceptedClientRequestContext,
-      args.events,
-      args.options,
-    ),
-  ];
+    },
+    steerRows.filter((row) => row.turnRequest.status !== "pending"),
+  );
 
   return {
     activePromptMode: !args.options.isLatestPage
@@ -1350,12 +1316,24 @@ export function buildThreadTimelineFromEvents(
     contextWindowUsage: extractThreadContextWindowUsage(
       args.contextWindowEvents,
     ),
-    goal: !args.options.isLatestPage
+    extensionStates: !args.options.isLatestPage
+      ? {}
+      : extractThreadExtensionStates(
+          args.events,
+          args.options.extensionStateKinds ?? [],
+        ),
+    providerCommands: !args.options.isLatestPage
       ? null
-      : extractThreadTimelineGoal(args.events),
+      : extractThreadProviderCommands(args.events),
+    sessionOptions: !args.options.isLatestPage
+      ? null
+      : extractThreadSessionOptions(args.events),
     modelFallback: !args.options.isLatestPage
       ? null
       : extractThreadTimelineModelFallback(args.events),
+    pendingSteers: steerRows.filter(
+      (row) => row.turnRequest.status === "pending",
+    ),
     pendingTodos: !args.options.isLatestPage
       ? null
       : extractThreadTimelinePendingTodos(
@@ -1366,41 +1344,78 @@ export function buildThreadTimelineFromEvents(
   };
 }
 
+function findTurnSummaryStartingAt(
+  plan: readonly TimelineRowPlan[],
+  turnId: string,
+  sourceSeqStart: number,
+): Extract<TimelineRowPlan, { kind: "summary" }> | undefined {
+  let match: Extract<TimelineRowPlan, { kind: "summary" }> | undefined;
+  let matchSeq = Infinity;
+  for (const item of plan) {
+    if (item.kind !== "summary" || item.row.turnId !== turnId) continue;
+    for (const message of item.messages) {
+      if (
+        message.sourceSeqStart >= sourceSeqStart &&
+        message.sourceSeqStart < matchSeq
+      ) {
+        match = item;
+        matchSeq = message.sourceSeqStart;
+      }
+    }
+  }
+  return match;
+}
+
 export function buildThreadTimelineTurnDetailsFromEvents(
   args: BuildThreadTimelineTurnDetailsFromEventsArgs,
 ): ThreadTimelineTurnDetailsFromEventsResult {
   const projection = buildEventProjectionEntries(args.events, {
-    includeProviderUnhandledOperations:
-      args.options.includeProviderUnhandledOperations,
+    includeDiagnosticOperations: args.options.includeDiagnosticOperations,
     providerDisplayName: args.options.providerDisplayName,
     threadStatus: args.options.threadStatus,
     threadName: args.options.threadName,
     turnMessageDetail: "full",
   });
-  const nestedRows = buildTimelineRows(projection, {
-    includeNestedRows: true,
-    rowIdPrefix: ROOT_TIMELINE_ROW_ID_PREFIX,
-    workspaceRoot: args.options.workspaceRoot,
-  });
-  const matchingTurnSummary = findMatchingTurnSummaryRow(
-    nestedRows,
-    args.options,
+  const includesRequestedTurn = projection.entries.some(
+    (entry) =>
+      entry.kind === "turn" &&
+      entry.turn.turnId === args.options.turnId &&
+      entry.turn.sourceSeqEnd >= args.options.sourceSeqStart,
   );
-  if (matchingTurnSummary) {
+  if (!includesRequestedTurn) {
+    return { kind: "missing-match" };
+  }
+  const options: BuildTimelineRowsOptions = {
+    completedTurnDisplay: args.options.completedTurnDisplay,
+    includeNestedRows: true,
+    omitSettledDelegationChildRows: false,
+    rowIdPrefix: ROOT_TIMELINE_ROW_ID_PREFIX,
+    summarizeShellCommands: args.options.summarizeShellCommands,
+    workspaceRoot: args.options.workspaceRoot,
+  };
+  const plan = planTimelineRows(
+    projection,
+    options.completedTurnDisplay,
+    options.rowIdPrefix,
+  );
+  const matchingSummary = findTurnSummaryStartingAt(
+    plan,
+    args.options.turnId,
+    args.options.sourceSeqStart,
+  );
+  if (matchingSummary) {
     return {
       kind: "matched",
-      rows: matchingTurnSummary.children ?? [],
+      rows: materializeTimelineMessages(matchingSummary.messages, options),
     };
   }
-
-  if (hasTurnSummaryRows(nestedRows)) {
-    return {
-      kind: "missing-match",
-    };
+  if (plan.some((item) => item.kind === "summary")) {
+    return { kind: "missing-match" };
   }
-
   return {
     kind: "ungrouped",
-    rows: nestedRows,
+    rows: buildTimelineRows(projection, options, []).filter(
+      (row) => !isRootOwnedHumanSteerRow(row),
+    ),
   };
 }

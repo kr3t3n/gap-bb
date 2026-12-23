@@ -1,35 +1,131 @@
-import { describe, expect, it } from "vitest";
-import { threadScope, turnScope } from "@bb/domain";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  applyTimelineDelta,
-  threadTimelineResponseSchema,
+  encodeClientTurnRequestIdNumber,
+  threadScope,
+  turnScope,
+  type Thread,
+} from "@bb/domain";
+import { eq } from "drizzle-orm";
+import { createConnection, getAppSettings, threads } from "@bb/db";
+import {
+  applyThreadTimelineDelta,
+  isThreadTimelineDelta,
+  threadTimelineReadResponseSchema,
+  type ThreadTimelineReadResponse,
   type ThreadTimelineResponse,
+  type TimelineRow,
 } from "@bb/server-contract";
+import { countTimelineSelectionMemoEntries } from "../../src/services/threads/timeline-selection-memo.js";
 import { readJson } from "../helpers/json.js";
-import { seedEvent, seedThreadFixture } from "../helpers/seed.js";
+import {
+  seedEvent,
+  seedThreadFixture,
+  seedThreadRuntimeState,
+  seedTurnStarted,
+} from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import type { TestAppHarness } from "../helpers/test-app.js";
+import {
+  buildRouteTimelinePage,
+  latestTimelinePage,
+} from "../provider-corpus/corpus-harness.js";
 
-async function getTimeline(
+async function readTimeline(
   harness: TestAppHarness,
   threadId: string,
-  afterSequence?: number,
-): Promise<ThreadTimelineResponse> {
+  afterTag?: string,
+): Promise<ThreadTimelineReadResponse> {
   const url =
-    afterSequence === undefined
+    afterTag === undefined
       ? `/api/v1/threads/${threadId}/timeline`
-      : `/api/v1/threads/${threadId}/timeline?afterSequence=${afterSequence}`;
+      : `/api/v1/threads/${threadId}/timeline?afterTag=${afterTag}`;
   const response = await harness.app.request(url);
   if (response.status !== 200) {
     throw new Error(
       `timeline ${url} -> ${response.status}: ${await response.text()}`,
     );
   }
-  return threadTimelineResponseSchema.parse(await readJson(response));
+  return threadTimelineReadResponseSchema.parse(await readJson(response));
 }
 
-describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
-  it("a full fetch carries no delta and echoes maxSeq", async () => {
+async function getTimeline(
+  harness: TestAppHarness,
+  threadId: string,
+): Promise<ThreadTimelineResponse> {
+  const response = await readTimeline(harness, threadId);
+  if (isThreadTimelineDelta(response)) {
+    throw new Error("expected a full timeline window");
+  }
+  return response;
+}
+
+async function getDelta(
+  harness: TestAppHarness,
+  threadId: string,
+  held: ThreadTimelineResponse,
+) {
+  const response = await readTimeline(harness, threadId, held.tag);
+  if (!isThreadTimelineDelta(response)) {
+    throw new Error("expected a timeline delta");
+  }
+  const applied = applyThreadTimelineDelta(held, response);
+  if (applied === null) {
+    throw new Error("timeline delta did not apply to the held window");
+  }
+  return { delta: response.delta, applied };
+}
+
+function setThreadStatus(
+  harness: TestAppHarness,
+  threadId: string,
+  status: Thread["status"],
+): void {
+  harness.db
+    .update(threads)
+    .set({ status })
+    .where(eq(threads.id, threadId))
+    .run();
+}
+
+function buildColdLatestRows(
+  harness: TestAppHarness,
+  thread: Thread,
+): TimelineRow[] {
+  const clone = createConnection(harness.deps.db.$client.serialize());
+  try {
+    return buildRouteTimelinePage({
+      db: clone,
+      eventBudget: harness.deps.config.featureFlags.timelineWindowEventBudget,
+      includeDiagnosticOperations: getAppSettings(clone).showDiagnosticEvents,
+      page: latestTimelinePage(),
+      registry: harness.deps.providerRegistry,
+      thread,
+      variant: "default",
+    }).response.rows;
+  } finally {
+    clone.$client.close();
+  }
+}
+
+function assistantText(rows: readonly TimelineRow[]): string | null {
+  for (const row of rows) {
+    if (row.kind === "conversation" && row.role === "assistant") {
+      return row.text;
+    }
+    if (row.kind === "turn" && row.children !== null) {
+      const nested = assistantText(row.children);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("GET /threads/:id/timeline?afterTag (row-patch delta)", () => {
+  it("a full fetch carries a tag, no delta, and echoes maxSeq", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness);
       seedEvent(harness.deps, {
@@ -42,9 +138,10 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
       });
 
       const full = await getTimeline(harness, thread.id);
-      expect(full.delta).toBeUndefined();
       expect(full.rows.length).toBeGreaterThan(0);
       expect(full.maxSeq).toBe(1);
+      expect(full.tag.length).toBeGreaterThan(0);
+      expect((await getTimeline(harness, thread.id)).tag).toBe(full.tag);
     });
   });
 
@@ -80,7 +177,6 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
 
       const before = await getTimeline(harness, thread.id);
 
-      // Append another item to the active turn.
       seedEvent(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
@@ -93,15 +189,11 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
         },
       });
 
-      const delta = await getTimeline(harness, thread.id, before.maxSeq);
-      expect(delta.delta).toBeDefined();
-      expect(delta.rows).toHaveLength(0);
-      expect(delta.maxSeq).toBe(3);
-      expect(delta.delta!.upsertRows.length).toBeGreaterThan(0);
-
-      const merged = applyTimelineDelta(before.rows, delta.delta!);
-      const fresh = await getTimeline(harness, thread.id);
-      expect(merged).toEqual(fresh.rows);
+      const { delta, applied } = await getDelta(harness, thread.id, before);
+      expect(delta.afterTag).toBe(before.tag);
+      expect(delta.upsertRows.length).toBeGreaterThan(0);
+      expect(delta.upsertRows.length).toBeLessThan(applied.rows.length);
+      expect(applied).toEqual(await getTimeline(harness, thread.id));
     });
   });
 
@@ -143,10 +235,8 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
         },
       });
 
-      // Active turn: rows are expanded.
       const before = await getTimeline(harness, thread.id);
 
-      // Complete the turn -> the projection collapses the turn's rows.
       seedEvent(harness.deps, {
         ...turn,
         sequence: 4,
@@ -154,24 +244,16 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
         data: { status: "completed" },
       });
 
-      const delta = await getTimeline(harness, thread.id, before.maxSeq);
-      expect(delta.delta).toBeDefined();
-
-      const merged = applyTimelineDelta(before.rows, delta.delta!);
+      const { applied } = await getDelta(harness, thread.id, before);
       const fresh = await getTimeline(harness, thread.id);
-      expect(merged).not.toBeNull();
-      expect(merged).toEqual(fresh.rows);
-      // The collapse genuinely changed the window (different row ids/content),
-      // and a row the client held was dropped — i.e. the delta exercised removal,
-      // not just upsert. Otherwise the test proves nothing.
-      expect(fresh.rows).not.toEqual(before.rows);
+      expect(applied).toEqual(fresh);
       const beforeIds = new Set(before.rows.map((row) => row.id));
       const freshIds = new Set(fresh.rows.map((row) => row.id));
       expect([...beforeIds].some((id) => !freshIds.has(id))).toBe(true);
     });
   });
 
-  it("two interleaved clients both receive deltas (snapshot ring per params key)", async () => {
+  it("answers interleaved clients from the exact window each holds until the hold lapses", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness);
       const turn = {
@@ -201,48 +283,168 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
       });
       appendMessage("one");
 
-      // Desktop and phone both hold revision 2.
-      const desktop = await getTimeline(harness, thread.id);
-      const phone = desktop;
-
-      // The desktop polls fast: it sees revisions 3 and 4 before the phone
-      // gets its next poll in. Each desktop poll advances the server's newest
-      // snapshot past the revision the phone still holds.
-      appendMessage("two");
-      const desktopAt3 = await getTimeline(harness, thread.id, desktop.maxSeq);
-      expect(desktopAt3.delta).toBeDefined();
-      appendMessage("three");
-      const desktopAt4 = await getTimeline(
-        harness,
-        thread.id,
-        desktopAt3.maxSeq,
-      );
-      expect(desktopAt4.delta).toBeDefined();
-
-      // The phone still asks from revision 2 and must get a delta, not a full
-      // window, and merging it must reproduce the current window exactly.
-      const phoneAt4 = await getTimeline(harness, thread.id, phone.maxSeq);
-      expect(phoneAt4.maxSeq).toBe(4);
-      expect(phoneAt4.rows).toHaveLength(0);
-      expect(phoneAt4.delta).toBeDefined();
-      const merged = applyTimelineDelta(phone.rows, phoneAt4.delta!);
-      const fresh = await getTimeline(harness, thread.id);
-      expect(merged).toEqual(fresh.rows);
-
-      // A revision that fell out of the ring falls back to a full window:
-      // four more polled revisions (5..8) push revision 2 out.
-      for (const text of ["four", "five", "six", "seven"]) {
+      let desktop = await getTimeline(harness, thread.id);
+      const phone = await getTimeline(harness, thread.id);
+      expect(phone.tag).toBe(desktop.tag);
+      for (const text of ["two", "three"]) {
         appendMessage(text);
-        const polled = await getTimeline(harness, thread.id, sequence - 1);
-        expect(polled.delta).toBeDefined();
+        desktop = (await getDelta(harness, thread.id, desktop)).applied;
       }
-      const evicted = await getTimeline(harness, thread.id, 2);
-      expect(evicted.delta).toBeUndefined();
-      expect(evicted.rows.length).toBeGreaterThan(0);
+      const fresh = await getTimeline(harness, thread.id);
+      expect(desktop).toEqual(fresh);
+      expect((await getDelta(harness, thread.id, phone)).applied).toEqual(
+        fresh,
+      );
+
+      const stale = await getTimeline(harness, thread.id);
+      appendMessage("four");
+      await getTimeline(harness, thread.id);
+      vi.useFakeTimers({ now: Date.now() + 30_001, toFake: ["Date"] });
+      appendMessage("five");
+      await getTimeline(harness, thread.id);
+      const evicted = await readTimeline(harness, thread.id, stale.tag);
+      expect(isThreadTimelineDelta(evicted)).toBe(false);
     });
   });
 
-  it("a no-op delta (no new events) returns an empty patch and merges to the same rows", async () => {
+  it("diffs an idle-built window against the active window at the same sequence", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness, {
+        thread: { status: "idle" },
+      });
+      const turn = {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "p1",
+        scope: turnScope("turn-1"),
+      } as const;
+      seedTurnStarted(harness.deps, { ...turn, turnId: "turn-1" });
+      seedEvent(harness.deps, {
+        ...turn,
+        sequence: 2,
+        type: "item/started",
+        data: {
+          item: {
+            type: "toolCall",
+            id: "tool-1",
+            tool: "exec_command",
+            arguments: { cmd: "pnpm test" },
+            status: "pending",
+          },
+        },
+      });
+
+      const idle = await getTimeline(harness, thread.id);
+      setThreadStatus(harness, thread.id, "active");
+      const active = await getTimeline(harness, thread.id);
+      expect(active.maxSeq).toBe(idle.maxSeq);
+      expect(active.tag).not.toBe(idle.tag);
+
+      const fromIdle = await getDelta(harness, thread.id, idle);
+      expect(fromIdle.delta.afterTag).toBe(idle.tag);
+      expect(fromIdle.applied).toEqual(active);
+      const fromActive = await getDelta(harness, thread.id, active);
+      expect(fromActive.delta.upsertRows).toEqual([]);
+      expect(fromActive.applied).toEqual(active);
+    });
+  });
+
+  it("streaming deltas: delta + merge equals a cold window on invisible and visible ticks", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const turn = {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "p1",
+        scope: turnScope("turn-1"),
+      } as const;
+      seedThreadRuntimeState(harness.deps, turn);
+      seedTurnStarted(harness.deps, { ...turn, turnId: "turn-1" });
+      seedEvent(harness.deps, {
+        ...turn,
+        sequence: 4,
+        type: "turn/input/accepted",
+        data: {
+          clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+        },
+      });
+      seedEvent(harness.deps, {
+        ...turn,
+        sequence: 5,
+        type: "item/started",
+        data: { item: { type: "agentMessage", id: "assistant-1", text: "" } },
+      });
+
+      let before = await getTimeline(harness, thread.id);
+      let streamed = "";
+      for (const chunk of [
+        "Roses",
+        " are red",
+        "\nViolets",
+        " are",
+        " blue\n",
+        "Sugar",
+      ]) {
+        streamed += chunk;
+        seedEvent(harness.deps, {
+          ...turn,
+          sequence: before.maxSeq + 1,
+          type: "item/agentMessage/delta",
+          data: { itemId: "assistant-1", delta: chunk },
+        });
+
+        const tick = await getDelta(harness, thread.id, before);
+        expect(tick.applied.maxSeq).toBe(before.maxSeq + 1);
+        expect(tick.applied.rows).toEqual(buildColdLatestRows(harness, thread));
+        expect(assistantText(tick.applied.rows) ?? "").toBe(
+          streamed.slice(0, streamed.lastIndexOf("\n") + 1),
+        );
+        before = tick.applied;
+      }
+      expect(
+        countTimelineSelectionMemoEntries(harness.deps.db),
+      ).toBeGreaterThan(0);
+    });
+  });
+
+  it("brings every viewer of a compacted thread to the compacted window at the unchanged sequence", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 1,
+        type: "system/manager/user_message",
+        scope: threadScope(),
+        data: { text: "before compaction" },
+      });
+      const before = await getTimeline(harness, thread.id);
+      expect(JSON.stringify(before.rows)).toContain("before compaction");
+      expect((await getTimeline(harness, thread.id)).tag).toBe(before.tag);
+
+      harness.deps.db.$client
+        .prepare(
+          "UPDATE events SET data = ? WHERE thread_id = ? AND sequence = 1",
+        )
+        .run(JSON.stringify({ text: "after compaction" }), thread.id);
+      harness.deps.hub.notifyThread(thread.id, ["history-compacted"]);
+
+      const firstViewer = await getDelta(harness, thread.id, before);
+      const secondViewer = await getDelta(harness, thread.id, before);
+      for (const after of [firstViewer, secondViewer]) {
+        expect(after.applied.maxSeq).toBe(before.maxSeq);
+        expect(after.applied.tag).not.toBe(before.tag);
+        expect(JSON.stringify(after.applied.rows)).toContain(
+          "after compaction",
+        );
+        expect(after.applied).toEqual(await getTimeline(harness, thread.id));
+      }
+    });
+  });
+
+  it("a no-op delta (no new events) returns an empty patch and merges to the same window", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness);
       seedEvent(harness.deps, {
@@ -255,13 +457,51 @@ describe("GET /threads/:id/timeline?afterSequence (row-patch delta)", () => {
       });
 
       const before = await getTimeline(harness, thread.id);
-      const delta = await getTimeline(harness, thread.id, before.maxSeq);
-      expect(delta.delta).toBeDefined();
-      expect(delta.delta!.upsertRows).toHaveLength(0);
-      expect(delta.delta!.rowOrder).toBeUndefined();
-      expect(applyTimelineDelta(before.rows, delta.delta!)).toEqual(
-        before.rows,
+      const { delta, applied } = await getDelta(harness, thread.id, before);
+      expect(delta).toEqual({
+        afterTag: before.tag,
+        upsertRows: [],
+        fields: {},
+      });
+      expect(applied).toEqual(before);
+    });
+  });
+
+  it("answers a client from before tags with the full window", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 1,
+        type: "system/manager/user_message",
+        scope: threadScope(),
+        data: { text: "hello" },
+      });
+      const before = await getTimeline(harness, thread.id);
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/timeline?afterSequence=${before.maxSeq}`,
       );
+      expect(response.status).toBe(200);
+      expect(
+        threadTimelineReadResponseSchema.parse(await readJson(response)),
+      ).toEqual(before);
+    });
+  });
+
+  it("answers an unknown tag with the full window", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 1,
+        type: "system/manager/user_message",
+        scope: threadScope(),
+        data: { text: "hello" },
+      });
+      const response = await readTimeline(harness, thread.id, "unknown");
+      expect(isThreadTimelineDelta(response)).toBe(false);
     });
   });
 });

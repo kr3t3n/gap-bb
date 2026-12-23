@@ -1,109 +1,168 @@
-import { listAllTasks, useTasksQuery } from "../../shell/data.js";
-import type {
-  Label,
-  Task,
-  TaskPriority,
-  TaskStatus,
-  TaskThread,
+import { useCallback, useMemo } from "react";
+import {
+  experimental_useRpcKeyedQuery,
+  experimental_useRpcMutation,
+} from "@get-bb/plugin-sdk/app";
+import {
+  CLOSED_TASK_STATUSES,
+  OPEN_TASK_STATUSES,
+  selectCards,
+  selectTasks,
+  useTasksQuery,
+  type TasksInput,
+} from "../../shell/data.js";
+import {
+  tasksRpcContract,
+  type Label,
+  type Task,
+  type TaskPriority,
+  type TaskStatus,
+  type TaskThread,
 } from "../../shared/contract.js";
 
-interface ListTaskFilters {
-  statuses: readonly TaskStatus[];
-  priorities: readonly TaskPriority[];
-  /**
-   * `null` means no label filter. An array (including empty) is an active
-   * label filter: empty matches nothing once the catalog is known, which is
-   * how stale/deleted label names recover without silently showing all tasks.
-   */
-  labelIds: readonly string[] | null;
+export interface TaskEdit {
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  dueDate?: string | null;
+  labelIds?: string[];
 }
 
-/**
- * Server-side filtered task list. Subtasks are excluded (parentTaskId: null),
- * matching the design mock — they surface on their parent's detail page.
- */
-export function useListTasks(
-  projectId: string | null,
-  activeOnly: boolean,
-  filters: ListTaskFilters,
-) {
-  return useTasksQuery(
-    async (rpc) =>
-      listAllTasks(rpc, {
-        ...(projectId === null ? {} : { projectId }),
-        ...(filters.statuses.length > 0
-          ? { statuses: [...filters.statuses] }
-          : {}),
-        ...(filters.priorities.length > 0
-          ? { priorities: [...filters.priorities] }
-          : {}),
-        ...(filters.labelIds !== null
-          ? { labelIds: [...filters.labelIds] }
-          : {}),
-        activeOnly,
-        parentTaskId: null,
-      }),
-    ["tasks:changed", "threads:changed"],
-    [
-      projectId,
-      activeOnly,
-      filters.statuses.join(),
-      filters.priorities.join(),
-      filters.labelIds === null ? "" : `active:${filters.labelIds.join()}`,
-    ],
+export function applyEdit(task: Task, edit: TaskEdit): Task {
+  return {
+    ...task,
+    ...(edit.status !== undefined ? { status: edit.status } : {}),
+    ...(edit.priority !== undefined ? { priority: edit.priority } : {}),
+    ...(edit.dueDate !== undefined ? { dueDate: edit.dueDate } : {}),
+    ...(edit.labelIds !== undefined ? { labelIds: edit.labelIds } : {}),
+  };
+}
+
+export function widestKeysByPrefix(tasks: readonly Task[]): string[] {
+  const widest = new Map<string, string>();
+  for (const task of tasks) {
+    const prefix = task.key.slice(0, task.key.lastIndexOf("-"));
+    const current = widest.get(prefix);
+    if (current === undefined || task.key.length > current.length) {
+      widest.set(prefix, task.key);
+    }
+  }
+  return [...widest.values()];
+}
+
+const NO_TASKS: readonly Task[] = [];
+
+function mergeById(...lists: readonly (readonly Task[] | undefined)[]) {
+  const byId = new Map<string, Task>();
+  for (const list of lists) {
+    for (const task of list ?? []) byId.set(task.id, task);
+  }
+  return [...byId.values()];
+}
+
+export function useListTasks(projectId: string | null, activeOnly: boolean) {
+  const scope = projectId === null ? {} : { projectId };
+  const openInput = { ...scope, statuses: [...OPEN_TASK_STATUSES] };
+  const closedInput = { ...scope, statuses: [...CLOSED_TASK_STATUSES] };
+  const open = useTasksQuery("listAllTasks", openInput, selectTasks);
+  const closed = useTasksQuery("listAllTasks", closedInput, selectTasks);
+  const activeInput = { ...scope, activeOnly: true };
+  const active = useTasksQuery("listAllTasks", activeInput, selectTasks, {
+    enabled: activeOnly,
+  });
+  const activeTasks = activeOnly ? active.data : NO_TASKS;
+  const data = useMemo(
+    () =>
+      open.data === undefined || activeTasks === undefined
+        ? undefined
+        : mergeById(open.data, closed.data, activeTasks),
+    [open.data, closed.data, activeTasks],
   );
+  const activeIds = useMemo(
+    (): ReadonlySet<string> | null =>
+      activeOnly ? new Set((activeTasks ?? []).map((task) => task.id)) : null,
+    [activeOnly, activeTasks],
+  );
+  const { refresh: refreshOpen } = open;
+  const { refresh: refreshClosed } = closed;
+  const { refresh: refreshActive } = active;
+  const refresh = useCallback(() => {
+    refreshOpen();
+    refreshClosed();
+    if (activeOnly) refreshActive();
+  }, [refreshOpen, refreshClosed, refreshActive, activeOnly]);
+  return {
+    data,
+    activeIds,
+    error: open.error ?? closed.error ?? (activeOnly ? active.error : null),
+    isLoading:
+      open.isLoading || closed.isLoading || (activeOnly && active.isLoading),
+    reads: activeOnly
+      ? [openInput, closedInput, activeInput]
+      : [openInput, closedInput],
+    refresh,
+  };
 }
 
-/**
- * Labels for one or many projects. The contract only exposes per-project
- * listLabels, so cross-project routes fan out one call per project. (No shell
- * hook exists for labels; implemented locally per worker ownership rules.)
- */
-export function useLabels(projectIds: readonly string[]) {
-  return useTasksQuery<Label[]>(
-    async (rpc) => {
-      const results = await Promise.all(
-        projectIds.map((projectId) => rpc.call("listLabels", { projectId })),
-      );
-      return results.flatMap((result) => result.labels);
+export function useListTaskEdit(reads: readonly TasksInput<"listAllTasks">[]) {
+  return experimental_useRpcMutation({
+    contract: tasksRpcContract,
+    method: "updateTask",
+    optimistic: ({ taskId, ...edit }, cache) => {
+      for (const input of reads) {
+        cache.update("listAllTasks", input, (current) => ({
+          ...current,
+          tasks: current.tasks.map((task) =>
+            task.id === taskId ? applyEdit(task, edit) : task,
+          ),
+        }));
+      }
     },
-    ["projects:changed"],
-    [projectIds.join()],
+  });
+}
+
+export function useLabels(projectIds: readonly string[]) {
+  const query = experimental_useRpcKeyedQuery({
+    contract: tasksRpcContract,
+    method: "labelsByProject",
+    keys: projectIds,
+  });
+  const loaded = projectIds.every((projectId) =>
+    Object.hasOwn(query.data ?? {}, projectId),
   );
+  const rows = query.data;
+  const data = useMemo(
+    (): Label[] | undefined =>
+      loaded
+        ? projectIds.flatMap((projectId) => rows?.[projectId] ?? [])
+        : undefined,
+    [loaded, projectIds, rows],
+  );
+  return { data };
 }
 
 export interface TaskRowMeta {
-  /** Threads currently starting or working. Historical attachments (idle,
-   * completed, failed) are excluded — list rows only surface live activity. */
   activeThreads: TaskThread[];
 }
 
-/**
- * Live-activity metadata for list rows. Comments and attachments are detail-
- * view concerns and are deliberately not fetched here. The contract has no
- * bulk endpoint, so this fans out per task — fine at current scale; a batched
- * RPC is the follow-up if lists grow large.
- */
-export function useTaskListMeta(tasks: readonly Task[] | undefined) {
-  const taskIds = (tasks ?? []).map((task) => task.id);
-  return useTasksQuery<Map<string, TaskRowMeta>>(
-    async (rpc) => {
-      const entries = await Promise.all(
-        taskIds.map(async (taskId) => {
-          const threads = await rpc.call("listTaskThreads", { taskId });
-          const meta: TaskRowMeta = {
-            activeThreads: threads.taskThreads.filter(
-              (thread) =>
-                thread.liveStatus === "starting" ||
-                thread.liveStatus === "working",
-            ),
-          };
-          return [taskId, meta] as const;
-        }),
-      );
-      return new Map(entries);
-    },
-    ["threads:changed", "tasks:changed"],
-    [taskIds.join()],
+export function useTaskListMeta(projectId: string | null) {
+  const cards = useTasksQuery(
+    "listTaskCardMeta",
+    projectId === null ? {} : { projectId },
+    selectCards,
   );
+  const data = useMemo(
+    () =>
+      cards.data === undefined
+        ? undefined
+        : new Map(
+            cards.data
+              .filter((card) => card.activeThreads.length > 0)
+              .map((card) => [
+                card.taskId,
+                { activeThreads: card.activeThreads },
+              ]),
+          ),
+    [cards.data],
+  );
+  return { data };
 }

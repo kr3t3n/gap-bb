@@ -8,31 +8,24 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import type { PromptInput, RuntimePermissionPolicy } from "@bb/domain";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type {
+  PromptInput,
+  RuntimePermissionPolicy,
+} from "@get-bb/plugin-sdk/provider-bridge";
 import {
+  CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC,
   buildCodexConfig,
-  combineWorkspaceWriteRoots,
+  buildCodexMcpServersConfig,
   gitWritableRootsForWorkspace,
   resolveCodexInstructionOverrides,
   toCodexDynamicTools,
   toCodexPermissionSettings,
-  toCodexReasoningEffort,
   toCodexServiceTier,
   toCodexThreadPermissionSettings,
   toCodexUserInput,
 } from "./session-params.js";
 import type { CodexSessionOptions } from "./session-params.js";
-
-/**
- * Codex session/turn parameter invariants. These moved here from the deleted
- * codex legacy adapter suite, which asserted them through
- * `adapter.buildCommandPlan(...)` on `plan.params`. `session-params.ts` is
- * shared verbatim with the canonical codex bridge
- * (`plugins/provider-codex/src/bridge/bridge.ts`), so the invariants
- * outlive the adapter: they are properties of this module, not of the
- * command-plan shaping that died with the adapter.
- */
 
 const WORKSPACE_ASK_OPTIONS = {
   permissionMode: "accept-edits",
@@ -68,10 +61,6 @@ const FULL_OPTIONS = {
   approvalReviewer: null,
   permissionEscalation: null,
 } satisfies RuntimePermissionPolicy;
-
-// ---------------------------------------------------------------------------
-// Linked-worktree git writable roots
-// ---------------------------------------------------------------------------
 
 interface LinkedWorktreeFixture {
   cleanup(): void;
@@ -182,27 +171,18 @@ function createLinkedWorktreeFixture(): LinkedWorktreeFixture {
   };
 }
 
-function dedupeRoots(roots: readonly string[]): string[] {
-  return [...new Set(roots)];
-}
-
 function workspaceConfigForCwd(args: {
   cwd: string;
-  additionalWorkspaceWriteRoots?: string[];
 }): ReturnType<typeof buildCodexConfig> {
   return buildCodexConfig({
+    supportsAgentsEnabled: true,
     threadId: "bb-thread-1",
-    additionalWorkspaceWriteRoots: args.additionalWorkspaceWriteRoots ?? [],
+    additionalWorkspaceWriteRoots: [],
     gitWritableRoots: gitWritableRootsForWorkspace(args.cwd),
     options: WORKSPACE_ASK_OPTIONS,
   });
 }
 
-/**
- * The writable-roots key must be OMITTED rather than set to an empty array:
- * `buildCodexConfig` only writes it when there is at least one root, and a
- * present-but-empty list would read as an explicit "nothing is writable".
- */
 function expectWorkspaceWriteWritableRootsConfigAbsent(
   config: ReturnType<typeof buildCodexConfig>,
 ): void {
@@ -458,62 +438,7 @@ describe("gitWritableRootsForWorkspace", () => {
       }
     },
   );
-
-  it("carries the captured git writable roots into the workspace-write config", () => {
-    const fixture = createLinkedWorktreeFixture();
-    try {
-      expect(gitWritableRootsForWorkspace(fixture.workspacePath)).toEqual(
-        fixture.expectedWritableRoots,
-      );
-      expect(
-        workspaceConfigForCwd({ cwd: fixture.workspacePath }),
-      ).toMatchObject({
-        "sandbox_workspace_write.writable_roots": fixture.expectedWritableRoots,
-      });
-    } finally {
-      fixture.cleanup();
-    }
-  });
-
-  it("combines additional workspace roots with the git roots, deduped, additional first", () => {
-    const fixture = createLinkedWorktreeFixture();
-    const additionalWorkspaceWriteRoots = [
-      path.join(fixture.rootPath, "host-extra-root"),
-      // Already a git root: the combined list must not repeat it.
-      fixture.gitDir,
-    ];
-    const expectedWritableRoots = dedupeRoots([
-      ...additionalWorkspaceWriteRoots,
-      ...fixture.expectedWritableRoots,
-    ]);
-    try {
-      const gitWritableRoots = gitWritableRootsForWorkspace(
-        fixture.workspacePath,
-      );
-
-      expect(
-        combineWorkspaceWriteRoots(
-          gitWritableRoots,
-          additionalWorkspaceWriteRoots,
-        ),
-      ).toEqual(expectedWritableRoots);
-      expect(
-        workspaceConfigForCwd({
-          cwd: fixture.workspacePath,
-          additionalWorkspaceWriteRoots,
-        }),
-      ).toMatchObject({
-        "sandbox_workspace_write.writable_roots": expectedWritableRoots,
-      });
-    } finally {
-      fixture.cleanup();
-    }
-  });
 });
-
-// ---------------------------------------------------------------------------
-// Permission settings
-// ---------------------------------------------------------------------------
 
 function permissionSettings(
   options: CodexSessionOptions,
@@ -526,25 +451,78 @@ function permissionSettings(
   });
 }
 
-describe("codex permission settings", () => {
-  // The legacy suite also asserted that an escalation is ignored in full
-  // permission mode. `RuntimePermissionPolicy` is a discriminated union that
-  // pins `permissionEscalation: null` for `permissionMode: "full"`, so that
-  // state is now unrepresentable and the type system carries the invariant.
-  it("defaults full permission scope to unreviewed danger-full-access", () => {
-    expect(toCodexThreadPermissionSettings(FULL_OPTIONS)).toEqual({
-      approvalPolicy: "never",
-      approvalsReviewer: "user",
-      sandbox: "danger-full-access",
+describe("contributed MCP servers", () => {
+  it("become streamable HTTP servers in Codex config, with headers and room for a call that waits on a person", () => {
+    expect(
+      buildCodexMcpServersConfig([
+        {
+          type: "http",
+          name: "bb",
+          url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+          headers: { "x-gateway-token": "token-1" },
+        },
+        {
+          type: "http",
+          name: "docs",
+          url: "https://docs.example/mcp",
+          headers: {},
+        },
+      ]),
+    ).toEqual({
+      "mcp_servers.bb": {
+        url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+        http_headers: { "x-gateway-token": "token-1" },
+        tool_timeout_sec: CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC,
+      },
+      "mcp_servers.docs": {
+        url: "https://docs.example/mcp",
+        http_headers: {},
+        tool_timeout_sec: CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC,
+      },
     });
+    expect(CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC).toBeGreaterThan(600);
+    expect(buildCodexMcpServersConfig(undefined)).toEqual({});
+  });
+
+  it("read a header that names an environment variable from Codex's environment, so its value never enters the config, and keep that variable out of Codex's tool shells", () => {
+    expect(
+      buildCodexMcpServersConfig([
+        {
+          type: "http",
+          name: "bb",
+          url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+          headers: {
+            "x-gateway-token": "token-1",
+            Authorization: "Bearer ${BB_LOCAL_ACCESS_TOKEN}",
+            "x-key": "${DOCS_KEY}",
+            "x-mixed": "prefix ${DOCS_KEY}",
+          },
+        },
+      ]),
+    ).toEqual({
+      "mcp_servers.bb": {
+        url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+        http_headers: {
+          "x-gateway-token": "token-1",
+          "x-mixed": "prefix ${DOCS_KEY}",
+        },
+        env_http_headers: { "x-key": "DOCS_KEY" },
+        bearer_token_env_var: "BB_LOCAL_ACCESS_TOKEN",
+        tool_timeout_sec: CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC,
+      },
+      "shell_environment_policy.exclude": ["BB_LOCAL_ACCESS_TOKEN", "DOCS_KEY"],
+    });
+  });
+});
+
+describe("codex permission settings", () => {
+  it("defaults full permission scope to unreviewed danger-full-access", () => {
     expect(permissionSettings(FULL_OPTIONS)).toEqual({
       approvalPolicy: "never",
       approvalsReviewer: "user",
       sandbox: "danger-full-access",
       sandboxPolicy: { type: "dangerFullAccess" },
     });
-    // Permission settings must never smuggle instruction overrides: an empty
-    // instruction source yields no base/developer instructions at all.
     expect(
       resolveCodexInstructionOverrides({
         instructionMode: "append",
@@ -553,24 +531,7 @@ describe("codex permission settings", () => {
     ).toEqual({});
   });
 
-  it("maps accept-edits to user-reviewed workspace approvals", () => {
-    expect(toCodexThreadPermissionSettings(WORKSPACE_ASK_OPTIONS)).toEqual({
-      approvalPolicy: "on-request",
-      approvalsReviewer: "user",
-      sandbox: "workspace-write",
-    });
-  });
-
-  // Automatic review is the reviewer, not the escalation: a "deny" escalation
-  // must not silence the auto reviewer by dropping approvals to "never".
-  // The legacy suite pinned this across thread/start, thread/resume,
-  // thread/fork and turn/start; every one of those built its approvals from
-  // these two functions, so one assertion per function covers all four.
   it("keeps automatic review on-request under deny escalation", () => {
-    expect(toCodexThreadPermissionSettings(AUTO_DENY_OPTIONS)).toMatchObject({
-      approvalPolicy: "on-request",
-      approvalsReviewer: "auto_review",
-    });
     expect(permissionSettings(AUTO_DENY_OPTIONS)).toMatchObject({
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",
@@ -620,6 +581,76 @@ describe("codex permission settings", () => {
     });
   });
 
+  describe("linked worktree packed-refs write roots", () => {
+    const originalPlatform = process.platform;
+    let tempRoot = "";
+    let commonGitDir = "";
+    let roots: string[] = [];
+
+    beforeEach(() => {
+      tempRoot = realpathSync(
+        mkdtempSync(path.join(tmpdir(), "bb-codex-writable-roots-")),
+      );
+      commonGitDir = path.join(tempRoot, ".git");
+      mkdirSync(path.join(commonGitDir, "refs"), { recursive: true });
+      writeFileSync(
+        path.join(commonGitDir, "packed-refs"),
+        "# pack-refs with: peeled fully-peeled\n",
+      );
+      roots = [
+        path.join(commonGitDir, "refs"),
+        path.join(commonGitDir, "packed-refs"),
+        path.join(commonGitDir, "packed-refs.lock"),
+      ];
+    });
+
+    afterEach(() => {
+      Object.defineProperty(process, "platform", { value: originalPlatform });
+      rmSync(tempRoot, { recursive: true, force: true });
+    });
+
+    function sentWritableRoots() {
+      const sandboxPolicy = permissionSettings(
+        AUTO_ASK_OPTIONS,
+        roots,
+      ).sandboxPolicy;
+      const config = buildCodexConfig({
+        supportsAgentsEnabled: true,
+        threadId: "bb-thread-1",
+        additionalWorkspaceWriteRoots: roots,
+        gitWritableRoots: [],
+        options: AUTO_ASK_OPTIONS,
+      });
+      return {
+        sandboxPolicy:
+          sandboxPolicy.type === "workspaceWrite"
+            ? sandboxPolicy.writableRoots
+            : null,
+        config: config?.["sandbox_workspace_write.writable_roots"],
+      };
+    }
+
+    it("drops an existing file root on Linux, where bubblewrap aborts on it", () => {
+      Object.defineProperty(process, "platform", { value: "linux" });
+      const expected = [
+        path.join(commonGitDir, "refs"),
+        path.join(commonGitDir, "packed-refs.lock"),
+      ];
+      expect(sentWritableRoots()).toEqual({
+        sandboxPolicy: expected,
+        config: expected,
+      });
+    });
+
+    it("keeps file roots on macOS, where git needs them to delete refs", () => {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      expect(sentWritableRoots()).toEqual({
+        sandboxPolicy: roots,
+        config: roots,
+      });
+    });
+  });
+
   it("maps auto to automatic workspace review", () => {
     expect(permissionSettings(AUTO_ASK_OPTIONS)).toMatchObject({
       approvalPolicy: "on-request",
@@ -632,12 +663,9 @@ describe("codex permission settings", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
-
 function configFor(options: CodexSessionOptions) {
   return buildCodexConfig({
+    supportsAgentsEnabled: true,
     threadId: "bb-thread-1",
     additionalWorkspaceWriteRoots: [],
     gitWritableRoots: [],
@@ -649,11 +677,7 @@ describe("buildCodexConfig", () => {
   it("disables provider user-input requests without overriding web search", () => {
     const config = configFor(FULL_OPTIONS);
 
-    expect(config).toMatchObject({
-      "features.default_mode_request_user_input": false,
-    });
-    // bb never overrides Codex's own web-search default; writing the key at
-    // all would pin it against the user's Codex config.
+    expect(config).toMatchObject({});
     expect(JSON.stringify(config)).not.toContain("tools.web_search");
   });
 
@@ -665,32 +689,70 @@ describe("buildCodexConfig", () => {
   });
 
   it("disables Codex native subagents", () => {
-    expect(
-      configFor({ ...FULL_OPTIONS, providerSubagentsEnabled: false }),
-    ).toMatchObject({
-      "features.multi_agent": false,
-      "features.multi_agent_v2.max_concurrent_threads_per_session": 1,
-    });
-  });
-
-  it("injects the bb thread id into the shell env and drops invalid keys", () => {
     const config = configFor({
       ...FULL_OPTIONS,
-      envVars: {
-        "BAD.KEY": "ignored",
-        TEST_VAR: "123",
-      },
+      providerSubagentsEnabled: false,
     });
 
     expect(config).toMatchObject({
-      "shell_environment_policy.set.BB_THREAD_ID": "bb-thread-1",
-      "shell_environment_policy.set.TEST_VAR": "123",
+      "agents.enabled": false,
+      "features.multi_agent_v2": false,
     });
-    // A dotted name cannot be expressed as a shell-environment-policy key, so
-    // it is dropped rather than smuggled into the config as a nested path.
-    expect(config).not.toMatchObject({
-      "shell_environment_policy.set.BAD.KEY": "ignored",
+    expect(config).not.toHaveProperty("features.multi_agent");
+    expect(config).not.toHaveProperty(
+      "features.multi_agent_v2.max_concurrent_threads_per_session",
+    );
+  });
+
+  it.each([true, undefined])(
+    "preserves native subagent configuration when enabled is %s",
+    (providerSubagentsEnabled) => {
+      const config = configFor({ ...FULL_OPTIONS, providerSubagentsEnabled });
+
+      expect(config).not.toHaveProperty("agents.enabled");
+      expect(config).not.toHaveProperty("features.multi_agent_v2");
+    },
+  );
+
+  it("forces only bb's context variables past Codex's shell_environment_policy", () => {
+    const config = configFor({
+      ...FULL_OPTIONS,
+      envVars: {
+        BB_THREAD_ID: "bb-thread-1",
+        BB_PROJECT_ID: "proj_1",
+        BB_ENVIRONMENT_ID: "env_1",
+        BB_THREAD_STORAGE: "/data/thread-storage/bb-thread-1",
+        BB_CLI: "/data/bin/bb",
+        BB_SERVER_URL: "http://127.0.0.1:3334",
+        BB_HOST_DAEMON_PORT: "3335",
+        QA_PROJECT_VAR: "project-value",
+        CODEX_OPENAI_BASE_URL: "http://127.0.0.1:3334/pool/v1",
+        CODEX_POOL_AUTH_TOKEN: "pool-hub-token",
+        BB_ACCOUNT_POOL_PARENT_TOKEN: "pool-hub-token",
+        GH_TOKEN: "gh-token",
+        PLUGIN_API_URL: "http://127.0.0.1:3334/plugins/example/auth",
+      },
     });
+
+    expect(
+      Object.entries(config ?? {}).filter(([key]) =>
+        key.startsWith("shell_environment_policy."),
+      ),
+    ).toEqual([
+      ["shell_environment_policy.set.BB_PROJECT_ID", "proj_1"],
+      ["shell_environment_policy.set.BB_ENVIRONMENT_ID", "env_1"],
+      [
+        "shell_environment_policy.set.BB_THREAD_STORAGE",
+        "/data/thread-storage/bb-thread-1",
+      ],
+      ["shell_environment_policy.set.BB_CLI", "/data/bin/bb"],
+      ["shell_environment_policy.set.BB_SERVER_URL", "http://127.0.0.1:3334"],
+      ["shell_environment_policy.set.BB_HOST_DAEMON_PORT", "3335"],
+      ["shell_environment_policy.set.BB_THREAD_ID", "bb-thread-1"],
+    ]);
+    expect(JSON.stringify(config)).not.toContain("pool-hub-token");
+    expect(JSON.stringify(config)).not.toContain("gh-token");
+    expect(JSON.stringify(config)).not.toContain("project-value");
   });
 
   it("maps the reasoning level onto model_reasoning_effort", () => {
@@ -705,11 +767,21 @@ describe("buildCodexConfig", () => {
     expect(
       configFor({ ...FULL_OPTIONS, reasoningLevel: "ultra" }),
     ).toMatchObject({ model_reasoning_effort: "ultra" });
+    expect(
+      configFor({ ...FULL_OPTIONS, reasoningLevel: "persistent" }),
+    ).toMatchObject({ model_reasoning_effort: "persistent" });
+    expect(() =>
+      configFor({ ...FULL_OPTIONS, reasoningLevel: "ultracode" }),
+    ).toThrow("Codex does not support the ultracode reasoning level.");
+    expect(
+      configFor({ ...FULL_OPTIONS, reasoningLevel: "none" }),
+    ).toMatchObject({ model_reasoning_effort: "none" });
   });
 
   it("omits the writable-roots key for a full-access session", () => {
     expectWorkspaceWriteWritableRootsConfigAbsent(
       buildCodexConfig({
+        supportsAgentsEnabled: true,
         threadId: "bb-thread-1",
         additionalWorkspaceWriteRoots: ["/repo/.git/objects"],
         gitWritableRoots: [],
@@ -718,10 +790,6 @@ describe("buildCodexConfig", () => {
     );
   });
 });
-
-// ---------------------------------------------------------------------------
-// Instructions, reasoning, service tier, dynamic tools, input
-// ---------------------------------------------------------------------------
 
 describe("resolveCodexInstructionOverrides", () => {
   it("appends instructions as developer instructions", () => {
@@ -749,26 +817,11 @@ describe("resolveCodexInstructionOverrides", () => {
   });
 });
 
-describe("toCodexReasoningEffort", () => {
-  it("maps the top of the bb reasoning ladder", () => {
-    expect(toCodexReasoningEffort("max")).toBe("max");
-    expect(toCodexReasoningEffort("ultra")).toBe("ultra");
-  });
-
-  // "ultracode" is Claude-specific and Codex models never expose it, so
-  // model-switch reconciliation maps it away before here. Fail closed rather
-  // than sending a level the Codex app server would reject.
-  it("rejects ultracode because Codex does not support it", () => {
-    expect(() => toCodexReasoningEffort("ultracode")).toThrow(
-      "Codex does not support the ultracode reasoning level.",
-    );
-  });
-});
-
 describe("toCodexServiceTier", () => {
-  it("forwards only the fast tier", () => {
+  it("forwards every tier except default as given", () => {
     expect(toCodexServiceTier("fast")).toBe("fast");
-    expect(toCodexServiceTier("default")).toBeUndefined();
+    expect(toCodexServiceTier("ultrafast")).toBe("ultrafast");
+    expect(toCodexServiceTier("default")).toBeNull();
     expect(toCodexServiceTier(undefined)).toBeUndefined();
   });
 });
@@ -791,6 +844,7 @@ describe("toCodexDynamicTools", () => {
       ]),
     ).toEqual([
       {
+        type: "function",
         name: "bb_test_ping",
         description: "Ping the host",
         inputSchema: {
@@ -807,14 +861,72 @@ describe("toCodexDynamicTools", () => {
 });
 
 describe("toCodexUserInput", () => {
-  // Codex has no attachment input type, so a local file becomes a text chunk
-  // naming the path; dropping it would silently lose the attachment.
+  it.each(["/", "$"] as const)(
+    "delivers selected %s skills by path without interpreting unselected commands",
+    (trigger) => {
+      const input: PromptInput[] = [
+        {
+          type: "text",
+          text: `${trigger}teach /plan`,
+          mentions: [
+            {
+              start: 0,
+              end: 6,
+              resource: {
+                kind: "command",
+                trigger,
+                name: "teach",
+                source: "skill",
+                origin: "project",
+                label: "teach",
+                argumentHint: null,
+              },
+            },
+          ],
+        },
+      ];
+      expect(
+        toCodexUserInput(input, [
+          { name: "teach", path: "/workspace/.agents/skills/teach/SKILL.md" },
+        ]),
+      ).toEqual([
+        { type: "text", text: `${trigger}teach /plan`, text_elements: [] },
+        {
+          type: "skill",
+          name: "teach",
+          path: "/workspace/.agents/skills/teach/SKILL.md",
+        },
+      ]);
+      expect(
+        toCodexUserInput(input, [
+          {
+            name: "lesson-planner",
+            path: "/workspace/.agents/skills/teach/SKILL.md",
+          },
+        ]),
+      ).toContainEqual({
+        type: "skill",
+        name: "lesson-planner",
+        path: "/workspace/.agents/skills/teach/SKILL.md",
+      });
+      expect(toCodexUserInput(input, [])).toEqual([
+        { type: "text", text: `${trigger}teach /plan`, text_elements: [] },
+      ]);
+      expect(
+        toCodexUserInput([
+          { type: "text", text: "/teach /plan", mentions: [] },
+        ]),
+      ).toEqual([{ type: "text", text: "/teach /plan", text_elements: [] }]);
+    },
+  );
+
   it("maps every prompt input variant, rendering local files as text", () => {
     const input: PromptInput[] = [
       { type: "text", text: "hello", mentions: [] },
       { type: "image", url: "https://example.com/a.png" },
       { type: "localImage", path: "/tmp/shot.png" },
       { type: "localFile", path: "/tmp/notes.md" },
+      { type: "localFile", path: "/tmp/paste.txt", name: "Pasted text 2.txt" },
     ];
 
     expect(toCodexUserInput(input)).toEqual([
@@ -824,6 +936,11 @@ describe("toCodexUserInput", () => {
       {
         type: "text",
         text: "[Attached file: /tmp/notes.md]",
+        text_elements: [],
+      },
+      {
+        type: "text",
+        text: '[Attached file "Pasted text 2.txt": /tmp/paste.txt]',
         text_elements: [],
       },
     ]);

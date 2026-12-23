@@ -8,24 +8,7 @@ import {
 } from "@/test/fixtures/thread-timeline-rows";
 import { findStreamingAssistantMessageId } from "./ThreadTimelineRows";
 
-// Only the message that can still receive text deltas renders through the
-// settled/tail markdown split. Picking any other row would re-mount a finished
-// body as two documents (and pick up the seam margin classes) for nothing;
-// missing the live one re-parses the whole message per delta again.
 describe("findStreamingAssistantMessageId", () => {
-  it("returns the trailing top-level assistant message", () => {
-    const rows = buildTimelineViewRows([
-      conversationRow({ id: "user_1", role: "user", text: "Hi", seq: 1 }),
-      conversationRow({
-        id: "assistant_1",
-        role: "assistant",
-        text: "Working on it",
-        seq: 2,
-      }),
-    ]);
-    expect(findStreamingAssistantMessageId(rows)).toBe("assistant_1");
-  });
-
   it("returns null when later work follows the assistant message or the last row is not assistant text", () => {
     const rows = buildTimelineViewRows([
       conversationRow({

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import {
-  getPluginConfigurationRoutePath,
   getPluginDetailRoutePath,
   getPluginsRoutePath,
   getRegistrySkillDetailRoutePath,
@@ -10,23 +9,34 @@ import {
   getAutomationsRoutePath,
   getSkillDetailRoutePath,
   getSkillsRoutePath,
-  getThreadRoutePath,
+  getThreadLocationPath,
+  isPluginsRoutePath,
   isRoutePath,
-  isProjectlessProjectId,
+  isSkillsRoutePath,
+  isToolsRoutePath,
   LEGACY_AUTOMATION_DETAIL_ROUTE_PATH,
   LEGACY_AUTOMATIONS_ROUTE_PATH,
-  LEGACY_SKILLS_ROUTE_PATH,
   resolveRouteHref,
 } from "./route-paths";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
 
 describe("route path helpers", () => {
-  it("recognizes the legacy archived URL", () => {
-    expect(isRoutePath({ path: "/archived" })).toBe(true);
-  });
+  it.each(["/projects/proj_one/settings", "/settings/projects/proj_one"])(
+    "resolves project settings links inside the app: %s",
+    (path) => {
+      const suffix = "?from=bookmark#checkouts";
+      expect(
+        resolveRouteHref({
+          currentOrigin: "https://bb.example",
+          href: `https://bb.example${path}${suffix}`,
+        }),
+      ).toEqual({ path: `${path}${suffix}` });
+    },
+  );
 
   it("builds canonical projectless thread detail URLs", () => {
     expect(
-      getThreadRoutePath({
+      getThreadLocationPath({
         projectId: PERSONAL_PROJECT_ID,
         threadId: "thr_personal",
       }),
@@ -35,17 +45,11 @@ describe("route path helpers", () => {
 
   it("keeps standard project thread detail URLs project scoped", () => {
     expect(
-      getThreadRoutePath({
+      getThreadLocationPath({
         projectId: "proj_standard",
         threadId: "thr_standard",
       }),
     ).toBe("/projects/proj_standard/threads/thr_standard");
-  });
-
-  it("recognizes only the personal project id as projectless", () => {
-    expect(isProjectlessProjectId(PERSONAL_PROJECT_ID)).toBe(true);
-    expect(isProjectlessProjectId("proj_standard")).toBe(false);
-    expect(isProjectlessProjectId(undefined)).toBe(false);
   });
 
   it("recognizes route paths with query and hash suffixes", () => {
@@ -56,35 +60,42 @@ describe("route path helpers", () => {
     ).toBe(true);
   });
 
-  it("recognizes the global settings route", () => {
-    expect(isRoutePath({ path: "/settings" })).toBe(true);
-  });
-
-  it("builds and recognizes the Extensions routes", () => {
-    expect(getSkillsRoutePath()).toBe("/extensions/skills");
+  it("builds and recognizes canonical Plugins and Skills routes", () => {
+    expect(getSkillsRoutePath()).toBe("/plugins/bb--skills/library");
     expect(
       getSkillDetailRoutePath({
         skillId: "skill_abc123",
       }),
-    ).toBe("/extensions/skills/library/skill_abc123");
+    ).toBe("/plugins/bb--skills/library/skill/skill_abc123");
     expect(
       getRegistrySkillDetailRoutePath({
         registrySkillId: "moss-skills/moss-notes",
       }),
-    ).toBe("/extensions/skills/registry/moss-skills%2Fmoss-notes");
-    expect(getPluginsRoutePath()).toBe("/extensions/plugins");
+    ).toBe("/plugins/bb--skills/library/registry/moss-skills%2Fmoss-notes");
+    expect(getPluginsRoutePath()).toBe("/plugins");
     expect(getPluginDetailRoutePath({ pluginId: "github" })).toBe(
-      "/extensions/plugins/github",
+      "/plugins/github",
     );
     expect(
       getPluginDetailRoutePath({ pluginId: "github", view: "installed" }),
-    ).toBe("/extensions/plugins/github?view=installed");
-    expect(getPluginConfigurationRoutePath({ pluginId: "github" })).toBe(
+    ).toBe("/settings/plugins/github?view=installed");
+    expect(getSettingsTargetPath({ pluginId: "github" })).toBe(
       "/settings/plugins/github",
     );
+    expect(isPluginsRoutePath("/plugins/github")).toBe(true);
+    expect(isPluginsRoutePath("/plugins/automations/automations")).toBe(false);
+    expect(isPluginsRoutePath("/extensions/plugins/github")).toBe(false);
+    expect(isPluginsRoutePath("/skills")).toBe(false);
+    expect(isSkillsRoutePath("/skills/library/skill_abc123")).toBe(true);
+    expect(isSkillsRoutePath("/extensions/skills")).toBe(false);
+    expect(isSkillsRoutePath("/plugins")).toBe(false);
     for (const path of [
+      "/plugins",
+      "/plugins/github",
+      "/skills",
+      "/skills/library/skill_abc123",
+      "/skills/registry/moss-skills%2Fmoss-notes",
       "/extensions",
-      // Legacy prefix: old /tools links stay routable so they can redirect.
       "/tools",
       "/tools/plugins/github",
       "/extensions/skills",
@@ -97,6 +108,19 @@ describe("route path helpers", () => {
     ]) {
       expect(isRoutePath({ path })).toBe(true);
     }
+  });
+
+  it.each([
+    ["/plugins/", "plugins"],
+    ["/plugins/github/", "plugins"],
+    ["/skills/", "skills"],
+    ["/skills/registry/", "skills"],
+    ["/skills/library/skill_abc123/", "skills"],
+  ])("keeps %s in its workspace", (pathname, workspace) => {
+    expect(isRoutePath({ path: pathname })).toBe(true);
+    expect(isToolsRoutePath(pathname)).toBe(true);
+    expect(isPluginsRoutePath(pathname)).toBe(workspace === "plugins");
+    expect(isSkillsRoutePath(pathname)).toBe(workspace === "skills");
   });
 
   it("builds canonical Automations plugin routes", () => {
@@ -124,8 +148,7 @@ describe("route path helpers", () => {
     }
   });
 
-  it("keeps old Skills and Automations paths recognizable for redirects", () => {
-    expect(LEGACY_SKILLS_ROUTE_PATH).toBe("/skills");
+  it("preserves the Skills alias and legacy Automations paths", () => {
     expect(LEGACY_AUTOMATIONS_ROUTE_PATH).toBe("/automations");
     expect(LEGACY_AUTOMATION_DETAIL_ROUTE_PATH).toBe(
       "/automations/:projectId/:automationId",

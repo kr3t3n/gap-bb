@@ -1,25 +1,24 @@
 import type { PermissionMode } from "@bb/domain";
 import { PermissionModePicker } from "./PermissionModePicker";
-import type { PickerOption } from "./OptionPicker";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 
 export default {
   title: "pickers/Permission Mode Picker",
 };
 
-// Mirrors PERMISSION_MODE_OPTIONS in useThreadCreationOptions.ts
 const allOptions: readonly PickerOption<PermissionMode>[] = [
   {
     value: "accept-edits",
     label: "Accept Edits",
     description:
-      "Applies edits inside the workspace automatically. Anything beyond the workspace asks you first.",
+      "Applies edits inside the thread's folders automatically. Anything beyond them asks you first.",
   },
   {
     value: "auto",
     label: "Approve for me",
     description:
-      "Same workspace sandbox, with requests reviewed automatically. High-risk actions can still come back to you.",
+      "Same folder sandbox, with requests reviewed automatically. High-risk actions can still come back to you.",
   },
   {
     value: "full",
@@ -57,7 +56,10 @@ const noop = () => {};
 export function Overview() {
   return (
     <StoryCard>
-      <StoryRow label="default" hint="muted by default — used in prompt-box only">
+      <StoryRow
+        label="default"
+        hint="muted by default — used in prompt-box only"
+      >
         <PermissionModePicker
           value="accept-edits"
           options={allOptions}
@@ -65,7 +67,7 @@ export function Overview() {
           supported
         />
       </StoryRow>
-      <StoryRow label="full access selected" hint='warning tone'>
+      <StoryRow label="full access selected" hint="warning tone">
         <PermissionModePicker
           value="full"
           options={allOptions}

@@ -3,13 +3,13 @@ import { MAX_PANES, countPanes, listPanes } from "@/lib/split-layout";
 import {
   FIXED_PANEL_TABS_IDLE_EXPIRY_MS,
   createGitDiffFixedPanelTab,
-  createThreadInfoFixedPanelTab,
   getFixedPanelTabsStateStorageKey,
 } from "@/lib/fixed-panel-tabs-state";
 import {
-  SIDEBAR_FIXED_DIFF_TAB_ID,
+  adjacentSidebarTab,
   SIDEBAR_FIXED_INFO_TAB_ID,
   createSidebarSplitState,
+  getSidebarTabPlacement,
   focusSidebarPane,
   getSidebarGroupForPane,
   isCanonicalSidebarSplitState,
@@ -18,18 +18,21 @@ import {
   parseSidebarSplitState,
   pruneSidebarSplitStorage,
   reconcileSidebarSplitState,
+  removeSidebarSplit,
   reorderSidebarTab,
-  replaceSidebarTab,
+  restoreSidebarTabPlacement,
   resizeSidebarSplit,
   selectSidebarTab,
   serializeSidebarSplitState,
+  setSidebarPaneMaximized,
   sidebarPaneNode,
   sidebarSplitStorageKey,
   type SidebarSplitState,
   type SidebarSplitStorage,
 } from "./sidebarSplitLayout";
 
-const TABS = [SIDEBAR_FIXED_INFO_TAB_ID, SIDEBAR_FIXED_DIFF_TAB_ID, "file-a"];
+const SIDEBAR_DIFF_TAB_ID = createGitDiffFixedPanelTab().id;
+const TABS = [SIDEBAR_FIXED_INFO_TAB_ID, SIDEBAR_DIFF_TAB_ID, "file-a"];
 
 function createMemoryStorage(
   initialEntries: Record<string, string>,
@@ -70,6 +73,7 @@ function persistedStateWithPaneCount(count: number): SidebarSplitState {
       },
       focusedPaneId: "pane-0",
     },
+    maximizedPaneId: null,
   };
 }
 
@@ -88,9 +92,32 @@ function splitOff(
 }
 
 describe("sidebar split layout", () => {
-  it("derives fixed sidebar identities from the canonical fixed-panel tabs", () => {
-    expect(SIDEBAR_FIXED_INFO_TAB_ID).toBe(createThreadInfoFixedPanelTab().id);
-    expect(SIDEBAR_FIXED_DIFF_TAB_ID).toBe(createGitDiffFixedPanelTab().id);
+  it("keeps a legacy Diff tab in its saved split pane", () => {
+    const saved = createSidebarSplitState(
+      [
+        "terminal:keep:none",
+        "git-diff:git-diff:none",
+        "thread-info:thread-info:none",
+      ],
+      "git-diff:git-diff:none",
+    );
+    const restored = parseSidebarSplitState(
+      serializeSidebarSplitState(saved),
+      [
+        "terminal:keep:none",
+        "plugin-fixed:bb--git:diff",
+        "plugin-fixed:bb--core:info",
+      ],
+      "plugin-fixed:bb--git:diff",
+    );
+    const group = Object.values(restored.groups)[0];
+    expect(group?.tabIds).toEqual([
+      "terminal:keep:none",
+      "plugin-fixed:bb--git:diff",
+      "plugin-fixed:bb--core:info",
+    ]);
+    expect(group?.activeTabId).toBe("plugin-fixed:bb--git:diff");
+    expect(restored.layout).toEqual(saved.layout);
   });
 
   it("defaults old or invalid persisted state to the unchanged single pane", () => {
@@ -105,18 +132,54 @@ describe("sidebar split layout", () => {
     ).toEqual(TABS);
   });
 
-  it("continues to parse the original raw v1 state", () => {
+  it("parses raw v1 states written both with and without maximize state", () => {
     const split = splitOff(
       createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
       "file-a",
     );
-    const parsed = parseSidebarSplitState(
+    const withoutMaximize = parseSidebarSplitState(
+      JSON.stringify(
+        Object.fromEntries(
+          Object.entries(split).filter(([key]) => key !== "maximizedPaneId"),
+        ),
+      ),
+      TABS,
+      SIDEBAR_FIXED_INFO_TAB_ID,
+    );
+    const withNullMaximize = parseSidebarSplitState(
       JSON.stringify({ ...split, maximizedPaneId: null }),
       TABS,
       SIDEBAR_FIXED_INFO_TAB_ID,
     );
-    expect(parsed).toEqual(split);
-    expect(parsed).not.toHaveProperty("maximizedPaneId");
+    expect(withoutMaximize).toEqual(split);
+    expect(withNullMaximize).toEqual(split);
+  });
+
+  it("restores a valid maximized pane and clears only a stale maximize id", () => {
+    const split = splitOff(
+      createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
+      "file-a",
+    );
+    const maximized = setSidebarPaneMaximized(
+      split,
+      split.layout.focusedPaneId,
+    );
+    expect(
+      parseSidebarSplitState(
+        serializeSidebarSplitState(maximized),
+        TABS,
+        SIDEBAR_FIXED_INFO_TAB_ID,
+      ),
+    ).toEqual(maximized);
+
+    const stale = parseSidebarSplitState(
+      JSON.stringify({ ...maximized, maximizedPaneId: "pane-missing" }),
+      TABS,
+      SIDEBAR_FIXED_INFO_TAB_ID,
+    );
+    expect(stale.layout).toEqual(split.layout);
+    expect(stale.groups).toEqual(split.groups);
+    expect(stale.maximizedPaneId).toBeNull();
   });
 
   it("preserves state identity for no-op reconciliation, selection, and focus", () => {
@@ -294,26 +357,51 @@ describe("sidebar split layout", () => {
     ).toContain("terminal-a");
   });
 
-  it("keeps a New Tab replacement in its existing split pane", () => {
-    const newTabId = "new-tab:launcher";
-    const terminalTabId = "terminal:term-a:none";
-    const split = splitOff(
-      createSidebarSplitState([SIDEBAR_FIXED_INFO_TAB_ID, newTabId], newTabId),
-      newTabId,
-      "bottom",
+  it("restores closed tabs to their prior visible order", () => {
+    const firstTabId = "browser:first";
+    const secondTabId = "browser:second";
+    let state = createSidebarSplitState(
+      [SIDEBAR_FIXED_INFO_TAB_ID, firstTabId, secondTabId],
+      secondTabId,
     );
-    const replaced = replaceSidebarTab(split, newTabId, terminalTabId);
-    const reconciled = reconcileSidebarSplitState(
-      replaced,
-      [SIDEBAR_FIXED_INFO_TAB_ID, terminalTabId],
-      terminalTabId,
+    const firstPlacement = getSidebarTabPlacement(state, firstTabId);
+    if (firstPlacement === null) throw new Error("Missing first tab placement");
+
+    state = reconcileSidebarSplitState(
+      state,
+      [SIDEBAR_FIXED_INFO_TAB_ID, secondTabId],
+      secondTabId,
+    );
+    const secondPlacement = getSidebarTabPlacement(state, secondTabId);
+    if (secondPlacement === null)
+      throw new Error("Missing second tab placement");
+    state = reconcileSidebarSplitState(
+      state,
+      [SIDEBAR_FIXED_INFO_TAB_ID],
+      SIDEBAR_FIXED_INFO_TAB_ID,
+    );
+    state = restoreSidebarTabPlacement(
+      reconcileSidebarSplitState(
+        state,
+        [SIDEBAR_FIXED_INFO_TAB_ID, secondTabId],
+        secondTabId,
+      ),
+      secondTabId,
+      secondPlacement,
+    );
+    state = restoreSidebarTabPlacement(
+      reconcileSidebarSplitState(
+        state,
+        [SIDEBAR_FIXED_INFO_TAB_ID, secondTabId, firstTabId],
+        firstTabId,
+      ),
+      firstTabId,
+      firstPlacement,
     );
 
-    expect(countPanes(reconciled.layout.root)).toBe(2);
     expect(
-      getSidebarGroupForPane(reconciled, reconciled.layout.focusedPaneId)
-        ?.tabIds,
-    ).toEqual([terminalTabId]);
+      getSidebarGroupForPane(state, state.layout.focusedPaneId)?.tabIds,
+    ).toEqual([SIDEBAR_FIXED_INFO_TAB_ID, firstTabId, secondTabId]);
   });
 
   it("preserves browser, terminal, and plugin tabs across persistence", () => {
@@ -357,7 +445,7 @@ describe("sidebar split layout", () => {
   it("keeps fixed tabs singleton while removing closed tabs", () => {
     const split = splitOff(
       createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
-      SIDEBAR_FIXED_DIFF_TAB_ID,
+      SIDEBAR_DIFF_TAB_ID,
     );
     const duplicate = {
       ...split,
@@ -370,7 +458,7 @@ describe("sidebar split layout", () => {
     };
     const reconciled = reconcileSidebarSplitState(
       duplicate,
-      [SIDEBAR_FIXED_INFO_TAB_ID, SIDEBAR_FIXED_DIFF_TAB_ID],
+      [SIDEBAR_FIXED_INFO_TAB_ID, SIDEBAR_DIFF_TAB_ID],
       SIDEBAR_FIXED_INFO_TAB_ID,
     );
     const allIds = listPanes(reconciled.layout.root).flatMap(
@@ -394,7 +482,7 @@ describe("sidebar split layout", () => {
     );
     const reconciled = reconcileSidebarSplitState(
       split,
-      [SIDEBAR_FIXED_INFO_TAB_ID, SIDEBAR_FIXED_DIFF_TAB_ID],
+      [SIDEBAR_FIXED_INFO_TAB_ID, SIDEBAR_DIFF_TAB_ID],
       SIDEBAR_FIXED_INFO_TAB_ID,
     );
     const survivor = getSidebarGroupForPane(
@@ -450,6 +538,109 @@ describe("sidebar split layout", () => {
     expect(collided).toBe(state);
   });
 
+  it("removes the focused split while rehoming every tab and its active selection", () => {
+    const split = splitOff(
+      createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
+      "file-a",
+    );
+    const removedPaneId = split.layout.focusedPaneId;
+
+    const unsplit = removeSidebarSplit(split, removedPaneId);
+    const survivor = getSidebarGroupForPane(
+      unsplit,
+      unsplit.layout.focusedPaneId,
+    );
+
+    expect(countPanes(unsplit.layout.root)).toBe(1);
+    expect(survivor?.tabIds).toEqual([
+      SIDEBAR_FIXED_INFO_TAB_ID,
+      SIDEBAR_DIFF_TAB_ID,
+      "file-a",
+    ]);
+    expect(survivor?.activeTabId).toBe("file-a");
+  });
+
+  it("removes an unfocused split without stealing focus or active selection", () => {
+    const split = splitOff(
+      createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
+      "file-a",
+    );
+    const focusedPaneId = split.layout.focusedPaneId;
+    const removedPaneId = listPanes(split.layout.root).find(
+      (pane) => pane.paneId !== focusedPaneId,
+    )?.paneId;
+    expect(removedPaneId).toBeDefined();
+    if (removedPaneId === undefined) return;
+
+    const unsplit = removeSidebarSplit(split, removedPaneId);
+    const survivor = getSidebarGroupForPane(unsplit, focusedPaneId);
+
+    expect(unsplit.layout.focusedPaneId).toBe(focusedPaneId);
+    expect(survivor?.tabIds).toEqual([
+      "file-a",
+      SIDEBAR_FIXED_INFO_TAB_ID,
+      SIDEBAR_DIFF_TAB_ID,
+    ]);
+    expect(survivor?.activeTabId).toBe("file-a");
+  });
+
+  it("does not remove the only sidebar pane or an unknown pane", () => {
+    const state = createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID);
+
+    expect(removeSidebarSplit(state, state.layout.focusedPaneId)).toBe(state);
+    expect(removeSidebarSplit(state, "pane-missing")).toBe(state);
+  });
+
+  it("clears maximize state when removing a split leaves one pane", () => {
+    const split = splitOff(
+      createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
+      "file-a",
+    );
+    const maximized = setSidebarPaneMaximized(
+      split,
+      split.layout.focusedPaneId,
+    );
+
+    const unsplit = removeSidebarSplit(
+      maximized,
+      maximized.layout.focusedPaneId,
+    );
+
+    expect(countPanes(unsplit.layout.root)).toBe(1);
+    expect(unsplit.maximizedPaneId).toBeNull();
+  });
+
+  it("carries maximize state to the focused survivor during reconciliation", () => {
+    let state = splitOff(
+      createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
+      "file-a",
+    );
+    const source = listPanes(state.layout.root).find((pane) =>
+      getSidebarGroupForPane(state, pane.paneId)?.tabIds.includes(
+        SIDEBAR_DIFF_TAB_ID,
+      ),
+    );
+    expect(source).toBeDefined();
+    if (source === undefined) return;
+    state = moveSidebarTab(
+      state,
+      source.paneId,
+      SIDEBAR_DIFF_TAB_ID,
+      { paneId: source.paneId, zone: "bottom" },
+      { groupId: "group-diff" },
+    );
+    state = setSidebarPaneMaximized(state, state.layout.focusedPaneId);
+
+    const reconciled = reconcileSidebarSplitState(
+      state,
+      [SIDEBAR_FIXED_INFO_TAB_ID, "file-a"],
+      "file-a",
+    );
+
+    expect(countPanes(reconciled.layout.root)).toBe(2);
+    expect(reconciled.maximizedPaneId).toBe(reconciled.layout.focusedPaneId);
+  });
+
   it("moves panes through the shared split operations", () => {
     const split = splitOff(
       createSidebarSplitState(TABS, SIDEBAR_FIXED_INFO_TAB_ID),
@@ -463,7 +654,7 @@ describe("sidebar split layout", () => {
     if (sourcePaneId === undefined || targetPaneId === undefined) return;
 
     const moved = moveSidebarPaneToSide(
-      split,
+      setSidebarPaneMaximized(split, sourcePaneId),
       sourcePaneId,
       targetPaneId,
       "top",
@@ -471,6 +662,7 @@ describe("sidebar split layout", () => {
     expect(moved.layout.root.type).toBe("split");
     if (moved.layout.root.type !== "split") return;
     expect(moved.layout.root.dir).toBe("col");
+    expect(moved.maximizedPaneId).toBe(sourcePaneId);
   });
 
   it("uses the existing split cap and clamps divider fractions", () => {
@@ -501,5 +693,97 @@ describe("sidebar split layout", () => {
     expect(
       (resized.layout.root.sizes[0] ?? 0) / pairTotal,
     ).toBeGreaterThanOrEqual(0.15);
+  });
+});
+
+describe("adjacentSidebarTab", () => {
+  it("includes the new-tab control between pane groups without changing the selected tab", () => {
+    const initial = createSidebarSplitState(["a", "b"], "a");
+    const left = initial.layout.focusedPaneId;
+    const state = moveSidebarTab(
+      initial,
+      left,
+      "b",
+      { paneId: left, zone: "right" },
+      { groupId: "right" },
+    );
+    const right = state.layout.focusedPaneId;
+    expect(adjacentSidebarTab(state, 1, [], { focused: false })).toEqual({
+      paneId: right,
+      tabId: null,
+    });
+    expect(adjacentSidebarTab(state, -1, [], { focused: true })).toEqual({
+      paneId: right,
+      tabId: "b",
+    });
+    expect(adjacentSidebarTab(state, 1, [], { focused: true })).toEqual({
+      paneId: left,
+      tabId: "a",
+    });
+    expect(adjacentSidebarTab(state, -1, [], { focused: false })).toEqual({
+      paneId: left,
+      tabId: null,
+    });
+    const maximized = setSidebarPaneMaximized(state, right);
+    expect(adjacentSidebarTab(maximized, 1, [], { focused: true })).toEqual({
+      paneId: right,
+      tabId: "b",
+    });
+    expect(getSidebarGroupForPane(state, right)?.activeTabId).toBe("b");
+  });
+
+  it("follows fixed headers before reordered movable tabs and wraps both ways", () => {
+    const initial = createSidebarSplitState(
+      ["file-a", "info", "file-b", "diff"],
+      "info",
+    );
+    const paneId = initial.layout.focusedPaneId;
+    const state = reorderSidebarTab(initial, paneId, "file-b", "file-a");
+    const fixed = ["info", "diff"];
+    expect(adjacentSidebarTab(state, -1, fixed)?.tabId).toBe("file-a");
+    expect(adjacentSidebarTab(state, 1, fixed)?.tabId).toBe("diff");
+    const diff = selectSidebarTab(state, paneId, "diff");
+    expect(adjacentSidebarTab(diff, 1, fixed)?.tabId).toBe("file-b");
+    const last = selectSidebarTab(state, paneId, "file-a");
+    expect(adjacentSidebarTab(last, 1, fixed)?.tabId).toBe("info");
+  });
+
+  it("crosses nested groups in visual reading order and excludes maximized-away panes", () => {
+    let state = createSidebarSplitState(["a", "b", "c"], "a");
+    const left = state.layout.focusedPaneId;
+    state = moveSidebarTab(
+      state,
+      left,
+      "b",
+      { paneId: left, zone: "right" },
+      { groupId: "right" },
+    );
+    const right = state.layout.focusedPaneId;
+    state = moveSidebarTab(
+      state,
+      left,
+      "c",
+      { paneId: left, zone: "bottom" },
+      { groupId: "bottom" },
+    );
+    const bottom = state.layout.focusedPaneId;
+    state = selectSidebarTab(state, left, "a");
+    expect(adjacentSidebarTab(state, 1, [])).toEqual({
+      paneId: right,
+      tabId: "b",
+    });
+    expect(adjacentSidebarTab(state, -1, [])).toEqual({
+      paneId: bottom,
+      tabId: "c",
+    });
+    state = setSidebarPaneMaximized(state, left);
+    expect(adjacentSidebarTab(state, 1, [])).toEqual({
+      paneId: left,
+      tabId: "a",
+    });
+    expect(adjacentSidebarTab(state, -1, [])).toEqual({
+      paneId: left,
+      tabId: "a",
+    });
   });
 });

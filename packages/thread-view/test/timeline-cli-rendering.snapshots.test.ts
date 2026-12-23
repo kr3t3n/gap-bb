@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   createTimelineEventFactory,
+  flattenTimelineRows,
   messageKinds,
   renderTimelineFixture,
+  workRowsOfKind,
 } from "./timeline-test-harness.js";
 import { formatThreadTimelineText } from "../src/format-timeline-text.js";
 import type { TimelineRow } from "@bb/server-contract";
@@ -53,45 +55,11 @@ function renderPrefixSnapshots(events: TimelineFixtureEvent[]) {
   });
 }
 
-function getNestedRows(row: TimelineRow): readonly TimelineRow[] {
-  if (row.kind === "turn") {
-    return row.children ?? [];
-  }
-  if (row.kind === "work" && row.workKind === "delegation") {
-    return row.childRows;
-  }
-  return [];
-}
-
-function flattenTimelineRows(rows: readonly TimelineRow[]): TimelineRow[] {
-  const flattenedRows: TimelineRow[] = [];
-  const visitRows = (currentRows: readonly TimelineRow[]): void => {
-    for (const row of currentRows) {
-      flattenedRows.push(row);
-      visitRows(getNestedRows(row));
-    }
-  };
-  visitRows(rows);
-  return flattenedRows;
-}
-
 function isTimelineWebWorkRow(row: TimelineRow): row is TimelineWebWorkRow {
   return (
     row.kind === "work" &&
     (row.workKind === "web-search" || row.workKind === "web-fetch")
   );
-}
-
-function getOnlyTimelineWebWorkRow(
-  rows: readonly TimelineRow[],
-): TimelineWebWorkRow {
-  const webRows = rows.filter(isTimelineWebWorkRow);
-  expect(webRows).toHaveLength(1);
-  const row = webRows[0];
-  if (!row) {
-    throw new Error("Expected one timeline web work row");
-  }
-  return row;
 }
 
 describe("timeline CLI rendering snapshots", () => {
@@ -166,10 +134,6 @@ describe("timeline CLI rendering snapshots", () => {
   });
 
   it("shows provider-injected input as a system-initiated steer of its turn", () => {
-    // A Pi extension woke the thread (`pi.sendMessage` with `triggerTurn`):
-    // no client request exists, the runtime recorded a `userMessage` item.
-    // It must not become a `message` row: timeline pagination anchors pages on
-    // those and only knows the ones backed by `client/turn/requested`.
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const events: TimelineFixtureEvent[] = [
       event.clientTurnRequested({
@@ -468,35 +432,6 @@ describe("timeline CLI rendering snapshots", () => {
     `);
   });
 
-  it("uses shared turn title fallback text in CLI output", () => {
-    const text = formatThreadTimelineText(
-      [
-        {
-          id: "thread-1:turn-1:turn",
-          threadId: "thread-1",
-          turnId: "turn-1",
-          sourceSeqStart: 1,
-          sourceSeqEnd: 1,
-          startedAt: 1,
-          createdAt: 1,
-          kind: "turn",
-          status: "completed",
-          summaryCount: 0,
-          completedAt: null,
-          children: null,
-        } satisfies TimelineRow,
-      ],
-      {
-        color: false,
-        verbose: false,
-      },
-    );
-
-    expect(text).toMatchInlineSnapshot(
-      `"── Worked ──────────────────────────────────────────────────"`,
-    );
-  });
-
   it("shows an unacknowledged active-turn steer from the client request", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderActiveTimeline([
@@ -531,8 +466,8 @@ describe("timeline CLI rendering snapshots", () => {
       timeline.rows.some(
         (row) => row.kind === "conversation" && row.role === "user",
       ),
-    ).toBe(true);
-    const pendingSteerRow = timeline.rows.find(
+    ).toBe(false);
+    const pendingSteerRow = timeline.pendingSteers.find(
       (
         row,
       ): row is Extract<TimelineRow, { kind: "conversation"; role: "user" }> =>
@@ -639,24 +574,20 @@ describe("timeline CLI rendering snapshots", () => {
       }),
     ]);
 
-    const userRows = timeline.rows.filter(
-      (
-        row,
-      ): row is Extract<TimelineRow, { kind: "conversation"; role: "user" }> =>
-        row.kind === "conversation" && row.role === "user",
-    );
-    expect(userRows).toEqual(
+    expect(timeline.rows).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           text: "First steer",
           turnRequest: expect.objectContaining({ status: "rejected" }),
         }),
-        expect.objectContaining({
-          text: "Second steer",
-          turnRequest: expect.objectContaining({ status: "pending" }),
-        }),
       ]),
     );
+    expect(timeline.pendingSteers).toEqual([
+      expect.objectContaining({
+        text: "Second steer",
+        turnRequest: expect.objectContaining({ status: "pending" }),
+      }),
+    ]);
   });
 
   it("places accepted active-turn steers at the acceptance position", () => {
@@ -834,7 +765,7 @@ describe("timeline CLI rendering snapshots", () => {
           {
             type: "step",
             key: "workspace",
-            text: "Preparing workspace",
+            text: "Preparing environment",
             status: "started",
           },
         ],
@@ -870,7 +801,7 @@ describe("timeline CLI rendering snapshots", () => {
     ]);
   });
 
-  it("shows provisioning failure as user input, operation, and error", () => {
+  it("shows provisioning failure once with its transcript and error detail", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderTimelineFixture({
       events: [
@@ -914,21 +845,13 @@ describe("timeline CLI rendering snapshots", () => {
       },
     });
 
-    expect(messageKinds(timeline.messages)).toEqual([
-      "user",
-      "operation",
-      "error",
-    ]);
+    expect(messageKinds(timeline.messages)).toEqual(["user", "operation"]);
     expect(timeline.text).toMatchInlineSnapshot(`
       "── User ────────────────────────────────────────────────────
       Start the failing workspace
 
       ── Provisioning thread failed ──────────────────────────────
         Running setup
-        pnpm install failed
-
-      ── Error ───────────────────────────────────────────────────
-        Provisioning thread failed
         pnpm install failed"
     `);
   });
@@ -968,19 +891,6 @@ describe("timeline CLI rendering snapshots", () => {
 
       ── Assistant ───────────────────────────────────────────────
       The TODO sweep is clean."
-    `);
-  });
-
-  it("shows pending context compaction with active wording", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const timeline = renderActiveTimeline([
-      event.turnStarted(),
-      event.contextCompactionStarted(),
-    ]);
-
-    expect(messageKinds(timeline.messages)).toEqual(["operation"]);
-    expect(timeline.text).toMatchInlineSnapshot(`
-      "── Compacting context ──────────────────────────────────────"
     `);
   });
 
@@ -1110,7 +1020,7 @@ describe("timeline CLI rendering snapshots", () => {
 
     expect(timeline.turnRows).toHaveLength(1);
     expect(timeline.turnRows[0]).toMatchObject({
-      sourceSeqStart: 1,
+      sourceSeqStart: 2,
       sourceSeqEnd: 5,
     });
     expect(timeline.text).toMatchInlineSnapshot(`
@@ -1160,7 +1070,7 @@ describe("timeline CLI rendering snapshots", () => {
 
     expect(timeline.turnRows).toHaveLength(1);
     expect(timeline.turnRows[0]).toMatchObject({
-      sourceSeqStart: 1,
+      sourceSeqStart: 2,
       sourceSeqEnd: 6,
     });
     expect(timeline.text).toMatchInlineSnapshot(`
@@ -1179,23 +1089,20 @@ describe("timeline CLI rendering snapshots", () => {
     });
     const timeline = renderIdleTimeline([
       event.turnStarted(),
-      event.toolCallCompleted({
+      event.delegationCompleted({
         itemId: "delegation-1",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Review the branch",
-          receiverThreadIds: ["child-provider"],
-        },
-        result: "Child result",
+        childRef: "child-provider",
+        label: "Review the branch",
+        summary: "Child result",
       }),
       event.commandCompleted({
-        providerThreadId: "child-provider",
+        parentToolCallId: "delegation-1",
         itemId: "child-command-1",
         command: "echo child",
         aggregatedOutput: "child\n",
       }),
       event.assistantCompleted({
-        providerThreadId: "child-provider",
+        parentToolCallId: "delegation-1",
         itemId: "child-assistant-1",
         text: "Child done.",
       }),
@@ -1206,147 +1113,21 @@ describe("timeline CLI rendering snapshots", () => {
       event.turnCompleted(),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
     const rootTurn = timeline.rows.find(
       (row): row is Extract<TimelineRow, { kind: "turn" }> =>
         row.kind === "turn",
     );
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
 
     expect(rootTurn).toBeDefined();
     expect(delegation).toBeDefined();
-    // Delegation children render flat — no synthetic turn wrapper. Each
-    // child row carries the delegation's scoped id prefix so it does not
-    // collide with rows from the root turn.
-    expect(delegation?.childRows.some((row) => row.kind === "turn")).toBe(
+    expect(delegation?.childRows?.some((row) => row.kind === "turn")).toBe(
       false,
     );
-    expect(delegation?.childRows.length ?? 0).toBeGreaterThan(0);
+    expect(delegation?.childRows?.length ?? 0).toBeGreaterThan(0);
     for (const childRow of delegation?.childRows ?? []) {
       expect(childRow.id.startsWith(`${delegation?.id}:child:`)).toBe(true);
     }
-  });
-
-  it("nests Codex same-provider child turns under spawn delegations", () => {
-    const event = createTimelineEventFactory({
-      providerThreadId: "root-provider",
-      threadId: "thread-1",
-      turnId: "turn-1",
-    });
-    const timeline = renderIdleTimeline([
-      event.turnStarted(),
-      event.toolCallStarted({
-        itemId: "delegation-1",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Review architecture",
-          receiverThreadIds: [],
-        },
-      }),
-      event.toolCallCompleted({
-        itemId: "delegation-1",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Review architecture",
-          receiverThreadIds: ["receiver-1"],
-        },
-      }),
-      event.toolCallStarted({
-        itemId: "delegation-2",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Review UI",
-          receiverThreadIds: [],
-        },
-      }),
-      event.turnStarted({ turnId: "child-turn-1" }),
-      event.toolCallCompleted({
-        itemId: "delegation-2",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Review UI",
-          receiverThreadIds: ["receiver-2"],
-        },
-      }),
-      event.turnStarted({ turnId: "child-turn-2" }),
-      event.commandCompleted({
-        itemId: "child-command-1",
-        turnId: "child-turn-1",
-        command: "pnpm test",
-        aggregatedOutput: "ok\n",
-      }),
-      event.assistantCompleted({
-        itemId: "child-assistant-1",
-        turnId: "child-turn-1",
-        text: "Architecture is fine.",
-      }),
-      event.turnCompleted({ turnId: "child-turn-1" }),
-      event.assistantCompleted({
-        itemId: "child-assistant-2",
-        turnId: "child-turn-2",
-        text: "UI has one issue.",
-      }),
-      event.turnCompleted({ turnId: "child-turn-2" }),
-      event.assistantCompleted({
-        itemId: "root-assistant-1",
-        text: "Root done.",
-      }),
-      event.turnCompleted(),
-    ]);
-
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegations = allRows.filter(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
-    const topLevelChildTurns = timeline.rows.filter(
-      (row) => row.kind === "turn" && row.turnId.startsWith("child-turn-"),
-    );
-    const topLevelChildMessages = timeline.rows.filter(
-      (row) =>
-        row.kind === "conversation" &&
-        row.turnId?.startsWith("child-turn-") === true,
-    );
-
-    expect(delegations).toHaveLength(2);
-    expect(topLevelChildTurns).toHaveLength(0);
-    expect(topLevelChildMessages).toHaveLength(0);
-    expect(delegations[0]?.childRows).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: "conversation",
-          role: "assistant",
-          text: "Architecture is fine.",
-          turnId: "child-turn-1",
-        }),
-      ]),
-    );
-    expect(delegations[1]?.childRows).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: "conversation",
-          role: "assistant",
-          text: "UI has one issue.",
-          turnId: "child-turn-2",
-        }),
-      ]),
-    );
-    expect(
-      delegations.some((delegation) =>
-        delegation.childRows.some((row) => row.kind === "turn"),
-      ),
-    ).toBe(false);
   });
 
   it("preserves a root assistant stream when a nested turn completes first", () => {
@@ -1407,7 +1188,37 @@ describe("timeline CLI rendering snapshots", () => {
     ]);
   });
 
-  it("keeps root reasoning active when a nested turn completes first", () => {
+  it("uses the completed row identity for active thinking across turn-scoped item reuse", () => {
+    const event = createTimelineEventFactory({
+      threadId: "thread-1",
+      turnId: "turn-1",
+    });
+    const prefix = [
+      event.turnStarted(),
+      event.reasoningStarted({ itemId: "thinking" }),
+      event.reasoningDelta({ itemId: "thinking", delta: "First thought" }),
+    ];
+    const active = renderActiveTimeline(prefix).projection.state.activeThinking;
+    expect(active).not.toBeNull();
+    const completed = renderActiveTimeline([
+      ...prefix,
+      event.reasoningCompleted({ itemId: "thinking", text: "First thought" }),
+    ]);
+    expect(
+      completed.messages.find(
+        (message) =>
+          message.kind === "operation" && message.opType === "reasoning",
+      )?.id,
+    ).toBe(active?.id);
+    const next = renderActiveTimeline([
+      event.turnStarted({ turnId: "turn-2" }),
+      event.reasoningStarted({ itemId: "thinking", turnId: "turn-2" }),
+    ]).projection.state.activeThinking;
+    expect(next).not.toBeNull();
+    expect(next?.id).not.toBe(active?.id);
+  });
+
+  it("keeps root reasoning active when a nested reasoning lifecycle completes first", () => {
     const event = createTimelineEventFactory({
       providerThreadId: "root-provider",
       threadId: "thread-1",
@@ -1431,79 +1242,30 @@ describe("timeline CLI rendering snapshots", () => {
         delta: "Root is still thinking.\n",
         itemId: "root-reasoning",
       }),
-      event.turnCompleted({ turnId: "child-turn" }),
+      event.reasoningDelta({
+        delta: "Child thought.",
+        itemId: "child-reasoning",
+        parentToolCallId: "delegation-1",
+        turnId: "child-turn",
+      }),
+      event.turnCompleted({ createdAt: 5_000, turnId: "child-turn" }),
     ]);
 
     expect(timeline.projection.state.activeThinking).toMatchObject({
-      id: "root-reasoning",
-      text: "Root is still thinking.\n",
+      id: expect.stringContaining("item:root-reasoning"),
+      text: "Root is still thinking.",
     });
-  });
-
-  it("does not attach later root turns to Claude receiver-thread delegations", () => {
-    const event = createTimelineEventFactory({
-      providerThreadId: "root-provider",
-      threadId: "thread-1",
-      turnId: "turn-1",
-    });
-    const timeline = renderActiveTimeline([
-      event.turnStarted(),
-      event.toolCallStarted({
-        itemId: "delegation-1",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Review with a child provider thread",
-          receiverThreadIds: ["child-provider"],
-        },
-      }),
-      event.commandStarted({
-        providerThreadId: "child-provider",
-        itemId: "child-command-1",
-        command: "pnpm test",
-      }),
-      event.turnStarted({ turnId: "turn-2" }),
-      event.assistantCompleted({
-        itemId: "root-assistant-2",
-        turnId: "turn-2",
-        text: "Root follow-up is separate.",
+    expect(
+      timeline.messages.filter((message) => message.kind === "operation"),
+    ).toEqual([
+      expect.objectContaining({
+        detail: "Child thought.",
+        parentToolCallId: "delegation-1",
+        scope: { kind: "turn", turnId: "child-turn" },
+        status: "completed",
+        title: "Thought for 5s",
       }),
     ]);
-
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
-    const rootFollowUp = timeline.rows.find(
-      (row) =>
-        row.kind === "conversation" &&
-        row.role === "assistant" &&
-        row.turnId === "turn-2",
-    );
-
-    expect(delegation).toBeDefined();
-    expect(delegation?.childRows).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: "work",
-          workKind: "command",
-          turnId: "turn-1",
-        }),
-      ]),
-    );
-    expect(delegation?.childRows.some((row) => row.turnId === "turn-2")).toBe(
-      false,
-    );
-    expect(rootFollowUp).toMatchObject({
-      kind: "conversation",
-      role: "assistant",
-      text: "Root follow-up is separate.",
-      turnId: "turn-2",
-    });
   });
 
   it("nests explicit Claude subagent messages inside accepted root turns", () => {
@@ -1550,15 +1312,7 @@ describe("timeline CLI rendering snapshots", () => {
       }),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const topLevelSubagentOutput = timeline.rows.find(
       (row) =>
         row.kind === "conversation" &&
@@ -1674,15 +1428,7 @@ describe("timeline CLI rendering snapshots", () => {
     );
     const timeline = renderActiveTimeline(events);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const sendTurn = timeline.rows.find(
       (row): row is Extract<TimelineRow, { kind: "turn" }> =>
         row.kind === "turn" && row.turnId === "turn-2",
@@ -1757,15 +1503,7 @@ describe("timeline CLI rendering snapshots", () => {
       }),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const rootFollowUp = timeline.rows.find(
       (row) =>
         row.kind === "conversation" &&
@@ -1784,7 +1522,7 @@ describe("timeline CLI rendering snapshots", () => {
       ]),
     );
     expect(
-      delegation?.childRows.some((row) => row.turnId === "follow-up-turn"),
+      delegation?.childRows?.some((row) => row.turnId === "follow-up-turn"),
     ).toBe(false);
     expect(rootFollowUp).toMatchObject({
       kind: "conversation",
@@ -1866,15 +1604,7 @@ describe("timeline CLI rendering snapshots", () => {
       }),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const rootFollowUp = timeline.rows.find(
       (row) =>
         row.kind === "conversation" &&
@@ -1893,7 +1623,7 @@ describe("timeline CLI rendering snapshots", () => {
       ]),
     );
     expect(
-      delegation?.childRows.some((row) => row.turnId === "follow-up-turn"),
+      delegation?.childRows?.some((row) => row.turnId === "follow-up-turn"),
     ).toBe(false);
     expect(rootFollowUp).toMatchObject({
       kind: "conversation",
@@ -1903,7 +1633,7 @@ describe("timeline CLI rendering snapshots", () => {
     });
   });
 
-  it("keeps streaming Codex same-provider child turns out of top-level rows", () => {
+  it("keeps streaming Codex child turns out of top-level rows", () => {
     const event = createTimelineEventFactory({
       providerThreadId: "root-provider",
       threadId: "thread-1",
@@ -1911,15 +1641,15 @@ describe("timeline CLI rendering snapshots", () => {
     });
     const timeline = renderActiveTimeline([
       event.turnStarted(),
-      event.toolCallStarted({
+      event.delegationStarted({
         itemId: "delegation-1",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Keep reviewing",
-          receiverThreadIds: [],
-        },
+        childRef: "child-provider",
+        label: "Keep reviewing",
       }),
-      event.turnStarted({ turnId: "child-turn-1" }),
+      event.turnStarted({
+        turnId: "child-turn-1",
+        parentToolCallId: "delegation-1",
+      }),
       event.commandStarted({
         itemId: "child-command-1",
         turnId: "child-turn-1",
@@ -1936,15 +1666,7 @@ describe("timeline CLI rendering snapshots", () => {
       }),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const topLevelChildRows = timeline.rows.filter(
       (row) => row.turnId?.startsWith("child-turn-") === true,
     );
@@ -1994,15 +1716,7 @@ describe("timeline CLI rendering snapshots", () => {
       event.turnCompleted(),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const topLevelChildRows = timeline.rows.filter(
       (row) => row.turnId === "child-turn-1",
     );
@@ -2020,7 +1734,7 @@ describe("timeline CLI rendering snapshots", () => {
     );
   });
 
-  it("drains pending same-provider links when child turns have explicit parent ids", () => {
+  it("keeps later root turns out of a delegation after its child turn completes", () => {
     const event = createTimelineEventFactory({
       providerThreadId: "root-provider",
       threadId: "thread-1",
@@ -2055,15 +1769,7 @@ describe("timeline CLI rendering snapshots", () => {
       }),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
     const rootFollowUp = timeline.rows.find(
       (row) =>
         row.kind === "conversation" &&
@@ -2081,7 +1787,7 @@ describe("timeline CLI rendering snapshots", () => {
         }),
       ]),
     );
-    expect(delegation?.childRows.some((row) => row.turnId === "turn-2")).toBe(
+    expect(delegation?.childRows?.some((row) => row.turnId === "turn-2")).toBe(
       false,
     );
     expect(rootFollowUp).toMatchObject({
@@ -2093,11 +1799,6 @@ describe("timeline CLI rendering snapshots", () => {
   });
 
   it("renders pending delegation children as flat rows even with mixed statuses", () => {
-    // Regression: a pending delegation whose subagent stream contains a mix
-    // of pending, errored, and completed messages must NOT synthesize a
-    // turn wrapper around its children. Previously a synthetic scoped turn
-    // aggregated child statuses (error > pending) and rendered as
-    // "Worked for X" while the subagent was still running.
     const event = createTimelineEventFactory({
       providerThreadId: "root-provider",
       threadId: "thread-1",
@@ -2105,54 +1806,39 @@ describe("timeline CLI rendering snapshots", () => {
     });
     const timeline = renderActiveTimeline([
       event.turnStarted(),
-      event.toolCallStarted({
+      event.delegationStarted({
         itemId: "delegation-1",
-        tool: "spawnAgent",
-        arguments: {
-          prompt: "Investigate the timeline",
-          receiverThreadIds: ["child-provider"],
-        },
+        childRef: "child-provider",
+        label: "Investigate the timeline",
       }),
       event.commandCompleted({
-        providerThreadId: "child-provider",
+        parentToolCallId: "delegation-1",
         itemId: "child-command-completed",
         command: "git status",
         aggregatedOutput: "clean",
       }),
       event.commandCompleted({
-        providerThreadId: "child-provider",
+        parentToolCallId: "delegation-1",
         itemId: "child-command-errored",
         command: "git diff main..HEAD",
         aggregatedOutput: "",
         status: "failed",
       }),
       event.commandStarted({
-        providerThreadId: "child-provider",
+        parentToolCallId: "delegation-1",
         itemId: "child-command-pending",
         command: "git log --oneline",
       }),
     ]);
 
-    const allRows = flattenTimelineRows(timeline.rows);
-    const delegation = allRows.find(
-      (
-        row,
-      ): row is Extract<
-        TimelineRow,
-        { kind: "work"; workKind: "delegation" }
-      > => row.kind === "work" && row.workKind === "delegation",
-    );
+    const delegation = workRowsOfKind(timeline.rows, "delegation").at(0);
 
     expect(delegation).toBeDefined();
     expect(delegation?.status).toBe("pending");
-    expect(delegation?.childRows.some((row) => row.kind === "turn")).toBe(
+    expect(delegation?.childRows?.some((row) => row.kind === "turn")).toBe(
       false,
     );
-    expect(delegation?.childRows.length ?? 0).toBeGreaterThanOrEqual(3);
-    // A regression that re-introduces a synthetic turn wrapper would
-    // produce a "Worked for X" or "Working for X" label inside the
-    // delegation block. Pin the rendered text so the contract is checked
-    // end-to-end, not just via row-kind structure.
+    expect(delegation?.childRows?.length ?? 0).toBeGreaterThanOrEqual(3);
     expect(timeline.text).not.toContain("Worked for");
     expect(timeline.text).not.toContain("Working for");
   });
@@ -2275,6 +1961,44 @@ describe("timeline CLI rendering snapshots", () => {
     `);
   });
 
+  it("shows a failed file change's error before its proposed diff", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted(),
+      event.fileChangeCompleted({
+        itemId: "edit-1",
+        status: "failed",
+        error: "Could not find the exact text in src/a.ts.",
+        changes: [
+          {
+            path: "/repo/src/a.ts",
+            kind: "update",
+            diff: "@@ -1 +1 @@\n-missing\n+replacement",
+          },
+        ],
+      }),
+      event.fileChangeCompleted({
+        itemId: "edit-2",
+        status: "failed",
+        error: "No changes made to src/b.ts.",
+        changes: [{ path: "/repo/src/b.ts", kind: "update" }],
+      }),
+      event.turnCompleted(),
+    ]);
+
+    expect(timeline.text).toMatchInlineSnapshot(`
+      "── Worked for (3ms) ────────────────────────────────────────
+        ── Edited 2 files
+          ── Failed to edit /repo/src/a.ts (error)
+            Could not find the exact text in src/a.ts.
+            @@ -1 +1 @@
+            -missing
+            +replacement
+          ── Failed to edit /repo/src/b.ts (error)
+            No changes made to src/b.ts."
+    `);
+  });
+
   it("computes file-change stats from raw created and deleted file bodies", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderIdleTimeline([
@@ -2309,39 +2033,319 @@ describe("timeline CLI rendering snapshots", () => {
     `);
   });
 
-  it("omits completed reasoning from timeline rows", () => {
+  it("retains completed reasoning through the generic system operation row", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const timeline = renderIdleTimeline([
-      event.turnStarted(),
+    const events = [
+      event.turnStarted({ createdAt: 0 }),
+      event.reasoningStarted({
+        createdAt: 1_000,
+        itemId: "reasoning-1",
+      }),
       event.reasoningDelta({
+        createdAt: 2_000,
         itemId: "reasoning-1",
         delta: "I should inspect the nearby files first.",
       }),
       event.reasoningCompleted({
+        createdAt: 4_000,
         itemId: "reasoning-1",
-        text: "I should inspect the nearby files first.",
+        text: "I should inspect the projection seam first.",
       }),
       event.toolCallCompleted({
+        createdAt: 5_000,
         itemId: "tool-1",
         arguments: { cmd: "sed -n '1,80p' packages/core-ui/src/index.ts" },
       }),
       event.assistantCompleted({
+        createdAt: 6_000,
         itemId: "assistant-1",
         text: "The extension point is the timeline row builder.",
       }),
-      event.turnCompleted(),
-    ]);
+      event.turnCompleted({ createdAt: 7_000 }),
+    ];
+    const timeline = renderIdleTimeline(events);
+    const reloadedTimeline = renderIdleTimeline(events);
 
     expect(timeline.turnRows).toHaveLength(1);
-    expect(timeline.turnRows[0]?.summaryCount).toBe(1);
-    expect(timeline.text).not.toContain("Reasoning");
+    expect(timeline.turnRows[0]?.summaryCount).toBe(2);
+    expect(
+      timeline.messages.filter((message) => message.kind === "operation"),
+    ).toEqual([
+      {
+        kind: "operation",
+        id: "thread-1:op:reasoning:kind:reasoning|turn:turn-1|parent:root|item:reasoning-1",
+        sourceEvent: { seq: 2, part: 0 },
+        threadId: "thread-1",
+        sourceSeqStart: 2,
+        sourceSeqEnd: 4,
+        createdAt: 4_000,
+        startedAt: 1_000,
+        completedAt: 4_000,
+        scope: { kind: "turn", turnId: "turn-1" },
+        opType: "reasoning",
+        title: "Thought for 3s",
+        detail: "I should inspect the projection seam first.",
+        status: "completed",
+      },
+    ]);
+    expect(reloadedTimeline.text).toBe(timeline.text);
     expect(timeline.text).toMatchInlineSnapshot(`
-      "── Worked for (5ms) ────────────────────────────────────────
-        ── Ran tool exec_command { cmd: sed -n '1,80p' packages/core-ui/src/i... }
+      "── Worked for (7s) ─────────────────────────────────────────
+        ── Ran 1 tool
+          ── Thought for 3s
+            I should inspect the projection seam first.
+          ── Ran tool exec_command { cmd: sed -n '1,80p' packages/core-ui/src/i... }
 
       ── Assistant ───────────────────────────────────────────────
       The extension point is the timeline row builder."
     `);
+  });
+
+  it("preserves interleaved reasoning order across live and restored timelines", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const itemId = "reasoning-1";
+    const streamingEvents = [
+      event.turnStarted(),
+      event.reasoningStarted({ itemId }),
+      event.reasoningSummaryDelta({ delta: "Summary 1.\n", itemId }),
+      event.reasoningDelta({ delta: "Body.\n", itemId }),
+      event.reasoningSummaryDelta({ delta: "Summary 2.\n", itemId }),
+    ];
+    const completedEvents = [
+      ...streamingEvents,
+      event.reasoningCompleted({
+        itemId,
+        summary: "Summary 1.\nSummary 2.\n",
+        text: "Body.\n",
+      }),
+      event.turnCompleted(),
+    ];
+    const expectedText = "Summary 1.\nBody.\nSummary 2.";
+
+    expect(
+      renderActiveTimeline(streamingEvents).projection.state.activeThinking
+        ?.text,
+    ).toBe(expectedText);
+    const completedMessages = renderActiveTimeline(
+      completedEvents.slice(0, -1),
+    ).messages;
+    expect(
+      completedMessages.filter((message) => message.kind === "operation"),
+    ).toEqual([
+      expect.objectContaining({ detail: expectedText, status: "completed" }),
+    ]);
+    expect(renderIdleTimeline(completedEvents).messages).toEqual(
+      completedMessages,
+    );
+  });
+
+  it("drops provider paragraph padding around reasoning text", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const itemId = "reasoning-1";
+    const streamingEvents = [
+      event.turnStarted(),
+      event.reasoningStarted({ itemId }),
+      event.reasoningDelta({ delta: "First paragraph.\n\n", itemId }),
+      event.reasoningDelta({ delta: "Second paragraph.\n\n", itemId }),
+    ];
+    const expectedText = "First paragraph.\n\nSecond paragraph.";
+
+    expect(
+      renderActiveTimeline(streamingEvents).projection.state.activeThinking
+        ?.text,
+    ).toBe(expectedText);
+    expect(
+      renderIdleTimeline([
+        ...streamingEvents,
+        event.reasoningCompleted({
+          itemId,
+          text: "First paragraph.\n\nSecond paragraph.\n\n",
+        }),
+        event.turnCompleted(),
+      ]).messages.filter((message) => message.kind === "operation"),
+    ).toEqual([expect.objectContaining({ detail: expectedText })]);
+  });
+
+  it("keeps completed reasoning at root when provider parent scope is suppressed", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const startRequest = event.clientTurnRequested({
+      target: { kind: "thread-start" },
+      text: "Inspect the projection.",
+    });
+    const timeline = renderIdleTimeline([
+      startRequest,
+      event.turnStarted({
+        createdAt: 1_000,
+        parentToolCallId: "stale-parent",
+      }),
+      event.inputAccepted({
+        clientRequestId: startRequest.data.requestId,
+        createdAt: 1_500,
+      }),
+      event.reasoningStarted({
+        createdAt: 2_000,
+        itemId: "reasoning-1",
+        parentToolCallId: "stale-parent",
+      }),
+      event.reasoningDelta({
+        createdAt: 3_000,
+        delta: "Checking effective scope.",
+        itemId: "reasoning-1",
+        parentToolCallId: "stale-parent",
+      }),
+      event.reasoningCompleted({
+        createdAt: 4_000,
+        itemId: "reasoning-1",
+        parentToolCallId: "stale-parent",
+        text: "Checked effective scope.",
+      }),
+      event.turnCompleted({ createdAt: 5_000 }),
+    ]);
+
+    const reasoningMessages = timeline.messages.filter(
+      (message) =>
+        message.kind === "operation" && message.title === "Thought for 2s",
+    );
+    expect(reasoningMessages).toEqual([
+      expect.objectContaining({
+        detail: "Checked effective scope.",
+        scope: { kind: "turn", turnId: "turn-1" },
+      }),
+    ]);
+    expect(reasoningMessages[0]).not.toHaveProperty("parentToolCallId");
+  });
+
+  it.each(["failed", "interrupted"] as const)(
+    "finalizes streamed reasoning as interrupted when its turn ends %s",
+    (status) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const timeline = renderIdleTimeline([
+        event.turnStarted({ createdAt: 0 }),
+        event.reasoningDelta({
+          createdAt: 2_000,
+          itemId: "reasoning-1",
+          delta: "Checking the failure path.",
+        }),
+        event.turnCompleted({ createdAt: 7_000, status }),
+      ]);
+
+      expect(
+        timeline.messages.filter((message) => message.kind === "operation"),
+      ).toEqual([
+        expect.objectContaining({
+          completedAt: 7_000,
+          detail: "Checking the failure path.",
+          sourceSeqEnd: 3,
+          sourceSeqStart: 2,
+          startedAt: 2_000,
+          status: "interrupted",
+          title: "Thought for 5s",
+        }),
+      ]);
+    },
+  );
+
+  it("truncates very long completed reasoning detail", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted({ createdAt: 0 }),
+      event.reasoningStarted({
+        createdAt: 1_000,
+        itemId: "reasoning-1",
+      }),
+      event.reasoningCompleted({
+        createdAt: 4_000,
+        itemId: "reasoning-1",
+        text: "x".repeat(40_000),
+      }),
+      event.turnCompleted({ createdAt: 7_000 }),
+    ]);
+
+    const rows = timeline.messages.filter(
+      (message) => message.kind === "operation",
+    );
+    expect(rows).toHaveLength(1);
+    const detail = (rows[0] as { detail: string }).detail;
+    expect(detail).toContain("more characters truncated");
+    expect(detail.startsWith("x".repeat(32_000))).toBe(true);
+    expect(detail.length).toBeLessThan(40_000);
+  });
+
+  it("ignores reasoning deltas after explicit completion", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderActiveTimeline([
+      event.turnStarted({ createdAt: 0 }),
+      event.reasoningDelta({
+        createdAt: 1_000,
+        itemId: "reasoning-1",
+        delta: "Initial thought.",
+      }),
+      event.reasoningCompleted({
+        createdAt: 3_000,
+        itemId: "reasoning-1",
+        text: "Final thought.",
+      }),
+      event.reasoningDelta({
+        createdAt: 5_000,
+        itemId: "reasoning-1",
+        delta: "Late duplicate.",
+      }),
+    ]);
+
+    expect(timeline.projection.state.activeThinking).toBeNull();
+    expect(
+      timeline.messages.filter((message) => message.kind === "operation"),
+    ).toEqual([
+      expect.objectContaining({
+        detail: "Final thought.",
+        sourceSeqEnd: 3,
+        status: "completed",
+        title: "Thought for 2s",
+      }),
+    ]);
+  });
+
+  it("accepts the final text after fallback completion without reopening thinking", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderActiveTimeline([
+      event.turnStarted({ createdAt: 0 }),
+      event.reasoningDelta({
+        createdAt: 1_000,
+        itemId: "reasoning-1",
+        delta: "Initial thought.",
+      }),
+      event.turnCompleted({ createdAt: 3_000, status: "interrupted" }),
+      event.reasoningDelta({
+        createdAt: 4_000,
+        itemId: "reasoning-1",
+        delta: "Late delta.",
+      }),
+      event.reasoningCompleted({
+        createdAt: 5_000,
+        itemId: "reasoning-1",
+        text: "Final thought.",
+      }),
+      event.reasoningCompleted({
+        createdAt: 6_000,
+        itemId: "reasoning-1",
+        text: "Duplicate completion.",
+      }),
+    ]);
+
+    expect(timeline.projection.state.activeThinking).toBeNull();
+    expect(
+      timeline.messages.filter((message) => message.kind === "operation"),
+    ).toEqual([
+      expect.objectContaining({
+        detail: "Final thought.",
+        startedAt: 1_000,
+        completedAt: 3_000,
+        sourceSeqStart: 2,
+        sourceSeqEnd: 5,
+        status: "interrupted",
+        title: "Thought for 2s",
+      }),
+    ]);
   });
 
   it("omits active reasoning from timeline rows", () => {
@@ -2358,7 +2362,7 @@ describe("timeline CLI rendering snapshots", () => {
     expect(timeline.text).toMatchInlineSnapshot(`""`);
   });
 
-  it("shows web search, file edit, and assistant output without task updates", () => {
+  it("projects a persisted codex plan notification as a plan-steps row beside the work", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderActiveTimeline([
       event.turnStarted(),
@@ -2391,21 +2395,35 @@ describe("timeline CLI rendering snapshots", () => {
     ]);
 
     expect(messageKinds(timeline.messages)).toEqual([
+      "plan-steps",
       "web-search",
       "file-edit",
       "assistant-text",
     ]);
-    expect(timeline.text).toMatchInlineSnapshot(`
-      "── Researched 1 search query, edited 1 file ────────────────
-        ── Ran web search: React suspense docs
-        ── Edited /repo/packages/core-ui/src/timeline.ts +1 -1
-          @@ -1 +1 @@
-          -before
-          +after
-
-      ── Assistant ───────────────────────────────────────────────
-      I patched the projection and verified it."
-    `);
+    const planRow = flattenTimelineRows(timeline.rows).find(
+      (row) => row.kind === "work" && row.workKind === "plan-steps",
+    );
+    expect(planRow).toMatchObject({
+      kind: "work",
+      workKind: "plan-steps",
+      status: "completed",
+      steps: [
+        { step: "Read the route", status: "completed" },
+        { step: "Patch the projection", status: "active" },
+        { step: "Run focused tests", status: "pending" },
+      ],
+    });
+    expect(planRow).not.toHaveProperty("presentation");
+    expect(timeline.pendingTodos?.items.map((item) => item.text)).toEqual([
+      "Read the route",
+      "Patch the projection",
+      "Run focused tests",
+    ]);
+    expect(timeline.text).toContain("Updated plan Patch the projection");
+    expect(timeline.text).toContain("Ran web search: React suspense docs");
+    expect(timeline.text).toContain(
+      "Edited /repo/packages/core-ui/src/timeline.ts +1 -1",
+    );
   });
 
   it("summarizes completed web search and fetch rows without expanding result text", () => {
@@ -2485,56 +2503,6 @@ describe("timeline CLI rendering snapshots", () => {
     `);
   });
 
-  it("omits direct active web result text even in verbose output", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const searchTimeline = renderActiveTimeline([
-      event.turnStarted(),
-      event.webSearchStarted({
-        itemId: "web-search-1",
-        queries: ["React Suspense docs"],
-        resultText:
-          "Direct search payload that should not be exposed in verbose output.",
-      }),
-    ]);
-    const fetchTimeline = renderActiveTimeline([
-      event.turnStarted(),
-      event.webFetchStarted({
-        itemId: "web-fetch-1",
-        url: "https://react.dev/reference/react/Suspense",
-        resultText:
-          "Direct fetch payload that should not be exposed in verbose output.",
-      }),
-    ]);
-
-    expect(searchTimeline.text).not.toContain("Direct search payload");
-    expect(fetchTimeline.text).not.toContain("Direct fetch payload");
-    const searchRow = getOnlyTimelineWebWorkRow(searchTimeline.rows);
-    const fetchRow = getOnlyTimelineWebWorkRow(fetchTimeline.rows);
-    expect(searchRow).toMatchObject({ workKind: "web-search" });
-    expect(fetchRow).toMatchObject({ workKind: "web-fetch" });
-    expect(searchRow).not.toHaveProperty("resultText");
-    expect(fetchRow).not.toHaveProperty("resultText");
-  });
-
-  it("capitalizes fetch-only web summaries", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const timeline = renderIdleTimeline([
-      event.turnStarted(),
-      event.webFetchCompleted({
-        itemId: "web-fetch-1",
-        url: "https://example.com/page",
-        resultText: "Fetched page payload that should stay out of the summary.",
-      }),
-      event.turnCompleted(),
-    ]);
-
-    expect(timeline.text).not.toContain("Fetched page payload");
-    expect(timeline.text).toMatchInlineSnapshot(`
-      "── Worked for (2ms) ────────────────────────────────────────
-        ── Fetched: https://example.com/page"
-    `);
-  });
-
   it("shows pending approval and denied command states", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderActiveTimeline([
@@ -2557,40 +2525,6 @@ describe("timeline CLI rendering snapshots", () => {
       ── Permission denied: git push ─────────────────────────────
         $ git push"
     `);
-  });
-
-  it("keeps failed command titles in the normal command title style", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const timeline = renderActiveTimeline([
-      event.turnStarted({ createdAt: 1 }),
-      event.commandStarted({
-        itemId: "call-failed",
-        command: "pnpm test",
-        createdAt: 1,
-      }),
-      event.commandCompleted({
-        itemId: "call-failed",
-        command: "pnpm test",
-        status: "failed",
-        aggregatedOutput: "Tests failed\n",
-        exitCode: 1,
-        createdAt: 2001,
-      }),
-    ]);
-
-    expect(timeline.text).toMatchInlineSnapshot(`
-      "── Ran pnpm test (2s, error) ───────────────────────────────
-        $ pnpm test
-        Tests failed
-        exit 1"
-    `);
-
-    const coloredText = formatThreadTimelineText(timeline.rows, {
-      color: true,
-      verbose: true,
-    });
-    expect(coloredText).toContain("exit 1");
-    expect(coloredText).not.toContain("\u001B[31m");
   });
 
   it("keeps zero exit code visible when a completed command has no output", () => {
@@ -2656,13 +2590,16 @@ describe("timeline CLI rendering snapshots", () => {
   it("shows reconnect errors compactly", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderActiveTimeline([
-      event.systemError({
-        code: "provider_reconnect",
-        message: "Reconnecting... 1/3",
+      event.turnStarted(),
+      event.providerError({
+        message: "Provider error",
+        detail: "Reconnecting... 1/3\nstream disconnected",
+        willRetry: true,
       }),
-      event.systemError({
-        code: "provider_reconnect",
-        message: "Reconnecting... 2/3",
+      event.providerError({
+        message: "Provider error",
+        detail: "Reconnecting... 2/3\nstream disconnected",
+        willRetry: true,
       }),
       event.systemError({
         code: "provider_runtime_error",

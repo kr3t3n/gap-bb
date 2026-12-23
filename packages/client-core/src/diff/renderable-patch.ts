@@ -1,18 +1,11 @@
 import type { TimelineFileChange } from "@bb/server-contract";
 import {
   getFileChangeAction,
-  isPatchMetadataLine,
+  getFileChangeDiffLines,
+  isPlainFileContentDiff,
   type FileChangeAction,
-} from "@bb/thread-view";
+} from "@bb/text-utils";
 
-/**
- * Patch text a diff renderer can parse, synthesized from a timeline file
- * change. Providers report file changes in several shapes — a full
- * `diff --git` patch, hunk bodies with no header, or plain "+"/"-" content
- * lines for created/deleted files — and every client normalizes them the same
- * way before rendering. Line numbers are disabled for synthesized patches
- * because their hunk headers are invented.
- */
 export interface RenderablePatchText {
   disableLineNumbers: boolean;
   patch: string;
@@ -20,63 +13,22 @@ export interface RenderablePatchText {
 
 type SyntheticPatchAction = "created" | "deleted";
 
-function splitPatchLines(diff: string): string[] {
-  const normalizedDiff = diff.replaceAll("\r\n", "\n");
-  if (normalizedDiff.length === 0) {
-    return [];
-  }
-  const lines = normalizedDiff.split("\n");
-  const lastLine = lines[lines.length - 1];
-  if (lastLine === "") {
-    lines.pop();
-  }
-  return lines;
-}
-
-function getPatchBodyLines(diff: string | null): string[] {
-  if (!diff) {
-    return [];
-  }
-  return splitPatchLines(diff).filter((line) => !isPatchMetadataLine(line));
-}
-
 function normalizePatchPath(path: string): string {
   return path.replaceAll("\\", "/").replace(/^\/+/u, "");
-}
-
-function buildSyntheticPatchBodyLines(
-  lines: readonly string[],
-  action: SyntheticPatchAction,
-): string[] {
-  const contentPrefix = action === "created" ? "+" : "-";
-  const oppositePrefix = action === "created" ? "-" : "+";
-  const bodyLines: string[] = [];
-
-  for (const line of lines) {
-    if (line.startsWith(contentPrefix)) {
-      bodyLines.push(line);
-      continue;
-    }
-    if (line.startsWith(oppositePrefix) || line.startsWith(" ")) {
-      continue;
-    }
-    bodyLines.push(`${contentPrefix}${line}`);
-  }
-
-  return bodyLines;
 }
 
 function toSyntheticPatch(
   change: TimelineFileChange,
   action: SyntheticPatchAction,
 ): string | null {
-  const lines = getPatchBodyLines(change.diff);
-  if (lines.length === 0) return null;
+  const contentPrefix = action === "created" ? "+" : "-";
+  const bodyLines = getFileChangeDiffLines(change).filter((line) =>
+    line.startsWith(contentPrefix),
+  );
+  if (bodyLines.length === 0) return null;
   const normalizedPath = normalizePatchPath(change.path);
   const fromPath = action === "created" ? "/dev/null" : `a/${normalizedPath}`;
   const toPath = action === "created" ? `b/${normalizedPath}` : "/dev/null";
-  const bodyLines = buildSyntheticPatchBodyLines(lines, action);
-  if (bodyLines.length === 0) return null;
   const oldCount = action === "created" ? 0 : bodyLines.length;
   const newCount = action === "created" ? bodyLines.length : 0;
   const body = bodyLines.join("\n");
@@ -84,7 +36,7 @@ function toSyntheticPatch(
 }
 
 function toSyntheticUpdatePatch(change: TimelineFileChange): string | null {
-  const bodyLines = getPatchBodyLines(change.diff);
+  const bodyLines = getFileChangeDiffLines(change);
   if (bodyLines.length === 0) {
     return null;
   }
@@ -105,7 +57,7 @@ export function getRenderablePatchText(
   change: TimelineFileChange,
 ): RenderablePatchText | null {
   const patch = change.diff;
-  if (patch && patch.trim().length > 0) {
+  if (patch && patch.trim().length > 0 && !isPlainFileContentDiff(change)) {
     const trimmedPatch = patch.trimEnd();
     if (
       trimmedPatch.startsWith("diff --git") ||
@@ -121,10 +73,6 @@ export function getRenderablePatchText(
     if (patch.includes("@@")) {
       const normalizedPath = normalizePatchPath(change.movePath ?? change.path);
       return {
-        // The leading `diff --git` line is what flips parsePatchFiles into
-        // git-aware mode — without it, the parser keeps the `a/` and `b/`
-        // prefixes on the file headers and the card thinks the file was
-        // renamed (prevName="a/foo", name="b/foo").
         patch: `diff --git a/${normalizedPath} b/${normalizedPath}\n--- a/${normalizedPath}\n+++ b/${normalizedPath}\n${patch.trimEnd()}\n`,
         disableLineNumbers: false,
       };

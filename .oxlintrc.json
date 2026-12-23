@@ -8,12 +8,15 @@
   "env": {
     "builtin": true
   },
+  "rules": {
+    "bb/no-comments": "error"
+  },
   "ignorePatterns": [
+    "plugins/mcp-gateway/conformance/upstream/**",
     "**/node_modules/**",
     "**/dist/**",
     "**/coverage/**",
     "**/routeTree.gen.ts",
-    "packages/core/src/generated/**",
     "apps/mobile/ios/**",
     "apps/mobile/android/**",
     "apps/mobile/.expo/**",
@@ -23,6 +26,17 @@
   ],
   "overrides": [
     {
+      "files": [
+        "packages/domain/src/native-roots.ts",
+        "packages/plugin-sdk/src/*.{ts,tsx}",
+        "packages/plugin-sdk/src/internal/*.{ts,tsx}",
+        "packages/plugin-sdk/src/testing/*.{ts,tsx}"
+      ],
+      "rules": {
+        "bb/no-comments": "off"
+      }
+    },
+    {
       "files": ["**/*.{ts,tsx}"],
       "plugins": ["react"],
       "rules": {
@@ -31,8 +45,6 @@
         "react/static-components": "error",
         "react/use-memo": "error",
         "react/void-use-memo": "error",
-        // Oxlint's native analyzer finds additional existing adoption issues;
-        // keep them visible without making the tooling migration blocking.
         "react/preserve-manual-memoization": "warn",
         "react/incompatible-library": "warn",
         "react/immutability": "warn",
@@ -43,6 +55,19 @@
         "react/purity": "warn",
         "react/set-state-in-render": "error",
         "react/unsupported-syntax": "warn"
+      }
+    },
+    {
+      "files": ["apps/app/**/*.{ts,tsx}", "packages/shared-ui/**/*.{ts,tsx}"],
+      "plugins": ["react"],
+      "rules": {
+        "react/preserve-manual-memoization": "error",
+        "react/incompatible-library": "error",
+        "react/immutability": "error",
+        "react/refs": "error",
+        "react/set-state-in-effect": "error",
+        "react/purity": "error",
+        "react/unsupported-syntax": "error"
       }
     },
     {
@@ -66,6 +91,87 @@
           }
         ],
         "bb/no-blocking-child-process-call": "error"
+      }
+    },
+    {
+      "files": [
+        "apps/**/*.{ts,tsx,mts,cts}",
+        "packages/**/*.{ts,tsx,mts,cts}",
+        "plugins/**/*.{ts,tsx,mts,cts}"
+      ],
+      "rules": {
+        "bb/no-raw-child-process": "error"
+      }
+    },
+    {
+      "files": [
+        "packages/process-utils/src/**",
+        "packages/test-helpers/**",
+        "packages/provider-parity/**",
+        "apps/connect-next/**",
+        "apps/app/vite*.ts",
+        "**/test/**",
+        "**/__tests__/**",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*test-support.ts",
+        "**/test-fixture.ts",
+        "**/scripts/**",
+        "apps/desktop/src/bb-process.ts"
+      ],
+      "rules": {
+        "bb/no-raw-child-process": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/agent-runtime/src/**/*.ts",
+        "packages/provider-bridge-acp/src/bridge/agent-connection.ts",
+        "packages/config/src/verified-process-stop.ts",
+        "packages/host-workspace/src/git-host.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "node:child_process",
+                "allowTypeImports": true,
+                "message": "Use @bb/process-utils managed processes or buffered commands so launch and termination share one owner."
+              },
+              {
+                "name": "child_process",
+                "allowTypeImports": true,
+                "message": "Use @bb/process-utils managed processes or buffered commands so launch and termination share one owner."
+              },
+              {
+                "name": "cross-spawn",
+                "allowTypeImports": true,
+                "message": "Use @bb/process-utils managed processes or buffered commands so launch and termination share one owner."
+              },
+              {
+                "name": "@bb/process-utils",
+                "importNames": [
+                  "spawnPortableProcess",
+                  "spawnPortablePipedProcess",
+                  "spawnPortableOutputProcess",
+                  "supportsProcessGroups",
+                  "killProcessGroup",
+                  "stopProcessGroupLeaderFirst"
+                ],
+                "message": "Use spawnManagedProcess for owned subprocesses; it owns process-group setup and awaited termination."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/process-utils/src/host-toolchain.ts"],
+      "rules": {
+        "no-restricted-imports": "off",
+        "bb/no-blocking-child-process-call": "off"
       }
     },
     {
@@ -155,6 +261,100 @@
       "rules": {
         "bb/no-native-title-with-aria-label": "off",
         "bb/no-native-title-on-button": "off"
+      }
+    },
+    {
+      "files": ["plugins/**/*.{ts,tsx,mts,cts,js,mjs,cjs}"],
+      "rules": {
+        "bb/forkable-plugin-imports": "error"
+      }
+    },
+    {
+      "files": ["apps/app/src/**/*.{ts,tsx}"],
+      "rules": {
+        "bb/core-plugin-sdk-app-binding": "error"
+      }
+    },
+    {
+      "files": [
+        "apps/app/src/**/*.test.{ts,tsx}",
+        "apps/app/src/**/*.stories.tsx",
+        "apps/app/src/test/**"
+      ],
+      "rules": {
+        "bb/core-plugin-sdk-app-binding": "off"
+      }
+    },
+    {
+      "files": ["apps/app/src/core-contributions/**/*.{ts,tsx}"],
+      "rules": {
+        "bb/core-contribution-imports": "error"
+      }
+    },
+    {
+      "files": [
+        "apps/app/src/core-contributions/**/*.test.{ts,tsx}",
+        "apps/app/src/core-contributions/**/*.stories.tsx"
+      ],
+      "rules": {
+        "bb/core-contribution-imports": "off"
+      }
+    },
+    {
+      "files": [
+        "apps/**/*.{ts,tsx}",
+        "packages/**/*.{ts,tsx}",
+        "plugins/**/*.{ts,tsx}"
+      ],
+      "rules": {
+        "bb/no-raw-resize-observer": "error",
+        "bb/no-raw-activity-animation": "error"
+      }
+    },
+    {
+      "files": [
+        "apps/app/src/**/*.{ts,tsx}",
+        "apps/web/src/**/*.{ts,tsx}",
+        "packages/shared-ui/src/**/*.{ts,tsx}",
+        "plugins/**/*.{ts,tsx}"
+      ],
+      "rules": {
+        "bb/ime-safe-key-handlers": "error"
+      }
+    },
+    {
+      "files": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.stories.tsx",
+        "**/__tests__/**"
+      ],
+      "rules": {
+        "bb/ime-safe-key-handlers": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/shared-ui/src/lib/shared-resize-observer.ts",
+        "apps/app/src/components/ui/scroll-position-keeper.ts",
+        "apps/web/src/landing/hero-window-stage.tsx",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.stories.tsx"
+      ],
+      "rules": {
+        "bb/no-raw-resize-observer": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/shared-ui/src/components/ui/activity-motion.tsx",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.stories.tsx"
+      ],
+      "rules": {
+        "bb/no-raw-activity-animation": "off"
       }
     }
   ]

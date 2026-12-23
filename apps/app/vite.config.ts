@@ -1,43 +1,94 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type UserConfig } from "vite";
-import babel from "@rolldown/plugin-babel";
-import react, { reactCompilerPreset } from "@vitejs/plugin-react";
+import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { bundleStats } from "./vite-bundle-stats.js";
+import { splitPrefetch } from "./vite-split-prefetch.js";
+import { routeModulePreload } from "./vite-route-modulepreload.js";
 import { fontPreload } from "./vite-font-preload.js";
 import { sharedUiEnvSeam } from "./vite-shared-ui-seam.js";
+import { cachedReactCompiler } from "./vite-react-compiler.js";
+import { journeyChunkGroups } from "./vite-journey-chunks.js";
+import { pluginZodRuntime } from "./vite-plugin-zod-runtime.js";
+import { corePluginSdkApp } from "./vite-core-plugin-sdk-app.js";
 
 const appDir = dirname(fileURLToPath(import.meta.url));
 
 export const sharedViteConfig = {
   plugins: [
+    pluginZodRuntime(),
+    corePluginSdkApp(),
     sharedUiEnvSeam(),
     react(),
-    babel({ presets: [reactCompilerPreset()] }),
+    cachedReactCompiler(),
     tailwindcss(),
-    // Build-only: writes bundle-stats.json for the boot-payload budget check.
     bundleStats(),
-    // Build-only: <link rel="preload"> for the Inter latin woff2.
     fontPreload(),
+    routeModulePreload("src/views/SplitWorkspaceRoute.tsx"),
+    splitPrefetch({
+      "markdown-html": "src/components/ui/markdown-html.tsx",
+      "queued-messages-list":
+        "src/components/promptbox/banner/QueuedMessagesList.tsx",
+    }),
   ],
-  // Keep app and Ladle dep optimization metadata from clobbering each other.
   cacheDir: "node_modules/.vite/app",
   build: {
-    // Skip compressed-size calculation to keep production app builds fast.
     reportCompressedSize: false,
-    // The desktop-app icons (WorkspaceOpenTargetIcon) are each under Vite's
-    // 4 KB inline limit, so by default they are base64-inlined into the
-    // thread route chunk: ~35 KB brotli that every phone downloads for a
-    // menu that needs a local host daemon on 127.0.0.1. Keep them as files
-    // and let the browser fetch only the ones a menu actually renders.
     assetsInlineLimit: (filePath) =>
       filePath.includes("/workspace-open-target-icons/") ? false : undefined,
+    rolldownOptions: {
+      output: {
+        advancedChunks: {
+          groups: [
+            {
+              name: "boot-vendor",
+              test: /node_modules/,
+              tags: ["$initial"],
+              priority: 2,
+              minSize: 12 * 1024,
+            },
+            {
+              name: "boot-app",
+              tags: ["$initial"],
+              priority: 1,
+              minSize: 12 * 1024,
+            },
+            ...journeyChunkGroups(appDir, [
+              {
+                name: "workspace-route",
+                entries: ["src/views/SplitWorkspaceRoute.tsx"],
+              },
+              {
+                name: "plugin-frontend",
+                entries: ["src/lib/plugin-frontend.ts"],
+              },
+              {
+                name: "thread-and-compose",
+                entries: [
+                  "src/views/thread-detail/ThreadDetailView.tsx",
+                  "src/views/RootComposeView.tsx",
+                ],
+              },
+              {
+                name: "plugin-sdk-thread-members",
+                entries: ["src/components/plugin/plugin-sdk-thread-members.ts"],
+              },
+              {
+                name: "thread-detail",
+                entries: ["src/views/thread-detail/ThreadDetailView.tsx"],
+              },
+              {
+                name: "root-compose",
+                entries: ["src/views/RootComposeView.tsx"],
+              },
+            ]),
+          ],
+        },
+      },
+    },
   },
   optimizeDeps: {
-    // The terminal imports xterm lazily when the panel mounts. Pre-optimize
-    // these packages so opening the terminal does not discover new deps and
-    // invalidate Vite's optimized-dependency hash mid-session.
     include: ["@xterm/addon-fit", "@xterm/addon-web-links", "@xterm/xterm"],
   },
   resolve: {

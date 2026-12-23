@@ -1,10 +1,5 @@
 import type { PermissionMode } from "@bb/domain";
 
-/**
- * A permission mode as the pickers list it. Structurally a subset of the web
- * `PickerOption`, so the shared list can feed both the web pickers and native
- * sheets without depending on a rendering library.
- */
 export interface PermissionModeOption {
   value: PermissionMode;
   label: string;
@@ -12,23 +7,18 @@ export interface PermissionModeOption {
   tone?: "warning";
 }
 
-/**
- * The permission modes as the user sees them. Shared by the composer pickers
- * (which pick the mode a thread runs with) and Settings → Machines (which
- * picks the highest mode a machine allows), so the two never drift.
- */
 export const PERMISSION_MODE_OPTIONS: PermissionModeOption[] = [
   {
     value: "accept-edits",
     label: "Accept Edits",
     description:
-      "Applies edits inside the workspace automatically. Anything beyond the workspace asks you first.",
+      "Applies edits inside the thread's folders automatically. Anything beyond them asks you first.",
   },
   {
     value: "auto",
     label: "Approve for me",
     description:
-      "Same workspace sandbox, with requests reviewed automatically. High-risk actions can still come back to you.",
+      "Same folder sandbox, with requests reviewed automatically. High-risk actions can still come back to you.",
   },
   {
     value: "full",

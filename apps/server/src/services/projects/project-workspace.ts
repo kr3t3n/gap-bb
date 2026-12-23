@@ -1,10 +1,14 @@
-import { getProjectSourceByHost } from "@bb/db";
+import {
+  getProjectSourceByHost,
+  getProjectSourceOnPersistentHost,
+} from "@bb/db";
 import type { ProjectWorkspaceRoutingQuery } from "@bb/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import {
   assertUsableHostId,
   requirePrimaryHostId,
+  resolvePrimaryHostId,
 } from "../hosts/primary-host.js";
 import {
   requireEnvironment,
@@ -44,12 +48,28 @@ function resolveProjectSourceOnHost(
   return { hostId: source.hostId, path: source.path };
 }
 
-/**
- * Resolve a concrete project workspace for files, paths, and file content.
- * An environment selects its own host and workspace path; otherwise an
- * explicit host selects that host's project source; omission intentionally
- * falls back to the primary host's project source.
- */
+export function projectCheckoutPathOnHost(
+  deps: Pick<AppDeps, "db">,
+  projectId: string,
+  hostId: string,
+): string | undefined {
+  return resolveProjectSourceOnHost(deps, { hostId, projectId })?.path;
+}
+
+export function findProjectDefaultSourceHostId(
+  deps: Pick<AppDeps, "config" | "db" | "hub">,
+  projectId: string,
+): string | null {
+  const primaryHostId = resolvePrimaryHostId(deps);
+  if (
+    primaryHostId !== null &&
+    projectCheckoutPathOnHost(deps, projectId, primaryHostId) !== undefined
+  ) {
+    return null;
+  }
+  return getProjectSourceOnPersistentHost(deps.db, projectId)?.hostId ?? null;
+}
+
 export function resolveProjectWorkspaceTarget(
   deps: Pick<AppDeps, "config" | "db" | "hub">,
   args: ResolveProjectWorkspaceArgs,
@@ -65,7 +85,7 @@ export function resolveProjectWorkspaceTarget(
       throw new ApiError(
         409,
         "environment_not_ready",
-        "Environment workspace is not ready",
+        "Environment folder is not ready",
       );
     }
     return { hostId: environment.hostId, path: environment.path };
@@ -94,11 +114,6 @@ export interface ProjectCommandWorkspace {
   cwd: string | null;
 }
 
-/**
- * Resolve command discovery on the same selected host policy as concrete
- * project workspace reads. Commands may still discover user-home entries when
- * a selected host has no ready workspace, so `cwd` can be null.
- */
 export function resolveProjectCommandWorkspace(
   deps: Pick<AppDeps, "config" | "db" | "hub">,
   args: ResolveProjectWorkspaceArgs,
@@ -133,4 +148,23 @@ export function resolveProjectCommandWorkspace(
         projectId: args.projectId,
       })?.path ?? null,
   };
+}
+
+export interface ProjectSkillWorkspace {
+  hostId: string | null;
+  cwd: string | null;
+}
+
+export function resolveProjectSkillWorkspace(
+  deps: Pick<AppDeps, "config" | "db" | "hub">,
+  args: ResolveProjectWorkspaceArgs,
+): ProjectSkillWorkspace {
+  if (
+    args.environmentId === undefined &&
+    args.hostId === undefined &&
+    resolvePrimaryHostId(deps) === null
+  ) {
+    return { hostId: null, cwd: null };
+  }
+  return resolveProjectCommandWorkspace(deps, args);
 }

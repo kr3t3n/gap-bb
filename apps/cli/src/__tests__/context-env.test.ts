@@ -3,8 +3,6 @@ import {
   createCliRuntimeContext,
   requireThreadId,
   requireThreadIdOrSelf,
-  resolveContextProjectId,
-  resolveContextThreadId,
   resolveContextSnapshot,
   resolveExplicitIdFlag,
   resolveServerUrl,
@@ -24,51 +22,6 @@ describe("context-env", () => {
     expect(() => requireThreadId(undefined)).toThrow(
       "Missing thread ID. Pass <threadId>.",
     );
-  });
-
-  it("does not use BB_PROJECT_ID and BB_THREAD_ID as explicit ID defaults", () => {
-    vi.stubEnv("BB_PROJECT_ID", "proj-env");
-    vi.stubEnv("BB_THREAD_ID", "thread-env");
-
-    expect(
-      resolveExplicitIdFlag({ flagName: "--project flag", value: undefined }),
-    ).toBeUndefined();
-    expect(
-      resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: undefined,
-      }),
-    ).toBeUndefined();
-  });
-
-  it("resolves explicit project and thread flags", () => {
-    vi.stubEnv("BB_PROJECT_ID", "proj-env");
-    vi.stubEnv("BB_THREAD_ID", "thread-env");
-
-    expect(
-      resolveExplicitIdFlag({ flagName: "--project flag", value: "proj-flag" }),
-    ).toBe("proj-flag");
-    expect(
-      resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: "thread-flag",
-      }),
-    ).toBe("thread-flag");
-  });
-
-  it("normalizes empty values as undefined", () => {
-    vi.stubEnv("BB_PROJECT_ID", "");
-    vi.stubEnv("BB_THREAD_ID", "   ");
-
-    expect(
-      resolveExplicitIdFlag({ flagName: "--project flag", value: undefined }),
-    ).toBeUndefined();
-    expect(
-      resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: undefined,
-      }),
-    ).toBeUndefined();
   });
 
   it("resolves explicit ID flags without environment fallback", () => {
@@ -101,18 +54,6 @@ describe("context-env", () => {
         value: "thread/invalid",
       }),
     ).toThrow('Invalid ID from --parent-thread: "thread/invalid".');
-  });
-
-  it("captures a consistent context snapshot", () => {
-    vi.stubEnv("BB_PROJECT_ID", "proj-1");
-    vi.stubEnv("BB_THREAD_ID", "thread-1");
-
-    expect(resolveContextProjectId()).toBe("proj-1");
-    expect(resolveContextThreadId()).toBe("thread-1");
-    const snapshot = resolveContextSnapshot();
-    expect(snapshot.projectId).toBe("proj-1");
-    expect(snapshot.threadId).toBe("thread-1");
-    expect(snapshot.serverUrl).toMatch(/^https?:\/\//);
   });
 
   it("resolves connection settings from one CLI runtime context", () => {

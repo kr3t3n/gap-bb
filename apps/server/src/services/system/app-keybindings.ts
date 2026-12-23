@@ -1,13 +1,11 @@
-import type {
-  AppCommandContextKey,
-  AppCommandId,
-  AppDefaultKeybinding,
-  AppDefaultKeybindings,
-  AppKeybinding,
-  AppKeybindings,
-  AppShortcut,
-} from "@bb/domain";
 import {
+  type AppCommandContextKey,
+  type AppCommandId,
+  type AppDefaultKeybinding,
+  type AppDefaultKeybindings,
+  type AppKeybinding,
+  type AppKeybindings,
+  type AppShortcut,
   QUESTION_SELECT_APP_COMMAND_IDS,
   PANE_FOCUS_APP_COMMAND_IDS,
   THREAD_JUMP_APP_COMMAND_IDS,
@@ -70,6 +68,24 @@ function unassignedBinding(
   };
 }
 
+function macOnlyBindings(
+  command: AppCommandId,
+  key: string,
+  modifiers: ShortcutModifiers,
+  options: BindingOptions,
+): AppDefaultKeybindings {
+  return [
+    binding(command, key, modifiers, {
+      ...options,
+      all: [...(options.all ?? []), "macPlatform"],
+    }),
+    unassignedBinding(command, {
+      ...options,
+      none: [...(options.none ?? []), "macPlatform"],
+    }),
+  ];
+}
+
 function numberedChatBindings(
   commands: readonly AppCommandId[],
   options: BindingOptions,
@@ -111,13 +127,22 @@ const mainWithoutModal = {
   none: ["modalOpen"],
 } as const;
 
+const desktopWindow: BindingOptions = {
+  all: ["mainSurface"],
+  desktopOnly: true,
+  none: ["browserFocus"],
+};
+
 const composerWithoutModal = {
   all: ["mainSurface", "promptAvailable"],
   none: ["modalOpen", "terminalFocus", "browserFocus"],
 } as const;
 
-// The model picker's popover is itself modal, so chords that must survive it
-// carry a second copy scoped to the open picker alone.
+const terminalWithoutModal = {
+  all: ["mainSurface", "terminalFocus"],
+  none: ["modalOpen"],
+} as const;
+
 const pickerOpenOnly = {
   all: ["mainSurface", "modelPickerOpen"],
   none: [],
@@ -128,51 +153,101 @@ const webMainWithoutModal = {
   none: ["modalOpen"],
 } as const;
 
+const mainWithoutModalOrBrowser = {
+  all: ["mainSurface"],
+  none: ["modalOpen", "browserFocus"],
+} as const;
+
+const questionWithoutOtherEditable: readonly BindingOptions[] = [
+  {
+    all: ["mainSurface", "questionOpen"],
+    none: ["modalOpen", "editableFocus"],
+  },
+  { all: ["mainSurface", "questionFocus"], none: ["modalOpen"] },
+];
+
+const questionFocusWithoutEditable = {
+  all: ["mainSurface", "questionFocus"],
+  none: ["modalOpen", "editableFocus"],
+} as const;
+
 const splitWithoutModal = {
   all: ["mainSurface", "splitActive"],
   none: ["modalOpen"],
 } as const;
 
 export const DEFAULT_APP_KEYBINDINGS: AppDefaultKeybindings = [
-  // Mod+P is file.quickOpen and Mod+K is thread.search, so the palette takes
-  // the editor-conventional Mod+Shift+P.
+  binding("history.back", "[", { mod: true }, mainWithoutModalOrBrowser),
+  binding("history.forward", "]", { mod: true }, mainWithoutModalOrBrowser),
   binding("palette.open", "p", { mod: true, shift: true }, mainWithoutModal),
-  // Browsers reserve Mod+N before the page receives a key event. Keep the
-  // t3code-style alias available in web clients while desktop retains Mod+N.
   binding("thread.new", "o", { mod: true, shift: true }, mainWithoutModal),
-  binding("thread.new", "n", { mod: true }, {
-    ...mainWithoutModal,
-    desktopOnly: true,
-  }),
+  binding(
+    "thread.new",
+    "n",
+    { mod: true },
+    {
+      ...mainWithoutModal,
+      desktopOnly: true,
+    },
+  ),
   binding("thread.search", "k", { mod: true }, mainWithoutModal),
   unassignedBinding("thread.rename", mainWithoutModal),
   unassignedBinding("thread.archive", mainWithoutModal),
+  unassignedBinding("thread.markRead", mainWithoutModal),
+  unassignedBinding("thread.pin", mainWithoutModal),
+  binding("app.back", "Escape", {}, mainWithoutModal),
   binding("settings.open", ",", { mod: true }, mainWithoutModal),
   binding("sidebar.toggle", "\\", { mod: true }, mainWithoutModal),
+  unassignedBinding("notifications.open", mainWithoutModal),
+  unassignedBinding("plugins.enterSafeMode", mainWithoutModal),
+  unassignedBinding("plugins.exitSafeMode", mainWithoutModal),
+  unassignedBinding("plugins.pruneCache", mainWithoutModal),
   binding(
     "thread.previous",
     "[",
     { control: true, shift: true },
     webMainWithoutModal,
   ),
-  binding("thread.previous", "[", { mod: true, shift: true }, {
-    ...mainWithoutModal,
-    desktopOnly: true,
-  }),
+  binding(
+    "thread.previous",
+    "[",
+    { mod: true, shift: true },
+    {
+      ...mainWithoutModal,
+      desktopOnly: true,
+    },
+  ),
   binding(
     "thread.next",
     "]",
     { control: true, shift: true },
     webMainWithoutModal,
   ),
-  binding("thread.next", "]", { mod: true, shift: true }, {
-    ...mainWithoutModal,
-    desktopOnly: true,
-  }),
-  // Browsers reserve Mod+1…9 for native tab switching. Match Slack's web
-  // navigation convention: Control+N on macOS and Ctrl+Shift+N elsewhere,
-  // while keeping the shorter Mod chord on desktop.
+  binding(
+    "thread.next",
+    "]",
+    { mod: true, shift: true },
+    {
+      ...mainWithoutModal,
+      desktopOnly: true,
+    },
+  ),
   ...numberedChatBindings(THREAD_JUMP_APP_COMMAND_IDS, mainWithoutModal),
+  ...(
+    [
+      ["pane.focus.left", "ArrowLeft"],
+      ["pane.focus.right", "ArrowRight"],
+      ["pane.focus.up", "ArrowUp"],
+      ["pane.focus.down", "ArrowDown"],
+    ] as const
+  ).flatMap(([command, key]) =>
+    macOnlyBindings(
+      command,
+      key,
+      { mod: true, control: true, shift: true },
+      splitWithoutModal,
+    ),
+  ),
   unassignedBinding("pane.focus.previous", splitWithoutModal),
   unassignedBinding("pane.focus.next", splitWithoutModal),
   ...numberedChatBindings(PANE_FOCUS_APP_COMMAND_IDS, splitWithoutModal),
@@ -182,38 +257,87 @@ export const DEFAULT_APP_KEYBINDINGS: AppDefaultKeybindings = [
     { mod: true, shift: true },
     splitWithoutModal,
   ),
-  binding(
-    "pane.close",
-    "x",
-    { mod: true, shift: true },
-    splitWithoutModal,
+  binding("pane.close", "x", { mod: true, shift: true }, splitWithoutModal),
+  ...macOnlyBindings(
+    "panel.previousTab",
+    "ArrowLeft",
+    { mod: true, control: true },
+    mainWithoutModal,
+  ),
+  ...macOnlyBindings(
+    "panel.nextTab",
+    "ArrowRight",
+    { mod: true, control: true },
+    mainWithoutModal,
+  ),
+  ...macOnlyBindings(
+    "panel.previousNewTabItem",
+    "ArrowUp",
+    { mod: true, control: true },
+    mainWithoutModal,
+  ),
+  ...macOnlyBindings(
+    "panel.nextNewTabItem",
+    "ArrowDown",
+    { mod: true, control: true },
+    mainWithoutModal,
   ),
   binding("panel.newTab", "t", { mod: true }, mainWithoutModal),
+  binding(
+    "panel.reopenClosedTab",
+    "t",
+    { mod: true, shift: true },
+    {
+      ...mainWithoutModal,
+      desktopOnly: true,
+    },
+  ),
   binding("panel.close", "w", { mod: true }, mainWithoutModal),
   binding("panel.toggle", "j", { mod: true }, mainWithoutModal),
+  unassignedBinding("panel.fullScreen.toggle", mainWithoutModal),
   binding("file.quickOpen", "p", { mod: true }, mainWithoutModal),
-  binding("diff.toggle", "d", { mod: true }, {
-    ...mainWithoutModal,
-    none: ["modalOpen", "editableFocus", "terminalFocus", "browserFocus"],
-  }),
-  // Browsers reserve Mod+Shift+T for reopening a closed tab before the page
-  // receives the event. Use Enter as the web alias and retain T on desktop.
-  binding("terminal.open", "Enter", { mod: true, shift: true }, mainWithoutModal),
-  binding("terminal.open", "t", { mod: true, shift: true }, {
-    ...mainWithoutModal,
-    desktopOnly: true,
-  }),
-  binding("composer.focus", "c", { mod: true, shift: true }, composerWithoutModal),
-  binding("modelPicker.toggle", "m", { mod: true, shift: true }, composerWithoutModal),
-  // This later, scoped binding lets the same chord close the picker while the
-  // general binding remains blocked by unrelated dialogs.
-  binding("modelPicker.toggle", "m", { mod: true, shift: true }, pickerOpenOnly),
-  // Rotate the composer's provider, model, and reasoning level in either
-  // direction without opening the picker, scoped exactly like
-  // `modelPicker.toggle` above. Alt is otherwise unused by bb, the browser, and
-  // both desktop menus, so these chords conflict with no app shortcut. macOS
-  // composes Option+<letter> into another character, so they match on the
-  // physical key — see `normalizeAppShortcutInputKey` in @bb/domain.
+  binding(
+    "terminal.open",
+    "Enter",
+    { mod: true, shift: true },
+    mainWithoutModal,
+  ),
+  binding(
+    "terminal.find",
+    "f",
+    { mod: true },
+    {
+      ...terminalWithoutModal,
+      all: [...terminalWithoutModal.all, "macPlatform"],
+    },
+  ),
+  binding(
+    "terminal.find",
+    "f",
+    { mod: true, shift: true },
+    {
+      ...terminalWithoutModal,
+      none: [...terminalWithoutModal.none, "macPlatform"],
+    },
+  ),
+  binding(
+    "composer.focus",
+    "c",
+    { mod: true, shift: true },
+    composerWithoutModal,
+  ),
+  binding(
+    "modelPicker.toggle",
+    "m",
+    { mod: true, shift: true },
+    composerWithoutModal,
+  ),
+  binding(
+    "modelPicker.toggle",
+    "m",
+    { mod: true, shift: true },
+    pickerOpenOnly,
+  ),
   binding("modelPicker.cycleModel", "m", { alt: true }, composerWithoutModal),
   binding(
     "modelPicker.cycleModelBackward",
@@ -221,23 +345,30 @@ export const DEFAULT_APP_KEYBINDINGS: AppDefaultKeybindings = [
     { alt: true, shift: true },
     composerWithoutModal,
   ),
-  binding("modelPicker.cycleProvider", "p", { alt: true }, composerWithoutModal),
+  binding(
+    "modelPicker.cycleProvider",
+    "p",
+    { alt: true },
+    composerWithoutModal,
+  ),
   binding(
     "modelPicker.cycleProviderBackward",
     "p",
     { alt: true, shift: true },
     composerWithoutModal,
   ),
-  binding("modelPicker.cycleReasoning", "t", { alt: true }, composerWithoutModal),
+  binding(
+    "modelPicker.cycleReasoning",
+    "t",
+    { alt: true },
+    composerWithoutModal,
+  ),
   binding(
     "modelPicker.cycleReasoningBackward",
     "t",
     { alt: true, shift: true },
     composerWithoutModal,
   ),
-  // The cycle bindings above stop the moment the popover opens. These later,
-  // scoped copies keep cycling available while it is open — the same escape
-  // hatch `modelPicker.toggle` uses to close itself.
   binding("modelPicker.cycleModel", "m", { alt: true }, pickerOpenOnly),
   binding(
     "modelPicker.cycleModelBackward",
@@ -259,30 +390,99 @@ export const DEFAULT_APP_KEYBINDINGS: AppDefaultKeybindings = [
     { alt: true, shift: true },
     pickerOpenOnly,
   ),
-  binding("browser.focusLocation", "l", { mod: true }, {
-    all: ["mainSurface", "browserFocus"],
-    desktopOnly: true,
-    none: ["modalOpen"],
-  }),
-  binding("browser.reload", "r", { mod: true }, {
-    all: ["mainSurface", "browserFocus"],
-    desktopOnly: true,
-    none: ["modalOpen"],
-  }),
-  binding("browser.find", "f", { mod: true }, {
-    all: ["mainSurface", "browserFocus"],
-    desktopOnly: true,
-    none: ["modalOpen"],
-  }),
-  binding("workspace.openPreferred", "o", { mod: true }, mainWithoutModal),
-  ...QUESTION_SELECT_APP_COMMAND_IDS.map((command, index) =>
-    binding(command, String(index + 1), {}, {
-      all: ["mainSurface", "questionOpen"],
-      none: ["modalOpen", "editableFocus"],
-    }),
+  binding(
+    "browser.focusLocation",
+    "l",
+    { mod: true },
+    {
+      all: ["mainSurface", "browserFocus"],
+      desktopOnly: true,
+      none: ["modalOpen"],
+    },
   ),
-  binding("window.new", "n", { mod: true, shift: true }, {
-    ...mainWithoutModal,
+  binding(
+    "browser.reload",
+    "r",
+    { mod: true },
+    {
+      all: ["mainSurface", "browserFocus"],
+      desktopOnly: true,
+      none: ["modalOpen"],
+    },
+  ),
+  binding(
+    "browser.find",
+    "f",
+    { mod: true },
+    {
+      all: ["mainSurface", "browserFocus"],
+      desktopOnly: true,
+      none: ["modalOpen", "terminalFocus"],
+    },
+  ),
+  binding(
+    "window.find",
+    "f",
+    { mod: true },
+    {
+      all: ["mainSurface"],
+      desktopOnly: true,
+      none: ["modalOpen", "browserFocus", "terminalFocus"],
+    },
+  ),
+  binding("workspace.openPreferred", "o", { mod: true }, mainWithoutModal),
+  binding(
+    "settings.search",
+    "/",
+    {},
+    {
+      all: ["mainSurface", "settingsPage"],
+      none: ["modalOpen", "editableFocus"],
+    },
+  ),
+  ...QUESTION_SELECT_APP_COMMAND_IDS.map((command, index) =>
+    binding(
+      command,
+      String(index + 1),
+      {},
+      {
+        all: ["mainSurface", "questionOpen"],
+        none: ["modalOpen", "editableFocus"],
+      },
+    ),
+  ),
+  ...questionWithoutOtherEditable.map((options) =>
+    binding("question.submit", "Enter", { mod: true }, options),
+  ),
+  ...questionWithoutOtherEditable.map((options) =>
+    binding("question.cancel", ".", { mod: true }, options),
+  ),
+  binding("question.previous", "ArrowLeft", {}, questionFocusWithoutEditable),
+  binding("question.next", "ArrowRight", {}, questionFocusWithoutEditable),
+  binding(
+    "window.new",
+    "n",
+    { mod: true, shift: true },
+    {
+      ...mainWithoutModal,
+      desktopOnly: true,
+    },
+  ),
+  unassignedBinding("logs.openServerDaemon", {
+    all: ["mainSurface"],
     desktopOnly: true,
+    none: ["modalOpen"],
+  }),
+  ...macOnlyBindings("window.reload", "r", { mod: true }, desktopWindow),
+  ...macOnlyBindings(
+    "window.forceReload",
+    "r",
+    { mod: true, shift: true },
+    desktopWindow,
+  ),
+  unassignedBinding("dataDirectory.open", {
+    all: ["mainSurface"],
+    desktopOnly: true,
+    none: ["modalOpen"],
   }),
 ];

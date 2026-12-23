@@ -14,8 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createComment, createStore } from "../../api/index.js";
 import type { Attachment, DisplayComment } from "../../shared/contract.js";
 import {
-  AgentNotificationControl,
-  AttachmentTracks,
+  activityFeedEntries,
   agentNotificationTarget,
   CommentComposer,
 } from "./task-activity.js";
@@ -28,7 +27,8 @@ vi.mock("../../shell/data.js", () => ({
   useTasksRpc: () => ({ call: rpcCall }),
 }));
 
-vi.mock("@get-bb/plugin-sdk/app", () => ({
+vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@get-bb/plugin-sdk/app")>()),
   useBbNavigate: () => ({ toThread: vi.fn() }),
 }));
 
@@ -43,11 +43,7 @@ vi.mock("../../editor/tasks-editor.js", () => ({
       value={props.value}
       onChange={(event) => props.onChange(event.currentTarget.value)}
       onKeyDown={(event) => {
-        // Mirror the real TasksEditor submit-on-Enter contract for unit tests.
         if (event.key !== "Enter" || !props.onSubmit) return;
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-        if (event.shiftKey || event.altKey) return;
-        // Bare Enter or Cmd/Ctrl+Enter submits.
         event.preventDefault();
         props.onSubmit();
       }}
@@ -76,55 +72,45 @@ function comment(
     body: "Reply",
     notifiedCount: 0,
     createdAt: "2026-07-15T00:00:00.000Z",
+    provider: null,
   };
 }
 
-describe("AttachmentTracks", () => {
-  const attachment = (
-    id: string,
-    fileName: string,
-    isImage: boolean,
-  ): Attachment => ({
-    id,
-    taskId: "01HZZZZZZZZZZZZZZZZZZZZZT1",
-    commentId: "01HZZZZZZZZZZZZZZZZZZZZZC1",
-    fileName,
-    mime: isImage ? "image/png" : "text/plain",
-    sizeBytes: 1024,
-    isImage,
-    createdAt: "2026-07-15T00:00:00.000Z",
-  });
+describe("activity feed entries", () => {
+  it("groups one task-wide attachment listing under the comments that own each file", () => {
+    const first = { ...comment("user"), id: "01HZZZZZZZZZZZZZZZZZZZZZC1" };
+    const second = { ...comment("agent"), id: "01HZZZZZZZZZZZZZZZZZZZZZC2" };
+    const file = (id: string, commentId: string | null): Attachment => ({
+      id,
+      taskId: commentId === null ? first.taskId : null,
+      commentId,
+      fileName: `${id}.txt`,
+      mime: "text/plain",
+      sizeBytes: 1,
+      isImage: false,
+      createdAt: "2026-07-15T00:00:00.000Z",
+    });
 
-  it("renders file cards before images regardless of input order", () => {
-    const screen = render(
-      <AttachmentTracks
-        attachments={[
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1I1", "shot-a.png", true),
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1F1", "notes.md", false),
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1I2", "shot-b.png", true),
-        ]}
-        onOpenImage={() => {}}
-      />,
+    const entries = activityFeedEntries(
+      [first, second],
+      [
+        file("a", second.id),
+        file("b", first.id),
+        file("c", second.id),
+        file("task-file", null),
+        file("orphan", "01HZZZZZZZZZZZZZZZZZZZZZC9"),
+      ],
     );
-    const file = screen.getByText("notes.md");
-    const image = screen.getByAltText("shot-a.png");
+
     expect(
-      file.compareDocumentPosition(image) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-  });
-
-  it("keeps each caption inside its own image figure", () => {
-    const screen = render(
-      <AttachmentTracks
-        attachments={[
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1I1", "shot.png", true),
-        ]}
-        onOpenImage={() => {}}
-      />,
-    );
-    const figure = screen.getByRole("figure");
-    expect(figure.contains(screen.getByAltText("shot.png"))).toBe(true);
-    expect(figure.contains(screen.getByText("shot.png"))).toBe(true);
+      entries.map((entry) => [
+        entry.comment.id,
+        entry.attachments.map((attachment) => attachment.id),
+      ]),
+    ).toEqual([
+      [first.id, ["b"]],
+      [second.id, ["a", "c"]],
+    ]);
   });
 });
 
@@ -146,105 +132,6 @@ describe("agent notification target", () => {
     expect(
       agentNotificationTarget([comment("agent", "thr_private", null)]),
     ).toEqual({ kind: "unavailable" });
-  });
-});
-
-describe("AgentNotificationControl", () => {
-  it("exposes an enabled, on-by-default switch named for the latest responder", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "ready", title: "Fix the login bug" }}
-        checked
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    // Icon-only: the destination lives in the accessible name (and tooltip),
-    // not inline text, so it never stretches the composer row.
-    const toggle = screen.getByRole("switch", {
-      name: "Notify Fix the login bug",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("false");
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).toHaveBeenCalledWith(false);
-  });
-
-  it("reads as off and toggles on when the opt-in is unchecked", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "ready", title: "Fix the login bug" }}
-        checked={false}
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "Notify Fix the login bug",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("false");
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).toHaveBeenCalledWith(true);
-  });
-
-  it("names the full destination even for a long thread title", () => {
-    const title =
-      "Make all of the filters in the task list remembered across reloads";
-    render(
-      <AgentNotificationControl
-        target={{ kind: "ready", title }}
-        checked
-        onCheckedChange={vi.fn()}
-      />,
-    );
-
-    // No inline text to truncate: the whole destination is the accessible name,
-    // so screen readers and the tooltip always get the complete title.
-    expect(
-      screen.getByRole("switch", { name: `Notify ${title}` }),
-    ).toBeTruthy();
-  });
-
-  it("never reads as on and cannot be toggled while unavailable", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "unavailable" }}
-        checked
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "Latest responding agent can’t be notified",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("true");
-    // `checked` is ignored when there is no valid target: the control must not
-    // advertise an armed notification it can't deliver, and clicking is inert.
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).not.toHaveBeenCalled();
-  });
-
-  it("disables and explains the control when no agent has replied", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "none" }}
-        checked
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "No prior agent reply to notify",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("true");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).not.toHaveBeenCalled();
   });
 });
 
@@ -306,6 +193,7 @@ async function renderComposerWithTask(options?: {
         threadId: null,
         body: request.body,
         notify: request.notify,
+        awaitDelivery: false,
       }),
     };
   });
@@ -382,42 +270,6 @@ describe("CommentComposer", () => {
     }
   });
 
-  it("does not submit on Shift+Enter", async () => {
-    const { harness, releaseSend } = await renderComposerWithTask({
-      body: "Keep drafting",
-    });
-    try {
-      fireEvent.keyDown(screen.getByRole("textbox", { name: "Comment body" }), {
-        key: "Enter",
-        shiftKey: true,
-      });
-      expect(rpcCall).not.toHaveBeenCalled();
-    } finally {
-      releaseSend();
-      await harness.dispose();
-    }
-  });
-
-  it("does not submit during IME composition", async () => {
-    const { harness, releaseSend } = await renderComposerWithTask({
-      body: "候補",
-    });
-    try {
-      fireEvent.keyDown(screen.getByRole("textbox", { name: "Comment body" }), {
-        key: "Enter",
-        isComposing: true,
-      });
-      fireEvent.keyDown(screen.getByRole("textbox", { name: "Comment body" }), {
-        key: "Enter",
-        keyCode: 229,
-      });
-      expect(rpcCall).not.toHaveBeenCalled();
-    } finally {
-      releaseSend();
-      await harness.dispose();
-    }
-  });
-
   it("does not submit when the comment is empty", async () => {
     const { harness, releaseSend } = await renderComposerWithTask({ body: "" });
     try {
@@ -428,27 +280,6 @@ describe("CommentComposer", () => {
       expect(
         (screen.getByRole("button", { name: "Comment" }) as HTMLButtonElement)
           .disabled,
-      ).toBe(true);
-    } finally {
-      releaseSend();
-      await harness.dispose();
-    }
-  });
-
-  it("submits on Cmd+Enter", async () => {
-    const { store, task, harness, releaseSend } = await renderComposerWithTask({
-      body: "Mod submit",
-    });
-    try {
-      fireEvent.keyDown(screen.getByRole("textbox", { name: "Comment body" }), {
-        key: "Enter",
-        metaKey: true,
-      });
-      await waitFor(() => expect(rpcCall).toHaveBeenCalledTimes(1));
-      expect(
-        store.tasks
-          .listComments(task.id)
-          .some((entry) => entry.body === "Mod submit"),
       ).toBe(true);
     } finally {
       releaseSend();

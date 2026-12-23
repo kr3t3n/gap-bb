@@ -98,6 +98,12 @@ export interface TaskThread {
   updatedAt: string;
 }
 
+export interface TaskCardMeta {
+  taskId: string;
+  attachmentCount: number;
+  activeThreads: TaskThread[];
+}
+
 export interface Preset {
   id: string;
   name: string;
@@ -115,7 +121,6 @@ export interface Preset {
 }
 
 export interface CreateFolderInput {
-  id?: string;
   name: string;
   parentFolderId?: string | null;
 }
@@ -125,12 +130,6 @@ export interface UpdateFolderInput {
   parentFolderId?: string | null;
 }
 
-/**
- * Result of deleting a folder. `deleted` is false when no row matched (the
- * folder was already gone); the moved IDs name the projects and subfolders
- * that the delete unfiled to the top level, read in the same transaction as
- * the delete so they cannot drift from what actually moved.
- */
 export interface DeleteFolderResult {
   deleted: boolean;
   movedProjectIds: string[];
@@ -138,7 +137,6 @@ export interface DeleteFolderResult {
 }
 
 export interface CreateProjectInput {
-  id?: string;
   name: string;
   prefix: string;
   color: string;
@@ -155,7 +153,6 @@ export interface UpdateProjectInput {
 }
 
 export interface CreateTaskInput {
-  id?: string;
   projectId: string;
   title: string;
   description?: string;
@@ -172,6 +169,11 @@ export interface UpdateTaskInput {
   priority?: TaskPriority;
   dueDate?: string | null;
   parentTaskId?: string | null;
+}
+
+export interface MoveTaskToProjectResult {
+  task: Task;
+  moved: Array<{ previousKey: string; task: Task }>;
 }
 
 export interface ListTasksFilters {
@@ -194,19 +196,11 @@ export interface ListTasksPage {
 
 export interface UpdateTaskPositionInput {
   status: TaskStatus;
-  /** The task immediately before this task in the destination column. */
   beforeTaskId?: string | null;
-  /** The task immediately after this task in the destination column. */
   afterTaskId?: string | null;
 }
 
-export interface SubtaskDoneCounts {
-  total: number;
-  done: number;
-}
-
 export interface CreateLabelInput {
-  id?: string;
   projectId: string;
   name: string;
   color: string;
@@ -218,23 +212,19 @@ export interface UpdateLabelInput {
 }
 
 export interface CreateCommentInput {
-  id?: string;
   taskId: string;
   kind: CommentKind;
   authorName: string;
   presetName?: string | null;
   threadId?: string | null;
   body: string;
-  notifiedCount?: number;
 }
 
 export interface UpdateCommentInput {
-  body?: string;
-  notifiedCount?: number;
+  notifiedCount: number;
 }
 
 export interface CreateAttachmentInput {
-  id?: string;
   taskId?: string | null;
   commentId?: string | null;
   fileName: string;
@@ -245,15 +235,10 @@ export interface CreateAttachmentInput {
 }
 
 export interface UpdateAttachmentInput {
-  fileName?: string;
-  mime?: string;
-  sizeBytes?: number;
-  blobPath?: string;
-  isImage?: boolean;
+  blobPath: string;
 }
 
 export interface UpsertTaskThreadInput {
-  id?: string;
   taskId: string;
   threadId: string;
   presetName: string;
@@ -262,7 +247,6 @@ export interface UpsertTaskThreadInput {
 }
 
 export interface CreatePresetInput {
-  id?: string;
   name: string;
   providerId: string;
   modelId: string;

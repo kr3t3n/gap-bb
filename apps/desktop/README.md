@@ -1,19 +1,13 @@
 # @bb/desktop
 
-macOS and Linux Electron shell for bb. The desktop app loads the existing bb
+macOS, Linux, and Windows Electron shell for bb. The desktop app loads the existing bb
 web UI and uses the packaged `bb-app` launcher for server and host-daemon
 lifecycle.
 
 ## Development
 
-From the repo root, the full source dev loop is:
-
-```bash
-pnpm dev:desktop
-```
-
-That starts the source dev server and the Electron shell through
-`scripts/bb-dev-app`. To run only the desktop package task directly:
+From the repo root, run `pnpm dev` in one terminal for the source server and
+live UI updates. In a second terminal, start the Electron shell:
 
 ```bash
 pnpm exec turbo run dev --filter=@bb/desktop
@@ -22,7 +16,7 @@ pnpm exec turbo run dev --filter=@bb/desktop
 The dev script builds `bb-app`, compiles the Electron main/preload files, and
 opens Electron directly. By default it uses the same checkout-scoped
 `~/.bb-dev/<checkout-instance>` data directory and deterministic high ports as
-the main repo dev launcher; it prints the resolved data dir, server URL, and
+`pnpm dev`; it prints the resolved data dir, server URL, and
 Electron user-data dir at startup. It intentionally overwrites inherited
 `BB_DATA_DIR`, `BB_SERVER_PORT`, `BB_SERVER_URL`, and `BB_HOST_DAEMON_PORT` so a
 desktop dev run launched from an existing bb session still targets the current
@@ -52,19 +46,33 @@ Node runtime:
 pnpm exec turbo run start --filter=@bb/desktop
 ```
 
-Electron is pinned to `41.7.0`, the highest stable line verified to rebuild the
-packaged native modules with the current dependency set. Electron 42.2.0 was
-tested, but `better-sqlite3@12.10.0` does not compile against Electron ABI 146.
-Revisit the pin when `better-sqlite3` ships support or prebuilds for that ABI.
+Electron is pinned to `44.9.3`. macOS builds require macOS 13 (Ventura) or
+newer. The bundled `bb-app` runtime uses `better-sqlite3@13.0.3`, whose N-API
+binaries work with Electron without an ABI-specific rebuild. The packaging
+hook opens an in-memory database with Electron before accepting the packaged
+SQLite module; older ABI-specific modules still use the prebuild fallback.
 
-## Validation
+macOS notifications require a signed application. Unsigned local and CI artifact
+builds cannot display macOS notifications. Published releases use the existing
+signing and notarization workflow.
 
-```bash
-pnpm exec turbo run typecheck --filter=@bb/desktop --filter=bb-app
-pnpm exec turbo run build --filter=@bb/desktop
-pnpm exec turbo run test --filter=@bb/desktop --filter=bb-app --force
-pnpm exec turbo run dev --filter=@bb/desktop
-```
+The shipped Linux x64 SQLite prebuild requires glibc 2.34 or newer and
+libstdc++ with `GLIBCXX_3.4.29` support (GCC 11 or newer).
+
+The AppImage packaging patch exposes its bundled legacy `libnotify` only as
+`libnotify.so`. Electron first tries the system's versioned library names, so
+libnotify 0.7.10 or newer can supply notification activation tokens on Wayland.
+If no versioned system library loads, Electron can still use the bundled
+unversioned fallback for notifications. Older libraries keep their existing
+notification behavior but cannot forward activation tokens.
+
+Electron downloads its development runtime lazily; the desktop test command
+installs it before starting parallel workers.
+
+The macOS bundle declares macOS 13 as its minimum. The release feed generator
+writes the corresponding Darwin kernel minimum, 22.0.0, into both JSON and YAML
+update feeds. Run it before publishing release artifacts so older Macs reject
+incompatible updates.
 
 ## Packaging
 
@@ -83,6 +91,75 @@ machines with no keychain identity (or with `CSC_IDENTITY_AUTO_DISCOVERY=false`,
 as CI sets for workflow-artifact-only builds), artifacts remain unsigned and
 macOS shows the normal Gatekeeper warning on first launch.
 
+For local verification without publishing, use
+`pnpm exec turbo run package --filter=@bb/desktop` on macOS, or
+`pnpm exec turbo run package:linux --filter=@bb/desktop` on Linux.
+
+npm's bundled dependencies are copied through an explicit `files` entry into
+`node_modules/npm/node_modules`, including nested dependency versions. pnpm's
+dependency listing omits this bundled tree, and electron-builder's dependency
+copier excludes nested `node_modules`. `asarUnpack` alone cannot preserve files
+that the collector never selected. The explicit file set enters both ASAR's
+file index and its unpacked resources before signing.
+
+Packaging runs an offline npm smoke check in `afterPack`, before signing or
+publishing. This requires a native target host (macOS arm64, Linux x64, or
+Windows x64). `smoke:packaged` then verifies the resulting app opens and its
+desktop preload bridge works. To rerun npm verification independently without
+opening a desktop window:
+
+```bash
+pnpm exec turbo run smoke:packaged-npm --filter=@bb/desktop
+pnpm exec turbo run smoke:packaged-npm --filter=@bb/desktop -- /absolute/path/to/bb.app/Contents/MacOS/bb
+```
+
+On Linux, the optional argument is the executable inside `linux-unpacked/` or
+an extracted AppImage. The check resolves npm from packaged `bb-app`, audits
+required dependency edges and version ranges in npm's entire bundled tree using
+both CJS and ESM resolution, rejects paths outside packaged resources, imports npm's ESM display
+dependencies, and verifies its version. It then uses bundled Electron and npm
+to pack, install, and update a disposable plugin's dependency from 1.0.0 to
+2.0.0, verifying the lockfile and importing the plugin's ESM entry after each
+install. It uses the plugin install flags, an empty PATH, offline mode, a fresh
+HOME/cache/config, and disabled lifecycle scripts. No system Node/npm or user
+store is used by the child processes. It also hashes ASAR and unpacked resources
+before and after to reject bundle mutations. Fixtures are removed afterward.
+
+The bb-app tarball smoke covers a different packaging pipeline and cannot
+detect Electron artifact omissions. A source build or `npm --version` alone
+does not verify a desktop plugin dependency install.
+
+### Windows (NSIS, x64)
+
+Windows packaging needs a Windows x64 host; `afterPack` refuses to cross-build
+because it verifies the packaged native modules by loading them. From the repo
+root, install with `pnpm install --frozen-lockfile --ignore-scripts`, then build
+an unpacked app, an installer, or smoke test the current packaged output with:
+
+```powershell
+pnpm exec turbo run package:win --filter=@bb/desktop
+pnpm exec turbo run desktop:build:win --filter=@bb/desktop
+pnpm exec turbo run smoke:packaged --filter=@bb/desktop
+```
+
+`desktop:build:win` writes `release/bb-<version>-x64.exe`, a one-click per-user
+NSIS installer that installs to `%LOCALAPPDATA%\Programs\bb` (`bb-nightly` on
+the nightly channel) without elevation, plus `latest.yml` for electron-updater.
+Without a signing certificate the installer is unsigned, so Windows SmartScreen
+warns before running it. electron-builder signs it when `WIN_CSC_LINK` (a
+base64 `.pfx`) and `WIN_CSC_KEY_PASSWORD` are set; the release workflows pass
+them from the `WINDOWS_CERTIFICATE_PFX` and `WINDOWS_CERTIFICATE_PASSWORD`
+secrets.
+
+`afterPack` copies `@parcel/watcher-win32-x64` into the package when
+electron-builder leaves it out and loads it with the packaged Electron; without
+it the file watcher cannot start.
+
+Windows builds check `desktop-version-windows.json` for new versions and
+install them with electron-updater from `latest.yml` (`nightly.yml` on the
+nightly channel). The update downloads in the background and the installer runs
+silently when the app quits or when the user chooses Relaunch.
+
 ### Linux (AppImage, x64)
 
 Linux packaging targets x64 glibc-based distributions. Install `python3`,
@@ -92,14 +169,37 @@ From the repo root, build an unpacked app, an AppImage distribution, or smoke
 test the current packaged output with:
 
 ```bash
-pnpm --filter @bb/desktop run package:linux
-pnpm --filter @bb/desktop run dist:linux
-pnpm --filter @bb/desktop run smoke:packaged
+pnpm exec turbo run package:linux --filter=@bb/desktop
+pnpm exec turbo run desktop:build:linux --filter=@bb/desktop
+pnpm exec turbo run smoke:packaged --filter=@bb/desktop
 ```
 
 Running an AppImage normally requires FUSE and, on some distributions, the
 `libfuse2` compatibility package. If FUSE is unavailable, launch it with
 `--appimage-extract-and-run` instead.
+
+Linux users whose window manager supplies all window controls can remove the
+native Electron title bar with `--no-window-frame`:
+
+```bash
+./bb-x86_64.AppImage --no-window-frame
+```
+
+The native frame remains the default. Changing this startup option requires a
+full desktop app restart.
+
+Linux users can opt into a transparent Electron window with
+`--transparent-window`:
+
+```bash
+./bb-x86_64.AppImage --transparent-window
+```
+
+The window remains opaque by default. Transparency also requires a compositor
+that supports it, and Electron documents limitations including unsupported
+window shaping and unreliable resize behavior on some platforms. The flag can
+be combined with `--no-window-frame`, and changing it requires a full desktop
+app restart.
 
 CI builds Linux artifacts on the pinned `ubuntu-22.04` runner. The AppImage
 links against the build machine's glibc, so that pin sets the oldest
@@ -149,20 +249,24 @@ release; use `scripts/bump-version.mjs` so both files move together.
 The desktop release tag uses the locked version: `desktop-v<version>` for
 immutable releases and `desktop-latest` for the moving pointer.
 
-`build-desktop.yml` builds macOS and Linux in parallel jobs, then publishes
-both from one job. The moving release resets all of its assets on each publish,
-so a single publisher is what keeps one platform from deleting the other's
-binaries. Each platform has its own update feed file inside the same release
+`build-desktop.yml` builds macOS, Linux, and Windows in parallel jobs, then
+publishes all three from one job. `publish-bb-app.yml` calls it for both the
+stable release and the nightly channel; dispatching it directly builds
+artifacts without publishing. The moving release resets all of its assets
+on each publish, so a single publisher is what keeps one platform from deleting
+another's binaries. Each platform has its own update feed file inside the same release
 tag:
 
-| Platform | Artifacts              | electron-updater metadata | Version feed                 |
-| -------- | ---------------------- | ------------------------- | ---------------------------- |
-| macOS    | `.dmg`, `.zip` (arm64) | `latest-mac.yml`          | `desktop-version.json`       |
-| Linux    | `.AppImage` (x64)      | `latest-linux.yml`        | `desktop-version-linux.json` |
+| Platform | Artifacts              | electron-updater metadata | Version feed                   |
+| -------- | ---------------------- | ------------------------- | ------------------------------ |
+| macOS    | `.dmg`, `.zip` (arm64) | `latest-mac.yml`          | `desktop-version.json`         |
+| Linux    | `.AppImage` (x64)      | `latest-linux.yml`        | `desktop-version-linux.json`   |
+| Windows  | `.exe` installer (x64) | `latest.yml`              | `desktop-version-windows.json` |
 
 macOS keeps the unsuffixed feed name because released macOS builds already
-request it. Linux artifacts are unsigned; only the macOS binaries wait on the
-Apple signing secrets.
+request it. Linux artifacts are unsigned, and the Windows installer is unsigned
+unless the Windows certificate secrets are configured; only the macOS binaries
+wait on the Apple signing secrets.
 
 ## Nightly channel
 
@@ -187,9 +291,12 @@ The nightly desktop is a separate installation:
 - bundle identifier: `dev.bb.desktop.nightly`
 - Linux binary name: `bb-nightly`, so it never shadows stable `bb` on PATH
 - app/update release: `desktop-nightly`
-- update metadata: `nightly-mac.yml` and `nightly-linux.yml`
-- version feeds: `desktop-version.json` (macOS) and
-  `desktop-version-linux.json` (Linux)
+- Windows install directory: `%LOCALAPPDATA%\Programs\bb-nightly`
+- update metadata: `nightly-mac.yml`, `nightly-linux.yml`, and `nightly.yml`
+  (Windows)
+- version feeds: `desktop-version.json` (macOS),
+  `desktop-version-linux.json` (Linux), and `desktop-version-windows.json`
+  (Windows)
 - icon: `assets/icon-nightly.icns` and `assets/icon-nightly.png`
 
 Download it from
@@ -210,27 +317,6 @@ Nightly builds set `BB_DESKTOP_RELEASE_CHANNEL=nightly` at build time. The value
 is baked into the Electron main/preload bundles and selects the nightly product
 identity, yellow icon, and update URLs. Omit the variable (or set it to
 `latest`) for stable and local builds.
-
-## About panel
-
-The app menu's About item opens a message box listing the facts a bug report
-needs: version, build type, commit, build date and how old that build is
-("3 days old"), plugin SDK version, Electron version, and OS. Its **Copy**
-button puts that whole block on the clipboard. The age is computed when the
-dialog opens, so a long-running session still reports it correctly.
-
-The native About panel is populated too, minus the age, since Electron takes
-those options once at startup. `scripts/build.mjs` bakes the build-time half of
-the facts into the bundles:
-
-| Variable                | Default when unset                                    |
-| ----------------------- | ----------------------------------------------------- |
-| `BB_DESKTOP_COMMIT`     | `GITHUB_SHA`, else `git rev-parse HEAD`, else unknown |
-| `BB_DESKTOP_BUILD_DATE` | The build's own timestamp, ISO 8601                   |
-
-The plugin SDK version is read from `packages/plugin-sdk/package.json` at build
-time. A checkout with no git metadata reports `Commit: unknown` rather than
-failing the build.
 
 ## macOS signing + notarization
 
@@ -279,29 +365,3 @@ To verify a downloaded or unpacked build:
 spctl --assess --verbose /path/to/bb.app
 codesign --verify --deep --strict --verbose=2 /path/to/bb.app
 ```
-
-## Debugging
-
-Use the View menu to toggle DevTools. To open them automatically on launch, set
-`BB_DESKTOP_OPEN_DEVTOOLS=1`:
-
-```bash
-BB_DESKTOP_OPEN_DEVTOOLS=1 apps/desktop/release/mac-arm64/bb.app/Contents/MacOS/bb
-```
-
-When the desktop app spawns `bb-app`, server and daemon logs land under
-`~/.bb/logs/` or `$BB_DATA_DIR/logs/` when `BB_DATA_DIR` is set.
-
-To verify attach-if-found manually, start a compatible bb first, then launch the
-desktop app:
-
-```bash
-npx bb-app@latest
-pnpm exec turbo run dev --filter=@bb/desktop
-```
-
-The desktop supervisor handles normal quits plus `SIGINT` and `SIGTERM`, and it
-writes a PID file so the next launch can reap a stale Electron-owned `bb-app`
-launcher. Hard crashes such as process aborts, segfaults, or kernel-level kills
-cannot run cleanup in the crashing process; the startup PID-file reap is the
-recovery path for those cases.

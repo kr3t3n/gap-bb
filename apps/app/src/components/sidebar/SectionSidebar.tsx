@@ -1,29 +1,22 @@
-import {
-  useState,
-  type MouseEvent as ReactMouseEvent,
-  type ReactNode,
-} from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@bb/shared-ui/button";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "@bb/shared-ui/coarse-pointer-sizing";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
-  Sidebar,
   SidebarContent,
   useCloseMobileSidebar,
+  useIsSidebarFramed,
 } from "@/components/ui/sidebar.js";
-import { SidebarHistoryNavigationControls } from "@/components/sidebar/SidebarHistoryNavigationControls";
-import { PROJECT_LIST_ACTION_BUTTON_CLASS } from "@/components/sidebar/ProjectList";
-import { SIDEBAR_STANDARD_ROW_PADDING_CLASS } from "@/components/sidebar/sidebarRowClasses";
-import { CHROME_SECTION_LABEL_CLASS } from "@bb/shared-ui/chrome-style-tokens";
 import {
-  CHROME_ROW_CLASS,
-  getBbDesktopInfo,
-  MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
-  MACOS_WINDOW_DRAG_CLASS,
-  shouldUseMacosDesktopChrome,
-} from "@/lib/bb-desktop";
+  SidebarResizeHandle,
+  SidebarTopReserveRow,
+} from "@/components/sidebar/SidebarChrome";
+import { PROJECT_LIST_ACTION_BUTTON_CLASS } from "@bb/shared-ui/sidebar-row-classes";
+import { SIDEBAR_STANDARD_ROW_PADDING_CLASS } from "@bb/shared-ui/sidebar-row-classes";
+import { CHROME_SECTION_LABEL_CLASS } from "@bb/shared-ui/chrome-style-tokens";
+import { RouteNavigationCallbackContext } from "@/components/ui/app-route-anchor";
 
 export function SectionSidebarIcon({ name }: { name: IconName }) {
   return <Icon name={name} className={COARSE_POINTER_ICON_SIZE_CLASS} />;
@@ -34,11 +27,13 @@ export function SectionSidebarRow({
   children,
   label,
   to,
+  trailing,
 }: {
   active: boolean;
-  children: ReactNode;
+  children?: ReactNode;
   label: string;
   to: string;
+  trailing?: ReactNode;
 }) {
   const closeOnMobile = useCloseMobileSidebar();
   return (
@@ -58,8 +53,45 @@ export function SectionSidebarRow({
         aria-current={active ? "page" : undefined}
       >
         {children}
-        <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+        <span
+          className={cn(
+            "min-w-0 truncate text-left",
+            trailing === undefined && "flex-1",
+          )}
+        >
+          {label}
+        </span>
+        {trailing}
       </Link>
+    </Button>
+  );
+}
+
+export function SectionSidebarActionRow({
+  children,
+  label,
+  onClick,
+  testId,
+}: {
+  children: ReactNode;
+  label: string;
+  onClick: () => void;
+  testId?: string;
+}) {
+  const closeOnMobile = useCloseMobileSidebar();
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      data-testid={testId}
+      className={cn(PROJECT_LIST_ACTION_BUTTON_CLASS, "w-full")}
+      onClick={() => {
+        closeOnMobile();
+        onClick();
+      }}
+    >
+      {children}
+      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
     </Button>
   );
 }
@@ -77,92 +109,69 @@ export function SectionSidebarLabel({ children }: { children: ReactNode }) {
   );
 }
 
-/**
- * Shared shell for focused app sections such as Settings and Tools.
- *
- * `mobileHosted` renders the body without its own `<Sidebar>` shell: on
- * compact viewports AppLayoutSidebar owns one persistent drawer panel and
- * hosts this body inside it, so switching between the app sidebar and a
- * section sidebar never remounts the panel or the app sidebar's thread list.
- */
 export function SectionSidebar({
-  backLabel,
   backTo,
   children,
+  headerSlot,
   isResizing,
-  mobileHosted = false,
   onResizeMouseDown,
-  showTopReserve,
   testIdPrefix,
+  title,
 }: {
-  backLabel: string;
-  backTo: string;
+  backTo: string | null;
   children: ReactNode;
+  headerSlot?: ReactNode;
   isResizing: boolean;
-  mobileHosted?: boolean;
   onResizeMouseDown: (event: ReactMouseEvent<HTMLDivElement>) => void;
-  showTopReserve: boolean;
   testIdPrefix: string;
+  title: string;
 }) {
+  const isFramed = useIsSidebarFramed();
   const closeOnMobile = useCloseMobileSidebar();
-  const [desktopInfo] = useState(getBbDesktopInfo);
-  const usesDesktopChrome = shouldUseMacosDesktopChrome(desktopInfo);
-
-  const body = (
-    <>
-      {showTopReserve ? (
-        <div
-          data-testid={`${testIdPrefix}-sidebar-top-reserve-row`}
-          className={cn(
-            CHROME_ROW_CLASS,
-            "shrink-0 justify-end px-2",
-            usesDesktopChrome && MACOS_WINDOW_DRAG_CLASS,
-          )}
-        >
-          <SidebarHistoryNavigationControls
-            onNavigate={closeOnMobile}
-            className={cn(
-              "group-data-[collapsible=icon]:hidden",
-              usesDesktopChrome && MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
-            )}
-          />
-        </div>
-      ) : null}
-      <div className="shrink-0 px-2 py-2 group-data-[collapsible=icon]:hidden">
-        <div className="space-y-1">
-          <SectionSidebarRow active={false} label={backLabel} to={backTo}>
+  return (
+    <section
+      aria-label={title}
+      data-testid={`${testIdPrefix}-sidebar-body`}
+      className="flex min-h-0 min-w-0 flex-1 flex-col"
+    >
+      <SidebarTopReserveRow
+        testId={`${testIdPrefix}-sidebar-top-reserve-row`}
+        headerSlot={
+          headerSlot === undefined ? undefined : (
+            <div
+              data-sidebar-header-slot=""
+              className="flex h-full min-w-0 flex-1 items-center"
+            >
+              {headerSlot}
+            </div>
+          )
+        }
+      />
+      {backTo === null ? null : (
+        <div className="shrink-0 px-2 py-2">
+          <SectionSidebarRow active={false} label="Back to app" to={backTo}>
             <SectionSidebarIcon name="ChevronLeft" />
           </SectionSidebarRow>
         </div>
-      </div>
+      )}
       <SidebarContent>
-        <div className="min-w-0 px-2 group-data-[collapsible=icon]:hidden">
-          {children}
+        <div
+          className={cn(
+            "min-w-0 px-2 pb-2.5 max-md:pointer-coarse:pb-1.5",
+            isFramed &&
+              "pb-[max(0px,calc(var(--bb-app-chrome-row-height)/2_-_1px_-_var(--bb-sidebar-row-height)/2))]",
+          )}
+        >
+          <RouteNavigationCallbackContext.Provider value={closeOnMobile}>
+            {children}
+          </RouteNavigationCallbackContext.Provider>
         </div>
       </SidebarContent>
-      <div
-        data-testid={`${testIdPrefix}-sidebar-resize-handle`}
-        className={cn(
-          "absolute -right-1.5 top-0 z-30 hidden h-full w-3 cursor-col-resize md:block",
-          "before:absolute before:inset-y-0 before:left-1/2 before:w-px before:-translate-x-1/2 before:bg-transparent before:transition-colors hover:before:bg-sidebar-border",
-          "group-data-[collapsible=icon]:hidden",
-          isResizing && "before:bg-sidebar-border",
-        )}
+      <SidebarResizeHandle
+        testId={`${testIdPrefix}-sidebar-resize-handle`}
+        isResizing={isResizing}
         onMouseDown={onResizeMouseDown}
       />
-    </>
+    </section>
   );
-
-  if (mobileHosted) {
-    return (
-      <div
-        data-testid={`${testIdPrefix}-sidebar-body`}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        {body}
-      </div>
-    );
-  }
-
-  return <Sidebar>{body}</Sidebar>;
 }

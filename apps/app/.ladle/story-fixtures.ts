@@ -1,40 +1,46 @@
-import type {
-  Environment,
-  Host,
-  ProjectSource,
-  ReasoningLevel,
-  Thread,
-  ThreadListEntry,
-  WorkspaceStatus,
+import { useState } from "react";
+import {
+  reconcileReasoningLevel,
+  type Host,
+  type ProjectSource,
+  type PromptMentionCommandTrigger,
+  type ProviderInfo,
+  type ReasoningLevel,
+  type Thread,
 } from "@bb/domain";
 import type {
   ProviderCliKey,
   ProviderCliStatus,
 } from "@bb/host-daemon-contract";
-import type { ProjectResponse } from "@bb/server-contract";
-import { ClaudeIcon } from "../src/components/icons/ClaudeIcon";
-import { OpenAiIcon } from "../src/components/icons/OpenAiIcon";
-import { PiIcon } from "../src/components/icons/PiIcon";
-import type { PickerOption } from "../src/components/pickers/OptionPicker";
+import type {
+  ProjectResponse,
+  SystemEnvironmentProvider,
+} from "@bb/server-contract";
+import {
+  makeEnvironment as makeEnvironmentFixture,
+  makeHost as makeHostFixture,
+  makeProviderInfo,
+  makeThread as makeThreadFixture,
+  makeThreadListEntry as makeThreadListEntryFixture,
+} from "@bb/test-helpers/domain-fixtures";
+import { makeProjectResponse } from "../src/test/fixtures/projects";
+import { getProviderIconInfo } from "../src/lib/provider-icon";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
 import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
 import type { ProjectSelectorOption } from "../src/components/pickers/ProjectSelector";
-import type { ReuseThreadOption } from "../src/components/pickers/WorktreePicker";
+import type { ReuseThreadOption } from "../src/components/pickers/ReuseEnvironmentPicker";
 import type { ExecutionControlsProps } from "../src/components/promptbox/ExecutionControls";
+import type {
+  AttachmentsConfig,
+  TypeaheadConfig,
+} from "../src/components/promptbox/ComposerBox";
+import type { WorkspaceStatus } from "bb-plugin-bb--git/contract";
 import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  type AttachmentsConfig,
-  type TypeaheadCommandConfig,
-  type TypeaheadConfig,
-  type TypeaheadMentionConfig,
-} from "../src/components/promptbox/PromptBoxInternal";
+  makeWorkspaceMergeBase,
+  makeWorkspaceStatus as makeGitWorkspaceStatus,
+} from "bb-plugin-bb--git/testing";
 
 const noop = () => {};
-
-// ---------------------------------------------------------------------------
-// A small set of realistic, shared constants so the fixture universe feels
-// coherent across stories. Keep this list short — when stories reach for a
-// host or project name, they should reach for one of these.
-// ---------------------------------------------------------------------------
 
 export const HOST_IDS = {
   local: "host_local",
@@ -63,28 +69,21 @@ export const BRANCH_NAMES = {
   feature: "feat/sidebar-rail",
 } as const;
 
-// ---------------------------------------------------------------------------
-// Promptbox config builders. PromptBoxInternal, NewThreadPromptBox, and
-// FollowUpPromptBox stories all reach for the same Mentions / Attachments
-// shapes — share them here so the inert defaults stay consistent.
-// ---------------------------------------------------------------------------
-
-export function makeTypeaheadConfig(
-  mentionOverrides: Partial<TypeaheadMentionConfig> = {},
-  commandOverrides: Partial<TypeaheadCommandConfig> = {},
-): TypeaheadConfig {
-  const mention: TypeaheadMentionConfig = {
-    suggestions: [],
-    isLoading: false,
-    isError: false,
-    onQueryChange: noop,
-    ...mentionOverrides,
-  };
+export function makeTypeaheadConfig({
+  commandTriggers = [],
+}: {
+  commandTriggers?: readonly PromptMentionCommandTrigger[];
+} = {}): TypeaheadConfig {
   return {
-    mention,
+    mention: { source: { projectId: undefined, environmentId: null } },
     command: {
-      ...INERT_TYPEAHEAD_COMMAND_CONFIG,
-      ...commandOverrides,
+      source: {
+        projectId: undefined,
+        providerId: undefined,
+        commandScope: "thread",
+        skillsTriggers: commandTriggers,
+        environmentId: null,
+      },
     },
   };
 }
@@ -93,31 +92,63 @@ export function makeAttachmentsConfig(
   overrides: Partial<AttachmentsConfig> = {},
 ): AttachmentsConfig {
   const base: AttachmentsConfig = {
-    items: [],
     projectId: PROJECT_IDS.bb,
-    onAttachFiles: noop,
-    onRemove: noop,
+    onAttachFiles: async () => [],
+    onUpdate: noop,
     isAttaching: false,
     error: null,
   };
   return { ...base, ...overrides };
 }
 
-// ---------------------------------------------------------------------------
-// Provider + model + reasoning fixtures shared across every story that shows
-// the model & reasoning picker (directly, or via ExecutionControls). Match
-// the realistic catalog the prototype stories used so the picker looks like
-// production wherever it appears.
-//
-// Labels are the raw (un-stripped) form — `ModelReasoningPicker` applies the
-// brand-prefix strip at render via `stripModelBrandPrefix`, so callers don't
-// need to pre-format.
-// ---------------------------------------------------------------------------
+function storyProviderIcon(providerId: string, glyph: string) {
+  return getProviderIconInfo("agent", providerId, {
+    logoUrl: null,
+    icon: { glyph },
+  })?.icon;
+}
+
+function makeStoryProvider(
+  id: string,
+  displayName: string,
+  glyph: string,
+): ProviderInfo {
+  return makeProviderInfo({
+    id,
+    displayName,
+    logoUrl: null,
+    icon: { glyph },
+  });
+}
+
+const storyCodexProvider = makeStoryProvider("codex", "Codex", "Code");
+const storyClaudeCodeProvider = makeStoryProvider(
+  "claude-code",
+  "Claude Code",
+  "Brain",
+);
+const storyGrokBuildProvider = makeStoryProvider(
+  "acp-grok",
+  "Grok Build",
+  "Zap",
+);
+export const STORY_CLAUDE_CODE_PROVIDER_ID = storyClaudeCodeProvider.id;
+export const STORY_GROK_BUILD_PROVIDER_ID = storyGrokBuildProvider.id;
+
+export const STORY_PROVIDERS_BY_ID: ReadonlyMap<string, ProviderInfo> = new Map(
+  [storyCodexProvider, storyClaudeCodeProvider, storyGrokBuildProvider].map(
+    (provider) => [provider.id, provider],
+  ),
+);
 
 export const STORY_PROVIDER_OPTIONS: readonly PickerOption<string>[] = [
-  { value: "codex", label: "Codex", icon: OpenAiIcon },
-  { value: "claude-code", label: "Claude Code", icon: ClaudeIcon },
-  { value: "pi", label: "Pi", icon: PiIcon },
+  { value: "codex", label: "Codex", icon: storyProviderIcon("codex", "Code") },
+  {
+    value: "claude-code",
+    label: "Claude Code",
+    icon: storyProviderIcon("claude-code", "Sparkles"),
+  },
+  { value: "pi", label: "Pi", icon: storyProviderIcon("pi", "Zap") },
 ];
 
 export const STORY_CODEX_MODELS: readonly PickerOption<string>[] = [
@@ -141,51 +172,79 @@ export const STORY_CLAUDE_CODE_MORE_MODELS: readonly PickerOption<string>[] = [
   { value: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
 ];
 
-export const STORY_PI_MODELS: readonly ModelPickerOption[] = [
+export const STORY_PI_REASONING: readonly PickerOption<ReasoningLevel>[] = [
+  { value: "none", label: "None" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "Extra High" },
+];
+
+const STORY_PI_OPUS_REASONING: readonly PickerOption<ReasoningLevel>[] = [
+  ...STORY_PI_REASONING,
+  { value: "max", label: "Max" },
+];
+
+export const STORY_PI_MODELS: readonly (ModelPickerOption & {
+  reasoningOptions: readonly PickerOption<ReasoningLevel>[];
+})[] = [
   {
     value: "openai-codex/gpt-5.5",
     label: "GPT-5.5",
     routeProviderId: "openai-codex",
+    reasoningOptions: STORY_PI_REASONING,
   },
   {
     value: "openai-codex/gpt-5.4",
     label: "GPT-5.4",
     routeProviderId: "openai-codex",
+    reasoningOptions: STORY_PI_REASONING,
   },
   {
     value: "openai-codex/gpt-5.4-mini",
     label: "GPT-5.4 Mini",
     routeProviderId: "openai-codex",
+    reasoningOptions: STORY_PI_REASONING,
   },
   {
-    value: "openai-codex/gpt-5.3-codex",
+    value: "openai/gpt-5.3-codex",
     label: "GPT-5.3 Codex",
-    routeProviderId: "openai-codex",
+    routeProviderId: "openai",
+    reasoningOptions: STORY_PI_REASONING,
   },
   {
     value: "openai/gpt-5.3-codex-spark",
     label: "GPT-5.3 Codex Spark",
     routeProviderId: "openai",
+    reasoningOptions: STORY_PI_REASONING.filter(
+      ({ value }) => value !== "none",
+    ),
   },
   {
     value: "openai-codex/gpt-5.3-codex-spark",
     label: "GPT-5.3 Codex Spark",
     routeProviderId: "openai-codex",
+    reasoningOptions: STORY_PI_REASONING,
   },
   {
     value: "anthropic/claude-haiku-4-5",
     label: "Claude Haiku 4.5",
     routeProviderId: "anthropic",
+    reasoningOptions: STORY_PI_REASONING.filter(
+      ({ value }) => value !== "xhigh",
+    ),
   },
   {
     value: "anthropic/claude-opus-4-8",
     label: "Claude Opus 4.8",
     routeProviderId: "anthropic",
+    reasoningOptions: STORY_PI_OPUS_REASONING,
   },
   {
     value: "anthropic/claude-opus-4-7",
     label: "Claude Opus 4.7",
     routeProviderId: "anthropic",
+    reasoningOptions: STORY_PI_OPUS_REASONING,
   },
 ];
 
@@ -194,6 +253,8 @@ export const STORY_CODEX_REASONING: readonly PickerOption<ReasoningLevel>[] = [
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "xhigh", label: "Extra High" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
 ];
 
 export const STORY_CLAUDE_REASONING: readonly PickerOption<ReasoningLevel>[] = [
@@ -201,23 +262,15 @@ export const STORY_CLAUDE_REASONING: readonly PickerOption<ReasoningLevel>[] = [
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "xhigh", label: "Extra High" },
+  { value: "ultracode", label: "Ultracode" },
   { value: "max", label: "Max" },
 ];
 
-/** Only codex supports the fast / standard service-tier toggle today. */
 export const STORY_SERVICE_TIER_SUPPORT: Record<string, boolean> = {
   codex: true,
   "claude-code": false,
   pi: false,
 };
-
-// ---------------------------------------------------------------------------
-// Host / source / branch / worktree / project catalog. Every story that
-// renders the env strip (EnvironmentOptions, NewThreadPromptBox), the project
-// selector (NewThreadPromptBox), or the follow-up env summary
-// (FollowUpPromptBox) pulls from the same lists so adding a new branch state
-// flows everywhere without each story growing its own copy.
-// ---------------------------------------------------------------------------
 
 export const STORY_PROJECT_SOURCES: readonly ProjectSource[] = [
   {
@@ -255,6 +308,8 @@ export const STORY_WORKTREE_OPTIONS: readonly ReuseThreadOption[] = [
     environmentId: "env_review_flow",
     branchName: "bb/review-flow-thr_4hge9xn14m",
     name: null,
+    path: null,
+    environmentProviderId: "git-worktree",
     threads: [
       { id: "thr_review", title: "Review flow cleanup" },
       { id: "thr_tests", title: "Backfill promptbox tests" },
@@ -264,20 +319,78 @@ export const STORY_WORKTREE_OPTIONS: readonly ReuseThreadOption[] = [
     environmentId: "env_timeline",
     branchName: "bb/timeline-pagination-thr_qfk8ksbxkk",
     name: "Timeline workspace",
+    path: null,
+    environmentProviderId: "git-worktree",
     threads: [{ id: "thr_timeline", title: "Timeline pagination" }],
   },
 ];
+
+export const STORY_ENVIRONMENT_PROVIDERS: readonly SystemEnvironmentProvider[] =
+  [
+    {
+      machineProviderId: null,
+      id: "project-checkout",
+      displayName: "Project checkout",
+      description: "Work in this project checkout.",
+      icon: "Laptop",
+      logoUrl: null,
+      pluginId: "environment-project-checkout",
+      acceptsEmptyInputs: true,
+      machineAvailability: {},
+      availability: null,
+      requires: {
+        projectCheckout: true,
+        gitCheckout: false,
+        gitRemote: false,
+        projectless: false,
+      },
+      inputs: null,
+    },
+    {
+      machineProviderId: null,
+      id: "git-worktree",
+      displayName: "Worktree",
+      description: "Create an isolated Git worktree.",
+      icon: "FolderGit",
+      logoUrl: null,
+      pluginId: "environment-git-worktree",
+      acceptsEmptyInputs: true,
+      machineAvailability: {},
+      availability: null,
+      requires: {
+        projectCheckout: true,
+        gitCheckout: true,
+        gitRemote: false,
+        projectless: false,
+      },
+      inputs: null,
+    },
+    {
+      machineProviderId: null,
+      id: "personal-workspace",
+      displayName: "Personal folder",
+      description: "Create a personal directory without a project.",
+      icon: "Folder",
+      logoUrl: null,
+      pluginId: "environment-personal-workspace",
+      acceptsEmptyInputs: true,
+      machineAvailability: {},
+      availability: null,
+      requires: {
+        projectCheckout: false,
+        gitCheckout: false,
+        gitRemote: false,
+        projectless: true,
+      },
+      inputs: null,
+    },
+  ];
 
 export const STORY_PROJECTS: readonly ProjectSelectorOption[] = [
   { id: PROJECT_IDS.bb, name: PROJECT_NAMES.bb },
   { id: PROJECT_IDS.pierre, name: PROJECT_NAMES.pierre },
 ];
 
-/**
- * Codex / gpt-5.5 / medium reasoning — the default starting point most
- * stories want. Spread + override individual sections for specific
- * scenarios (locked provider, claude-code selected, fast mode on, etc.).
- */
 export function makeExecutionControlsProps(
   overrides: Partial<ExecutionControlsProps> = {},
 ): ExecutionControlsProps {
@@ -302,119 +415,154 @@ export function makeExecutionControlsProps(
       onChange: noop,
       supported: true,
       supportByProvider: STORY_SERVICE_TIER_SUPPORT,
+      options: [{ id: "fast", label: "Fast" }],
     },
     reasoning: {
       value: "medium",
       options: STORY_CODEX_REASONING,
+      isLoading: false,
       onChange: noop,
     },
   };
   return { ...base, ...overrides };
 }
 
-// ---------------------------------------------------------------------------
-// Typed-base builders. Each base is annotated with its strict T so TypeScript
-// contextually checks every field (literal enum values + missing fields).
-// `Partial<T>` overrides can only restate existing fields, never invent
-// missing ones.
-// ---------------------------------------------------------------------------
+export function useInteractiveExecutionControls(
+  base: ExecutionControlsProps,
+): ExecutionControlsProps {
+  const [providerId, setProviderId] = useState(
+    base.provider.selectedId ?? "codex",
+  );
+  const [model, setModel] = useState(base.model.selected);
+  const [reasoning, setReasoning] = useState(base.reasoning.value);
+  const [serviceTier, setServiceTier] = useState(base.serviceTier?.value);
+  const catalogForProvider = (id: string, selectedModel = model) => {
+    if (id === base.provider.selectedId) {
+      return {
+        models: base.model.options,
+        moreModels: base.model.moreOptions,
+        reasoning: base.reasoning.options,
+      };
+    }
+    return {
+      models:
+        id === "claude-code"
+          ? STORY_CLAUDE_CODE_MODELS
+          : id === "pi"
+            ? STORY_PI_MODELS
+            : STORY_CODEX_MODELS,
+      moreModels: id === "claude-code" ? STORY_CLAUDE_CODE_MORE_MODELS : [],
+      reasoning:
+        id === "claude-code"
+          ? STORY_CLAUDE_REASONING
+          : id === "pi"
+            ? (STORY_PI_MODELS.find((option) => option.value === selectedModel)
+                ?.reasoningOptions ?? STORY_PI_REASONING)
+            : STORY_CODEX_REASONING,
+    };
+  };
+  const catalog = catalogForProvider(providerId);
+  return {
+    ...base,
+    provider: {
+      ...base.provider,
+      selectedId: providerId,
+      onChange: (id) => {
+        const next = catalogForProvider(id, "");
+        setProviderId(id);
+        setModel(next.models[0]?.value ?? "");
+        if (next.reasoning.length > 0) {
+          setReasoning((current) =>
+            reconcileReasoningLevel(
+              current,
+              next.reasoning.map((option) => option.value),
+            ),
+          );
+        }
+        setServiceTier(undefined);
+      },
+    },
+    model: {
+      ...base.model,
+      active: { model },
+      selected: model,
+      options: catalog.models,
+      moreOptions: catalog.moreModels,
+      onChange: (value) => {
+        setModel(value);
+        const next = catalogForProvider(providerId, value);
+        if (next.reasoning.length > 0) {
+          setReasoning((current) =>
+            reconcileReasoningLevel(
+              current,
+              next.reasoning.map((option) => option.value),
+            ),
+          );
+        }
+      },
+    },
+    reasoning: {
+      value: reasoning,
+      options: catalog.reasoning,
+      isLoading: false,
+      onChange: setReasoning,
+    },
+    ...(base.serviceTier
+      ? {
+          serviceTier: {
+            ...base.serviceTier,
+            value: serviceTier,
+            onChange: setServiceTier,
+            supported: STORY_SERVICE_TIER_SUPPORT[providerId] ?? false,
+          },
+        }
+      : {}),
+  };
+}
 
 export function makeThread(overrides: Partial<Thread> = {}): Thread {
-  const base: Thread = {
+  return makeThreadFixture({
     id: "thr_demo",
     projectId: PROJECT_IDS.bb,
     environmentId: "env_demo",
-    providerId: "codex",
     title: "Audit recurring permission failures",
     titleFallback: "Audit recurring permission failures",
-    sectionId: null,
-    status: "idle",
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    archivedAt: null,
-    pinnedAt: null,
-    deletedAt: null,
-    lastReadAt: 100,
-    latestAttentionAt: 100,
-    createdAt: 0,
-    updatedAt: 100,
-  };
-  return { ...base, ...overrides };
+    ...overrides,
+  });
 }
 
 export function makeThreadListEntry(
-  overrides: Partial<ThreadListEntry> = {},
-): ThreadListEntry {
-  const base: ThreadListEntry = {
+  overrides: Parameters<typeof makeThreadListEntryFixture>[0] = {},
+) {
+  return makeThreadListEntryFixture({
     id: "thr_demo",
     projectId: PROJECT_IDS.bb,
-    environmentId: null,
-    providerId: "codex",
     title: "Audit recurring permission failures",
     titleFallback: "Audit recurring permission failures",
-    sectionId: null,
-    status: "idle",
-    parentThreadId: null,
-    sourceThreadId: null,
-    originKind: null,
-    originPluginId: null,
-    visibility: "visible",
-    archivedAt: null,
-    pinnedAt: null,
-    pinSortKey: null,
-    deletedAt: null,
-    lastReadAt: 100,
-    latestAttentionAt: 100,
-    createdAt: 0,
-    updatedAt: 100,
-    activity: {
-      activeWorkflowCount: 0,
-      activeBackgroundAgentCount: 0,
-      activeBackgroundCommandCount: 0,
-      activePlanModeCount: 0,
-      activeGoalCount: 0,
-    },
-    hasPendingInteraction: false,
-    environmentHostId: null,
-    environmentName: null,
-    environmentBranchName: null,
-    environmentWorkspaceDisplayKind: "other",
-    runtime: { displayStatus: "idle", hostReconnectGraceExpiresAt: null },
-  };
-  return { ...base, ...overrides };
+    ...overrides,
+  });
 }
 
 export function makeProject(
   overrides: Partial<ProjectResponse> = {},
 ): ProjectResponse {
-  const base: ProjectResponse = {
+  return makeProjectResponse({
     id: PROJECT_IDS.bb,
-    kind: "standard",
     name: PROJECT_NAMES.bb,
-    gitRemoteUrl: null,
-    sources: [],
     createdAt: 1,
     updatedAt: 2,
-  };
-  return { ...base, ...overrides };
+    ...overrides,
+  });
 }
 
 export function makeHost(overrides: Partial<Host> = {}): Host {
-  const base: Host = {
+  return makeHostFixture({
     id: HOST_IDS.local,
     name: HOST_NAMES.local,
-    type: "persistent",
-    status: "connected",
     lastSeenAt: 100,
-    maxPermissionMode: "full",
-    lastRejectedProtocolVersion: null,
-    createdAt: 0,
     updatedAt: 100,
-  };
-  return { ...base, ...overrides };
+    ...overrides,
+  });
 }
 
 export function makeProviderCliStatus(
@@ -426,7 +574,7 @@ export function makeProviderCliStatus(
       ? { displayName: "Codex", executableName: "codex" }
       : provider === "claude-code"
         ? { displayName: "Claude Code", executableName: "claude" }
-        : { displayName: "Cursor", executableName: "agent" };
+        : { displayName: "Grok Build", executableName: "grok" };
   return {
     displayName: identity.displayName,
     executableName: identity.executableName,
@@ -446,41 +594,25 @@ export function makeProviderCliStatus(
 }
 
 export function makeEnvironment(
-  overrides: Partial<Environment> = {},
-): Environment {
-  const base: Environment = {
+  overrides: Parameters<typeof makeEnvironmentFixture>[0] = {},
+) {
+  return makeEnvironmentFixture({
     id: "env_demo",
-    name: null,
     projectId: PROJECT_IDS.bb,
     hostId: HOST_IDS.local,
     path: "/Users/michael/Projects/bb",
-    managed: true,
-    isGitRepo: true,
-    isWorktree: true,
-    workspaceProvisionType: "managed-worktree",
     branchName: BRANCH_NAMES.feature,
     baseBranch: BRANCH_NAMES.default,
     defaultBranch: BRANCH_NAMES.default,
-    mergeBaseBranch: null,
-    status: "ready",
-    createdAt: 0,
     updatedAt: 100,
-  };
-  return { ...base, ...overrides };
+    ...overrides,
+  });
 }
 
 export function makeWorkspaceStatus(
   overrides: Partial<WorkspaceStatus> = {},
 ): WorkspaceStatus {
-  const base: WorkspaceStatus = {
-    workingTree: {
-      hasUncommittedChanges: false,
-      state: "clean",
-      insertions: 0,
-      deletions: 0,
-      lineStatsComplete: true,
-      files: [],
-    },
+  return makeGitWorkspaceStatus({
     branch: {
       currentBranch: BRANCH_NAMES.feature,
       defaultBranch: BRANCH_NAMES.default,
@@ -490,18 +622,10 @@ export function makeWorkspaceStatus(
       branchName: BRANCH_NAMES.feature,
       headSha: null,
     },
-    mergeBase: {
+    mergeBase: makeWorkspaceMergeBase({
       mergeBaseBranch: BRANCH_NAMES.default,
       baseRef: null,
-      aheadCount: 0,
-      behindCount: 0,
-      hasCommittedUnmergedChanges: false,
-      commits: [],
-      insertions: 0,
-      deletions: 0,
-      lineStatsComplete: true,
-      files: [],
-    },
-  };
-  return { ...base, ...overrides };
+    }),
+    ...overrides,
+  });
 }

@@ -7,6 +7,7 @@ import {
   jsonRpcEnvelopeSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import { codexAsyncQuestionSchema } from "./extension-kinds.js";
 
 const codexTurnStatusSchema = z.enum([
   "completed",
@@ -34,11 +35,13 @@ const codexPlanStepStatusSchema = z.enum([
 const codexThreadGoalStatusSchema = z.enum([
   "active",
   "paused",
+  "blocked",
+  "usageLimited",
   "budgetLimited",
   "complete",
 ]);
 
-const codexThreadGoalSchema = z
+export const codexThreadGoalSchema = z
   .object({
     objective: z.string(),
     status: codexThreadGoalStatusSchema,
@@ -322,6 +325,29 @@ export const codexPermissionsRequestApprovalParamsSchema = z.object({
   permissions: codexRequestPermissionsSchema,
 });
 
+const codexToolRequestUserInputOptionSchema = z.object({
+  label: z.string(),
+  description: z.string(),
+});
+
+const codexToolRequestUserInputQuestionSchema = z.object({
+  id: z.string(),
+  header: z.string(),
+  question: z.string(),
+  isSecret: z.boolean().default(false),
+  options: z
+    .array(codexToolRequestUserInputOptionSchema)
+    .nullable()
+    .default(null),
+});
+
+export const codexToolRequestUserInputParamsSchema = z.object({
+  threadId: z.string(),
+  turnId: z.string(),
+  itemId: z.string(),
+  questions: z.array(codexToolRequestUserInputQuestionSchema),
+});
+
 const codexThreadItemEnvelopeSchema = z
   .object({
     type: z.string(),
@@ -333,7 +359,7 @@ export const codexSubAgentActivityItemSchema = z
   .object({
     type: z.literal("subAgentActivity"),
     id: z.string(),
-    kind: z.enum(["started", "interacted", "interrupted"]),
+    kind: z.enum(["started", "interacted", "interrupted", "completed"]),
     agentThreadId: z.string(),
     agentPath: z.string(),
   })
@@ -341,6 +367,13 @@ export const codexSubAgentActivityItemSchema = z
 export type CodexSubAgentActivityItem = z.infer<
   typeof codexSubAgentActivityItemSchema
 >;
+
+export const codexAsyncQuestionItemSchema = z.object({
+  type: z.literal("agentMessage"),
+  id: z.string().min(1),
+  delivery: z.literal("async"),
+  questions: z.array(codexAsyncQuestionSchema).min(1),
+});
 
 export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
   z
@@ -363,6 +396,7 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
       id: z.string(),
       command: z.string(),
       cwd: z.string(),
+      processId: z.string().nullish(),
       status: codexToolReferenceStatusSchema,
       aggregatedOutput: z.string().nullable(),
       exitCode: z.number().nullable(),
@@ -432,9 +466,37 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
     .passthrough(),
   z
     .object({
+      type: z.literal("sleep"),
+      id: z.string(),
+      durationMs: z.number().int().nonnegative(),
+    })
+    .passthrough(),
+  z
+    .object({
       type: z.literal("imageView"),
       id: z.string(),
       path: z.string(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("imageGeneration"),
+      id: z.string(),
+      status: z.union([
+        codexToolReferenceStatusSchema,
+        z.literal("in_progress").transform(() => "inProgress" as const),
+      ]),
+      revisedPrompt: z.string().nullable(),
+      result: z.string(),
+      transparentBackground: z.boolean().nullish(),
+      failure: z
+        .object({
+          type: z.literal("usageLimitExceeded"),
+          limitId: z.string(),
+          resetsAt: z.number().nullable(),
+        })
+        .nullable(),
+      savedPath: z.string().optional(),
     })
     .passthrough(),
   z
@@ -476,11 +538,18 @@ const codexErrorHttpStatusSchema = z
   })
   .strip();
 
-const codexErrorInfoSchema = z.union([
+const knownCodexErrorInfoSchema = z.union([
   z.literal("contextWindowExceeded"),
+  z.literal("sessionBudgetExceeded"),
   z.literal("usageLimitExceeded"),
+  z.literal("rateLimitExceeded"),
+  z.literal("flexUnavailable"),
   z.literal("serverOverloaded"),
+  z.literal("modelNotFound"),
+  z.literal("policyCapacityUnavailable"),
   z.literal("cyberPolicy"),
+  z.literal("misalignmentPolicyViolation"),
+  z.literal("tooManyDenials"),
   z.object({ httpConnectionFailed: codexErrorHttpStatusSchema }),
   z.object({ responseStreamConnectionFailed: codexErrorHttpStatusSchema }),
   z.literal("internalServerError"),
@@ -499,7 +568,19 @@ const codexErrorInfoSchema = z.union([
   }),
   z.literal("other"),
 ]);
-export type CodexErrorInfo = z.infer<typeof codexErrorInfoSchema>;
+
+const unrecognizedCodexErrorInfoSchema = z
+  .union([z.string(), z.record(z.string(), z.unknown())])
+  .transform((value) => ({
+    unrecognized:
+      typeof value === "string" ? value : (Object.keys(value)[0] ?? "unknown"),
+  }));
+
+const codexErrorInfoSchema = z.union([
+  knownCodexErrorInfoSchema,
+  unrecognizedCodexErrorInfoSchema,
+]);
+export type CodexErrorInfo = z.output<typeof codexErrorInfoSchema>;
 
 const codexTurnErrorSchema = z
   .object({
@@ -509,13 +590,14 @@ const codexTurnErrorSchema = z
   })
   .passthrough();
 
-const codexTurnSchema = z
+export const codexTurnSchema = z
   .object({
     id: z.string(),
     status: codexTurnStatusSchema,
     error: codexTurnErrorSchema.nullable().optional(),
   })
   .passthrough();
+export type CodexTurn = z.infer<typeof codexTurnSchema>;
 
 const codexThreadSchema = z
   .object({
@@ -528,7 +610,8 @@ const codexTokenUsageBreakdownSchema = z
   .object({
     totalTokens: z.number(),
     inputTokens: z.number(),
-    cachedInputTokens: z.number(),
+    cachedInputTokens: z.number().nonnegative(),
+    cacheWriteInputTokens: z.number().nonnegative().optional(),
     outputTokens: z.number(),
     reasoningOutputTokens: z.number(),
   })
@@ -776,6 +859,7 @@ const codexRateLimitSnapshotUpdateSchema = z
     secondary: codexRateLimitWindowSchema.nullable().optional(),
     credits: codexCreditsSnapshotSchema.nullable().optional(),
     individualLimit: codexSpendControlLimitSnapshotSchema.nullable().optional(),
+    spendControlReached: z.boolean().nullable().optional(),
     planType: z.string().nullable().optional(),
     rateLimitReachedType: z.string().nullable().optional(),
   })
@@ -791,13 +875,24 @@ export interface CodexRateLimitSnapshot {
   secondary: z.output<typeof codexRateLimitWindowSchema> | null;
   credits: z.output<typeof codexCreditsSnapshotSchema> | null;
   individualLimit: z.output<typeof codexSpendControlLimitSnapshotSchema> | null;
+  spendControlReached: boolean | null;
   planType: string | null;
   rateLimitReachedType: string | null;
 }
 
 export const codexRateLimitReadResponseSchema = z
-  .object({ rateLimits: codexRateLimitSnapshotUpdateSchema })
-  .passthrough();
+  .object({
+    rateLimits: codexRateLimitSnapshotUpdateSchema,
+    rateLimitsByLimitId: z
+      .record(z.string(), codexRateLimitSnapshotUpdateSchema)
+      .nullable()
+      .optional(),
+  })
+  .passthrough()
+  .transform((response) => ({
+    rateLimits: response.rateLimits,
+    rateLimitsByLimitId: response.rateLimitsByLimitId ?? null,
+  }));
 
 export const codexHandledEventSchema = z.discriminatedUnion("method", [
   createCodexEventSchema(
@@ -982,6 +1077,24 @@ export const codexHandledEventSchema = z.discriminatedUnion("method", [
   ),
   createCodexEventSchema("deprecationNotice", codexWarningParamsSchema),
   createCodexEventSchema("configWarning", codexWarningParamsSchema),
+  createCodexEventSchema(
+    "warning",
+    z
+      .object({ threadId: z.string().nullable(), message: z.string() })
+      .passthrough(),
+  ),
+  createCodexEventSchema(
+    "mcpServer/startupStatus/updated",
+    z
+      .object({
+        threadId: z.string().nullable().optional(),
+        name: z.string().min(1),
+        status: z.enum(["starting", "ready", "failed", "cancelled"]),
+        error: z.string().nullable().optional(),
+        failureReason: z.string().nullable().optional(),
+      })
+      .passthrough(),
+  ),
 ]);
 export type CodexHandledEvent = z.infer<typeof codexHandledEventSchema>;
 type HandledCodexMethod = CodexHandledEvent["method"];

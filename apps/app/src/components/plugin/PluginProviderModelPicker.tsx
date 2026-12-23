@@ -1,3 +1,7 @@
+import {
+  reconcileServiceTier,
+  type ProviderOptionDescriptor,
+} from "@bb/domain";
 import { useCallback, useEffect, useMemo } from "react";
 import type {
   ExperimentalProviderModelPickerProps,
@@ -19,11 +23,6 @@ function selectionKey(value: ExperimentalProviderModelPickerValue): string {
   ].join("\0");
 }
 
-/**
- * Controlled SDK adapter over the same picker and selection controller used
- * by bb's composers. Provider previews stay inside ModelReasoningPicker; only
- * its verified, fully-resolved default is allowed across the public boundary.
- */
 export function PluginProviderModelPicker({
   value,
   onChange,
@@ -31,6 +30,7 @@ export function PluginProviderModelPicker({
   allowProviderChange = true,
   align = "start",
   disabled,
+  mixed = false,
   className,
 }: ExperimentalProviderModelPickerProps) {
   const resolvedRouting = useMemo(
@@ -45,7 +45,7 @@ export function PluginProviderModelPicker({
     initialReasoningLevel: value.reasoningLevel,
     initialServiceTier: value.serviceTier,
     resetKey: controlledKey,
-    resolveProviderRouting: () => resolvedRouting.query,
+    resolveProviderRouting: () => resolvedRouting.routing,
   });
 
   const emit = useCallback(
@@ -59,6 +59,7 @@ export function PluginProviderModelPicker({
 
   useEffect(() => {
     if (
+      mixed ||
       !controller.modelCatalogIsVerified ||
       controller.selectedModel.length === 0
     ) {
@@ -79,14 +80,25 @@ export function PluginProviderModelPicker({
     controller.selectedProviderId,
     controller.serviceTier,
     emit,
+    mixed,
   ]);
 
   const handleModelChange = useCallback(
     (model: string) => {
       if (!controller.modelCatalogIsVerified) return;
       controller.setSelectedModel(model);
+      if (mixed) {
+        onChange({
+          providerId: controller.selectedProviderId,
+          model,
+          reasoningLevel: controller.reasoningLevel,
+          ...(controller.serviceTier === undefined
+            ? {}
+            : { serviceTier: controller.serviceTier }),
+        });
+      }
     },
-    [controller],
+    [controller, mixed, onChange],
   );
   const handleReasoningChange = useCallback(
     (
@@ -104,8 +116,12 @@ export function PluginProviderModelPicker({
     },
     [controller, emit],
   );
-  const handleFastModeChange = useCallback(
-    (enabled: boolean) => {
+  const handleServiceTierChange = useCallback(
+    (
+      serviceTier: NonNullable<
+        ExperimentalProviderModelPickerValue["serviceTier"]
+      >,
+    ) => {
       if (
         !controller.modelCatalogIsVerified ||
         !controller.supportsServiceTier
@@ -116,7 +132,7 @@ export function PluginProviderModelPicker({
         providerId: controller.selectedProviderId,
         model: controller.selectedModel,
         reasoningLevel: controller.reasoningLevel,
-        serviceTier: enabled ? "fast" : "default",
+        serviceTier,
       });
     },
     [controller, emit],
@@ -127,13 +143,19 @@ export function PluginProviderModelPicker({
       model: string;
       reasoningLevel: ExperimentalProviderModelPickerValue["reasoningLevel"];
       supportsServiceTier: boolean;
+      serviceTierOptions: readonly ProviderOptionDescriptor[];
     }) => {
       emit({
         providerId: selection.providerId,
         model: selection.model,
         reasoningLevel: selection.reasoningLevel,
         ...(selection.supportsServiceTier && value.serviceTier !== undefined
-          ? { serviceTier: value.serviceTier }
+          ? {
+              serviceTier: reconcileServiceTier(
+                value.serviceTier,
+                selection.serviceTierOptions,
+              ),
+            }
           : {}),
       });
     },
@@ -161,14 +183,16 @@ export function PluginProviderModelPicker({
       formatModelLabel={formatModelLabel}
       reasoningValue={controller.reasoningLevel}
       reasoningOptions={controller.reasoningOptions}
+      reasoningIsLoading={controller.isLoadingReasoning}
       onReasoningChange={handleReasoningChange}
-      fastModeEnabled={controller.serviceTier === "fast"}
-      onFastModeChange={handleFastModeChange}
-      showFastModeToggle={controller.supportsServiceTier}
+      serviceTierValue={controller.serviceTier}
+      serviceTierOptions={controller.serviceTierOptions}
+      onServiceTierChange={handleServiceTierChange}
       serviceTierSupportByProvider={controller.serviceTierSupportByProvider}
       commandShortcutsEnabled={false}
       align={align}
       disabled={disabled}
+      mixed={mixed}
       className={className}
     />
   );

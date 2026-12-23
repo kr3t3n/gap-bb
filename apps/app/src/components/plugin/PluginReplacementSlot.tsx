@@ -4,6 +4,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import type { ExclusiveResolution } from "@/lib/plugin-replacement-preference";
 import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
 import { PluginSlotMount } from "./PluginSlotMount";
 
@@ -15,20 +16,10 @@ interface PluginReplacementRegistration {
 
 const PluginOwnerRendererContext = createContext<ReactNode>(null);
 
-/**
- * A module-stable component type whose content stays bound to the nearest
- * replacement instance. Live owner props flow through context instead of
- * changing the component identity plugins receive as `experimental_Original`.
- */
 function PluginOwnerRenderer() {
   return useContext(PluginOwnerRendererContext);
 }
 
-/**
- * Mount one exclusive provider with an instance-bound owner renderer.
- * `Original` bypasses resolution, so plugin delegation and crash fallback
- * cannot recurse into the selected provider.
- */
 export function PluginReplacementSlot<
   Registration extends PluginReplacementRegistration,
 >({
@@ -41,10 +32,13 @@ export function PluginReplacementSlot<
   children: (registration: Registration, Original: ComponentType) => ReactNode;
   onCrash?: (pluginId: string) => void;
   original: ReactNode;
-  replacement: ResolvedReplacement<Registration>;
+  replacement:
+    | ResolvedReplacement<Registration>
+    | ExclusiveResolution<Registration>;
   slotKind: string;
 }) {
-  if (replacement.kind === "owner") return original;
+  if (replacement.kind === "loading") return null;
+  if (replacement.kind !== "plugin") return original;
 
   const registration = replacement.registration;
   return (

@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import type { Folder, Label, Preset } from "../../shared/contract.js";
+import { errorMessage } from "../../shared/errors.js";
 import {
-  listAllTasks,
+  selectLabels,
+  selectMachines,
   useFolders,
   usePresets,
   useProjects,
@@ -14,27 +16,39 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-} from "@bb/shared-ui/select";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@bb/shared-ui/tabs";
-import { Button } from "@bb/shared-ui/button";
-import { Input } from "@bb/shared-ui/input";
-import { Icon } from "@bb/shared-ui/icon";
-import { cn } from "@bb/shared-ui/lib/utils";
-import { ConfirmDialog } from "../../components/confirm-dialog.js";
+} from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Icon } from "@/components/ui/icon";
+import { HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS } from "@/components/ui/hover-reveal";
+import { cn } from "@/lib/utils";
+import {
+  ConfirmDeleteDialog,
+  ConfirmDeleteDialogContent,
+} from "@/components/ui/confirm-delete-dialog";
 import {
   PERMISSION_LABELS,
-  PERMISSION_MODES,
   PresetDialog,
-  describeError,
   describePresetEnvironment,
   savePresetDraft,
   type PresetDraft,
 } from "./preset-dialog.js";
 import { ColorSwatchPicker, DEFAULT_COLOR } from "./shared.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
-// ---------------------------------------------------------------------------
-// Labels
-// ---------------------------------------------------------------------------
+function useActionError() {
+  const [error, setError] = useState<string | null>(null);
+  const run = async (action: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await action();
+    } catch (actionError) {
+      setError(errorMessage(actionError));
+    }
+  };
+  return { error, setError, run };
+}
 
 function LabelEditorRow({
   initialName,
@@ -51,6 +65,14 @@ function LabelEditorRow({
 }) {
   const [name, setName] = useState(initialName);
   const [color, setColor] = useState(initialColor);
+  const submit = () => {
+    void onSubmit(name.trim(), color).then(() => {
+      if (!onCancel) {
+        setName("");
+        setColor(DEFAULT_COLOR);
+      }
+    });
+  };
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Input
@@ -58,14 +80,9 @@ function LabelEditorRow({
         placeholder="Label name"
         onChange={(event) => setName(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && name.trim() !== "") {
+          if (isNonImeKey(event, "Enter") && name.trim() !== "") {
             event.preventDefault();
-            void onSubmit(name.trim(), color).then(() => {
-              if (!onCancel) {
-                setName("");
-                setColor(DEFAULT_COLOR);
-              }
-            });
+            submit();
           }
         }}
         className="h-7 w-44 text-xs"
@@ -76,14 +93,7 @@ function LabelEditorRow({
         variant="outline"
         className="h-7"
         disabled={name.trim() === ""}
-        onClick={() =>
-          void onSubmit(name.trim(), color).then(() => {
-            if (!onCancel) {
-              setName("");
-              setColor(DEFAULT_COLOR);
-            }
-          })
-        }
+        onClick={submit}
       >
         {submitLabel}
       </Button>
@@ -105,32 +115,23 @@ function LabelsSection() {
   );
   const projectId = selectedProjectId ?? projectList[0]?.id ?? null;
   const labels = useTasksQuery(
-    async (rpc) =>
-      projectId
-        ? (await rpc.call("listLabels", { projectId })).labels
-        : ([] as Label[]),
-    ["projects:changed"],
-    [projectId],
+    "listLabels",
+    { projectId: projectId ?? "" },
+    selectLabels,
+    { enabled: projectId !== null },
   );
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { error, run } = useActionError();
   const [confirmDelete, setConfirmDelete] = useState<{
     label: Label;
     usedBy: number;
   } | null>(null);
 
-  const run = async (action: () => Promise<unknown>) => {
-    setError(null);
-    try {
-      await action();
-    } catch (actionError) {
-      setError(describeError(actionError));
-    }
-  };
-
   const askDelete = (label: Label) =>
     run(async () => {
-      const tasks = await listAllTasks(rpc, { labelIds: [label.id] });
+      const { tasks } = await rpc.call("listAllTasks", {
+        labelIds: [label.id],
+      });
       setConfirmDelete({ label, usedBy: tasks.length });
     });
 
@@ -200,7 +201,10 @@ function LabelsSection() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="size-6 text-muted-foreground opacity-0 group-hover:opacity-100"
+                  className={cn(
+                    "size-6 text-muted-foreground opacity-0 group-hover:opacity-100",
+                    HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS,
+                  )}
                   aria-label={`Edit label ${label.name}`}
                   onClick={() => setEditingId(label.id)}
                 >
@@ -209,7 +213,10 @@ function LabelsSection() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="size-6 text-muted-foreground opacity-0 hover:text-destructive group-hover:opacity-100"
+                  className={cn(
+                    "size-6 text-muted-foreground opacity-0 hover:text-destructive group-hover:opacity-100",
+                    HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS,
+                  )}
                   aria-label={`Delete label ${label.name}`}
                   onClick={() => void askDelete(label)}
                 >
@@ -241,43 +248,42 @@ function LabelsSection() {
           {error}
         </p>
       ) : null}
-      <ConfirmDialog
+      <ConfirmDeleteDialog
+        className="max-w-sm"
         open={confirmDelete !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmDelete(null);
         }}
-        title={`Delete label “${confirmDelete?.label.name ?? ""}”?`}
-        description={
-          confirmDelete && confirmDelete.usedBy > 0
-            ? `Used by ${confirmDelete.usedBy} task${confirmDelete.usedBy > 1 ? "s" : ""} — removing it detaches them.`
-            : "This label isn't used by any tasks."
-        }
-        confirmLabel="Delete label"
-        onConfirm={() => {
-          const target = confirmDelete;
-          if (target) {
-            void run(() =>
-              rpc.call("deleteLabel", { labelId: target.label.id }),
-            );
-          }
-        }}
-      />
+      >
+        {confirmDelete ? (
+          <ConfirmDeleteDialogContent
+            title={`Delete label “${confirmDelete.label.name}”?`}
+            description={
+              confirmDelete.usedBy > 0
+                ? `Used by ${confirmDelete.usedBy} task${confirmDelete.usedBy > 1 ? "s" : ""} — removing it detaches them.`
+                : "This label isn't used by any tasks."
+            }
+            confirmLabel="Delete label"
+            pending={false}
+            size="sm"
+            onCancel={() => setConfirmDelete(null)}
+            onConfirm={() => {
+              setConfirmDelete(null);
+              void run(() =>
+                rpc.call("deleteLabel", { labelId: confirmDelete.label.id }),
+              );
+            }}
+          />
+        ) : null}
+      </ConfirmDeleteDialog>
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Presets
-// ---------------------------------------------------------------------------
-
 function PresetsSection() {
   const rpc = useTasksRpc();
   const presets = usePresets();
-  const machines = useTasksQuery(
-    async (rpc) => (await rpc.call("listMachines", {})).machines,
-    [],
-  );
-  // Keyed remount resets the dialog draft per open/target.
+  const machines = useTasksQuery("listMachines", {}, selectMachines);
   const [dialog, setDialog] = useState<{
     key: number;
     editing: Preset | null;
@@ -286,7 +292,6 @@ function PresetsSection() {
 
   const save = async (editing: Preset | null, draft: PresetDraft) => {
     await savePresetDraft(rpc, editing, draft);
-    presets.refresh();
   };
 
   return (
@@ -320,82 +325,79 @@ function PresetsSection() {
             </tr>
           </thead>
           <tbody className="divide-y divide-border-hairline">
-            {(presets.data ?? []).map((preset) => {
-              const permission = PERMISSION_MODES.find(
-                (mode) => mode === preset.permissionMode,
-              );
-              return (
-                <tr key={preset.id} className="group">
-                  <td className="px-3 py-2">
-                    <span className="flex items-center gap-2">
-                      <Icon
-                        name="Brain"
-                        className="size-3.5 text-muted-foreground"
-                      />
-                      {preset.name}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 text-muted-foreground">
-                    {preset.providerId}
-                  </td>
-                  <td className="px-3 py-2 font-mono text-xs text-muted-foreground">
-                    {preset.modelId}
-                  </td>
-                  <td className="px-3 py-2 text-muted-foreground">
-                    {preset.reasoningLevel}
-                  </td>
-                  <td className="px-3 py-2 text-muted-foreground">
-                    {preset.serviceTier ?? "—"}
-                  </td>
-                  <td className="px-3 py-2 text-muted-foreground">
-                    {permission
-                      ? PERMISSION_LABELS[permission]
-                      : preset.permissionMode}
-                  </td>
-                  <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
-                    {describePresetEnvironment(preset, machines.data ?? [])}
-                  </td>
-                  <td
-                    className="max-w-48 truncate px-3 py-2 text-xs text-muted-foreground"
-                    title={preset.instructions}
+            {(presets.data ?? []).map((preset) => (
+              <tr key={preset.id} className="group">
+                <td className="px-3 py-2">
+                  <span className="flex items-center gap-2">
+                    <Icon
+                      name="Bot"
+                      className="size-3.5 text-muted-foreground"
+                    />
+                    {preset.name}
+                  </span>
+                </td>
+                <td className="px-3 py-2 text-muted-foreground">
+                  {preset.providerId}
+                </td>
+                <td className="px-3 py-2 font-mono text-xs text-muted-foreground">
+                  {preset.modelId}
+                </td>
+                <td className="px-3 py-2 text-muted-foreground">
+                  {preset.reasoningLevel}
+                </td>
+                <td className="px-3 py-2 text-muted-foreground">
+                  {preset.serviceTier ?? "—"}
+                </td>
+                <td className="px-3 py-2 text-muted-foreground">
+                  {PERMISSION_LABELS[preset.permissionMode]}
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
+                  {describePresetEnvironment(preset, machines.data ?? [])}
+                </td>
+                <td
+                  className="max-w-48 truncate px-3 py-2 text-xs text-muted-foreground"
+                  title={preset.instructions}
+                >
+                  {preset.instructions === "" ? "—" : preset.instructions}
+                </td>
+                <td className="px-3 py-2">
+                  <span
+                    className={cn(
+                      "flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100",
+                      HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS,
+                    )}
                   >
-                    {preset.instructions === "" ? "—" : preset.instructions}
-                  </td>
-                  <td className="px-3 py-2">
-                    <span className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100">
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="size-6 text-muted-foreground"
-                        aria-label={`Edit preset ${preset.name}`}
-                        onClick={() =>
-                          setDialog({ key: Date.now(), editing: preset })
-                        }
-                      >
-                        <Icon name="Edit" className="size-3.5" />
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="size-6 text-muted-foreground hover:text-destructive"
-                        aria-label={`Delete preset ${preset.name}`}
-                        onClick={() => {
-                          setError(null);
-                          rpc
-                            .call("deletePreset", { presetId: preset.id })
-                            .then(() => presets.refresh())
-                            .catch((deleteError: unknown) =>
-                              setError(describeError(deleteError)),
-                            );
-                        }}
-                      >
-                        <Icon name="Trash2" className="size-3.5" />
-                      </Button>
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-6 text-muted-foreground"
+                      aria-label={`Edit preset ${preset.name}`}
+                      onClick={() =>
+                        setDialog({ key: Date.now(), editing: preset })
+                      }
+                    >
+                      <Icon name="Edit" className="size-3.5" />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-6 text-muted-foreground hover:text-destructive"
+                      aria-label={`Delete preset ${preset.name}`}
+                      onClick={() => {
+                        setError(null);
+                        rpc
+                          .call("deletePreset", { presetId: preset.id })
+                          .catch((deleteError: unknown) =>
+                            setError(errorMessage(deleteError)),
+                          );
+                      }}
+                    >
+                      <Icon name="Trash2" className="size-3.5" />
+                    </Button>
+                  </span>
+                </td>
+              </tr>
+            ))}
             {(presets.data ?? []).length === 0 ? (
               <tr>
                 <td
@@ -429,10 +431,6 @@ function PresetsSection() {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Folders
-// ---------------------------------------------------------------------------
-
 const ROOT_PARENT = "__root__";
 
 function FolderRow({
@@ -451,6 +449,9 @@ function FolderRow({
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
   const parentOptions = rootFolders.filter((entry) => entry.id !== folder.id);
+  const rename = () => {
+    void onRename(draftName.trim()).then(() => setRenaming(false));
+  };
 
   return (
     <div className="flex items-center gap-2 px-3 py-2">
@@ -462,11 +463,11 @@ function FolderRow({
             value={draftName}
             onChange={(event) => setDraftName(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && draftName.trim() !== "") {
+              if (isNonImeKey(event, "Enter") && draftName.trim() !== "") {
                 event.preventDefault();
-                void onRename(draftName.trim()).then(() => setRenaming(false));
+                rename();
               }
-              if (event.key === "Escape") setRenaming(false);
+              if (isNonImeKey(event, "Escape")) setRenaming(false);
             }}
             className="h-7 w-44 text-xs"
           />
@@ -475,9 +476,7 @@ function FolderRow({
             variant="outline"
             className="h-7"
             disabled={draftName.trim() === ""}
-            onClick={() =>
-              void onRename(draftName.trim()).then(() => setRenaming(false))
-            }
+            onClick={rename}
           >
             Save
           </Button>
@@ -545,29 +544,14 @@ function FoldersSection() {
   const rpc = useTasksRpc();
   const folders = useFolders();
   const projects = useProjects();
-  const [error, setError] = useState<string | null>(null);
+  const { error, setError, run } = useActionError();
   const [confirmDelete, setConfirmDelete] = useState<Folder | null>(null);
-  const folderList = folders.data ?? [];
-  // The sidebar nests folders one level deep, so only roots can be parents.
+  const folderList = useMemo(() => folders.data ?? [], [folders.data]);
   const rootFolders = useMemo(
     () => folderList.filter((folder) => folder.parentFolderId === null),
     [folderList],
   );
 
-  const run = async (action: () => Promise<unknown>) => {
-    setError(null);
-    try {
-      await action();
-    } catch (actionError) {
-      setError(describeError(actionError));
-    }
-  };
-
-  // The folder and project queries load independently, so the impact text
-  // waits for both rather than treating a still-loading project list as "no
-  // projects". A failed refresh keeps the previous rows in `data`, and those
-  // may be stale, so an error on either query also withholds the impact and
-  // blocks confirming until a refresh succeeds.
   const impactError = folders.error ?? projects.error;
   const impactReady =
     impactError === null &&
@@ -576,9 +560,6 @@ function FoldersSection() {
     projects.data !== undefined &&
     !projects.isLoading;
 
-  // Deleting a folder only unfiles what it held: the schema's ON DELETE SET
-  // NULL moves its projects and subfolders to the top level. Nothing else is
-  // removed, so the confirmation names the move rather than warning about loss.
   function describeDeleteImpact(folder: Folder): string {
     if (!impactReady) {
       return impactError !== null
@@ -643,57 +624,47 @@ function FoldersSection() {
           {error}
         </p>
       ) : null}
-      <ConfirmDialog
+      <ConfirmDeleteDialog
+        className="max-w-sm"
         open={confirmDelete !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmDelete(null);
         }}
-        title={`Delete folder “${confirmDelete?.name ?? ""}”?`}
-        description={confirmDelete ? describeDeleteImpact(confirmDelete) : ""}
-        confirmLabel="Delete folder"
-        confirmDisabled={!impactReady}
-        onConfirm={() => {
-          const target = confirmDelete;
-          if (target) {
-            void run(async () => {
-              const result = await rpc.call("deleteFolder", {
-                folderId: target.id,
+      >
+        {confirmDelete ? (
+          <ConfirmDeleteDialogContent
+            title={`Delete folder “${confirmDelete.name}”?`}
+            description={describeDeleteImpact(confirmDelete)}
+            confirmLabel="Delete folder"
+            pending={false}
+            confirmDisabled={!impactReady}
+            size="sm"
+            onCancel={() => setConfirmDelete(null)}
+            onConfirm={() => {
+              setConfirmDelete(null);
+              void run(async () => {
+                const result = await rpc.call("deleteFolder", {
+                  folderId: confirmDelete.id,
+                });
+                if (!result.deleted) {
+                  folders.refresh();
+                  projects.refresh();
+                  throw new Error(
+                    `Folder “${confirmDelete.name}” was already deleted.`,
+                  );
+                }
               });
-              if (!result.deleted) {
-                // Another client removed the folder first. The server publishes
-                // nothing in that case, so pull fresh rows and surface the
-                // conflict instead of reporting a silent success.
-                folders.refresh();
-                projects.refresh();
-                throw new Error(`Folder “${target.name}” was already deleted.`);
-              }
-            });
-          }
-        }}
-      />
+            }}
+          />
+        ) : null}
+      </ConfirmDeleteDialog>
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Panel
-// ---------------------------------------------------------------------------
-
-/**
- * Settings-ish management surface: labels, agent presets, and folders.
- *
- * The shell does not yet reserve a manage route or sidebar-footer slot, so
- * this is exported unmounted; when the shell grows one (e.g. a `manage`
- * subPath or a sidebar "Manage" button), render <ManagePanel /> there.
- */
-export function ManagePanel({ className }: { className?: string }) {
+export function ManagePanel() {
   return (
-    <div
-      className={cn(
-        "flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4",
-        className,
-      )}
-    >
+    <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
       <header className="space-y-1">
         <h2 className="text-base font-semibold">Manage</h2>
         <p className="text-sm text-muted-foreground">

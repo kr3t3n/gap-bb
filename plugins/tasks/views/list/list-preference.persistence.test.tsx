@@ -2,11 +2,11 @@
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { COMPACT_VIEWPORT_QUERY } from "@bb/shared-ui/hooks/use-compact-viewport";
+import { COMPACT_VIEWPORT_QUERY } from "@/components/ui/hooks/use-compact-viewport";
 import type { Task } from "../../shared/contract.js";
 import { LIST_PREFERENCE_STORAGE_KEY } from "./list-preference.js";
+import { labelsByProject, makeTask, rpcInput } from "../../test-fixtures.js";
 
-// Compact viewport so sort/filter menus render as clickable drawers in jsdom.
 window.matchMedia = (query: string) => ({
   matches: query === COMPACT_VIEWPORT_QUERY,
   media: query,
@@ -67,22 +67,16 @@ function task(
   priority: Task["priority"] = "none",
 ): Task {
   const prefix = projectId === PROJECT_A ? "ALP" : "BET";
-  return {
+  return makeTask({
     id: `01HZZZZZZZZZZZZZZZZZZZZT${projectId.slice(-2)}${number}`,
     projectId,
     number,
     key: `${prefix}-${number}`,
     title: `Task ${number}`,
-    description: "",
     status,
     priority,
-    dueDate: null,
-    parentTaskId: null,
     position: number,
-    createdAt: "2026-07-15T00:00:00.000Z",
-    updatedAt: "2026-07-15T00:00:00.000Z",
-    labelIds: [],
-  };
+  });
 }
 
 const tasksA = [
@@ -95,17 +89,14 @@ const tasksB = [task(PROJECT_B, 1, "todo"), task(PROJECT_B, 2, "in_progress")];
 
 function applyListFilters(
   tasks: Task[],
-  input: {
-    statuses?: readonly string[];
-    priorities?: readonly string[];
-  },
+  input: Record<string, unknown>,
 ): Task[] {
   let next = tasks;
-  if (input.statuses !== undefined && input.statuses.length > 0) {
+  if (Array.isArray(input.statuses) && input.statuses.length > 0) {
     const allowed = new Set(input.statuses);
     next = next.filter((item) => allowed.has(item.status));
   }
-  if (input.priorities !== undefined && input.priorities.length > 0) {
+  if (Array.isArray(input.priorities) && input.priorities.length > 0) {
     const allowed = new Set(input.priorities);
     next = next.filter((item) => allowed.has(item.priority));
   }
@@ -130,23 +121,22 @@ const labelsA = [
   },
 ];
 
-function baseRpc(overrides: Record<string, unknown> = {}) {
-  const listTasksCalls: unknown[] = [];
-  const rpc = {
+function baseRpc(
+  overrides: Record<string, unknown> = {},
+  listTasksCalls: Record<string, unknown>[] = [],
+) {
+  return {
     listProjects: () => ({ projects: [projectA, projectB] }),
     listFolders: () => ({ folders: [] }),
     listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({ projects: [] }),
-    listLabels: (input: { projectId: string }) => ({
-      labels: input.projectId === PROJECT_A ? labelsA : [],
+    listLabels: (input: unknown) => ({
+      labels: rpcInput(input).projectId === PROJECT_A ? labelsA : [],
     }),
-    listTasks: (input: {
-      projectId?: string | null;
-      activeOnly?: boolean;
-      statuses?: readonly string[];
-      priorities?: readonly string[];
-      labelIds?: readonly string[];
-    }) => {
+    labelsByProject: labelsByProject(labelsA),
+    listTaskCardMeta: () => ({ cards: [] }),
+    listAllTasks: (raw: unknown) => {
+      const input = rpcInput(raw);
       listTasksCalls.push(input);
       let tasks: Task[];
       if (input.activeOnly) {
@@ -168,10 +158,11 @@ function baseRpc(overrides: Record<string, unknown> = {}) {
         tasks = [...tasksA, ...tasksB];
       }
       let next = applyListFilters(tasks, input);
-      if (input.labelIds !== undefined) {
-        if (input.labelIds.length === 0) next = [];
+      const labelIds = input.labelIds;
+      if (Array.isArray(labelIds)) {
+        if (labelIds.length === 0) next = [];
         else {
-          const allowed = new Set(input.labelIds);
+          const allowed = new Set(labelIds);
           next = next.filter((item) =>
             item.labelIds.some((id) => allowed.has(id)),
           );
@@ -184,7 +175,6 @@ function baseRpc(overrides: Record<string, unknown> = {}) {
     listAttachments: () => ({ attachments: [] }),
     ...overrides,
   };
-  return Object.assign(rpc, { listTasksCalls });
 }
 
 function renderProject(projectId: string) {
@@ -207,6 +197,85 @@ async function selectSort(
 }
 
 describe("list filter/sort preference persistence", () => {
+  it("shows cached lists across project, all, and active navigation", async () => {
+    const registration = app.navPanels[0]!;
+    const Component = registration.component;
+    const rpc = baseRpc();
+    let suspendReads = false;
+    const slot = renderSlot(
+      registration,
+      { subPath: "all" },
+      {
+        rpc: {
+          ...rpc,
+          listAllTasks: (raw: unknown) =>
+            suspendReads ? new Promise<never>(() => {}) : rpc.listAllTasks(raw),
+        },
+      },
+    );
+    await slot.findByText("BET-1");
+    slot.lifecycle.rerender(<Component subPath="active" />);
+    await slot.findByText("ALP-9");
+    slot.lifecycle.rerender(<Component subPath={PROJECT_B} />);
+    await slot.findByText("BET-1");
+    slot.lifecycle.rerender(<Component subPath={PROJECT_A} />);
+    await slot.findByText("ALP-1");
+
+    suspendReads = true;
+    for (const [subPath, visible, absent] of [
+      ["all", "BET-1", "ALP-9"],
+      ["active", "ALP-9", "ALP-1"],
+      ["all", "BET-1", "ALP-9"],
+      [PROJECT_B, "BET-1", "ALP-1"],
+      [PROJECT_A, "ALP-1", "BET-1"],
+    ] as const) {
+      slot.lifecycle.rerender(<Component subPath={subPath} />);
+      await slot.findByText(visible);
+      expect(slot.queryByText(absent)).toBeNull();
+    }
+  });
+
+  it.each(["resolve", "reject"] as const)(
+    "hides the old scope while a destination request is pending and can %s",
+    async (outcome) => {
+      const registration = app.navPanels[0]!;
+      const Component = registration.component;
+      let resolveTasks!: (value: { tasks: Task[] }) => void;
+      let rejectTasks!: (error: Error) => void;
+      const pending = new Promise<{ tasks: Task[] }>((resolve, reject) => {
+        resolveTasks = resolve;
+        rejectTasks = reject;
+      });
+      const rpc = baseRpc();
+      const slot = renderSlot(
+        registration,
+        { subPath: PROJECT_A },
+        {
+          rpc: {
+            ...rpc,
+            listAllTasks: (raw: unknown) =>
+              rpcInput(raw).activeOnly ? pending : rpc.listAllTasks(raw),
+          },
+        },
+      );
+      await slot.findByText("ALP-1");
+      slot.lifecycle.rerender(<Component subPath="active" />);
+      expect(slot.queryByText("ALP-1")).toBeNull();
+      expect(slot.queryByText("ALP-9")).toBeNull();
+      expect(slot.queryByText("Couldn't load tasks")).toBeNull();
+
+      if (outcome === "resolve") {
+        resolveTasks({ tasks: [task(PROJECT_A, 9, "in_progress")] });
+        await slot.findByText("ALP-9");
+      } else {
+        rejectTasks(new Error("Destination request failed"));
+        await slot.findByText("Couldn't load tasks");
+        expect(slot.getByText("Destination request failed")).toBeDefined();
+      }
+      expect(slot.queryByText("ALP-1")).toBeNull();
+    },
+  );
+
   it("restores sort and filters after unmount (navigation / remount)", async () => {
     const registration = app.navPanels[0]!;
     const slot = renderSlot(
@@ -223,7 +292,6 @@ describe("list filter/sort preference persistence", () => {
       ),
     );
 
-    // Filter to done only via the Status chip.
     fireEvent.click(slot.getByRole("button", { name: /^Status/ }));
     const doneOption = await slot.findByRole("menuitemcheckbox", {
       name: /Done/,
@@ -247,11 +315,9 @@ describe("list filter/sort preference persistence", () => {
     expect(
       remounted.getByRole("button", { name: /Sort/ }).textContent,
     ).toContain("Priority");
-    // Active status filter is reflected on the chip label.
     expect(
       remounted.getByRole("button", { name: /^Status/ }).textContent,
     ).toContain("Done");
-    // Only done task remains visible for project A.
     expect(remounted.queryByText("ALP-1")).toBeNull();
     expect(remounted.queryByText("ALP-2")).toBeNull();
     expect(remounted.getByText("ALP-3")).toBeDefined();
@@ -279,7 +345,6 @@ describe("list filter/sort preference persistence", () => {
       { rpc: baseRpc() },
     );
     await slotB.findByText("BET-1");
-    // Project B still defaults to manual.
     expect(
       slotB.getByRole("button", { name: /Sort/ }).textContent,
     ).not.toContain("Priority");
@@ -307,7 +372,6 @@ describe("list filter/sort preference persistence", () => {
 
   it("remembers an explicit clear across remount", async () => {
     const registration = app.navPanels[0]!;
-    // Seed a preference, then clear via UI.
     window.localStorage.setItem(
       LIST_PREFERENCE_STORAGE_KEY,
       JSON.stringify({
@@ -348,7 +412,6 @@ describe("list filter/sort preference persistence", () => {
     expect(
       remounted.getByRole("button", { name: /Sort/ }).textContent,
     ).toContain("Priority");
-    // Filters cleared; sort still priority because Clear only resets filters.
     expect(remounted.getByText("ALP-2")).toBeDefined();
   });
 
@@ -364,7 +427,6 @@ describe("list filter/sort preference persistence", () => {
         "Priority",
       ),
     );
-    // Session still applies sort even though nothing was persisted.
     expect(slot.getByText("ALP-2")).toBeDefined();
   });
 
@@ -384,7 +446,7 @@ describe("list filter/sort preference persistence", () => {
       { subPath: "active" },
       {
         rpc: baseRpc({
-          listTasks: () => ({
+          listAllTasks: () => ({
             tasks: [task(PROJECT_A, 9, "in_progress", "high")],
           }),
         }),
@@ -396,7 +458,7 @@ describe("list filter/sort preference persistence", () => {
     ).not.toContain("Priority");
   });
 
-  it("persists priority and label filters and sends resolved label ids", async () => {
+  it("persists priority and label filters and filters the list with them", async () => {
     const registration = app.navPanels[0]!;
     const rpc = baseRpc();
     const slot = renderSlot(registration, { subPath: PROJECT_A }, { rpc });
@@ -407,6 +469,10 @@ describe("list filter/sort preference persistence", () => {
       await slot.findByRole("menuitemcheckbox", { name: /Urgent/ }),
     );
     pageKeyboardEscape(slot);
+
+    await waitFor(() => expect(slot.queryByText("ALP-1")).toBeNull());
+    expect(slot.getByText("ALP-2")).toBeTruthy();
+    await waitFor(() => expect(slot.queryByText("ALP-3")).toBeNull());
 
     fireEvent.click(slot.getByRole("button", { name: /^Label/ }));
     fireEvent.click(await slot.findByRole("menuitemcheckbox", { name: /Bug/ }));
@@ -424,21 +490,7 @@ describe("list filter/sort preference persistence", () => {
       ]);
     });
 
-    await waitFor(() => {
-      const withLabels = rpc.listTasksCalls.filter(
-        (call): call is { labelIds?: string[]; priorities?: string[] } =>
-          typeof call === "object" && call !== null,
-      );
-      expect(
-        withLabels.some(
-          (call) =>
-            Array.isArray(call.labelIds) &&
-            call.labelIds.includes(LABEL_BUG) &&
-            Array.isArray(call.priorities) &&
-            call.priorities.includes("urgent"),
-        ),
-      ).toBe(true);
-    });
+    await waitFor(() => expect(slot.queryByText("ALP-2")).toBeNull());
 
     slot.lifecycle.unmount();
     const remounted = renderSlot(
@@ -472,24 +524,17 @@ describe("list filter/sort preference persistence", () => {
         },
       }),
     );
-    const rpc = baseRpc();
-    const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_A }, { rpc });
+    const slot = renderSlot(
+      app.navPanels[0]!,
+      { subPath: PROJECT_A },
+      {
+        rpc: baseRpc(),
+      },
+    );
     await slot.findByRole("button", { name: /^Label/ });
     expect(slot.getByRole("button", { name: /^Label/ }).textContent).toContain(
       "DeletedLabel",
     );
-    await waitFor(() => {
-      expect(
-        rpc.listTasksCalls.some(
-          (call) =>
-            typeof call === "object" &&
-            call !== null &&
-            Array.isArray((call as { labelIds?: unknown }).labelIds) &&
-            (call as { labelIds: unknown[] }).labelIds.length === 0,
-        ),
-      ).toBe(true);
-    });
-    // Empty labelIds filter yields no rows (not the full unfiltered list).
     await waitFor(() => {
       expect(slot.queryByText("ALP-1")).toBeNull();
       expect(slot.queryByText("ALP-2")).toBeNull();

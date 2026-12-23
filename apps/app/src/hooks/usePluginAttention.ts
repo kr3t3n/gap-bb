@@ -1,13 +1,12 @@
-import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
+import type { PluginShellSummary } from "@bb/server-contract";
 
-/**
- * Enabled plugins that are not running and need the user to act: an
- * `engines.bb` mismatch after a bb upgrade, a factory crash, or a deleted
- * plugin directory. `needs-configuration` and `degraded` have their own
- * in-product prompts, so they do not count (#1915).
- */
+type PluginAttentionSubject = Pick<
+  PluginShellSummary,
+  "id" | "name" | "enabled" | "status" | "statusDetail"
+>;
+
 export function pluginNeedsAttention(
-  plugin: Pick<PluginListItem, "enabled" | "status">,
+  plugin: Pick<PluginAttentionSubject, "enabled" | "status">,
 ): boolean {
   return (
     plugin.enabled &&
@@ -17,15 +16,14 @@ export function pluginNeedsAttention(
   );
 }
 
-export function pluginsNeedingAttention(
-  plugins: readonly PluginListItem[],
-): PluginListItem[] {
+export function pluginsNeedingAttention<T extends PluginAttentionSubject>(
+  plugins: readonly T[],
+): T[] {
   return plugins.filter(pluginNeedsAttention);
 }
 
-/** Tooltip / accessible name for the sidebar warning glyph. */
 export function pluginAttentionLabel(
-  plugins: readonly PluginListItem[],
+  plugins: readonly PluginAttentionSubject[],
 ): string {
   if (plugins.length !== 1) return `${plugins.length} plugins are not running`;
   const [plugin] = plugins;

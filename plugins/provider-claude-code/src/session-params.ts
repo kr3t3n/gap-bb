@@ -1,16 +1,12 @@
-/**
- * Claude Code session parameter mapping: canonical Provider Bridge Protocol
- * session and turn params in, the bridge's internal session-construction and
- * turn params out.
- */
-
 import {
   jsonValueSchema,
   removeCommandMentionsFromPromptInput,
+  type BridgeMcpServer,
   type DynamicTool,
   type InstructionMode,
   type PromptInput,
   type ReasoningLevel,
+  type ServiceTier,
   type RuntimePermissionPolicy,
   buildShellEnvOverrides,
 } from "@get-bb/plugin-sdk/provider-bridge";
@@ -33,11 +29,6 @@ interface ClaudeSkillConfigParams {
   plugins: ClaudeLocalPluginConfig[];
 }
 
-/**
- * A staged skill root in Claude's native form. The canonical
- * `skills/configure` payload is mapped onto this by the bridge; Claude loads
- * each one as a local plugin.
- */
 export interface ClaudeCodeSkillRoot {
   id: string;
   localPluginPath: string;
@@ -51,12 +42,6 @@ function buildAdditionalWorkspaceWriteRootsParams(
     : undefined;
 }
 
-/**
- * Injected skill roots load as local plugins only. Never pass the SDK `skills`
- * option here: it is a session-wide allowlist, so listing the injected skills
- * would hide and reject every other skill the user has installed (~/.claude,
- * plugins, built-ins). Plugin skills are enabled by CLI defaults.
- */
 function buildClaudeSkillConfigParams(
   skillRoots: readonly ClaudeCodeSkillRoot[] | undefined,
 ): ClaudeSkillConfigParams | undefined {
@@ -65,20 +50,13 @@ function buildClaudeSkillConfigParams(
   }
 
   return {
-    plugins: skillRoots.map(
-      (skillRoot): ClaudeLocalPluginConfig => ({
-        type: "local",
-        path: skillRoot.localPluginPath,
-      }),
-    ),
+    plugins: skillRoots.map((skillRoot): ClaudeLocalPluginConfig => ({
+      type: "local",
+      path: skillRoot.localPluginPath,
+    })),
   };
 }
 
-/**
- * The session config bag is claude-code-internal (this module encodes it, the
- * bridge decodes it), so env overrides travel as a plain map under the
- * bridge's own `envVars` key — filtered through the shared name-safety guard.
- */
 function buildClaudeCodeConfig(
   envVars?: Record<string, string>,
 ): Record<string, unknown> | undefined {
@@ -89,19 +67,20 @@ function buildClaudeCodeConfig(
   return Object.keys(overrides).length > 0 ? { envVars: overrides } : undefined;
 }
 
-/**
- * The execution-option subset the Claude session mapping reads. Structurally
- * satisfied by the adapter's `ProviderExecutionContext`; the bridge's
- * canonical handlers assemble it from the canonical wire options plus the
- * decoded `providerOptions` bag.
- */
 export type ClaudeSessionExecutionOptions = RuntimePermissionPolicy & {
   model?: string | undefined;
   reasoningLevel?: ReasoningLevel | undefined;
+  serviceTier?: ServiceTier | undefined;
   instructions?: string | undefined;
   envVars?: Record<string, string> | undefined;
   claudeCodePermissionMode?: "plan" | undefined;
   workflowsEnabled: boolean;
+  chromeEnabled: boolean;
+  disable1MContext: boolean;
+  artifactsEnabled: boolean;
+  sandboxEnabled: boolean;
+  fullAccessApprovalsEnabled: boolean;
+  commandDescriptionsEnabled: boolean;
   memoryEnabled?: boolean | undefined;
   providerSubagentsEnabled?: boolean | undefined;
   skillRoots?: readonly ClaudeCodeSkillRoot[] | undefined;
@@ -116,17 +95,13 @@ function resolveClaudeSessionPermissionMode(
 interface BuildInternalSessionParamsArgs {
   additionalWorkspaceWriteRoots: readonly string[];
   cwd: string;
-  disallowedTools?: readonly string[] | undefined;
   dynamicTools?: readonly DynamicTool[] | undefined;
+  mcpServers?: readonly BridgeMcpServer[] | undefined;
   instructionMode: InstructionMode;
   options: ClaudeSessionExecutionOptions;
   threadId: string;
 }
 
-/**
- * The bridge's session-construction params, minus the resume/fork identity
- * fields the callers spread in.
- */
 function buildInternalSessionParams(
   args: BuildInternalSessionParamsArgs,
 ): Record<string, unknown> {
@@ -163,48 +138,43 @@ function buildInternalSessionParams(
     ...(args.options.reasoningLevel
       ? { reasoningLevel: args.options.reasoningLevel }
       : {}),
+    serviceTier: args.options.serviceTier ?? "default",
     workflowsEnabled: args.options.workflowsEnabled,
+    chromeEnabled: args.options.chromeEnabled,
+    disable1MContext: args.options.disable1MContext,
+    artifactsEnabled: args.options.artifactsEnabled,
+    sandboxEnabled: args.options.sandboxEnabled,
+    fullAccessApprovalsEnabled: args.options.fullAccessApprovalsEnabled,
+    commandDescriptionsEnabled: args.options.commandDescriptionsEnabled,
     memoryEnabled: args.options.memoryEnabled,
     providerSubagentsEnabled: args.options.providerSubagentsEnabled,
     ...(dynamicTools && dynamicTools.length > 0 ? { dynamicTools } : {}),
-    ...(args.disallowedTools && args.disallowedTools.length > 0
-      ? { disallowedTools: [...args.disallowedTools] }
+    ...(args.mcpServers && args.mcpServers.length > 0
+      ? { mcpServers: [...args.mcpServers] }
       : {}),
   };
 }
 
-// ---------------------------------------------------------------------------
-// Wire options → internal session params
-// ---------------------------------------------------------------------------
-
-/**
- * Claude-flavored knobs riding `options.providerOptions` on the canonical
- * wire. The generic bridge-protocol adapter packs every provider-flavored
- * execution-context field there; only this bridge interprets the bag.
- */
 const claudeProviderOptionsSchema = z
   .object({
     claudeCodePermissionMode: z.literal("plan").optional(),
     workflowsEnabled: z.boolean().optional(),
+    chromeEnabled: z.boolean().optional(),
+    disable1MContext: z.boolean().optional(),
+    artifactsEnabled: z.boolean().optional(),
+    sandboxEnabled: z.boolean().optional(),
+    fullAccessApprovalsEnabled: z.boolean().optional(),
+    commandDescriptionsEnabled: z.boolean().optional(),
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
-    /**
-     * Environment-level extra write roots. Rides the opaque provider-options
-     * bag (packed by the registry) because the canonical wire has no core
-     * field for it — same delivery as the ACP launch spec.
-     */
     additionalWorkspaceWriteRoots: z.array(z.string()).optional(),
   })
   .passthrough();
 
-/**
- * The canonical execution-option subset the mapping reads. Structurally
- * satisfied by the canonical wire options (`bridgeExecutionOptionsSchema`
- * output).
- */
 type ClaudeCanonicalExecutionOptions = RuntimePermissionPolicy & {
   model?: string | undefined;
   reasoningLevel?: ReasoningLevel | undefined;
+  serviceTier?: ServiceTier | undefined;
   instructions?: string | undefined;
   envVars?: Record<string, string> | undefined;
   providerOptions?: Record<string, unknown> | undefined;
@@ -216,56 +186,44 @@ interface BuildClaudeSessionParamsArgs {
   options: ClaudeCanonicalExecutionOptions;
   instructionMode: InstructionMode;
   dynamicTools?: readonly DynamicTool[] | undefined;
-  disallowedTools?: readonly string[] | undefined;
-  /**
-   * Skill roots latched by the canonical `skills/configure` request. Session
-   * params never carry them: the process-scoped catalog is configured once and
-   * applies to every session the bridge builds afterwards.
-   */
+  mcpServers?: readonly BridgeMcpServer[] | undefined;
   skillRoots?: readonly ClaudeCodeSkillRoot[] | undefined;
 }
 
-/**
- * The bridge's session-construction params, built from the canonical Provider
- * Bridge Protocol session params. Skill roots come from the process-scoped
- * `skills/configure` latch rather than the session options; the daemon's extra
- * workspace write roots ride the providerOptions bag. A missing providerOptions
- * bag falls back to the provider defaults (workflows off, mock CLI traffic
- * disabled).
- */
 export function buildClaudeSessionParams(
   args: BuildClaudeSessionParamsArgs,
 ): Record<string, unknown> {
   const providerOptions = claudeProviderOptionsSchema.parse(
     args.options.providerOptions ?? {},
   );
+  const config = buildClaudeCodeConfig(args.options.envVars);
   return buildInternalSessionParams({
     additionalWorkspaceWriteRoots:
       providerOptions.additionalWorkspaceWriteRoots ?? [],
     cwd: args.cwd,
-    disallowedTools: args.disallowedTools,
     dynamicTools: args.dynamicTools,
+    mcpServers: args.mcpServers,
     instructionMode: args.instructionMode,
     threadId: args.threadId,
-    // Spread preserves the correlated permission-policy union; the decoded
-    // provider-flavored knobs override their canonical-wire placement.
     options: {
       ...args.options,
       skillRoots: args.skillRoots,
       claudeCodePermissionMode: providerOptions.claudeCodePermissionMode,
       workflowsEnabled: providerOptions.workflowsEnabled ?? false,
+      chromeEnabled: providerOptions.chromeEnabled ?? false,
+      disable1MContext: providerOptions.disable1MContext ?? false,
+      artifactsEnabled: providerOptions.artifactsEnabled ?? false,
+      sandboxEnabled: providerOptions.sandboxEnabled ?? true,
+      fullAccessApprovalsEnabled:
+        providerOptions.fullAccessApprovalsEnabled ?? false,
+      commandDescriptionsEnabled:
+        providerOptions.commandDescriptionsEnabled ?? false,
       memoryEnabled: providerOptions.memoryEnabled,
       providerSubagentsEnabled: providerOptions.providerSubagentsEnabled,
     },
   });
 }
 
-/**
- * Plan mode is delivered as a session option, not as prompt text: the Claude
- * CLI would treat a literal `/plan` in the prompt as a second, redundant
- * command, so the mention that opened plan mode is stripped before the input
- * reaches the SDK.
- */
 function stripClaudePlanCommandMentions(args: {
   input: readonly PromptInput[];
   claudeCodePermissionMode: "plan" | undefined;
@@ -287,18 +245,13 @@ interface BuildClaudeTurnParamsArgs {
   options: ClaudeCanonicalExecutionOptions;
 }
 
-/**
- * The bridge's internal turn params, built from the canonical turn params.
- * Live-setting knobs stay undefined when the providerOptions bag omits them,
- * which the bridge's per-turn settings reconciliation reads as "keep the
- * session's current value".
- */
 export function buildClaudeTurnParams(
   args: BuildClaudeTurnParamsArgs,
 ): Record<string, unknown> {
   const providerOptions = claudeProviderOptionsSchema.parse(
     args.options.providerOptions ?? {},
   );
+  const config = buildClaudeCodeConfig(args.options.envVars);
   return {
     threadId: args.threadId,
     providerThreadId: args.providerThreadId,
@@ -313,9 +266,23 @@ export function buildClaudeTurnParams(
     ...(args.options.reasoningLevel
       ? { reasoningLevel: args.options.reasoningLevel }
       : {}),
+    ...(args.options.serviceTier !== undefined
+      ? { serviceTier: args.options.serviceTier }
+      : {}),
     workflowsEnabled: providerOptions.workflowsEnabled,
+    chromeEnabled: providerOptions.chromeEnabled,
+    disable1MContext: providerOptions.disable1MContext,
+    artifactsEnabled: providerOptions.artifactsEnabled,
+    sandboxEnabled: providerOptions.sandboxEnabled,
+    fullAccessApprovalsEnabled: providerOptions.fullAccessApprovalsEnabled,
+    commandDescriptionsEnabled: providerOptions.commandDescriptionsEnabled,
     memoryEnabled: providerOptions.memoryEnabled,
     providerSubagentsEnabled: providerOptions.providerSubagentsEnabled,
+    ...(config ? { config } : {}),
+    permissionMode: toClaudePermissionMode(args.options),
+    permissionScope: args.options.permissionScope,
+    additionalWorkspaceWriteRoots:
+      providerOptions.additionalWorkspaceWriteRoots ?? [],
     permissionEscalation: args.options.permissionEscalation,
     ...(providerOptions.claudeCodePermissionMode !== undefined
       ? { claudeCodePermissionMode: providerOptions.claudeCodePermissionMode }

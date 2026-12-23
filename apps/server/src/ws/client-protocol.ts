@@ -1,7 +1,10 @@
-import { clientMessageSchema, type PongMessage } from "@bb/domain";
-import { decodeSocketPayload } from "./decode-payload.js";
+import {
+  clientMessageSchema,
+  realtimeSubscriptionTargetKey,
+  type PongMessage,
+} from "@bb/domain";
+import { parseSocketMessage } from "./decode-payload.js";
 import type { NotificationHub } from "./hub.js";
-import type { WatchInterestCoordinator } from "./watch-interests.js";
 
 const PONG_MESSAGE: PongMessage = { type: "pong" };
 
@@ -18,44 +21,40 @@ export function onClientSocketOpen(
 }
 
 export function onClientSocketMessage(
-  deps: {
-    hub: NotificationHub;
-    watchInterests: Pick<
-      WatchInterestCoordinator,
-      "subscribe" | "unsubscribe" | "releaseSocket"
-    >;
-  },
+  hub: NotificationHub,
   socket: ClientSocket,
   raw: unknown,
 ): void {
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(decodeSocketPayload(raw));
-  } catch {
-    socket.close(1008, "invalid-message");
+  const parsed = parseSocketMessage(socket, raw, clientMessageSchema);
+  if (parsed === null) {
     return;
   }
-
-  const result = clientMessageSchema.safeParse(decoded);
-  if (!result.success) {
-    socket.close(1008, "invalid-message");
-    return;
-  }
-  const parsed = result.data;
 
   switch (parsed.type) {
     case "subscribe":
-      deps.hub.subscribe(socket, parsed.target);
-      deps.watchInterests.subscribe(socket, parsed.target);
+      for (const target of parsed.targets ??
+        (parsed.target ? [parsed.target] : [])) {
+        hub.subscribe(
+          socket,
+          target,
+          parsed.timelineTags === undefined
+            ? undefined
+            : (parsed.timelineTags[realtimeSubscriptionTargetKey(target)] ??
+                null),
+        );
+      }
       break;
     case "unsubscribe":
-      deps.hub.unsubscribe(socket, parsed.target);
-      deps.watchInterests.unsubscribe(socket, parsed.target);
+      for (const target of parsed.targets ??
+        (parsed.target ? [parsed.target] : [])) {
+        hub.unsubscribe(socket, target);
+      }
       break;
     case "ping":
-      // Liveness probe (browsers cannot send WebSocket-level pings). Answered
-      // on this socket only; nothing is broadcast and no state is touched.
       socket.send(JSON.stringify(PONG_MESSAGE));
+      break;
+    case "visibility":
+      hub.setClientVisible(socket, parsed.visible);
       break;
     default: {
       const _exhaustive: never = parsed;
@@ -65,12 +64,8 @@ export function onClientSocketMessage(
 }
 
 export function onClientSocketClose(
-  deps: {
-    hub: NotificationHub;
-    watchInterests: Pick<WatchInterestCoordinator, "releaseSocket">;
-  },
+  hub: NotificationHub,
   socket: ClientSocket,
 ): void {
-  deps.watchInterests.releaseSocket(socket);
-  deps.hub.unregisterClient(socket);
+  hub.unregisterClient(socket);
 }

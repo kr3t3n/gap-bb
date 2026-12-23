@@ -13,10 +13,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@bb/shared-ui/dialog";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { RemotePathBrowser } from "@/components/dialogs/RemotePathBrowser";
+import { LazyRemotePathBrowser } from "@/components/dialogs/LazyRemotePathBrowser";
 import { useAddProjectSource } from "@/hooks/mutations/project-mutations";
 import {
   isHostPathMissing,
@@ -25,12 +26,11 @@ import {
 import { useHostCloneDefaultPath } from "@/hooks/queries/host-queries";
 import { BbHttpError } from "@bb/sdk/browser";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 export interface ProjectMachineSetupDialogTarget {
   projectId: string;
   projectName: string;
-  /** The project's git remote anchor. Null (non-git project) hides the clone
-   * option — only "use an existing folder" remains, without radio chrome. */
   gitRemoteUrl: string | null;
   hostId: string;
   hostName: string;
@@ -44,16 +44,9 @@ export interface ProjectMachineSetupCompletion {
 interface ProjectMachineSetupDialogProps {
   target: ProjectMachineSetupDialogTarget | null;
   onOpenChange: (open: boolean) => void;
-  /** Fires after the source is created (source queries already invalidated).
-   * The caller closes the dialog and moves the composer onto the machine. */
   onComplete: (completion: ProjectMachineSetupCompletion) => void;
 }
 
-/**
- * Guided one-time "Set up <project> on <machine>" flow (multi-machine plan
- * §4.2, Mockup B): clone from the project remote onto the target daemon, or
- * point at a checkout that already exists there.
- */
 export function ProjectMachineSetupDialog({
   target,
   onOpenChange,
@@ -61,8 +54,6 @@ export function ProjectMachineSetupDialog({
 }: ProjectMachineSetupDialogProps) {
   const addSource = useAddProjectSource();
   const targetKey = target ? `${target.projectId}:${target.hostId}` : null;
-  // The mutation outlives the keyed content so the dialog can refuse to
-  // dismiss mid-clone; clear stale results when the target changes.
   const resetAddSource = addSource.reset;
   useEffect(() => {
     resetAddSource();
@@ -71,8 +62,6 @@ export function ProjectMachineSetupDialog({
     <Dialog
       open={target !== null}
       onOpenChange={(open) => {
-        // A clone in flight keeps the dialog open — it reports progress and
-        // its completion moves the composer onto the machine.
         if (!open && addSource.isPending) return;
         onOpenChange(open);
       }}
@@ -111,7 +100,6 @@ function ProjectMachineSetupDialogContent({
   const [option, setOption] = useState<SetupOption>(
     hasRemote ? "clone" : "folder",
   );
-  // Null means "use the host's default destination"; set once the user edits.
   const [customClonePath, setCustomClonePath] = useState<string | null>(null);
   const [isEditingClonePath, setIsEditingClonePath] = useState(false);
   const [clonePathDraft, setClonePathDraft] = useState("");
@@ -224,10 +212,10 @@ function ProjectMachineSetupDialogContent({
         placeholder={defaultClonePathQuery.data ?? "/path/to/checkout"}
         onChange={(event) => setClonePathDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (isNonImeKey(event, "Enter")) {
             event.preventDefault();
             commitClonePathEdit();
-          } else if (event.key === "Escape") {
+          } else if (isNonImeKey(event, "Escape")) {
             event.preventDefault();
             setIsEditingClonePath(false);
           }
@@ -246,20 +234,26 @@ function ProjectMachineSetupDialogContent({
       </Button>
     </div>
   ) : (
-    <p className="break-all text-xs text-muted-foreground">
-      into <span className="text-foreground">{clonePath ?? "…"}</span>{" "}
-      <button
+    <div className="flex items-start gap-2">
+      <p className="min-w-0 flex-1 break-all text-xs text-muted-foreground">
+        into <span className="text-foreground">{clonePath ?? "…"}</span>
+      </p>
+      <Button
         type="button"
-        className="text-primary hover:underline disabled:opacity-50"
+        variant="outline"
+        size="sm"
+        className="h-6 shrink-0 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3.5"
+        aria-label="Change clone destination"
         disabled={pending}
         onClick={() => {
           setClonePathDraft(clonePath ?? "");
           setIsEditingClonePath(true);
         }}
       >
-        change
-      </button>
-    </p>
+        <Icon name="FolderEdit" />
+        Change
+      </Button>
+    </div>
   );
 
   return (
@@ -306,7 +300,7 @@ function ProjectMachineSetupDialogContent({
           </div>
         ) : null}
         {option === "folder" ? (
-          <RemotePathBrowser
+          <LazyRemotePathBrowser
             hostId={target.hostId}
             allowCreateFolder={false}
             onDirectoryChange={(directory) => {
@@ -318,7 +312,12 @@ function ProjectMachineSetupDialogContent({
         ) : null}
         {pending && option === "clone" ? (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Icon name="Spinner" className="size-4 shrink-0 animate-spin" />
+            <ActivityMotion
+              motion="spin"
+              icon="Spinner"
+              className="shrink-0"
+              iconClassName="size-4"
+            />
             Cloning onto {target.hostName}… This can take a while.
           </p>
         ) : null}
@@ -387,7 +386,7 @@ function SetupOptionCard({
       }}
       onKeyDown={(event) => {
         if (disabled) return;
-        if (event.key === " " || event.key === "Enter") {
+        if (event.key === " " || isNonImeKey(event, "Enter")) {
           event.preventDefault();
           onSelect();
         }
@@ -400,9 +399,7 @@ function SetupOptionCard({
           selected ? "border-primary" : "border-muted-foreground",
         )}
       >
-        {selected ? (
-          <span className="size-2 rounded-full bg-primary" />
-        ) : null}
+        {selected ? <span className="size-2 rounded-full bg-primary" /> : null}
       </span>
       <div className="min-w-0 flex-1 space-y-1">
         <p className="text-sm font-medium">{title}</p>

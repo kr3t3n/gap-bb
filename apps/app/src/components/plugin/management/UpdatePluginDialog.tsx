@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { PluginApplyUpdateRequest } from "@bb/server-contract";
 import { UPDATE_ACTION_ICON } from "@bb/domain/update-state";
 import { Button } from "@bb/shared-ui/button";
 import {
@@ -10,18 +10,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@bb/shared-ui/dialog";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
-import { appToast } from "@/components/ui/app-toast.js";
+import { usePluginNotificationAction } from "@/components/plugin/PluginNotificationDescription";
+import { appToast } from "@/components/ui/app-toast";
 import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
-import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
-import {
-  applyPluginUpdate,
-  type PluginUpdateResult,
-} from "@/hooks/queries/plugin-catalog-queries";
+import { applyPluginUpdateJob } from "@/hooks/cache-owners/plugin-cache-owner";
+import { startPluginUpdate } from "@/hooks/queries/plugin-update-job-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
+import { reviewableRangeUpgrade } from "./plugin-status";
 import {
   DetailsDisclosure,
-  displayPluginVersion,
   formatAbsoluteDate,
   KeyValueGrid,
   RollbackNote,
@@ -34,13 +33,6 @@ interface UpdatePluginDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-/**
- * Layer 3 update confirmation (sketch v2, dialogs C): verdict first, checks
- * collapsed, rollback promise always visible. The incompatible variant
- * arrives with details pre-expanded and Update disabled — the details are
- * the story. Persisted and in-session rolled-back outcomes render in place
- * with their recovery action instead of being reduced to tooltip history.
- */
 export function UpdatePluginDialog({
   plugin,
   open,
@@ -68,55 +60,31 @@ function UpdatePluginDialogContent({
   onOpenChange: (open: boolean) => void;
 }) {
   const queryClient = useQueryClient();
+  const notificationAction = usePluginNotificationAction();
   const name = plugin.name ?? plugin.id;
   const state = plugin.updateState;
-  const [rolledBack, setRolledBack] = useState<PluginUpdateResult | null>(null);
-
   const update = useMutation({
-    mutationFn: () => applyPluginUpdate(fetch, plugin.id),
-    onSuccess: (result) => {
-      invalidatePluginList({ queryClient });
-      if (result.outcome === "rolled-back") {
-        setRolledBack(result);
-        return;
-      }
-      if (result.applied) {
-        appToast.success(`${name} updated`, {
-          description:
-            result.to !== null
-              ? `Now running ${displayPluginVersion(result.to.display)}.`
-              : undefined,
-        });
-      } else {
-        appToast.message(`${name} is already up to date`);
-      }
+    meta: { showErrorToast: false },
+    mutationFn: (request: PluginApplyUpdateRequest) =>
+      startPluginUpdate(plugin.id, request),
+    onSuccess: (job) => {
+      applyPluginUpdateJob({ queryClient, job });
       onOpenChange(false);
     },
     onError: (error) => {
-      appToast.error(`Updating ${name} failed`, {
-        description: pluginAdminErrorMessage(error),
+      appToast.error("Plugin update failed", {
+        description: `${plugin.name ?? plugin.id} — ${pluginAdminErrorMessage(error)}`,
+        action: notificationAction(plugin.id, "installed"),
       });
     },
   });
 
-  const fromLine = `Currently ${displayPluginVersion(plugin.version)}`;
-  const persistedFailure = state.lastFailure;
-  const failure =
-    rolledBack !== null
-      ? {
-          version:
-            rolledBack.to?.display ??
-            state.availableVersion ??
-            "The new version",
-          at: null,
-          detail: rolledBack.detail ?? "",
-        }
-      : persistedFailure === null
-        ? null
-        : persistedFailure;
+  const fromLine = `Currently ${plugin.version}`;
+  const failure = state.lastFailure;
+  const rangeUpgrade = reviewableRangeUpgrade(plugin);
 
-  if (failure !== null) {
-    const retryVersion = state.availableVersion;
+  if (failure !== null && rangeUpgrade === null) {
+    const retryVersion = state.availableLabel;
     return (
       <>
         <DialogHeader>
@@ -135,8 +103,8 @@ function UpdatePluginDialogContent({
               aria-hidden
             />
             <span>
-              bb couldn&rsquo;t activate {displayPluginVersion(failure.version)}
-              . It restored {displayPluginVersion(plugin.version)} and its data.
+              bb couldn&rsquo;t activate {failure.label}. It restored{" "}
+              {plugin.version} and its data.
             </span>
           </div>
           {failure.detail.length > 0 ? (
@@ -153,14 +121,8 @@ function UpdatePluginDialogContent({
           <p className="text-xs text-muted-foreground">
             {retryVersion === null
               ? `The restored version can keep running. Try again when a compatible update becomes available.`
-              : `A compatible update to ${displayPluginVersion(retryVersion)} is still available. Retry when you’re ready.`}
+              : `A compatible update to ${retryVersion} is still available. Retry when you’re ready.`}
           </p>
-          {rolledBack === null ? null : (
-            <p className="text-xs text-subtle-foreground">
-              The plugin is marked &ldquo;Update failed&rdquo; in the installed
-              list until an update succeeds.
-            </p>
-          )}
         </div>
         <DialogFooter>
           <Button
@@ -176,10 +138,10 @@ function UpdatePluginDialogContent({
               disabled={update.isPending}
               aria-busy={update.isPending}
               aria-label={`Retry update to ${retryVersion}`}
-              onClick={() => update.mutate()}
+              onClick={() => update.mutate({})}
             >
               {update.isPending ? (
-                <Icon name="Spinner" className="animate-spin" />
+                <ActivityMotion motion="spin" icon="Spinner" />
               ) : null}
               Retry update
             </Button>
@@ -189,14 +151,13 @@ function UpdatePluginDialogContent({
     );
   }
 
-  if (state.availableVersion !== null) {
-    const candidate = state.availableVersion;
+  if (state.availableLabel !== null) {
+    const candidate = state.availableLabel;
     return (
       <>
         <DialogHeader>
           <DialogTitle>
-            {/* Hashes shorten here; the details grid keeps the full value. */}
-            Update {name} to {displayPluginVersion(candidate)}?
+            Update {name} to {candidate}?
           </DialogTitle>
           <DialogDescription>{fromLine}</DialogDescription>
         </DialogHeader>
@@ -216,10 +177,7 @@ function UpdatePluginDialogContent({
               ]}
             />
           </DetailsDisclosure>
-          <RollbackNote
-            fromVersion={displayPluginVersion(plugin.version)}
-            toVersion={displayPluginVersion(candidate)}
-          />
+          <RollbackNote fromVersion={plugin.version} toVersion={candidate} />
         </div>
         <DialogFooter>
           <Button
@@ -234,10 +192,10 @@ function UpdatePluginDialogContent({
             type="button"
             disabled={update.isPending}
             aria-busy={update.isPending}
-            onClick={() => update.mutate()}
+            onClick={() => update.mutate({})}
           >
             {update.isPending ? (
-              <Icon name="Spinner" className="animate-spin" />
+              <ActivityMotion motion="spin" icon="Spinner" />
             ) : (
               <Icon name={UPDATE_ACTION_ICON} aria-hidden />
             )}
@@ -248,13 +206,98 @@ function UpdatePluginDialogContent({
     );
   }
 
-  if (state.blockedVersion !== null) {
-    const blocked = state.blockedVersion;
+  if (rangeUpgrade !== null) {
+    const candidate = rangeUpgrade.candidate.label;
     return (
       <>
         <DialogHeader>
           <DialogTitle>
-            Update {name} to {displayPluginVersion(blocked)}?
+            Update {name} to {candidate}?
+          </DialogTitle>
+          <DialogDescription>
+            {fromLine}. {candidate} is outside the version range{" "}
+            {rangeUpgrade.currentRange} that {name} follows, so updating changes
+            it to {rangeUpgrade.range}.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          {rangeUpgrade.breaking ? (
+            <div className="flex items-start gap-2 text-sm">
+              <Icon
+                name="AlertTriangle"
+                className="mt-0.5 size-4 shrink-0 text-warning"
+                aria-hidden
+              />
+              <span>
+                {candidate} may include breaking changes. Check its release
+                notes before updating.
+              </span>
+            </div>
+          ) : null}
+          <div className="flex items-center gap-2 text-sm">
+            <span className="font-medium" style={SUCCESS_TEXT_STYLE}>
+              ✓
+            </span>
+            <span>Compatible with your bb and plugin SDK</span>
+          </div>
+          <DetailsDisclosure summary="Details — source, versions, range">
+            <KeyValueGrid
+              entries={[
+                { key: "Source", value: plugin.sourceDisplay },
+                { key: "Current", value: plugin.version },
+                { key: "Candidate", value: candidate },
+                { key: "Current range", value: rangeUpgrade.currentRange },
+                {
+                  key: "New range",
+                  value:
+                    rangeUpgrade.basis === "catalog"
+                      ? `${rangeUpgrade.range} (listed by the marketplace)`
+                      : rangeUpgrade.range,
+                },
+              ]}
+            />
+          </DetailsDisclosure>
+          <RollbackNote fromVersion={plugin.version} toVersion={candidate} />
+        </div>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={update.isPending}
+            onClick={() => onOpenChange(false)}
+          >
+            Not now
+          </Button>
+          <Button
+            type="button"
+            disabled={update.isPending}
+            aria-busy={update.isPending}
+            onClick={() =>
+              update.mutate({
+                range: rangeUpgrade.range,
+                expectedVersion: rangeUpgrade.candidate.version,
+              })
+            }
+          >
+            {update.isPending ? (
+              <ActivityMotion motion="spin" icon="Spinner" />
+            ) : (
+              <Icon name={UPDATE_ACTION_ICON} aria-hidden />
+            )}
+            Update to {candidate}
+          </Button>
+        </DialogFooter>
+      </>
+    );
+  }
+
+  if (state.blockedLabel !== null) {
+    const blocked = state.blockedLabel;
+    return (
+      <>
+        <DialogHeader>
+          <DialogTitle>
+            Update {name} to {blocked}?
           </DialogTitle>
           <DialogDescription>{fromLine}</DialogDescription>
         </DialogHeader>
@@ -265,12 +308,8 @@ function UpdatePluginDialogContent({
               className="size-4 shrink-0 text-warning"
               aria-hidden
             />
-            <span>
-              {displayPluginVersion(blocked)} isn&rsquo;t compatible with this
-              bb
-            </span>
+            <span>{blocked} isn&rsquo;t compatible with this bb</span>
           </div>
-          {/* Failure case: the details ARE the story, so they arrive open. */}
           <DetailsDisclosure summary="Details" defaultExpanded>
             <div className="space-y-1.5">
               {state.blockedReasons.length > 0 ? (

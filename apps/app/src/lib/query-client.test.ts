@@ -1,7 +1,15 @@
 // @vitest-environment jsdom
 
-import { QueryObserver } from "@tanstack/react-query";
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { createRpcQueryHooks } from "@get-bb/plugin-sdk/internal/rpc-query-host";
+import { MutationObserver, QueryObserver } from "@tanstack/react-query";
+import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+
+const toastMocks = vi.hoisted(() => ({ error: vi.fn() }));
+vi.mock("@/components/ui/app-toast", () => ({ appToast: toastMocks }));
+
 import {
   createAppQueryClient,
   installAppQueryClientBrowserEvents,
@@ -167,7 +175,6 @@ describe("createAppQueryClient", () => {
     const observer = new QueryObserver(queryClient, {
       queryKey: ["focus-gated"],
       queryFn,
-      // Instantly stale so a permitted focus refetch always fires.
       staleTime: 0,
     });
     const unsubscribe = observer.subscribe(() => {});
@@ -177,14 +184,89 @@ describe("createAppQueryClient", () => {
     });
     expect(queryFn).toHaveBeenCalledTimes(1);
 
-    // Connected: realtime owns freshness, focus must not refetch.
     window.dispatchEvent(new Event("pageshow"));
     await Promise.resolve();
     expect(queryFn).toHaveBeenCalledTimes(1);
 
-    // Coverage lost: focus refetch is the fallback again.
     realtimeConnected = false;
     window.dispatchEvent(new Event("pageshow"));
+    await vi.waitFor(() => {
+      expect(queryFn).toHaveBeenCalledTimes(2);
+    });
+
+    unsubscribe();
+    queryClient.unmount();
+    queryClient.clear();
+  });
+
+  it("keeps the default reconnect refetch when no gate is configured", async () => {
+    const queryClient = createAppQueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+        },
+      },
+      showMutationErrorToasts: false,
+    });
+    queryClient.mount();
+
+    const queryFn = vi.fn(() => Promise.resolve("data"));
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ["reconnect-ungated"],
+      queryFn,
+      staleTime: 0,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data).toBe("data");
+    });
+
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+    await vi.waitFor(() => {
+      expect(queryFn).toHaveBeenCalledTimes(2);
+    });
+
+    unsubscribe();
+    queryClient.unmount();
+    queryClient.clear();
+  });
+
+  it("skips the default reconnect refetch while the gate reports realtime coverage", async () => {
+    let realtimeConnected = true;
+    const queryClient = createAppQueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+        },
+      },
+      shouldRefetchOnWindowFocus: () => !realtimeConnected,
+      showMutationErrorToasts: false,
+    });
+    queryClient.mount();
+
+    const queryFn = vi.fn(() => Promise.resolve("data"));
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ["reconnect-gated"],
+      queryFn,
+      staleTime: 0,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data).toBe("data");
+    });
+    expect(queryFn).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+    await Promise.resolve();
+    expect(queryFn).toHaveBeenCalledTimes(1);
+
+    realtimeConnected = false;
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
     await vi.waitFor(() => {
       expect(queryFn).toHaveBeenCalledTimes(2);
     });
@@ -220,8 +302,6 @@ describe("createAppQueryClient", () => {
           );
         }),
     );
-    // Realtime-owned policy: nothing but the realtime layer refetches it, and
-    // a healthy socket delivers no change for a first load that never landed.
     const observer = new QueryObserver(queryClient, {
       queryKey: ["realtime-owned-first-load"],
       queryFn,
@@ -229,7 +309,6 @@ describe("createAppQueryClient", () => {
       staleTime: 60_000,
     });
     const unsubscribe = observer.subscribe(() => {});
-    // A settled query is untouched by the resume.
     const settledFn = vi.fn(() => Promise.resolve("settled"));
     const settledObserver = new QueryObserver(queryClient, {
       queryKey: ["settled"],
@@ -268,7 +347,6 @@ describe("createAppQueryClient", () => {
     await vi.waitFor(() => {
       expect(observer.getCurrentResult().data).toBe("loaded");
     });
-    // A second resume (focus after visible) has nothing left to replay.
     window.dispatchEvent(new Event("focus"));
     await Promise.resolve();
     expect(queryFn).toHaveBeenCalledTimes(2);
@@ -280,5 +358,36 @@ describe("createAppQueryClient", () => {
     queryClient.unmount();
     queryClient.clear();
     Reflect.deleteProperty(document, "visibilityState");
+  });
+
+  it("leaves failed plugin RPC mutations to the plugin's own error handling", async () => {
+    const queryClient = createAppQueryClient();
+    const hooks = createRpcQueryHooks(() => ({
+      pluginId: "demo",
+      queryClient,
+      subscribe: () => () => {},
+      call: () => Promise.reject(new Error("pull request is not mergeable")),
+    }));
+    const contract = defineRpcContract({
+      merge: { input: z.object({}), output: z.object({}) },
+    });
+    const probe = renderHook(() =>
+      hooks.experimental_useRpcMutation({ contract, method: "merge" }),
+    );
+
+    await expect(probe.result.current.mutate({})).rejects.toThrow(
+      "pull request is not mergeable",
+    );
+    expect(toastMocks.error).not.toHaveBeenCalled();
+
+    await expect(
+      new MutationObserver(queryClient, {
+        mutationFn: () => Promise.reject(new Error("core request failed")),
+      }).mutate(),
+    ).rejects.toThrow("core request failed");
+    expect(toastMocks.error).toHaveBeenCalledOnce();
+
+    probe.unmount();
+    queryClient.clear();
   });
 });

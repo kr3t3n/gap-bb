@@ -150,16 +150,35 @@ function isAssistantResponseMessage(
   );
 }
 
-/**
- * Assistant text that the provider followed directly with more assistant
- * text, with no work in between, was a complete response, not narration about
- * upcoming tool activity. Providers re-query the model after it stops without
- * telling bb why (a Claude Code Stop hook injects its reason as a synthetic
- * user message that never becomes a thread event), so the turn carries two
- * answers and only the last one is the terminal message. The earlier answer
- * must stay visible at rest instead of being folded into the collapsed work
- * summary. Text followed by work keeps the existing collapse.
- */
+function isReasoningOperationMessage(
+  message: EventProjectionMessage | undefined,
+): boolean {
+  return message?.kind === "operation" && message.opType === "reasoning";
+}
+
+function isQuestionOrFormMessage(
+  message: EventProjectionMessage | undefined,
+): boolean {
+  return (
+    message?.kind === "user-question-lifecycle" ||
+    message?.kind === "plugin-form-lifecycle"
+  );
+}
+
+function nextVisibleTriggerMessage(
+  summaryMessages: readonly EventProjectionMessage[],
+  startIndex: number,
+  terminalMessage: EventProjectionMessage | undefined,
+): EventProjectionMessage | undefined {
+  for (let index = startIndex; index < summaryMessages.length; index += 1) {
+    const candidate = summaryMessages[index];
+    if (!isReasoningOperationMessage(candidate)) {
+      return candidate;
+    }
+  }
+  return terminalMessage;
+}
+
 function findVisibleResponseMessageIds(
   summaryMessages: readonly EventProjectionMessage[],
   terminalMessage: EventProjectionMessage | undefined,
@@ -167,10 +186,17 @@ function findVisibleResponseMessageIds(
   const visibleIds = new Set<string>();
   for (let index = 0; index < summaryMessages.length; index += 1) {
     const message = summaryMessages[index];
-    const nextMessage = summaryMessages[index + 1] ?? terminalMessage;
+    if (!isAssistantResponseMessage(message)) {
+      continue;
+    }
+    const nextMessage = nextVisibleTriggerMessage(
+      summaryMessages,
+      index + 1,
+      terminalMessage,
+    );
     if (
-      isAssistantResponseMessage(message) &&
-      isAssistantResponseMessage(nextMessage)
+      isAssistantResponseMessage(nextMessage) ||
+      isQuestionOrFormMessage(nextMessage)
     ) {
       visibleIds.add(message.id);
     }
@@ -183,7 +209,11 @@ function groupCompletedTurnSummaryMessages(
   summaryMessages: EventProjectionMessage[],
   terminalMessage: EventProjectionMessage | undefined,
 ): CompletedTurnSummaryItem[] {
-  const externalBoundarySeqs = turn.externalUserBoundarySeqs ?? [];
+  const externalBoundarySeqs = (turn.externalUserBoundarySeqs ?? []).filter(
+    (sequence) =>
+      terminalMessage === undefined ||
+      sequence < terminalMessage.sourceSeqStart,
+  );
   const visibleResponseIds = findVisibleResponseMessageIds(
     summaryMessages,
     terminalMessage,
@@ -232,9 +262,6 @@ function groupCompletedTurnSummaryMessages(
       return;
     }
 
-    // Human follow-ups split one provider turn into multiple visible exchange
-    // segments. Keep each segment's last assistant/error message beside the
-    // user row instead of burying it inside that segment's collapsed summary.
     const sourceMessages = groupedMessages;
     groupedMessages = [];
     const terminalMessage = preserveLastTerminalMessage

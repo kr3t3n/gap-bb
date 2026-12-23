@@ -38,16 +38,6 @@ interface ClaudeToolUseBlockData {
   name: string;
 }
 
-interface ClaudeReasoningBlockData {
-  contentIndex: number;
-  text: string;
-}
-
-interface ClaudeStreamDelta {
-  contentIndex: number;
-  delta: string;
-}
-
 interface ClaudeToolResultBlockData {
   content: unknown;
   isError: boolean;
@@ -70,14 +60,22 @@ interface ClaudeCommandExecutionOutputArgs {
   toolUseResult: ClaudeToolUseResult | null;
 }
 
+interface ClaudeCommandExitCodeArgs extends ClaudeCommandExecutionOutputArgs {
+  isError: boolean;
+}
+
+const CLAUDE_EXIT_CODE_HEADER_PATTERN = /^(?:Error: )?Exit code ([1-9]\d*)$/;
+
 const CLAUDE_EMPTY_BASH_OUTPUT_PLACEHOLDERS = [
   "(Bash completed with no output)",
 ] as const;
-const DEFAULT_CLAUDE_CONTEXT_WINDOW = 200_000;
 const LARGE_CLAUDE_CONTEXT_WINDOW = 1_000_000;
 const LARGE_CLAUDE_CONTEXT_MODELS = new Set([
   "best",
   "claude-fable-5",
+  "claude-fable-5-1",
+  "claude-mythos-5",
+  "claude-mythos-5-1",
   "fable",
 ]);
 
@@ -130,7 +128,7 @@ export function extractToolUses(
 
 export function extractStreamTextDelta(
   message: ClaudeStreamEventMessage,
-): ClaudeStreamDelta | undefined {
+): string | undefined {
   const parsed = streamEventSchema.safeParse(message.event);
   if (!parsed.success) return undefined;
 
@@ -138,21 +136,17 @@ export function extractStreamTextDelta(
     if (parsed.data.delta.type !== "text_delta") {
       return undefined;
     }
-    return parsed.data.delta.text.length > 0
-      ? { contentIndex: parsed.data.index, delta: parsed.data.delta.text }
-      : undefined;
+    return parsed.data.delta.text || undefined;
   }
   if (parsed.data.content_block.type !== "text") {
     return undefined;
   }
-  return parsed.data.content_block.text.length > 0
-    ? { contentIndex: parsed.data.index, delta: parsed.data.content_block.text }
-    : undefined;
+  return parsed.data.content_block.text || undefined;
 }
 
 export function extractStreamThinkingDelta(
   message: ClaudeStreamEventMessage,
-): ClaudeStreamDelta | undefined {
+): string | undefined {
   const parsed = streamEventSchema.safeParse(message.event);
   if (!parsed.success) return undefined;
 
@@ -160,35 +154,23 @@ export function extractStreamThinkingDelta(
     if (parsed.data.delta.type !== "thinking_delta") {
       return undefined;
     }
-    return parsed.data.delta.thinking.length > 0
-      ? { contentIndex: parsed.data.index, delta: parsed.data.delta.thinking }
-      : undefined;
+    return parsed.data.delta.thinking || undefined;
   }
   if (parsed.data.content_block.type !== "thinking") {
     return undefined;
   }
-  return parsed.data.content_block.thinking.length > 0
-    ? {
-        contentIndex: parsed.data.index,
-        delta: parsed.data.content_block.thinking,
-      }
-    : undefined;
+  return parsed.data.content_block.thinking || undefined;
 }
 
 export function extractThinkingBlocks(
   message: ClaudeAssistantMessage,
-): ClaudeReasoningBlockData[] {
-  const thinkingBlocks: ClaudeReasoningBlockData[] = [];
-  const content = parseMessageContent(message);
-  for (const [contentIndex, block] of content.entries()) {
+): string[] {
+  const thinkingBlocks: string[] = [];
+  for (const block of parseMessageContent(message)) {
     const thinkingBlock = thinkingBlockSchema.safeParse(block);
-    if (!thinkingBlock.success || thinkingBlock.data.thinking.length === 0) {
-      continue;
+    if (thinkingBlock.success && thinkingBlock.data.thinking.length > 0) {
+      thinkingBlocks.push(thinkingBlock.data.thinking);
     }
-    thinkingBlocks.push({
-      contentIndex,
-      text: thinkingBlock.data.thinking,
-    });
   }
   return thinkingBlocks;
 }
@@ -226,6 +208,28 @@ function combineClaudeProcessOutput(
     : `${streams.stdout}\n${streams.stderr}`;
 }
 
+export function extractClaudeCommandExitCode(
+  args: ClaudeCommandExitCodeArgs,
+): number {
+  if (!args.isError) {
+    return 0;
+  }
+  const headerSources = [
+    extractResultText(args.content),
+    typeof args.toolUseResult === "string" ? args.toolUseResult : "",
+  ];
+  for (const text of headerSources) {
+    const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    const exitCode = Number(
+      CLAUDE_EXIT_CODE_HEADER_PATTERN.exec(firstLine)?.[1],
+    );
+    if (Number.isSafeInteger(exitCode)) {
+      return exitCode;
+    }
+  }
+  return 1;
+}
+
 export function extractClaudeCommandExecutionOutput(
   args: ClaudeCommandExecutionOutputArgs,
 ): string | undefined {
@@ -255,12 +259,12 @@ export function extractClaudeCommandExecutionOutput(
 interface ClaudeResultTokenUsage {
   last: ThreadEventTokenUsageBreakdown;
   modelContextWindow: number | null;
+  promptCacheTtlMs: number | undefined;
 }
 
-/**
- * The result's own (per-segment) token usage. Running thread totals are the
- * delta assembler's accumulation; the bridge only reports the segment.
- */
+const CLAUDE_ONE_HOUR_CACHE_TTL_MS = 60 * 60_000;
+const CLAUDE_FIVE_MINUTE_CACHE_TTL_MS = 5 * 60_000;
+
 export function extractClaudeResultTokenUsage(
   message: ClaudeResultMessage | SDKResultMessage,
 ): ClaudeResultTokenUsage | undefined {
@@ -284,6 +288,9 @@ export function extractClaudeResultTokenUsage(
       reasoningOutputTokens: 0,
     },
     modelContextWindow,
+    promptCacheTtlMs: parsed.success
+      ? toPromptCacheTtlMs(parsed.data)
+      : undefined,
   };
 }
 
@@ -294,7 +301,8 @@ export function extractClaudeContextWindowUsage(
     args.message.modelUsage,
   );
   const modelContextWindow = parsedModelUsage.success
-    ? extractModelContextWindow(parsedModelUsage.data)
+    ? (extractModelContextWindow(parsedModelUsage.data) ??
+      args.fallbackModelContextWindow)
     : args.fallbackModelContextWindow;
   const usedTokens = args.latestRequestContextTokens ?? null;
 
@@ -337,9 +345,26 @@ function toTokenUsageBreakdown(
     totalTokens: inputTokens + outputTokens + cachedInputTokens,
     inputTokens,
     cachedInputTokens,
+    ...(usage.cache_read_input_tokens === undefined
+      ? {}
+      : { cacheReadInputTokens: usage.cache_read_input_tokens }),
+    ...(usage.cache_creation_input_tokens === undefined
+      ? {}
+      : { cacheWriteInputTokens: usage.cache_creation_input_tokens }),
     outputTokens,
     reasoningOutputTokens: 0,
   };
+}
+
+function toPromptCacheTtlMs(usage: ClaudeSdkUsage): number | undefined {
+  const writes = usage.cache_creation;
+  if (toNonNegativeNumber(writes?.ephemeral_1h_input_tokens) > 0) {
+    return CLAUDE_ONE_HOUR_CACHE_TTL_MS;
+  }
+  if (toNonNegativeNumber(writes?.ephemeral_5m_input_tokens) > 0) {
+    return CLAUDE_FIVE_MINUTE_CACHE_TTL_MS;
+  }
+  return undefined;
 }
 
 function toClaudeCurrentContextTokens(usage: ClaudeSdkUsage): number | null {
@@ -356,9 +381,15 @@ function extractModelContextWindow(
   if (!modelUsage) return null;
 
   let largestContextWindow: number | null = null;
-  for (const usage of Object.values(modelUsage)) {
-    const contextWindow = toPositiveNumber(usage.contextWindow);
-    if (contextWindow === undefined) continue;
+  for (const [model, usage] of Object.entries(modelUsage)) {
+    const reportedContextWindow = toPositiveNumber(usage.contextWindow);
+    if (reportedContextWindow === undefined) continue;
+
+    const modelContextWindow = resolveClaudeModelContextWindowHint(model);
+    const contextWindow =
+      modelContextWindow === null
+        ? reportedContextWindow
+        : Math.max(reportedContextWindow, modelContextWindow);
     if (largestContextWindow === null || contextWindow > largestContextWindow) {
       largestContextWindow = contextWindow;
     }
@@ -376,8 +407,5 @@ export function resolveClaudeModelContextWindowHint(
   ) {
     return LARGE_CLAUDE_CONTEXT_WINDOW;
   }
-  if (selectedModel === "default") {
-    return null;
-  }
-  return DEFAULT_CLAUDE_CONTEXT_WINDOW;
+  return null;
 }

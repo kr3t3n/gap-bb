@@ -1,14 +1,22 @@
-import { useState } from "react";
+import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type {
   Label,
   Project,
   Task,
   TaskThread,
 } from "../../shared/contract.js";
-import { Icon } from "@bb/shared-ui/icon";
-import { cn } from "@bb/shared-ui/lib/utils";
+import { experimental_matchesShortcutKey as matchesShortcutKey } from "@get-bb/plugin-sdk/app";
+import { ActivityMotion } from "@/components/ui/activity-motion";
+import { Icon } from "@/components/ui/icon";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
+import { cn } from "@/lib/utils";
 import type { TaskRowMeta } from "./data.js";
-import { activeWorkLabel, formatDueDate, partitionLabels } from "./lib.js";
+import {
+  activeWorkLabel,
+  formatDueDate,
+  partitionLabels,
+  type SubTaskProgress,
+} from "./lib.js";
 import type { EditFn } from "./property-menus.js";
 import {
   isBareKey,
@@ -17,27 +25,17 @@ import {
   TaskContextMenu,
 } from "./property-menus.js";
 
-/**
- * Every trailing-rail element shares this pill treatment (Linear-style), so
- * the rail reads as one aligned system rather than mixed chips and bare text.
- */
 const RAIL_CHIP_CLASS =
   "flex items-center gap-1 rounded-md border border-border px-1.5 py-px text-xs text-muted-foreground";
 
-/**
- * Live-activity chip: a green dot plus an "Active" pill, styled like the label
- * chips so the rail stays uniform. Renders only while an agent is actively
- * starting/working; historical attachments show nothing. The pill text stays
- * constant; the tooltip carries the specific state (starting vs working, agent
- * count).
- */
 function ActiveChip({ threads }: { threads: readonly TaskThread[] }) {
   if (threads.length === 0) return null;
   return (
     <span title={activeWorkLabel(threads)} className={RAIL_CHIP_CLASS}>
-      <span
+      <ActivityMotion
+        motion="pulse"
         aria-hidden
-        className="size-1.5 shrink-0 animate-pulse rounded-full bg-success"
+        className="size-1.5 shrink-0 rounded-full bg-success"
       />
       Active
     </span>
@@ -64,17 +62,14 @@ function LabelChipRow({
   labels: readonly Label[];
   maxVisible: number;
 }) {
-  const { visible, hidden } = partitionLabels(labels, maxVisible);
+  const { visible, hidden, hiddenTitle } = partitionLabels(labels, maxVisible);
   return (
     <>
       {visible.map((label) => (
         <LabelChip key={label.id} label={label} />
       ))}
       {hidden.length > 0 ? (
-        <span
-          title={hidden.map((label) => label.name).join(", ")}
-          className={`${RAIL_CHIP_CLASS} tabular-nums`}
-        >
+        <span title={hiddenTitle} className={`${RAIL_CHIP_CLASS} tabular-nums`}>
           +{hidden.length}
         </span>
       ) : null}
@@ -82,12 +77,6 @@ function LabelChipRow({
   );
 }
 
-/**
- * Row label chips, capped so rows keep a bounded metadata width: two chips in
- * regular containers, one in narrow ones (both variants render; container
- * queries on the list body pick which is displayed). Overflow collapses into a
- * "+N" chip whose tooltip lists the hidden names.
- */
 function LabelChips({
   task,
   labelsById,
@@ -110,68 +99,122 @@ function LabelChips({
 }
 
 interface TaskRowProps {
-  /** Task with any pending optimistic edit already applied. */
   task: Task;
+  child?: boolean;
+  muted?: boolean;
+  subTasks?: SubTaskProgress;
+  subTasksOpen?: boolean;
+  subTasksLocked?: boolean;
+  onToggleSubTasks?: (taskId: string) => void;
   meta: TaskRowMeta | undefined;
   project: Project | undefined;
   showProject: boolean;
   labelsById: Map<string, Label>;
-  /** Labels belonging to this task's project, for the context menu. */
   projectLabels: readonly Label[];
+  projects: readonly Project[];
   onEdit: EditFn;
-  onOpen: () => void;
-  /** A mutation for this row is in flight. */
+  onMoveToProject: (task: Task, projectId: string) => void;
+  onOpen: (taskKey: string) => void;
   pending: boolean;
 }
 
-/**
- * One task-list row. Primary navigation is a stretched overlay button so the
- * whole row opens the task, while the inline status/priority pickers sit above
- * it (z-10) and stay independently clickable — so editing never triggers an
- * accidental open. A focused row also opens the pickers with `S`/`P`, and
- * right-click (or the context-menu key / touch long-press) opens the property
- * menu.
- */
-export function TaskRow({
+const KEY_TYPOGRAPHY = "text-xs tabular-nums";
+
+export function KeyColumnScope({
+  keys,
+  className,
+  children,
+}: {
+  keys: readonly string[];
+  className: string;
+  children: ReactNode;
+}) {
+  const scopeRef = useRef<HTMLDivElement>(null);
+  const sizerRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const scope = scopeRef.current;
+    const sizer = sizerRef.current;
+    if (scope === null || sizer === null) return;
+    const measure = () => Math.ceil(sizer.getBoundingClientRect().width);
+    const apply = (width: number) => {
+      scope.style.setProperty("--task-key-width", `${width}px`);
+    };
+    apply(measure());
+    return observeSharedResize(sizer, { read: measure, write: apply });
+  }, []);
+  return (
+    <div ref={scopeRef} className={cn("relative", className)}>
+      <div
+        ref={sizerRef}
+        aria-hidden
+        className={cn(
+          "pointer-events-none invisible absolute left-0 top-0 flex h-0 w-max flex-col overflow-hidden",
+          KEY_TYPOGRAPHY,
+        )}
+      >
+        {keys.map((key) => (
+          <span
+            key={key}
+            data-key-sizer={key}
+            className="before:content-[attr(data-key-sizer)]"
+          />
+        ))}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export const TaskRow = memo(function TaskRow({
   task,
+  child = false,
+  muted = false,
+  subTasks,
+  subTasksOpen = false,
+  subTasksLocked = false,
+  onToggleSubTasks,
   meta,
   project,
   showProject,
   labelsById,
   projectLabels,
+  projects,
   onEdit,
+  onMoveToProject,
   onOpen,
   pending,
 }: TaskRowProps) {
   const [openMenu, setOpenMenu] = useState<"status" | "priority" | null>(null);
 
   return (
-    <TaskContextMenu task={task} onEdit={onEdit} projectLabels={projectLabels}>
+    <TaskContextMenu
+      task={task}
+      onEdit={onEdit}
+      projectLabels={projectLabels}
+      projects={projects}
+      onMoveToProject={onMoveToProject}
+    >
       <div
         data-task-key={task.key}
         aria-busy={pending || undefined}
         className={cn(
-          // Narrow containers get a two-line hierarchy: status + full-width
-          // title on top, then priority, key, and the metadata rail below.
-          // From @md up the same children lay out as the classic single flex
-          // row (the grid placement classes are inert in flex), so desktop
-          // keeps its exact 34px rows.
           "relative grid w-full grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1 border-b border-border-hairline px-3.5 py-1.5 text-left transition-opacity hover:bg-state-hover",
           "@md:flex @md:h-[34px] @md:py-0",
+          child && "pl-9",
           pending && "opacity-70",
+          muted && "opacity-50",
         )}
       >
         <button
           type="button"
           aria-label={`Open ${task.key}: ${task.title}`}
-          onClick={onOpen}
+          onClick={() => onOpen(task.key)}
           onKeyDown={(event) => {
             if (!isBareKey(event)) return;
-            const key = event.key.toLowerCase();
-            if (key === "s") {
+            if (matchesShortcutKey(event, "s")) {
               event.preventDefault();
               setOpenMenu("status");
-            } else if (key === "p") {
+            } else if (matchesShortcutKey(event, "p")) {
               event.preventDefault();
               setOpenMenu("priority");
             }
@@ -185,7 +228,13 @@ export function TaskRow({
           onOpenChange={(next) => setOpenMenu(next ? "priority" : null)}
           className="col-start-1 row-start-2"
         />
-        <span className="col-start-2 row-start-2 min-w-0 truncate text-xs tabular-nums text-subtle-foreground @max-md:max-w-32 @md:w-14 @md:shrink-0">
+        <span
+          title={task.key}
+          className={cn(
+            "col-start-2 row-start-2 min-w-0 truncate text-subtle-foreground @max-md:max-w-32 @md:w-[var(--task-key-width,3.5rem)] @md:shrink-0",
+            KEY_TYPOGRAPHY,
+          )}
+        >
           {task.key}
         </span>
         <StatusEditor
@@ -200,6 +249,22 @@ export function TaskRow({
         </span>
         <span className="col-start-3 row-start-2 flex min-w-0 items-center gap-1.5 justify-self-end text-xs text-subtle-foreground @max-md:overflow-hidden @md:shrink-0">
           {meta ? <ActiveChip threads={meta.activeThreads} /> : null}
+          {subTasks !== undefined ? (
+            <button
+              type="button"
+              aria-expanded={subTasksOpen}
+              aria-label={`${subTasksOpen ? "Collapse" : "Expand"} sub-tasks of ${task.key}`}
+              disabled={subTasksLocked}
+              onClick={() => onToggleSubTasks?.(task.id)}
+              className={cn(RAIL_CHIP_CLASS, "relative disabled:opacity-70")}
+            >
+              <Icon
+                name={subTasksOpen ? "ChevronDown" : "ChevronRight"}
+                className="size-3"
+              />
+              {subTasks.done}/{subTasks.total}
+            </button>
+          ) : null}
           <LabelChips task={task} labelsById={labelsById} />
           {task.dueDate !== null ? (
             <span className={`${RAIL_CHIP_CLASS} shrink-0 tabular-nums`}>
@@ -219,4 +284,4 @@ export function TaskRow({
       </div>
     </TaskContextMenu>
   );
-}
+});

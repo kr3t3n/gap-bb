@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-body.js";
 
-/**
- * Begin fetching this far before the top of the loaded window actually reaches
- * the viewport, so the next page is usually in place by the time the user gets
- * there and the timeline reads as continuous rather than paged.
- */
 const AUTO_LOAD_OLDER_ROWS_PREFETCH_MARGIN_PX = 600;
+const AUTO_LOAD_OLDER_ROWS_PREFETCH_SCREENS = 3;
 
 interface UseAutoLoadOlderRowsArgs {
   hasOlderTimelineRows: boolean;
@@ -15,17 +18,8 @@ interface UseAutoLoadOlderRowsArgs {
 }
 
 interface AutoLoadOlderRows {
-  /**
-   * Attach to the element marking the top of the loaded window. Null-safe to
-   * attach even when auto-loading is off.
-   */
   sentinelRef: (node: HTMLElement | null) => void;
-  /**
-   * True when scrolling to the top loads the next page on its own, so the
-   * caller can show progress instead of a button to press.
-   */
   isAutoLoadEnabled: boolean;
-  /** Manual trigger. Also clears a previous failure so the retry can proceed. */
   loadOlderRows: () => void;
 }
 
@@ -38,11 +32,32 @@ function isSentinelWithinPrefetchRange({
 }): boolean {
   const scrollRect = scrollElement.getBoundingClientRect();
   const sentinelRect = sentinel.getBoundingClientRect();
+  const margin = Math.max(
+    AUTO_LOAD_OLDER_ROWS_PREFETCH_MARGIN_PX,
+    scrollRect.height * AUTO_LOAD_OLDER_ROWS_PREFETCH_SCREENS,
+  );
   return (
-    sentinelRect.bottom >=
-      scrollRect.top - AUTO_LOAD_OLDER_ROWS_PREFETCH_MARGIN_PX &&
+    sentinelRect.bottom >= scrollRect.top - margin &&
     sentinelRect.top <= scrollRect.bottom
   );
+}
+
+type OlderRowsLoadPhase = "idle" | "loading" | "settled";
+
+async function runOlderRowsLoad(
+  onLoadOlderRows: () => Promise<void> | void,
+  loadPhaseRef: RefObject<OlderRowsLoadPhase>,
+  setAutoLoadFailed: (failed: boolean) => void,
+  setSettledLoads: (update: (count: number) => number) => void,
+): Promise<void> {
+  try {
+    await onLoadOlderRows();
+  } catch {
+    setAutoLoadFailed(true);
+  } finally {
+    loadPhaseRef.current = "settled";
+    setSettledLoads((count) => count + 1);
+  }
 }
 
 export function useAutoLoadOlderRows({
@@ -52,25 +67,14 @@ export function useAutoLoadOlderRows({
 }: UseAutoLoadOlderRowsArgs): AutoLoadOlderRows {
   const bottomAnchor = useBottomAnchoredScroll();
   const sentinelNodeRef = useRef<HTMLElement | null>(null);
-  const isIntersectingRef = useRef(false);
-  const [sentinelVersion, setSentinelVersion] = useState(0);
-  const [intersectionTick, setIntersectionTick] = useState(0);
+  const loadPhaseRef = useRef<OlderRowsLoadPhase>("idle");
   const [autoLoadFailed, setAutoLoadFailed] = useState(false);
+  const [, setSettledLoads] = useState(0);
 
   const sentinelRef = useCallback((node: HTMLElement | null) => {
     sentinelNodeRef.current = node;
-    // Re-run the observer effect once the node actually mounts; a plain ref
-    // assignment is invisible to the effect's dependency list.
-    setSentinelVersion((version) => version + 1);
   }, []);
 
-  /**
-   * Prepending older rows only keeps the reading position because the bottom
-   * anchor re-applies the height delta afterwards. Without that context (some
-   * embedded surfaces render no scroll body) auto-loading would yank the view
-   * on every fetch, so scroll-triggered loading stays off and the manual button
-   * remains the only path.
-   */
   const isAutoLoadEnabled =
     bottomAnchor !== null &&
     hasOlderTimelineRows &&
@@ -81,82 +85,83 @@ export function useAutoLoadOlderRows({
     if (!onLoadOlderRows) {
       return;
     }
-    bottomAnchor?.captureScrollAnchor();
-    void (async () => {
-      try {
-        await onLoadOlderRows();
-      } catch {
-        // Without this the sentinel is still on screen when the loading flag
-        // clears, so a persistently failing page would be re-requested in a
-        // tight loop. Stop auto-loading and let the button offer a retry.
-        setAutoLoadFailed(true);
-      }
-    })();
-  }, [bottomAnchor, onLoadOlderRows]);
+    loadPhaseRef.current = "loading";
+    void runOlderRowsLoad(
+      onLoadOlderRows,
+      loadPhaseRef,
+      setAutoLoadFailed,
+      setSettledLoads,
+    );
+  }, [onLoadOlderRows, setSettledLoads]);
 
   const loadOlderRows = useCallback(() => {
     setAutoLoadFailed(false);
     startLoad();
   }, [startLoad]);
 
-  useEffect(() => {
-    if (!isAutoLoadEnabled) {
-      isIntersectingRef.current = false;
-      return;
-    }
-    const sentinel = sentinelNodeRef.current;
-    if (!sentinel) {
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries.at(-1);
-        isIntersectingRef.current = entry?.isIntersecting ?? false;
-        if (isIntersectingRef.current) {
-          setIntersectionTick((tick) => tick + 1);
-        }
-      },
-      {
-        root: bottomAnchor?.getScrollElement() ?? null,
-        rootMargin: `${AUTO_LOAD_OLDER_ROWS_PREFETCH_MARGIN_PX}px 0px 0px 0px`,
-      },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [bottomAnchor, isAutoLoadEnabled, sentinelVersion]);
+  const liveRef = useRef({
+    isAutoLoadEnabled,
+    isLoadingOlderTimelineRows,
+    startLoad,
+  });
+  useLayoutEffect(() => {
+    liveRef.current = {
+      isAutoLoadEnabled,
+      isLoadingOlderTimelineRows,
+      startLoad,
+    };
+    if (loadPhaseRef.current === "settled") loadPhaseRef.current = "idle";
+  });
 
-  useEffect(() => {
+  const loadIfSentinelInRange = useCallback(() => {
+    const live = liveRef.current;
     if (
-      !isAutoLoadEnabled ||
-      isLoadingOlderTimelineRows ||
-      !isIntersectingRef.current
+      !live.isAutoLoadEnabled ||
+      live.isLoadingOlderTimelineRows ||
+      loadPhaseRef.current !== "idle"
     ) {
       return;
     }
     const sentinel = sentinelNodeRef.current;
     const scrollElement = bottomAnchor?.getScrollElement();
-    if (!sentinel || !scrollElement) {
+    if (!sentinel?.isConnected || !scrollElement) {
       return;
     }
-    // The observer state can be stale during a prepend. Chromium may move the
-    // scroll position to preserve its native anchor before IntersectionObserver
-    // reports that the sentinel left the prefetch range. Starting another page
-    // from that stale `true` captures the transient scroll position and
-    // overwrites the anchor for the page that just landed.
-    if (!isSentinelWithinPrefetchRange({ scrollElement, sentinel })) {
-      isIntersectingRef.current = false;
-      return;
+    if (isSentinelWithinPrefetchRange({ scrollElement, sentinel })) {
+      live.startLoad();
     }
-    // Re-checked whenever a load settles, not only on an intersection change:
-    // a page that did not fill the viewport leaves the sentinel visible, and
-    // IntersectionObserver reports changes rather than steady state, so it
-    // would not fire again on its own.
-    startLoad();
+  }, [bottomAnchor]);
+
+  const positionKeeper = bottomAnchor?.positionKeeper ?? null;
+  useEffect(() => {
+    if (positionKeeper === null) return;
+    const scheduled: { timeout: number | null } = { timeout: null };
+    const unsubscribe = positionKeeper.subscribePosition(() => {
+      if (scheduled.timeout !== null) return;
+      scheduled.timeout = window.setTimeout(() => {
+        scheduled.timeout = null;
+        loadIfSentinelInRange();
+      }, 0);
+    });
+    return () => {
+      unsubscribe();
+      if (scheduled.timeout !== null) window.clearTimeout(scheduled.timeout);
+    };
+  }, [loadIfSentinelInRange, positionKeeper]);
+
+  useEffect(() => {
+    let timeout: number | null = null;
+    const frame = window.requestAnimationFrame(() => {
+      timeout = window.setTimeout(loadIfSentinelInRange, 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (timeout !== null) window.clearTimeout(timeout);
+    };
   }, [
-    bottomAnchor,
-    intersectionTick,
     isAutoLoadEnabled,
     isLoadingOlderTimelineRows,
+    loadIfSentinelInRange,
     startLoad,
   ]);
 

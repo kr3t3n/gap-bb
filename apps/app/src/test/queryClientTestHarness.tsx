@@ -1,6 +1,10 @@
 import { Provider as JotaiProvider } from "jotai";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { JSX, ReactNode } from "react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  type QueryClientConfig,
+} from "@tanstack/react-query";
+import { useState, type JSX, type ReactNode } from "react";
 import { createAppQueryClient } from "@/lib/query-client";
 
 interface QueryClientTestWrapperProps {
@@ -16,15 +20,19 @@ interface QueryClientTestHarness {
   wrapper: QueryClientTestWrapper;
 }
 
-export function createQueryClientTestHarness(): QueryClientTestHarness {
+export function createQueryClientTestHarness(
+  overrides?: QueryClientConfig["defaultOptions"],
+): QueryClientTestHarness {
   const queryClient = createAppQueryClient({
     defaultOptions: {
       mutations: {
         retry: false,
+        ...overrides?.mutations,
       },
       queries: {
         gcTime: Infinity,
         retry: false,
+        ...overrides?.queries,
       },
     },
   });
@@ -39,4 +47,15 @@ export function createQueryClientTestHarness(): QueryClientTestHarness {
     queryClient,
     wrapper,
   };
+}
+
+export function TestQueryClientProvider({
+  children,
+}: QueryClientTestWrapperProps): JSX.Element {
+  const [queryClient] = useState(
+    () => createQueryClientTestHarness().queryClient,
+  );
+  return (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
 }

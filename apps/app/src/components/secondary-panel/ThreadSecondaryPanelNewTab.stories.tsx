@@ -1,10 +1,11 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { Host } from "@bb/domain";
+import { makeHost } from "@bb/test-helpers/domain-fixtures";
 import type {
   ThreadStoragePathListResponse,
   WorkspacePathEntry,
-  WorkspacePathListResponse,
+  WorkspaceSearchPathListResponse,
 } from "@bb/server-contract";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { WithDesktopBrowser } from "../../../.ladle/story-desktop";
@@ -13,8 +14,10 @@ import {
   environmentPathsQueryKey,
   threadStoragePathsQueryKey,
 } from "@/hooks/queries/query-keys";
-import { ThreadSecondaryPanel } from "./ThreadSecondaryPanel";
-import type { SecondaryPanelRenderableTab } from "./ThreadSecondaryPanel";
+import {
+  ThreadSecondaryPanel,
+  type SecondaryPanelRenderableTab,
+} from "./ThreadSecondaryPanel";
 import { NewTabPage } from "./NewTabPage";
 import type { FileSearchSelection } from "./useThreadFileTabs";
 import { Icon } from "@bb/shared-ui/icon";
@@ -29,8 +32,8 @@ import {
 } from "@/lib/fixed-panel-tabs-state";
 import {
   getFileNameFromPath,
-  resolveRightPanelFileVisual,
-} from "./rightPanelFileVisuals";
+  resolveRightPanelFileIconName,
+} from "@bb/shared-ui/right-panel-file-visuals";
 import {
   resolveTerminalHost,
   TerminalHostSelector,
@@ -49,30 +52,24 @@ const MULTIPLE_HOSTS_THREAD_ID = "thr_new_tab_multiple_hosts_story";
 const RECENTS_THREAD_ID = "thr_new_tab_recents_story";
 const LONG_RECENTS_THREAD_ID = "thr_new_tab_long_recents_story";
 const SEARCH_THREAD_ID = "thr_new_tab_search_story";
+const ACTION_SEARCH_THREAD_ID = "thr_new_tab_action_search_story";
 const STORY_TERMINAL_ID = "term_new_tab_story";
 
-const MAC_STUDIO: Host = {
+const MAC_STUDIO = makeHost({
   id: "host_mac_studio",
   name: "Mac Studio",
-  type: "persistent",
-  status: "connected",
-  lastSeenAt: null,
-  maxPermissionMode: "full",
-  lastRejectedProtocolVersion: null,
-  createdAt: 0,
-  updatedAt: 0,
-};
-const MACBOOK_PRO: Host = {
+});
+const MACBOOK_PRO = makeHost({
   ...MAC_STUDIO,
   id: "host_macbook_pro",
   name: "MacBook Pro",
-};
-const BUILD_SERVER: Host = {
+});
+const BUILD_SERVER = makeHost({
   ...MAC_STUDIO,
   id: "host_build_server",
   name: "Build server",
   status: "disconnected",
-};
+});
 
 const noop = () => {};
 
@@ -223,7 +220,6 @@ interface NewTabPanelStoryProps {
   initialQuery: string;
   projectId: string | undefined;
   recentItems: readonly ThreadRecentItem[];
-  /** Wire the desktop-only "Open browser" launcher entry (requires the bridge). */
   showOpenBrowser: boolean;
   threadStoragePaths: readonly WorkspacePathEntry[];
   workspacePaths: readonly WorkspacePathEntry[];
@@ -323,9 +319,9 @@ function PanelStage({ children, presentation = "card" }: PanelStageProps) {
 
 function makeWorkspacePathResponse(
   paths: readonly WorkspacePathEntry[],
-): WorkspacePathListResponse {
+): WorkspaceSearchPathListResponse {
   return {
-    paths: [...paths],
+    paths: paths.map((path) => ({ ...path, folderPath: null })),
     truncated: false,
   };
 }
@@ -386,6 +382,7 @@ function useStoryQueryClient({
         STORY_SOURCE_LIMIT,
         true,
         false,
+        "main",
       ),
       makeWorkspacePathResponse(workspacePaths),
     );
@@ -413,7 +410,6 @@ function SeededNewTabPage({
   startTerminalDisabled,
   startTerminalTrailing,
 }: SeededNewTabPageProps) {
-  // Story-only: seed before NewTabPage mounts so atomWithStorage reads fixtures.
   seedThreadRecentItems({ currentThreadId, recentItems });
 
   return (
@@ -493,7 +489,6 @@ function NewTabPanelStory({
           startTerminalTrailing={
             terminalHosts === undefined ? undefined : (
               <TerminalHostSelector
-                disabled={false}
                 hosts={terminalHosts}
                 isLoading={false}
                 onChange={setPreferredTerminalHostId}
@@ -551,10 +546,7 @@ function NewTabPanelStory({
         <Icon name="Terminal" className="size-3.5" aria-hidden />
       ) : (
         <Icon
-          name={
-            resolveRightPanelFileVisual({ path: outcome.selection.path })
-              .iconName
-          }
+          name={resolveRightPanelFileIconName(outcome.selection.path)}
           className="size-3.5"
           aria-hidden
         />
@@ -570,13 +562,9 @@ function NewTabPanelStory({
     <PanelStage presentation={presentation}>
       <ThreadSecondaryPanel
         activeTab={activeTab}
-        canUseGitUi
-        requestedMergeBaseBranch="main"
-        environmentId={ENVIRONMENT_ID}
         tabs={[panelTab]}
         fixedTabs={[]}
         isOpen
-        metadataContent={null}
         onCollapse={noop}
         onClose={noop}
         onTabReorder={noop}
@@ -689,6 +677,20 @@ export function NewTab() {
           <NewTabPanelStory
             currentThreadId={SEARCH_THREAD_ID}
             initialQuery="review"
+            projectId={PROJECT_ID}
+            recentItems={RECENT_ROW_ITEMS}
+            showOpenBrowser
+            threadStoragePaths={THREAD_STORAGE_PATH_RESULTS}
+            workspacePaths={WORKSPACE_PATH_RESULTS}
+          />
+        </StoryRow>
+        <StoryRow
+          label="action search"
+          hint="matching actions lead the results; Enter opens the first one"
+        >
+          <NewTabPanelStory
+            currentThreadId={ACTION_SEARCH_THREAD_ID}
+            initialQuery="start"
             projectId={PROJECT_ID}
             recentItems={RECENT_ROW_ITEMS}
             showOpenBrowser

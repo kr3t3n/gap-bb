@@ -1,41 +1,4 @@
-/**
- * The scripted echo provider bridge: the runtime and integration suites' test
- * double, speaking the real Provider Bridge Protocol through the real
- * bridge-protocol adapter and delta assembler.
- *
- * It is the echo example bridge (`examples/plugins/echo-provider`) with the
- * scripted behaviour a test needs to drive lifecycle, interaction, and
- * tool-call paths. A prompt's text carries the directives; nothing else about
- * the provider is special:
- *
- * - `delay:<ms>` — hold the turn open that long before it settles (a stop
- *   can interrupt it, siblings can run beside it).
- * - `approve:<command|file_change|permission_grant|plan>` — raise an approval
- *   on the `interaction/request` channel before answering; a denied approval
- *   answers `Denied`.
- * - `ask_user` — raise a user question; the answer is echoed back.
- * - `call_tool:<name>` / `call_tool_unresolved:<name>` — call a dynamic tool
- *   on `item/tool/call` with a resolved (vouched) or unresolved (null) turn id
- *   and answer `Tool called: <name>`.
- * - `hold_turn` — open the turn and never settle it (a stop interrupts it).
- * - `fail_turn:<text>` / `prestart_fail:<text>` — raise a provider error
- *   carrying the text (underscores read as spaces) and settle the turn as
- *   failed, after or before the turn opens.
- * - otherwise the turn answers `Response to: <prompt text>`.
- *
- * Process- and session-level behaviour (archived sessions, failing commands,
- * crashes at a chosen method, slow starts) is scripted through
- * {@link ScriptedEchoOptions}: either `options.providerOptions.scripted` on
- * a session/turn command (the runtime merges a bridge launch's
- * `providerOptions` into every command) or the `SCRIPTED_ECHO_OPTIONS` env
- * JSON for behaviour that must apply before any session exists. With
- * `SCRIPTED_ECHO_RECORD_PATH` set, every handled request is appended to that
- * JSONL file so a suite can assert on what reached the provider.
- *
- * Turns are vouched: every delta names the bridge's own `turn-N` id and every
- * bridge → runtime request marks `providerNativeIds`, so the suites exercise
- * the assembler's provider↔bb id maps the way codex does.
- */
+import { randomUUID } from "node:crypto";
 import {
   type ClientTurnRequestId,
   type PendingInteractionPayload,
@@ -48,10 +11,12 @@ import {
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
   THREAD_DELTA_GRAMMAR_V3,
   THREAD_DELTA_NOTIFICATION_METHOD,
+  createBridgeIo,
   initializeParamsSchema,
   modelListParamsSchema,
   skillsConfigureParamsSchema,
   threadArchiveParamsSchema,
+  threadBackgroundTaskStopParamsSchema,
   threadDiscardParamsSchema,
   threadForkParamsSchema,
   threadGoalClearParamsSchema,
@@ -63,13 +28,12 @@ import {
   turnStartParamsSchema,
   turnSteerParamsSchema,
   experimental_defineProviderBridge,
+  providerRecoveryKindSchema,
+  runBridgeRequest,
+  type ProviderRecoveryHint,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { appendFileSync } from "node:fs";
 import { z } from "zod";
-
-// ---------------------------------------------------------------------------
-// Scripted options
-// ---------------------------------------------------------------------------
 
 const scriptedMethodSchema = z.enum([
   "initialize",
@@ -85,43 +49,35 @@ const scriptedMethodSchema = z.enum([
   "thread/unarchive",
   "thread/name/set",
   "thread/goal/clear",
+  "thread/backgroundTask/stop",
   "skills/configure",
 ]);
-export type ScriptedMethod = z.infer<typeof scriptedMethodSchema>;
-
 export const scriptedEchoOptionsSchema = z
   .object({
-    /** Every session construction answers after this many ms. */
     startDelayMs: z.number().int().nonnegative().optional(),
-    /** `thread/start` answers `{ providerThreadId: <the bb thread id> }`. */
-    identityFromThreadId: z.boolean().optional(),
-    /** Answer thread/start with `{ threadId }` instead of an identity. */
+    turnStartResponseDelayMs: z.number().int().nonnegative().optional(),
+    turnStartErrorAfterMs: z.number().int().nonnegative().optional(),
+    steerResponseDelayMs: z.number().int().nonnegative().optional(),
+    steerFindsNewTurn: z.boolean().optional(),
     answerStartWithoutIdentity: z.boolean().optional(),
-    /**
-     * Reject resume/fork/turn.start/turn.steer with the codex-shaped
-     * "session … is archived" error until `thread/unarchive` names the
-     * session.
-     */
+    identityAfterResponse: z.boolean().optional(),
+    identityNotificationsBeforeTurn: z
+      .array(
+        z.object({
+          threadId: z.string().min(1),
+          providerThreadId: z.string().min(1),
+          asDelta: z.boolean().optional(),
+        }),
+      )
+      .optional(),
+    completionIdentity: z.string().min(1).optional(),
     archivedSession: z.boolean().optional(),
-    /** `thread/unarchive` fails. */
     unarchiveFails: z.boolean().optional(),
-    /** Exit the process right after answering the archived error. */
     exitAfterArchivedError: z.boolean().optional(),
-    /** The first `thread/discard` fails; later ones succeed. */
     discardFailsOnce: z.boolean().optional(),
-    /** Exit the process when this method arrives (before answering). */
     crashOn: scriptedMethodSchema.optional(),
-    /** Exit the process right after answering this method. */
     exitAfter: scriptedMethodSchema.optional(),
-    /** Answer these methods with METHOD_NOT_FOUND. */
     unsupportedMethods: z.array(scriptedMethodSchema).optional(),
-    /**
-     * Answer these methods with a JSON-RPC error carrying this message and
-     * `code` (default -32000; e.g. NO_ACTIVE_TURN to reject a steer the way a
-     * provider with no live turn does). With `times`, only the first that
-     * many calls of the method fail (counted per process) and later ones are
-     * handled normally — a transient failure.
-     */
     failMethods: z
       .array(
         z.object({
@@ -129,67 +85,34 @@ export const scriptedEchoOptionsSchema = z
           message: z.string(),
           code: z.number().int().optional(),
           times: z.number().int().positive().optional(),
+          recovery: z
+            .object({
+              kind: providerRecoveryKindSchema,
+              retryable: z.boolean(),
+            })
+            .optional(),
         }),
       )
       .optional(),
-    /** Delay the goal-cleared state delta by this many ms after the answer. */
     goalClearNotifyDelayMs: z.number().int().nonnegative().optional(),
-    /**
-     * The `cleared` value `thread/goal/clear` answers (default true). The
-     * goal-cleared state delta is emitted either way: a false answer models
-     * a provider that persisted the clear after it had already responded.
-     */
     goalClearReportsCleared: z.boolean().optional(),
-    /** Accept `turn/start` but never open the turn (the watchdog case). */
     swallowTurnStart: z.boolean().optional(),
-    /** Report `sessionRestorable` on every identity result. */
     sessionRestorable: z.boolean().optional(),
-    /** Prefix the echoed user message as a provider warning (test noise). */
-    warnOnTurn: z.boolean().optional(),
-    /**
-     * The bb thread id the bridge puts on its `item/tool/call` requests
-     * instead of the session's own — a provider whose thread hint disagrees
-     * with its provider-thread identity.
-     */
     toolCallThreadIdHint: z.string().min(1).optional(),
-    /**
-     * The `approvalEnforcedBy` the handshake reports (default `runtime`).
-     * Process-level only (`SCRIPTED_ECHO_OPTIONS`): `initialize` carries no
-     * session options.
-     */
+    recoveryThreadIdHint: z.string().min(1).optional(),
     approvalEnforcedBy: z.enum(["runtime", "provider"]).optional(),
-    /**
-     * Mint provider thread ids as `prov-<pid>-<n>` and prefix every answer
-     * with `pid:<pid>:`, so a test can tell which bridge process served a
-     * thread (process-per-thread providers, restarts, reaping).
-     */
     identifyProcess: z.boolean().optional(),
-    /** Refuse `thread/stop` for these bb thread ids (-32000). */
+    uniqueProviderThreadIds: z.boolean().optional(),
     failStopForThreadIds: z.array(z.string().min(1)).optional(),
-    /**
-     * On SIGTERM, emit a late `thread/identity` for every open session
-     * before exiting — a provider that keeps talking while it is shut down.
-     * Process-level (`SCRIPTED_ECHO_OPTIONS`).
-     */
     emitIdentityOnSigterm: z.boolean().optional(),
+    reconfiguresSkills: z.boolean().optional(),
+    acceptsHttpMcpServers: z.boolean().optional(),
   })
   .strict();
 export type ScriptedEchoOptions = z.infer<typeof scriptedEchoOptionsSchema>;
 
 const SCRIPTED_OPTIONS_ENV = "SCRIPTED_ECHO_OPTIONS";
-/**
- * When set, every request the bridge handles is appended to this JSONL file
- * as `{ method, params }` — the suites' view of what reached the provider
- * (session construction options, dynamic tools, skill roots, turn input).
- */
 const SCRIPTED_RECORD_PATH_ENV = "SCRIPTED_ECHO_RECORD_PATH";
-/**
- * When set, the bridge appends one line per process-lifecycle step to this
- * file: `spawn:<pid>`, `exit:<pid>` (on SIGTERM), and
- * `<method>:<pid>:<threadId>` for thread/start, thread/resume, turn/start
- * and thread/stop — the per-process view the request record (which has no
- * pid) cannot give.
- */
 const SCRIPTED_PROCESS_LOG_PATH_ENV = "SCRIPTED_ECHO_PROCESS_LOG_PATH";
 
 function logProcessStep(step: string): void {
@@ -218,7 +141,6 @@ try {
   );
 }
 
-/** Per-command scripted options win over the process-level env options. */
 function scriptedOptionsFor(
   providerOptions: Record<string, unknown> | undefined,
 ): ScriptedEchoOptions {
@@ -236,15 +158,12 @@ function scriptedOptionsFor(
   return { ...processOptions, ...parsed.data };
 }
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
 type JsonRpcId = string | number;
 
 interface ActiveTurn {
   providerTurnId: string;
   timer: NodeJS.Timeout | null;
+  approvalAfterSteer: (TurnPlan & { approvalKind: ApprovalKind }) | null;
 }
 
 interface Session {
@@ -269,42 +188,42 @@ type PendingReply =
 const sessions = new Map<string, Session>();
 const pendingReplies = new Map<JsonRpcId, PendingReply>();
 const unarchivedSessionIds = new Set<string>();
-/** How many times each method has failed under a bounded `failMethods` entry. */
-const scriptedFailureCounts = new Map<ScriptedMethod, number>();
+const archivedSessionIds = new Set<string>();
+const scriptedFailureCounts = new Map<number, number>();
+const openBackgroundTasks = new Map<
+  string,
+  { providerItemId: string; familyId: string }[]
+>();
 let discardFailed = false;
 let providerThreadCounter = 0;
+const providerThreadNonce = randomUUID().slice(0, 8);
 let outboundRequestCounter = 0;
 
-// ---------------------------------------------------------------------------
-// Wire helpers
-// ---------------------------------------------------------------------------
+type OutboundMessage = { jsonrpc: "2.0" } & Record<string, unknown>;
 
-function writeMessage(message: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
-}
-
-function respondResult(id: JsonRpcId, result: unknown): void {
-  writeMessage({ id, result });
-}
-
-function respondError(
-  id: JsonRpcId,
-  code: number,
-  message: string,
-  data?: unknown,
-): void {
-  writeMessage({
-    id,
-    error: { code, message, ...(data !== undefined ? { data } : {}) },
-  });
-}
+const io = createBridgeIo<OutboundMessage>();
 
 function notify(method: string, params: Record<string, unknown>): void {
-  writeMessage({ method, params });
+  io.send({ jsonrpc: "2.0", method, params });
 }
 
 function emitDeltas(threadId: string, deltas: ThreadDelta[]): void {
   notify(THREAD_DELTA_NOTIFICATION_METHOD, { threadId, deltas });
+}
+
+function emitRecoveryHint(
+  threadId: string,
+  kind: ProviderRecoveryHint["kind"] | null,
+): void {
+  if (kind === null) {
+    return;
+  }
+  notify(BRIDGE_NOTIFICATION_METHODS.providerRecovery, {
+    threadId: sessions.get(threadId)?.options.recoveryThreadIdHint ?? threadId,
+    kind,
+    message: `scripted ${kind}`,
+    retryable: false,
+  });
 }
 
 function sendRequest(
@@ -313,19 +232,13 @@ function sendRequest(
 ): JsonRpcId {
   outboundRequestCounter += 1;
   const id = `scripted-${outboundRequestCounter}`;
-  writeMessage({ id, method, params });
+  io.send({ jsonrpc: "2.0", id, method, params });
   return id;
 }
 
 function exitProcess(): void {
-  // Flush ordering: stdout is a pipe here, so the writes above are already
-  // handed to the kernel; exiting synchronously mirrors a crashed provider.
   process.exit(0);
 }
-
-// ---------------------------------------------------------------------------
-// Directives
-// ---------------------------------------------------------------------------
 
 type ApprovalKind = "command" | "file_change" | "permission_grant" | "plan";
 const APPROVAL_KINDS: readonly ApprovalKind[] = [
@@ -337,19 +250,20 @@ const APPROVAL_KINDS: readonly ApprovalKind[] = [
 
 interface TurnPlan {
   approvalKind: ApprovalKind | null;
+  approvalAfterSteerKind: ApprovalKind | null;
+  withdrawApproval: boolean;
   delayMs: number;
   questionRequested: boolean;
   responseText: string;
   toolName: string | null;
   toolTurnResolved: boolean;
-  /** `hold_turn`: open the turn and never settle it (until a stop). */
   holdTurn: boolean;
-  /**
-   * `fail_turn:<text>`: open the turn, raise a provider error carrying the
-   * text, and settle the turn as failed. `prestart_fail:<text>`: raise the
-   * error before the turn opens (a turnless, thread-scoped error).
-   */
   failure: { text: string; beforeTurn: boolean } | null;
+  recoverKind: ProviderRecoveryHint["kind"] | null;
+  recoverNowKind: ProviderRecoveryHint["kind"] | null;
+  backgroundTask: boolean;
+  settleBackgroundTasks: boolean;
+  stream: { chunks: number; intervalMs: number } | null;
 }
 
 function promptText(input: readonly PromptInput[]): string {
@@ -373,14 +287,34 @@ function parseTurnPlan(inputText: string): TurnPlan {
     /(?:^|\s)call_tool:([^\s]+)(?:\s|$)/u.exec(inputText);
   const approvalKind =
     APPROVAL_KINDS.find((kind) => kind === approvalMatch?.[1]) ?? null;
+  const approvalAfterSteerMatch =
+    /(?:^|\s)approve_after_steer:([^\s]+)(?:\s|$)/u.exec(inputText);
+  const approvalAfterSteerKind =
+    APPROVAL_KINDS.find((kind) => kind === approvalAfterSteerMatch?.[1]) ??
+    null;
   const holdMatch = /(?:^|\s)hold_turn(?:\s|$)/u.exec(inputText);
+  const streamMatch = /(?:^|\s)stream:(\d+):(\d+)(?:\s|$)/u.exec(inputText);
   const failMatch = /(?:^|\s)fail_turn:([^\s]+)(?:\s|$)/u.exec(inputText);
   const prestartFailMatch = /(?:^|\s)prestart_fail:([^\s]+)(?:\s|$)/u.exec(
     inputText,
   );
   const failureText = prestartFailMatch?.[1] ?? failMatch?.[1];
+  const recoverMatch = /(?:^|\s)recover:([^\s]+)(?:\s|$)/u.exec(inputText);
+  const recoverKind = providerRecoveryKindSchema.safeParse(recoverMatch?.[1]);
+  const recoverNowMatch = /(?:^|\s)recover_now:([^\s]+)(?:\s|$)/u.exec(
+    inputText,
+  );
+  const recoverNowKind = providerRecoveryKindSchema.safeParse(
+    recoverNowMatch?.[1],
+  );
   return {
+    recoverKind: recoverKind.success ? recoverKind.data : null,
+    recoverNowKind: recoverNowKind.success ? recoverNowKind.data : null,
+    backgroundTask: /(?:^|\s)bg_task(?:\s|$)/u.test(inputText),
+    settleBackgroundTasks: /(?:^|\s)bg_task_done(?:\s|$)/u.test(inputText),
     approvalKind,
+    approvalAfterSteerKind,
+    withdrawApproval: /(?:^|\s)withdraw_approval(?:\s|$)/u.test(inputText),
     delayMs: delayMatch?.[1] === undefined ? 0 : Number(delayMatch[1]),
     questionRequested: questionMatch !== null,
     responseText:
@@ -388,18 +322,46 @@ function parseTurnPlan(inputText: string): TurnPlan {
     toolName: toolMatch?.[1] ?? null,
     toolTurnResolved: unresolvedToolMatch === null,
     holdTurn: holdMatch !== null,
+    stream:
+      streamMatch?.[1] === undefined || streamMatch[2] === undefined
+        ? null
+        : {
+            chunks: Number(streamMatch[1]),
+            intervalMs: Number(streamMatch[2]),
+          },
     failure:
       failureText === undefined
         ? null
         : {
-            // Underscores stand in for spaces so the text rides one token.
             text: failureText.replaceAll("_", " "),
             beforeTurn: prestartFailMatch !== null,
           },
   };
 }
 
-// Deterministic fixture subjects so UI and e2e flows can assert on them.
+function requestApproval(
+  session: Session,
+  providerTurnId: string,
+  plan: TurnPlan & { approvalKind: ApprovalKind },
+): JsonRpcId {
+  const requestId = sendRequest(
+    BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
+    {
+      providerThreadId: session.providerThreadId,
+      threadId: session.threadId,
+      turnId: providerTurnId,
+      payload: approvalPayload(plan.approvalKind, `approval-${providerTurnId}`),
+    },
+  );
+  pendingReplies.set(requestId, {
+    kind: "approval",
+    threadId: session.threadId,
+    responseText: plan.responseText,
+    delayMs: plan.delayMs,
+  });
+  return requestId;
+}
+
 function approvalPayload(
   kind: ApprovalKind,
   itemId: string,
@@ -483,14 +445,11 @@ function userQuestionPayload(requestId: JsonRpcId): PendingInteractionPayload {
           },
         ],
         allowFreeText: true,
+        required: true,
       },
     ],
   };
 }
-
-// ---------------------------------------------------------------------------
-// Turn lifecycle, in deltas
-// ---------------------------------------------------------------------------
 
 function clearActiveTurn(session: Session): void {
   if (session.activeTurn?.timer) {
@@ -517,8 +476,6 @@ function completeTurn(
   if (status === "completed") {
     session.messageCount += 1;
     const key = { providerItemId: `msg-${session.messageCount}` };
-    // A provider-named message item: opened empty, closed with the final
-    // text (item/started → item/completed, like codex).
     deltas.push(
       {
         kind: "item.open",
@@ -540,20 +497,135 @@ function completeTurn(
     status,
     providerTurnId: turn.providerTurnId,
   });
+  if (session.options.completionIdentity !== undefined) {
+    session.providerThreadId = session.options.completionIdentity;
+    deltas.push({
+      kind: "thread.identity",
+      providerThreadId: session.providerThreadId,
+    });
+  }
   emitDeltas(session.threadId, deltas);
+}
+
+function openBackgroundTask(session: Session, providerTurnId: string): void {
+  const providerItemId = `bg-${session.turnCount}`;
+  const familyId = `bg-family-${session.threadId}-${session.turnCount}`;
+  emitDeltas(session.threadId, [
+    {
+      kind: "item.open",
+      key: { providerItemId },
+      item: {
+        type: "backgroundTask",
+        familyId,
+        taskType: "workflow",
+        description: "scripted background task",
+        status: "pending",
+        taskStatus: "running",
+        skipTranscript: false,
+        foreground: false,
+        stoppable: true,
+      },
+      providerTurnId,
+    },
+  ]);
+  const open = openBackgroundTasks.get(session.threadId) ?? [];
+  open.push({ providerItemId, familyId });
+  openBackgroundTasks.set(session.threadId, open);
+  logProcessStep(`bg_task/open:${process.pid}:${session.threadId}`);
+}
+
+function settleBackgroundTasks(session: Session): void {
+  const open = openBackgroundTasks.get(session.threadId) ?? [];
+  openBackgroundTasks.delete(session.threadId);
+  emitDeltas(
+    session.threadId,
+    open.map((task) => ({
+      kind: "item.close",
+      key: { providerItemId: task.providerItemId },
+      status: "completed",
+      item: {
+        type: "backgroundTask",
+        familyId: task.familyId,
+        taskType: "workflow",
+        description: "scripted background task",
+        status: "completed",
+        taskStatus: "completed",
+        skipTranscript: false,
+        foreground: false,
+      },
+    })),
+  );
 }
 
 function scheduleCompletion(
   session: Session,
   responseText: string,
   delayMs: number,
+  recoverKind: ProviderRecoveryHint["kind"] | null = null,
 ): void {
   if (session.activeTurn === null) {
     return;
   }
   session.activeTurn.timer = setTimeout(() => {
     completeTurn(session, "completed", responseText);
+    emitRecoveryHint(session.threadId, recoverKind);
   }, delayMs);
+}
+
+function streamCompletion(
+  session: Session,
+  stream: { chunks: number; intervalMs: number },
+): void {
+  const turn = session.activeTurn;
+  if (turn === null) {
+    return;
+  }
+  const { providerTurnId } = turn;
+  session.messageCount += 1;
+  const key = { providerItemId: `msg-${session.messageCount}` };
+  emitDeltas(session.threadId, [
+    {
+      kind: "item.open",
+      key,
+      item: { type: "agentMessage", text: "" },
+      providerTurnId,
+    },
+  ]);
+  let sent = 0;
+  let text = "";
+  const step = () => {
+    if (session.activeTurn !== turn) {
+      return;
+    }
+    if (sent === stream.chunks) {
+      clearActiveTurn(session);
+      emitDeltas(session.threadId, [
+        {
+          kind: "item.textClose",
+          key,
+          channel: "agentMessage",
+          text,
+          providerTurnId,
+        },
+        { kind: "turn.boundary", status: "completed", providerTurnId },
+      ]);
+      return;
+    }
+    sent += 1;
+    const chunk = `Streamed chunk ${sent}.\n`;
+    text += chunk;
+    emitDeltas(session.threadId, [
+      {
+        kind: "item.textDelta",
+        key,
+        channel: "agentMessage",
+        text: chunk,
+        providerTurnId,
+      },
+    ]);
+    turn.timer = setTimeout(step, stream.intervalMs);
+  };
+  turn.timer = setTimeout(step, stream.intervalMs);
 }
 
 function beginTurn(args: {
@@ -562,11 +634,25 @@ function beginTurn(args: {
   clientRequestId?: ClientTurnRequestId;
 }): void {
   const { session } = args;
+  for (const identity of session.options.identityNotificationsBeforeTurn ??
+    []) {
+    if (identity.asDelta === true) {
+      emitDeltas(identity.threadId, [
+        {
+          kind: "thread.identity",
+          providerThreadId: identity.providerThreadId,
+        },
+      ]);
+    } else {
+      notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
+        threadId: identity.threadId,
+        providerThreadId: identity.providerThreadId,
+      });
+    }
+  }
   clearActiveTurn(session);
   const plan = parseTurnPlan(promptText(args.input));
   if (plan.failure !== null && plan.failure.beforeTurn) {
-    // The provider refused before any turn opened: a thread-scoped error
-    // that claims the accepted input, never a started turn.
     if (args.clientRequestId !== undefined) {
       emitDeltas(session.threadId, [
         { kind: "input.accepted", clientRequestId: args.clientRequestId },
@@ -581,11 +667,19 @@ function beginTurn(args: {
         settlesTurn: true,
       },
     ]);
+    emitRecoveryHint(session.threadId, plan.recoverKind);
     return;
   }
   session.turnCount += 1;
   const providerTurnId = `turn-${session.turnCount}`;
-  session.activeTurn = { providerTurnId, timer: null };
+  session.activeTurn = {
+    providerTurnId,
+    timer: null,
+    approvalAfterSteer:
+      plan.approvalAfterSteerKind === null
+        ? null
+        : { ...plan, approvalKind: plan.approvalAfterSteerKind },
+  };
 
   const deltas: ThreadDelta[] = [];
   if (args.clientRequestId !== undefined) {
@@ -596,17 +690,17 @@ function beginTurn(args: {
     });
   }
   deltas.push({ kind: "turn.open", providerTurnId });
-  if (session.options.warnOnTurn === true) {
-    deltas.push({
-      kind: "provider.warning",
-      category: "general",
-      summary: "scripted warning",
-      vouchedTurn: true,
-    });
-  }
   emitDeltas(session.threadId, deltas);
+  emitRecoveryHint(session.threadId, plan.recoverNowKind);
+  if (plan.backgroundTask) {
+    openBackgroundTask(session, providerTurnId);
+  }
+  if (plan.settleBackgroundTasks) {
+    settleBackgroundTasks(session);
+  }
 
-  if (plan.holdTurn) {
+  if (plan.holdTurn || plan.approvalAfterSteerKind !== null) {
+    emitRecoveryHint(session.threadId, plan.recoverKind);
     return;
   }
   if (plan.failure !== null) {
@@ -621,35 +715,29 @@ function beginTurn(args: {
         providerTurnId,
       },
     ]);
+    emitRecoveryHint(session.threadId, plan.recoverKind);
     return;
   }
 
   if (plan.approvalKind !== null) {
-    const requestId = sendRequest(
-      BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
-      {
-        providerThreadId: session.providerThreadId,
-        threadId: session.threadId,
-        turnId: providerTurnId,
-        payload: approvalPayload(
-          plan.approvalKind,
-          `approval-${providerTurnId}`,
-        ),
-        providerNativeIds: true,
-      },
-    );
-    pendingReplies.set(requestId, {
-      kind: "approval",
-      threadId: session.threadId,
-      responseText: plan.responseText,
-      delayMs: plan.delayMs,
+    const requestId = requestApproval(session, providerTurnId, {
+      ...plan,
+      approvalKind: plan.approvalKind,
     });
+    if (plan.withdrawApproval) {
+      setTimeout(() => {
+        if (!pendingReplies.delete(requestId)) return;
+        notify(BRIDGE_NOTIFICATION_METHODS.requestCancelled, { requestId });
+        scheduleCompletion(session, "Approval withdrawn", 0);
+      }, plan.delayMs);
+    }
     return;
   }
   if (plan.questionRequested) {
     outboundRequestCounter += 1;
     const requestId = `scripted-${outboundRequestCounter}`;
-    writeMessage({
+    io.send({
+      jsonrpc: "2.0",
       id: requestId,
       method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
       params: {
@@ -657,7 +745,6 @@ function beginTurn(args: {
         threadId: session.threadId,
         turnId: providerTurnId,
         payload: userQuestionPayload(requestId),
-        providerNativeIds: true,
       },
     });
     pendingReplies.set(requestId, {
@@ -675,7 +762,6 @@ function beginTurn(args: {
       callId: `call-${session.turnCount}`,
       tool: plan.toolName,
       arguments: {},
-      providerNativeIds: true,
     });
     pendingReplies.set(requestId, {
       kind: "tool",
@@ -685,12 +771,17 @@ function beginTurn(args: {
     });
     return;
   }
-  scheduleCompletion(session, plan.responseText, plan.delayMs);
+  if (plan.stream !== null) {
+    streamCompletion(session, plan.stream);
+    return;
+  }
+  scheduleCompletion(
+    session,
+    plan.responseText,
+    plan.delayMs,
+    plan.recoverKind,
+  );
 }
-
-// ---------------------------------------------------------------------------
-// Responses to the bridge's own requests
-// ---------------------------------------------------------------------------
 
 function describeAnswer(result: unknown): string {
   const parsed = z
@@ -728,13 +819,6 @@ const jsonRpcErrorSchema = z
   .object({ code: z.number(), message: z.string() })
   .passthrough();
 
-/**
- * The runtime answered one of this bridge's requests. A result resumes the
- * turn per the request kind; an error (the tool handler threw, the
- * interaction was unsupported or malformed) fails the turn with the error's
- * message, the way a real provider surfaces a failed tool or approval — so a
- * test can observe the runtime's error answer on the timeline.
- */
 function handleResponse(
   id: JsonRpcId,
   result: unknown,
@@ -791,30 +875,29 @@ function handleResponse(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Session construction
-// ---------------------------------------------------------------------------
-
 function archivedSessionError(providerThreadId: string): string {
   return `session ${providerThreadId} is archived. Run codex unarchive ${providerThreadId} to unarchive it first.`;
 }
 
-/**
- * The archived-session gate: a fork reads its source session, everything
- * else acts on the thread's own session.
- */
 function rejectIfArchived(
   id: JsonRpcId,
   options: ScriptedEchoOptions,
   providerThreadId: string,
 ): boolean {
-  if (
-    options.archivedSession !== true ||
-    unarchivedSessionIds.has(providerThreadId)
-  ) {
+  const scriptedArchived =
+    options.archivedSession === true &&
+    !unarchivedSessionIds.has(providerThreadId);
+  if (!scriptedArchived && !archivedSessionIds.has(providerThreadId)) {
     return false;
   }
-  respondError(id, -32000, archivedSessionError(providerThreadId));
+  const message = archivedSessionError(providerThreadId);
+  io.sendError(id, -32000, message, {
+    recovery: {
+      kind: "sessionArchived",
+      message,
+      retryable: true,
+    } satisfies ProviderRecoveryHint,
+  });
   if (options.exitAfterArchivedError === true) {
     exitProcess();
   }
@@ -835,27 +918,30 @@ function openSession(args: {
     options: args.options,
   };
   sessions.set(args.threadId, session);
-  notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
-    threadId: args.threadId,
-    providerThreadId: args.providerThreadId,
-    ...(args.options.sessionRestorable === undefined
-      ? {}
-      : { sessionRestorable: args.options.sessionRestorable }),
-  });
+  if (args.options.identityAfterResponse !== true) {
+    notifySessionIdentity(session);
+  }
   emitDeltas(args.threadId, [{ kind: "session.reset" }]);
   return session;
 }
 
-function mintProviderThreadId(
-  options: ScriptedEchoOptions,
-  threadId: string,
-): string {
-  if (options.identityFromThreadId === true) {
-    return threadId;
-  }
+function notifySessionIdentity(session: Session): void {
+  notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
+    threadId: session.threadId,
+    providerThreadId: session.providerThreadId,
+    ...(session.options.sessionRestorable === undefined
+      ? {}
+      : { sessionRestorable: session.options.sessionRestorable }),
+  });
+}
+
+function mintProviderThreadId(options: ScriptedEchoOptions): string {
   providerThreadCounter += 1;
-  return options.identifyProcess === true
-    ? `prov-${process.pid}-${providerThreadCounter}`
+  if (options.identifyProcess === true) {
+    return `prov-${process.pid}-${providerThreadCounter}`;
+  }
+  return options.uniqueProviderThreadIds === true
+    ? `prov-${providerThreadCounter}-${providerThreadNonce}`
     : `prov-${providerThreadCounter}`;
 }
 
@@ -879,19 +965,18 @@ function afterStartDelay(options: ScriptedEchoOptions, run: () => void): void {
   setTimeout(run, options.startDelayMs);
 }
 
-// ---------------------------------------------------------------------------
-// Request handlers
-// ---------------------------------------------------------------------------
-
 type RequestHandler = (id: JsonRpcId, params: unknown) => void;
 
 function invalidParams(id: JsonRpcId, method: string, issues: unknown): void {
-  respondError(
+  io.send({
+    jsonrpc: "2.0",
     id,
-    BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
-    `Invalid params for ${method}`,
-    issues,
-  );
+    error: {
+      code: BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
+      message: `Invalid params for ${method}`,
+      data: issues,
+    },
+  });
 }
 
 const MODEL_LIST = {
@@ -901,6 +986,7 @@ const MODEL_LIST = {
       model: "fake-model",
       displayName: "Fake Model",
       description: "Fake model for integration and runtime tests",
+      reasoningDiscovery: "known",
       supportedReasoningEfforts: [
         { reasoningEffort: "medium", description: "Medium" },
       ],
@@ -918,7 +1004,7 @@ const handlers: Record<string, RequestHandler> = {
       invalidParams(id, BRIDGE_REQUEST_METHODS.initialize, parsed.error.issues);
       return;
     }
-    respondResult(id, {
+    io.sendResult(id, {
       protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
       capabilities: {
         sessionRestore: true,
@@ -929,6 +1015,11 @@ const handlers: Record<string, RequestHandler> = {
         approvalEnforcedBy: processOptions.approvalEnforcedBy ?? "runtime",
         grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
         steerMode: "inject",
+        skills: {
+          configure: true,
+          reconfigure: processOptions.reconfiguresSkills === true,
+        },
+        mcpServers: { http: processOptions.acceptsHttpMcpServers === true },
       },
     });
   },
@@ -939,11 +1030,11 @@ const handlers: Record<string, RequestHandler> = {
       invalidParams(id, BRIDGE_REQUEST_METHODS.modelList, parsed.error.issues);
       return;
     }
-    respondResult(id, MODEL_LIST);
+    io.sendResult(id, MODEL_LIST);
   },
 
-  [BRIDGE_REQUEST_METHODS.experimentalProviderHealth]: (id) => {
-    respondResult(id, {
+  [BRIDGE_REQUEST_METHODS.providerHealth]: (id) => {
+    io.sendResult(id, {
       supported: true,
       health: {
         status: "ready",
@@ -959,15 +1050,15 @@ const handlers: Record<string, RequestHandler> = {
     });
   },
 
-  [BRIDGE_REQUEST_METHODS.experimentalProviderUsage]: (id) => {
-    respondResult(id, {
+  [BRIDGE_REQUEST_METHODS.providerUsage]: (id) => {
+    io.sendResult(id, {
       supported: true,
       usage: { status: "ok", accountEmail: null, planLabel: null, windows: [] },
     });
   },
 
-  [BRIDGE_REQUEST_METHODS.experimentalProviderInstallationStatus]: (id) => {
-    respondResult(id, {
+  [BRIDGE_REQUEST_METHODS.providerInstallationStatus]: (id) => {
+    io.sendResult(id, {
       executableName: "fake-provider",
       executablePath: "/fake/bin/fake-provider",
       installed: true,
@@ -983,8 +1074,8 @@ const handlers: Record<string, RequestHandler> = {
     });
   },
 
-  [BRIDGE_REQUEST_METHODS.experimentalProviderInstallationRun]: (id) => {
-    respondResult(id, {
+  [BRIDGE_REQUEST_METHODS.providerInstallationRun]: (id) => {
+    io.sendResult(id, {
       available: false,
       message: "Fake provider installation is unavailable",
     });
@@ -1000,7 +1091,7 @@ const handlers: Record<string, RequestHandler> = {
       );
       return;
     }
-    respondResult(id, {});
+    io.sendResult(id, {});
   },
 
   [BRIDGE_REQUEST_METHODS.threadStart]: (id, params) => {
@@ -1017,11 +1108,14 @@ const handlers: Record<string, RequestHandler> = {
     afterStartDelay(options, () => {
       const session = openSession({
         threadId: parsed.data.threadId,
-        providerThreadId: mintProviderThreadId(options, parsed.data.threadId),
+        providerThreadId: mintProviderThreadId(options),
         options,
       });
       logProcessStep(`thread/start:${process.pid}:${parsed.data.threadId}`);
-      respondResult(id, identityResult(session));
+      io.sendResult(id, identityResult(session));
+      if (session.options.identityAfterResponse === true) {
+        notifySessionIdentity(session);
+      }
       if (parsed.data.input !== undefined && parsed.data.input.length > 0) {
         beginTurn({ session, input: parsed.data.input });
       }
@@ -1051,7 +1145,10 @@ const handlers: Record<string, RequestHandler> = {
       logProcessStep(
         `thread/resume:${process.pid}:${parsed.data.threadId}:${parsed.data.providerThreadId}`,
       );
-      respondResult(id, identityResult(session));
+      io.sendResult(id, identityResult(session));
+      if (session.options.identityAfterResponse === true) {
+        notifySessionIdentity(session);
+      }
     });
   },
 
@@ -1068,10 +1165,13 @@ const handlers: Record<string, RequestHandler> = {
     afterStartDelay(options, () => {
       const session = openSession({
         threadId: parsed.data.threadId,
-        providerThreadId: mintProviderThreadId(options, parsed.data.threadId),
+        providerThreadId: mintProviderThreadId(options),
         options,
       });
-      respondResult(id, identityResult(session));
+      io.sendResult(id, identityResult(session));
+      if (session.options.identityAfterResponse === true) {
+        notifySessionIdentity(session);
+      }
     });
   },
 
@@ -1083,7 +1183,7 @@ const handlers: Record<string, RequestHandler> = {
     }
     const session = sessions.get(parsed.data.threadId);
     if (session === undefined) {
-      respondError(id, -32000, `Unknown thread: ${parsed.data.threadId}`);
+      io.sendError(id, -32000, `Unknown thread: ${parsed.data.threadId}`);
       return;
     }
     session.options = scriptedOptionsFor(parsed.data.options.providerOptions);
@@ -1093,15 +1193,28 @@ const handlers: Record<string, RequestHandler> = {
     logProcessStep(
       `turn/start:${process.pid}:${parsed.data.threadId}:${promptText(parsed.data.input)}`,
     );
-    respondResult(id, {});
-    if (session.options.swallowTurnStart === true) {
+    const errorAfterMs = session.options.turnStartErrorAfterMs;
+    if (errorAfterMs !== undefined) {
+      setTimeout(
+        () => io.sendError(id, -32000, "The provider lost the turn start"),
+        errorAfterMs,
+      );
       return;
     }
-    beginTurn({
-      session,
-      input: parsed.data.input,
-      clientRequestId: parsed.data.clientRequestId,
-    });
+    const responseDelayMs = session.options.turnStartResponseDelayMs;
+    if (responseDelayMs === undefined) {
+      io.sendResult(id, {});
+    }
+    if (session.options.swallowTurnStart !== true) {
+      beginTurn({
+        session,
+        input: parsed.data.input,
+        clientRequestId: parsed.data.clientRequestId,
+      });
+    }
+    if (responseDelayMs !== undefined) {
+      setTimeout(() => io.sendResult(id, {}), responseDelayMs);
+    }
   },
 
   [BRIDGE_REQUEST_METHODS.turnSteer]: (id, params) => {
@@ -1112,7 +1225,7 @@ const handlers: Record<string, RequestHandler> = {
     }
     const session = sessions.get(parsed.data.threadId);
     if (session === undefined) {
-      respondError(id, -32000, `Unknown thread: ${parsed.data.threadId}`);
+      io.sendError(id, -32000, `Unknown thread: ${parsed.data.threadId}`);
       return;
     }
     const options = scriptedOptionsFor(parsed.data.options.providerOptions);
@@ -1120,23 +1233,60 @@ const handlers: Record<string, RequestHandler> = {
       return;
     }
     if (session.activeTurn === null) {
-      respondError(
-        id,
-        BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN,
-        `No active turn to steer (expected ${parsed.data.expectedTurnId})`,
-      );
+      const message = `No active turn to steer (expected ${parsed.data.expectedTurnId})`;
+      io.sendError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, message, {
+        recovery: {
+          kind: "staleTurn",
+          message,
+          retryable: false,
+        } satisfies ProviderRecoveryHint,
+      });
       return;
     }
-    // The steer is acknowledged into the live turn; the echo answers the
-    // original prompt (steer text is consumed, not echoed).
-    emitDeltas(session.threadId, [
-      {
-        kind: "input.accepted",
-        clientRequestId: parsed.data.clientRequestId,
-        providerTurnId: session.activeTurn.providerTurnId,
-      },
-    ]);
-    respondResult(id, {});
+    if (options.steerFindsNewTurn === true) {
+      completeTurn(session, "completed", "finished before the steer");
+      session.turnCount += 1;
+      const newTurnId = `turn-${session.turnCount}`;
+      session.activeTurn = {
+        providerTurnId: newTurnId,
+        timer: null,
+        approvalAfterSteer: null,
+      };
+      emitDeltas(session.threadId, [
+        { kind: "turn.open", providerTurnId: newTurnId },
+      ]);
+      const message = `expected active turn id \`${parsed.data.expectedTurnId}\` but found \`${newTurnId}\``;
+      io.sendError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, message, {
+        recovery: {
+          kind: "staleTurn",
+          message,
+          retryable: false,
+        } satisfies ProviderRecoveryHint,
+      });
+      return;
+    }
+    const activeTurn = session.activeTurn;
+    const providerTurnId = activeTurn.providerTurnId;
+    const acceptSteer = (): void => {
+      emitDeltas(session.threadId, [
+        {
+          kind: "input.accepted",
+          clientRequestId: parsed.data.clientRequestId,
+          providerTurnId,
+        },
+      ]);
+      io.sendResult(id, {});
+      const approvalPlan = activeTurn.approvalAfterSteer;
+      if (approvalPlan !== null && session.activeTurn === activeTurn) {
+        activeTurn.approvalAfterSteer = null;
+        requestApproval(session, providerTurnId, approvalPlan);
+      }
+    };
+    if (options.steerResponseDelayMs === undefined) {
+      acceptSteer();
+      return;
+    }
+    setTimeout(acceptSteer, options.steerResponseDelayMs);
   },
 
   [BRIDGE_REQUEST_METHODS.threadStop]: (id, params) => {
@@ -1149,7 +1299,7 @@ const handlers: Record<string, RequestHandler> = {
     logProcessStep(`thread/stop:${process.pid}:${parsed.data.threadId}`);
     const stopOptions = session?.options ?? processOptions;
     if (stopOptions.failStopForThreadIds?.includes(parsed.data.threadId)) {
-      respondError(id, -32000, `stop refused for ${parsed.data.threadId}`);
+      io.sendError(id, -32000, `stop refused for ${parsed.data.threadId}`);
       return;
     }
     if (
@@ -1159,10 +1309,9 @@ const handlers: Record<string, RequestHandler> = {
     ) {
       completeTurn(session, "interrupted", "");
     }
-    if (parsed.data.intent === "release") {
-      sessions.delete(parsed.data.threadId);
-    }
-    respondResult(id, {});
+    sessions.delete(parsed.data.threadId);
+    openBackgroundTasks.delete(parsed.data.threadId);
+    io.sendResult(id, {});
   },
 
   [BRIDGE_REQUEST_METHODS.threadDiscard]: (id, params) => {
@@ -1179,11 +1328,11 @@ const handlers: Record<string, RequestHandler> = {
     const options = session?.options ?? processOptions;
     if (options.discardFailsOnce === true && !discardFailed) {
       discardFailed = true;
-      respondError(id, -32000, "discard is temporarily unavailable");
+      io.sendError(id, -32000, "discard is temporarily unavailable");
       return;
     }
     sessions.delete(parsed.data.threadId);
-    respondResult(id, {});
+    io.sendResult(id, {});
   },
 
   [BRIDGE_REQUEST_METHODS.threadArchive]: (id, params) => {
@@ -1196,7 +1345,8 @@ const handlers: Record<string, RequestHandler> = {
       );
       return;
     }
-    respondResult(id, {});
+    archivedSessionIds.add(parsed.data.providerThreadId);
+    io.sendResult(id, {});
   },
 
   [BRIDGE_REQUEST_METHODS.threadUnarchive]: (id, params) => {
@@ -1212,11 +1362,12 @@ const handlers: Record<string, RequestHandler> = {
     const session = sessions.get(parsed.data.threadId);
     const options = session?.options ?? processOptions;
     if (options.unarchiveFails === true) {
-      respondError(id, -32000, "unarchive is unavailable");
+      io.sendError(id, -32000, "unarchive is unavailable");
       return;
     }
     unarchivedSessionIds.add(parsed.data.providerThreadId);
-    respondResult(id, {});
+    archivedSessionIds.delete(parsed.data.providerThreadId);
+    io.sendResult(id, {});
   },
 
   [BRIDGE_REQUEST_METHODS.threadNameSet]: (id, params) => {
@@ -1229,12 +1380,53 @@ const handlers: Record<string, RequestHandler> = {
       );
       return;
     }
-    respondResult(id, {});
+    io.sendResult(id, {});
     if (sessions.has(parsed.data.threadId)) {
       emitDeltas(parsed.data.threadId, [
         { kind: "thread.name", name: parsed.data.title },
       ]);
     }
+  },
+
+  [BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop]: (id, params) => {
+    const parsed = threadBackgroundTaskStopParamsSchema.safeParse(params);
+    if (!parsed.success) {
+      invalidParams(
+        id,
+        BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop,
+        parsed.error.issues,
+      );
+      return;
+    }
+    const { familyId, threadId } = parsed.data;
+    const open = openBackgroundTasks.get(threadId) ?? [];
+    const task = open.find((candidate) => candidate.familyId === familyId);
+    if (task === undefined) {
+      io.sendError(id, -32000, `Unknown background task: ${familyId}`);
+      return;
+    }
+    openBackgroundTasks.set(
+      threadId,
+      open.filter((candidate) => candidate !== task),
+    );
+    io.sendResult(id, {});
+    emitDeltas(threadId, [
+      {
+        kind: "item.close",
+        key: { providerItemId: task.providerItemId },
+        status: "interrupted",
+        item: {
+          type: "backgroundTask",
+          familyId,
+          taskType: "workflow",
+          description: "scripted background task",
+          status: "interrupted",
+          taskStatus: "stopped",
+          skipTranscript: false,
+          foreground: false,
+        },
+      },
+    ]);
   },
 
   [BRIDGE_REQUEST_METHODS.threadGoalClear]: (id, params) => {
@@ -1250,9 +1442,6 @@ const handlers: Record<string, RequestHandler> = {
     const session = sessions.get(parsed.data.threadId);
     const options = session?.options ?? processOptions;
     const notifyCleared = (): void => {
-      // `thread/goal/clear` models codex's Goal, whose cleared state is the
-      // codex plugin's `provider-codex/goal` thread state with a null
-      // snapshot — the signal the runtime waits for before it answers.
       emitDeltas(parsed.data.threadId, [
         {
           kind: "extension.state",
@@ -1263,19 +1452,14 @@ const handlers: Record<string, RequestHandler> = {
     };
     const answer = { cleared: options.goalClearReportsCleared ?? true };
     if (options.goalClearNotifyDelayMs === undefined) {
-      // The cleared signal precedes the answer, as codex persists it.
       notifyCleared();
-      respondResult(id, answer);
+      io.sendResult(id, answer);
       return;
     }
-    respondResult(id, answer);
+    io.sendResult(id, answer);
     setTimeout(notifyCleared, options.goalClearNotifyDelayMs);
   },
 };
-
-// ---------------------------------------------------------------------------
-// Line handling
-// ---------------------------------------------------------------------------
 
 function recordRequest(method: string, params: unknown): void {
   const recordPath = process.env[SCRIPTED_RECORD_PATH_ENV];
@@ -1288,7 +1472,6 @@ function recordRequest(method: string, params: unknown): void {
   );
 }
 
-/** Process-level scripted failures a handler shares. */
 function applyScriptedMethodPolicy(
   id: JsonRpcId,
   method: string,
@@ -1302,21 +1485,39 @@ function applyScriptedMethodPolicy(
     exitProcess();
   }
   if (options.unsupportedMethods?.includes(scripted.data)) {
-    respondError(
+    io.sendError(
       id,
       BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND,
       `Method not found: ${method}`,
     );
     return "handled";
   }
-  const failure = options.failMethods?.find(
-    (entry) => entry.method === scripted.data,
+  const failureIndex = (options.failMethods ?? []).findIndex(
+    (entry, index) =>
+      entry.method === scripted.data &&
+      (entry.times === undefined ||
+        (scriptedFailureCounts.get(index) ?? 0) < entry.times),
   );
+  const failure =
+    failureIndex === -1 ? undefined : options.failMethods?.[failureIndex];
   if (failure !== undefined) {
-    const failedSoFar = scriptedFailureCounts.get(scripted.data) ?? 0;
-    if (failure.times === undefined || failedSoFar < failure.times) {
-      scriptedFailureCounts.set(scripted.data, failedSoFar + 1);
-      respondError(id, failure.code ?? -32000, failure.message);
+    const failedSoFar = scriptedFailureCounts.get(failureIndex) ?? 0;
+    {
+      scriptedFailureCounts.set(failureIndex, failedSoFar + 1);
+      io.sendError(
+        id,
+        failure.code ?? -32000,
+        failure.message,
+        failure.recovery === undefined
+          ? undefined
+          : {
+              recovery: {
+                kind: failure.recovery.kind,
+                message: failure.message,
+                retryable: failure.recovery.retryable,
+              } satisfies ProviderRecoveryHint,
+            },
+      );
       return "handled";
     }
   }
@@ -1371,7 +1572,6 @@ export function handleLine(line: string): void {
     error?: unknown;
   };
   if (typeof method !== "string") {
-    // A response to one of this bridge's own requests, or noise.
     if (typeof id === "string" || typeof id === "number") {
       handleResponse(id, result, error);
     }
@@ -1387,14 +1587,18 @@ export function handleLine(line: string): void {
   }
   const handler = handlers[method];
   if (handler === undefined) {
-    respondError(
+    io.sendError(
       id,
       BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND,
       `Method not found: ${method}`,
     );
     return;
   }
-  handler(id, params);
+  runBridgeRequest({
+    request: { id, method, params },
+    sendError: io.sendError,
+    handleRequest: async (request) => handler(request.id, request.params),
+  });
   if (options.exitAfter === method) {
     exitProcess();
   }

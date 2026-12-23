@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { mkdtemp, mkdir, rm, writeFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CronExpressionParser } from "cron-parser";
@@ -6,13 +7,14 @@ import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimPluginScheduledRun,
-  createConnection,
+  getInstalledPlugin,
   listPluginSchedules,
-  migrate,
   pluginSchedules,
   type DbConnection,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
+import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
 import {
   createPluginService,
   type PluginService,
@@ -21,6 +23,14 @@ import { testLogger } from "../../helpers/test-app.js";
 import { createNoopTelemetryService } from "../../../src/services/system/telemetry.js";
 
 const logger = testLogger as unknown as Logger;
+
+function sweepSchedules(
+  db: DbConnection,
+  service: PluginService,
+  now: number,
+): Promise<void> {
+  return service.dueScheduleSweep(now).run({ db, logger }, now);
+}
 
 async function writePlugin(
   dir: string,
@@ -70,14 +80,16 @@ describe("plugin background services", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-bg-test-"));
     service = createPluginService({
+      aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -93,6 +105,78 @@ describe("plugin background services", () => {
   afterEach(async () => {
     await service.stop();
     await rm(workDir, { recursive: true, force: true });
+  });
+
+  it("supervises injected attempts through cleanup and cancels a live cron run on disable", async () => {
+    const modules = join(workDir, "node_modules", "@get-bb");
+    await mkdir(modules, { recursive: true });
+    await symlink(
+      fileURLToPath(
+        new URL("../../../node_modules/@get-bb/plugin-sdk", import.meta.url),
+      ),
+      join(modules, "plugin-sdk"),
+      "junction",
+    );
+    const trace: string[] = [];
+    globals.__bgTrace = trace;
+    try {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-scoped",
+        serverSource: `
+          import {definePlugin,background} from "@get-bb/plugin-sdk/next";
+          export default definePlugin({
+            inject:{jobs:background},
+            apply(ctx){
+              const trace=globalThis.__bgTrace;
+              let count=0;
+              ctx.effect(()=>()=>{trace.push("plugin stop")});
+              ctx.jobs.service("sync",async run=>{
+                const n=++count;
+                trace.push("start "+n);
+                run.effect(()=>async()=>{
+                  await new Promise(resolve=>setTimeout(resolve,5));
+                  trace.push(run.signal.aborted?"stop "+n:"leaked");
+                });
+                if(n===1)throw new Error("restart");
+                await run.sleep();
+              });
+              ctx.jobs.schedule("tick","*/5 * * * *",async run=>{
+                trace.push("tick");
+                run.effect(()=>()=>{trace.push("tick stop")});
+                await run.sleep(60000);
+              });
+            },
+          });
+        `,
+      });
+      expect(await service.installPath(rootDir)).toMatchObject({
+        status: "running",
+      });
+      await vi.waitFor(() =>
+        expect(trace).toEqual(["start 1", "stop 1", "start 2"]),
+      );
+      expect(service.list().find((p) => p.id === "scoped")).toMatchObject({
+        context: { requires: ["@bb/background"], missing: [] },
+        services: [{ name: "sync", state: "running" }],
+        schedules: [{ name: "tick", cron: "*/5 * * * *" }],
+      });
+      for (let i = 0; i < 2; i++) {
+        setNextRunAt(db, "scoped", "tick", Date.now() - 60_000);
+        await sweepSchedules(db, service, Date.now());
+      }
+      expect(trace.slice(3)).toEqual(["tick"]);
+      await service.setEnabled("scoped", false);
+      expect(trace.slice(4).sort()).toEqual([
+        "plugin stop",
+        "stop 2",
+        "tick stop",
+      ]);
+      expect(trace.indexOf("stop 2")).toBeLessThan(
+        trace.indexOf("plugin stop"),
+      );
+    } finally {
+      delete globals.__bgTrace;
+    }
   });
 
   it("starts services after load and aborts them on reload", async () => {
@@ -123,12 +207,67 @@ describe("plugin background services", () => {
     expect(globals.__connStarts).toBe(1);
 
     await service.reload("connector");
-    // The old instance was aborted (and resolved) before the new one started.
     expect(globals.__connAborts).toBe(1);
     expect(globals.__connStarts).toBe(2);
     const reloaded = service.list().find((p) => p.id === "connector");
     expect(reloaded?.status).toBe("running");
     expect(reloaded?.services).toEqual([{ name: "conn", state: "running" }]);
+  });
+
+  it("suspends every plugin but the kept ones without disabling them, then resumes them", async () => {
+    globals.__suspendStarts = {};
+    globals.__suspendAborts = {};
+    for (const name of ["bb-plugin-suspended", "bb-plugin-kept"]) {
+      const rootDir = await writePlugin(workDir, {
+        name,
+        serverSource: `
+          export default function plugin(bb: any) {
+            const g = globalThis as any;
+            bb.background.service("tick", {
+              start(signal: any) {
+                g.__suspendStarts[${JSON.stringify(name)}] =
+                  (g.__suspendStarts[${JSON.stringify(name)}] ?? 0) + 1;
+                return new Promise<void>((resolve) => {
+                  signal.addEventListener("abort", () => {
+                    g.__suspendAborts[${JSON.stringify(name)}] =
+                      (g.__suspendAborts[${JSON.stringify(name)}] ?? 0) + 1;
+                    resolve();
+                  });
+                });
+              },
+            });
+          }
+        `,
+      });
+      await service.installPath(rootDir);
+    }
+
+    const suspended = await service.suspendPlugins({
+      keep: (plugin) => plugin.id === "kept",
+    });
+
+    expect(suspended).toEqual(["suspended"]);
+    expect(service.getApi("suspended")).toBeUndefined();
+    expect(service.getApi("kept")).toBeDefined();
+    expect(service.isPluginExpectedToRun("suspended")).toBe(true);
+    expect(service.isPluginExpectedToRun("kept")).toBe(true);
+    expect(globals.__suspendAborts).toEqual({ "bb-plugin-suspended": 1 });
+    expect(getInstalledPlugin(db, "suspended")?.enabled).toBe(true);
+    expect(
+      service.list().find((plugin) => plugin.id === "suspended"),
+    ).toMatchObject({
+      status: "disabled",
+      statusDetail: "Paused while the server moves to another machine",
+    });
+
+    expect(await service.resumeSuspendedPlugins()).toEqual(["suspended"]);
+    expect(service.getApi("suspended")).toBeDefined();
+    expect(service.isPluginExpectedToRun("suspended")).toBe(true);
+    expect(globals.__suspendStarts).toEqual({
+      "bb-plugin-suspended": 2,
+      "bb-plugin-kept": 1,
+    });
+    expect(await service.resumeSuspendedPlugins()).toEqual([]);
   });
 
   it("rejects new interactions while a plugin is disposing", async () => {
@@ -139,10 +278,13 @@ describe("plugin background services", () => {
     }));
     const interruptPluginInteractions = vi.fn(() => []);
     const local = createPluginService({
+      aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -150,6 +292,8 @@ describe("plugin background services", () => {
       pendingInteractions: {
         requestPluginInteraction,
         interruptPluginInteractions,
+        interruptOwnedPluginInteractions: vi.fn(() => []),
+        setPluginDirectory: () => {},
       },
       dataDir: join(workDir, "data-dispose-request"),
       appVersion: "0.9.0",
@@ -197,13 +341,14 @@ describe("plugin background services", () => {
   });
 
   it("serializes concurrent reloads so a slow-stopping service never double-starts", async () => {
-    // Own instance: the stop bound must exceed the service's stop delay so
-    // the slow stop is a legitimate (non-hung) dispose in progress.
     const local = createPluginService({
+      aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -229,8 +374,6 @@ describe("plugin background services", () => {
                 g.__slowMaxActive = Math.max(g.__slowMaxActive, g.__slowActive);
                 return new Promise<void>((resolve) => {
                   signal.addEventListener("abort", () => {
-                    // Slow-but-legitimate stop: the window in which an
-                    // unserialized concurrent load would double-start.
                     setTimeout(() => {
                       g.__slowActive -= 1;
                       resolve();
@@ -248,9 +391,6 @@ describe("plugin background services", () => {
       const reloaded = local.list().find((p) => p.id === "slowstop");
       expect(reloaded?.status).toBe("running");
       expect(reloaded?.services).toEqual([{ name: "slow", state: "running" }]);
-      // 1 install + 2 serialized reloads. Without the lifecycle lock the
-      // second reload loads mid-dispose and a second instance runs while
-      // the first is still stopping (maxActive 2).
       expect(globals.__slowStarts).toBe(3);
       expect(globals.__slowMaxActive).toBe(1);
     } finally {
@@ -265,7 +405,6 @@ describe("plugin background services", () => {
         export default function plugin(bb: any) {
           bb.background.service("socket", {
             start() {
-              // Ignores the abort signal entirely.
               return new Promise(() => {});
             },
           });
@@ -277,17 +416,13 @@ describe("plugin background services", () => {
     const entry = service.list().find((p) => p.id === "stubborn");
     expect(entry?.status).toBe("degraded");
     expect(entry?.statusDetail).toContain("service socket did not stop");
-    // Not re-loaded: that would double-start the hung service.
     expect(service.getApi("stubborn")).toBeUndefined();
-    // The plugin is unusable after this reload (#2029): the outcome must say
-    // so instead of resolving as success while `bb stubborn` is gone.
     expect(outcome).toEqual({
       ok: false,
       error: 'plugin "stubborn" reload failed: service socket did not stop',
       plugins: service.list(),
     });
 
-    // Still degraded on a second reload attempt.
     const again = await service.reload("stubborn");
     expect(service.list().find((p) => p.id === "stubborn")?.status).toBe(
       "degraded",
@@ -309,8 +444,6 @@ describe("plugin background services", () => {
     const healthy = await service.reload("keeper");
     expect(healthy.ok).toBe(true);
 
-    // A broken edit: the new sources do not load, so the host keeps the
-    // previous instance serving. The reload still did not apply.
     await writeFile(
       join(rootDir, "server.ts"),
       `export default function plugin() { throw new Error("boom on load"); }`,
@@ -326,8 +459,6 @@ describe("plugin background services", () => {
       'plugin "keeper" reload failed: boom on load (the previous instance is still running)',
     );
 
-    // Reloading every plugin reports the same failure; the fixed plugin
-    // reloads cleanly.
     expect((await service.reload()).ok).toBe(false);
     await writeFile(
       join(rootDir, "server.ts"),
@@ -372,9 +503,6 @@ describe("plugin background services", () => {
   });
 
   it("routes an uncaught exception from a service's async context to the supervisor", async () => {
-    // An unlistened EventEmitter 'error' fired from a timer never reaches the
-    // start() promise: Node raises it as a process-level uncaughtException.
-    // Without attribution the server exits and crash-loops (#1746).
     const rootDir = await writePlugin(workDir, {
       name: "bb-plugin-emitter",
       serverSource: `
@@ -387,7 +515,7 @@ describe("plugin background services", () => {
             async start(signal: any) {
               g.__emitterStarts += 1;
               if (g.__emitterStarts === 1) {
-                const client = new EventEmitter(); // no client.on("error")
+                const client = new EventEmitter();
                 setTimeout(() => client.emit("error", new Error("Socket timeout")), 5);
               }
               await new Promise<void>((resolve) =>
@@ -400,9 +528,6 @@ describe("plugin background services", () => {
         }
       `,
     });
-    // Stand in for the server's process listener (start-server.ts). vitest's
-    // own listener would report the exception as an unhandled error, so it
-    // steps aside for the duration of this test.
     const vitestListeners = process.listeners("uncaughtException");
     process.removeAllListeners("uncaughtException");
     const unclaimed: unknown[] = [];
@@ -417,7 +542,6 @@ describe("plugin background services", () => {
         },
         { timeout: 2000 },
       );
-      // The first instance was aborted before the second one started.
       expect(globals.__emitterAborts).toBe(1);
       await vi.waitFor(() => {
         expect(
@@ -463,11 +587,9 @@ describe("plugin background services", () => {
     const entry = service.list().find((p) => p.id === "needy");
     expect(entry?.statusDetail).toBe("api key missing");
     expect(entry?.services).toEqual([{ name: "bot", state: "stopped" }]);
-    // No restart: wait past several backoff windows (base is 5ms).
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(globals.__needyStarts).toBe(1);
 
-    // Reload gives the service a fresh chance to prove itself.
     await service.reload("needy");
     await vi.waitFor(() => {
       expect(globals.__needyStarts).toBe(2);
@@ -486,8 +608,6 @@ describe("plugin background services", () => {
     const entry = await service.installPath(rootDir);
     expect(entry.status).toBe("needs-configuration");
     expect(entry.statusDetail).toBe("set the token first");
-    // Still loaded: handlers and wire surfaces keep working while the user
-    // configures it.
     expect(service.getApi("unconfigured")).toBeDefined();
   });
 
@@ -513,14 +633,16 @@ describe("plugin schedules", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-sched-test-"));
     service = createPluginService({
+      aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -561,7 +683,6 @@ describe("plugin schedules", () => {
     expect(rows[0]?.cron).toBe("*/5 * * * *");
     expect(rows[0]?.nextRunAt).toBeGreaterThan(before);
     expect(rows[0]?.lastStatus).toBeNull();
-    // Surfaced in the list entry too.
     const entry = service.list().find((p) => p.id === "ticker");
     expect(entry?.schedules).toHaveLength(1);
     expect(entry?.schedules[0]?.name).toBe("tick");
@@ -571,8 +692,11 @@ describe("plugin schedules", () => {
     await installTicker();
     setNextRunAt(db, "ticker", "tick", Date.now() - 60_000);
     const now = Date.now();
-    await service.sweepDueSchedules(now);
+    await sweepSchedules(db, service, now);
     expect(globals.__tickRuns).toBe(1);
+    await vi.waitFor(() =>
+      expect(listPluginSchedules(db, "ticker")[0]?.lastStatus).toBe("ok"),
+    );
     const row = listPluginSchedules(db, "ticker")[0];
     const expectedNext = CronExpressionParser.parse("*/5 * * * *", {
       currentDate: new Date(now),
@@ -585,17 +709,29 @@ describe("plugin schedules", () => {
     expect(row?.lastError).toBeNull();
   });
 
+  it("leaves due schedules unclaimed while schedules are paused", async () => {
+    await installTicker();
+    const past = Date.now() - 60_000;
+    setNextRunAt(db, "ticker", "tick", past);
+    service.setSchedulesPaused(true);
+    await sweepSchedules(db, service, Date.now());
+    expect(globals.__tickRuns).toBe(0);
+    expect(listPluginSchedules(db, "ticker")[0]?.nextRunAt).toBe(past);
+    service.setSchedulesPaused(false);
+    await sweepSchedules(db, service, Date.now());
+    expect(globals.__tickRuns).toBe(1);
+  });
+
   it("claims with CAS: parallel sweeps run the fn exactly once", async () => {
     await installTicker();
     const past = Date.now() - 60_000;
     setNextRunAt(db, "ticker", "tick", past);
     const now = Date.now();
     await Promise.all([
-      service.sweepDueSchedules(now),
-      service.sweepDueSchedules(now),
+      sweepSchedules(db, service, now),
+      sweepSchedules(db, service, now),
     ]);
     expect(globals.__tickRuns).toBe(1);
-    // The CAS itself: a claim against the already-advanced next_run_at loses.
     const claimed = claimPluginScheduledRun(db, {
       pluginId: "ticker",
       name: "tick",
@@ -620,12 +756,13 @@ describe("plugin schedules", () => {
     await service.installPath(rootDir);
     setNextRunAt(db, "boomer", "boom", Date.now() - 60_000);
     const now = Date.now();
-    await service.sweepDueSchedules(now);
+    await sweepSchedules(db, service, now);
+    await vi.waitFor(() =>
+      expect(listPluginSchedules(db, "boomer")[0]?.lastStatus).toBe("error"),
+    );
     const row = listPluginSchedules(db, "boomer")[0];
-    expect(row?.lastStatus).toBe("error");
     expect(row?.lastError).toContain("sync exploded");
     expect(row?.nextRunAt).toBeGreaterThan(now);
-    // The failure counts against the plugin's handler stats.
     const entry = service.list().find((p) => p.id === "boomer");
     expect(entry?.handlerStats.errorCount).toBe(1);
   });
@@ -633,17 +770,97 @@ describe("plugin schedules", () => {
   it("leaves rows unclaimed while the plugin is not loaded; remove deletes them", async () => {
     await installTicker();
     await service.setEnabled("ticker", false);
-    // Dispose keeps the durable row.
     expect(listPluginSchedules(db, "ticker")).toHaveLength(1);
     const past = Date.now() - 60_000;
     setNextRunAt(db, "ticker", "tick", past);
-    await service.sweepDueSchedules(Date.now());
+    await sweepSchedules(db, service, Date.now());
     expect(globals.__tickRuns).toBe(0);
     expect(listPluginSchedules(db, "ticker")[0]?.nextRunAt).toBe(past);
 
     await service.setEnabled("ticker", true);
     await service.remove("ticker");
     expect(listPluginSchedules(db, "ticker")).toHaveLength(0);
+  });
+
+  it("keeps a due time missed while unloaded across a reload, and catches it up once", async () => {
+    await installTicker();
+    const missed = Date.now() - 3 * 60 * 60_000;
+    setNextRunAt(db, "ticker", "tick", missed);
+    await service.reload("ticker");
+    expect(listPluginSchedules(db, "ticker")[0]?.nextRunAt).toBe(missed);
+
+    await sweepSchedules(db, service, Date.now());
+    await sweepSchedules(db, service, Date.now());
+    expect(globals.__tickRuns).toBe(1);
+    expect(listPluginSchedules(db, "ticker")[0]?.nextRunAt).toBeGreaterThan(
+      Date.now(),
+    );
+  });
+
+  it("recomputes the due time when a reload changes the cron", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-recron",
+      serverSource: `export default function plugin(bb: any) {
+        bb.background.schedule("job", "*/5 * * * *", async () => {});
+      }`,
+    });
+    await service.installPath(rootDir);
+    setNextRunAt(db, "recron", "job", Date.now() - 60_000);
+    await writeFile(
+      join(rootDir, "server.ts"),
+      `export default function plugin(bb: any) {
+        bb.background.schedule("job", "0 3 * * *", async () => {});
+      }`,
+    );
+    const reloadedAt = Date.now();
+    await service.reload("recron");
+    const row = listPluginSchedules(db, "recron")[0];
+    expect(row?.cron).toBe("0 3 * * *");
+    expect(row?.nextRunAt).toBeGreaterThan(reloadedAt);
+  });
+
+  it("does not hold the sweep or other schedules on a slow run, and never overlaps it", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-slowpoke",
+      serverSource: `
+        export default function plugin(bb: any) {
+          const g = globalThis as any;
+          g.__slowStarts = 0;
+          g.__fastRuns = 0;
+          bb.background.schedule("a-slow", "* * * * *", async () => {
+            g.__slowStarts += 1;
+            await new Promise((resolve) => { g.__releaseSlow = resolve; });
+          });
+          bb.background.schedule("z-fast", "* * * * *", async () => {
+            g.__fastRuns += 1;
+          });
+        }
+      `,
+    });
+    await service.installPath(rootDir);
+    const due = Date.now() - 60_000;
+    setNextRunAt(db, "slowpoke", "a-slow", due);
+    setNextRunAt(db, "slowpoke", "z-fast", due);
+
+    const finished = await Promise.race([
+      sweepSchedules(db, service, Date.now()).then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 2_000)),
+    ]);
+    expect(finished).toBe(true);
+    expect(globals.__slowStarts).toBe(1);
+    expect(globals.__fastRuns).toBe(1);
+
+    setNextRunAt(db, "slowpoke", "a-slow", Date.now() - 1_000);
+    await sweepSchedules(db, service, Date.now());
+    expect(globals.__slowStarts).toBe(1);
+
+    (globals.__releaseSlow as () => void)();
+    await vi.waitFor(() =>
+      expect(listPluginSchedules(db, "slowpoke")[0]?.lastStatus).toBe("ok"),
+    );
+    await sweepSchedules(db, service, Date.now());
+    expect(globals.__slowStarts).toBe(2);
+    (globals.__releaseSlow as () => void)();
   });
 
   it("prunes rows for schedule names the plugin no longer registers", async () => {

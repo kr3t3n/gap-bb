@@ -1,24 +1,12 @@
 import { useSyncExternalStore } from "react";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
-
-/**
- * Prompt history (project + thread) exists for ArrowUp recall in the composer.
- * Fetching 50 full prompts on every thread open is wasted on phones, where no
- * hardware keyboard will ever press ArrowUp. Coarse-pointer devices therefore
- * defer the request until a real key is seen: an iPad with a keyboard flips
- * the flag on the first keystroke, well before an ArrowUp arrives. Fine-pointer
- * devices keep the eager fetch.
- */
+import { isImeComposing } from "@bb/shared-ui/lib/ime-keyboard";
 
 let keyboardSeen = false;
 const listeners = new Set<() => void>();
 
-function isNonImeKeyDown(event: KeyboardEvent): boolean {
-  return !event.isComposing && event.keyCode !== 229;
-}
-
 function handleKeyDown(event: KeyboardEvent): void {
-  if (!isNonImeKeyDown(event)) {
+  if (isImeComposing(event)) {
     return;
   }
   keyboardSeen = true;

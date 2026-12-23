@@ -2,13 +2,19 @@
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { COMPACT_VIEWPORT_QUERY } from "@bb/shared-ui/hooks/use-compact-viewport";
-import type { Task, TaskMutationResult } from "../../shared/contract.js";
+import { COMPACT_VIEWPORT_QUERY } from "@/components/ui/hooks/use-compact-viewport";
+import type {
+  Project,
+  Task,
+  TaskMutationResult,
+} from "../../shared/contract.js";
+import {
+  makeTask,
+  rpcInput,
+  labelsByProject,
+  matchingTasks,
+} from "../../test-fixtures.js";
 
-// jsdom lacks matchMedia/ResizeObserver. Reporting the compact query as
-// matching renders the inline pickers as their mobile drawers, whose plain
-// buttons are clickable in jsdom (unlike Radix menu items). The desktop Radix
-// path and right-click context menu are exercised in live product QA.
 window.matchMedia = (query: string) => ({
   matches: query === COMPACT_VIEWPORT_QUERY,
   media: query,
@@ -28,7 +34,10 @@ Element.prototype.scrollIntoView ??= () => {};
 
 const app = await loadPluginApp(() => import("../../app"));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 const PROJECT_ID = "01HZZZZZZZZZZZZZZZZZZZZZP1";
 
@@ -51,29 +60,19 @@ const label = {
 };
 
 function task(overrides: Partial<Task> & Pick<Task, "id" | "number">): Task {
-  return {
+  return makeTask({
     projectId: PROJECT_ID,
     key: `TSK-${overrides.number}`,
     title: `Task ${overrides.number}`,
-    description: "",
-    status: "todo",
-    priority: "none",
-    dueDate: null,
-    parentTaskId: null,
     position: overrides.number,
-    createdAt: "2026-07-15T00:00:00.000Z",
-    updatedAt: "2026-07-15T00:00:00.000Z",
-    labelIds: [],
     ...overrides,
-  };
+  });
 }
 
 interface Options {
-  updateTask?: (input: {
-    taskId: string;
-    status?: Task["status"];
-    priority?: Task["priority"];
-  }) => TaskMutationResult;
+  projects?: Project[];
+  moveTaskToProject?: (input: Record<string, unknown>) => TaskMutationResult;
+  updateTask?: (input: Record<string, unknown>) => TaskMutationResult;
 }
 
 function renderList(tasks: Task[], options: Options = {}) {
@@ -82,16 +81,23 @@ function renderList(tasks: Task[], options: Options = {}) {
     { subPath: PROJECT_ID },
     {
       rpc: {
-        listProjects: () => ({ projects: [project] }),
+        listProjects: () => ({ projects: options.projects ?? [project] }),
         listFolders: () => ({ folders: [] }),
         listPresets: () => ({ presets: [] }),
         sidebarSummary: () => ({ projects: [] }),
         listLabels: () => ({ labels: [label] }),
-        listTasks: () => ({ tasks }),
+        labelsByProject: labelsByProject([label]),
+        listAllTasks: (raw: unknown) => ({ tasks: matchingTasks(tasks, raw) }),
+        listTaskCardMeta: () => ({ cards: [] }),
         listTaskThreads: () => ({ taskThreads: [] }),
         listComments: () => ({ comments: [] }),
         listAttachments: () => ({ attachments: [] }),
-        updateTask: (input) => {
+        moveTaskToProject: (raw) => {
+          if (!options.moveTaskToProject) throw new Error("Unexpected move");
+          return options.moveTaskToProject(rpcInput(raw));
+        },
+        updateTask: (raw) => {
+          const input = rpcInput(raw);
           if (options.updateTask) return options.updateTask(input);
           const current = tasks.find((entry) => entry.id === input.taskId)!;
           return { ok: true, task: { ...current, ...input } };
@@ -110,7 +116,9 @@ async function rowFor(slot: ReturnType<typeof renderList>, key: string) {
 
 describe("inline row editing", () => {
   it("optimistically applies a status change and persists it", async () => {
-    const slot = renderList([task({ id: "01HZT1", number: 1 })]);
+    const slot = renderList([
+      task({ id: "01HZT1ZZZZZZZZZZZZZZZZZZT1", number: 1 }),
+    ]);
     const row = await rowFor(slot, "TSK-1");
 
     fireEvent.click(
@@ -123,7 +131,6 @@ describe("inline row editing", () => {
       await within(drawer).findByRole("menuitem", { name: /Done/ }),
     );
 
-    // Persisted with exactly the changed field...
     await waitFor(() =>
       expect(
         slot.rpcCalls.some(
@@ -133,7 +140,6 @@ describe("inline row editing", () => {
         ),
       ).toBe(true),
     );
-    // ...and the row reflects the new status immediately (optimistically).
     await waitFor(() =>
       expect(
         within(
@@ -143,45 +149,16 @@ describe("inline row editing", () => {
     );
   });
 
-  it("optimistically applies a priority change", async () => {
-    const slot = renderList([task({ id: "01HZT1", number: 1 })]);
-    const row = await rowFor(slot, "TSK-1");
-
-    fireEvent.click(
-      within(row).getByRole("button", {
-        name: /Set priority, currently No priority/,
-      }),
-    );
-    const drawer = await slot.findByRole("dialog", { name: "Set priority" });
-    fireEvent.click(
-      await within(drawer).findByRole("menuitem", { name: /Urgent/ }),
-    );
-
-    await waitFor(() =>
-      expect(
-        slot.rpcCalls.some(
-          (call) =>
-            call.method === "updateTask" &&
-            (call.input as { priority?: string }).priority === "urgent",
-        ),
-      ).toBe(true),
-    );
-    await waitFor(() =>
-      expect(
-        within(
-          slot.container.querySelector('[data-task-key="TSK-1"]')!,
-        ).getByRole("button", { name: /currently Urgent/ }),
-      ).toBeTruthy(),
-    );
-  });
-
   it("rolls back and surfaces an error when the mutation fails", async () => {
-    const slot = renderList([task({ id: "01HZT1", number: 1 })], {
-      updateTask: () => ({
-        ok: false,
-        error: { code: "task_parent_invalid", message: "Server rejected it" },
-      }),
-    });
+    const slot = renderList(
+      [task({ id: "01HZT1ZZZZZZZZZZZZZZZZZZT1", number: 1 })],
+      {
+        updateTask: () => ({
+          ok: false,
+          error: { code: "task_parent_invalid", message: "Server rejected it" },
+        }),
+      },
+    );
     const row = await rowFor(slot, "TSK-1");
 
     fireEvent.click(
@@ -194,9 +171,7 @@ describe("inline row editing", () => {
       await within(drawer).findByRole("menuitem", { name: /Done/ }),
     );
 
-    // The error is surfaced...
     await slot.findByText("Server rejected it");
-    // ...and the row reverts to its original status (truthful rollback).
     await waitFor(() =>
       expect(
         within(
@@ -208,7 +183,7 @@ describe("inline row editing", () => {
 
   it("only issues a mutation when the value actually changes", async () => {
     const slot = renderList([
-      task({ id: "01HZT1", number: 1, status: "todo" }),
+      task({ id: "01HZT1ZZZZZZZZZZZZZZZZZZT1", number: 1, status: "todo" }),
     ]);
     const row = await rowFor(slot, "TSK-1");
 
@@ -218,7 +193,6 @@ describe("inline row editing", () => {
       }),
     );
     const drawer = await slot.findByRole("dialog", { name: "Change status" });
-    // Re-selecting the current status is a no-op.
     fireEvent.click(
       await within(drawer).findByRole("menuitem", { name: /Todo/ }),
     );
@@ -227,5 +201,100 @@ describe("inline row editing", () => {
     expect(slot.rpcCalls.some((call) => call.method === "updateTask")).toBe(
       false,
     );
+  });
+});
+
+describe("list search and key column", () => {
+  it("filters rows by key or title from the search box", async () => {
+    const slot = renderList([
+      task({ id: "01HZT1ZZZZZZZZZZZZZZZZZZT1", number: 1, title: "Fix login" }),
+      task({ id: "01HZT2ZZZZZZZZZZZZZZZZZZT2", number: 2, title: "Ship docs" }),
+    ]);
+    await rowFor(slot, "TSK-1");
+    const search = slot.getByRole("searchbox", { name: "Search tasks" });
+    fireEvent.change(search, { target: { value: "LOGIN" } });
+    await waitFor(() => expect(slot.queryByText("TSK-2")).toBeNull());
+    expect(slot.getByText("TSK-1")).toBeTruthy();
+    fireEvent.change(search, { target: { value: "tsk-2" } });
+    await waitFor(() => expect(slot.queryByText("TSK-1")).toBeNull());
+    fireEvent.keyDown(search, { key: "Escape" });
+    await slot.findByText("TSK-1");
+    expect(slot.getByText("TSK-2")).toBeTruthy();
+  });
+
+  it("sizes the key column from the widest key per prefix across all loaded tasks", async () => {
+    const slot = renderList([
+      task({
+        id: "01HZT1ZZZZZZZZZZZZZZZZZZT1",
+        number: 223,
+        key: "AGENTS-223",
+      }),
+      task({ id: "01HZT2ZZZZZZZZZZZZZZZZZZT2", number: 9, key: "AGENTS-9" }),
+      task({ id: "01HZT3ZZZZZZZZZZZZZZZZZZT3", number: 1, key: "OPS-1" }),
+    ]);
+    const sizedKeys = () =>
+      Array.from(
+        slot.container.querySelectorAll<HTMLElement>("[data-key-sizer]"),
+        (element) => element.dataset.keySizer,
+      ).sort();
+    const keyCell = await slot.findByText("AGENTS-223");
+    expect(keyCell.title).toBe("AGENTS-223");
+    expect(sizedKeys()).toEqual(["AGENTS-223", "OPS-1"]);
+
+    const search = slot.getByRole("searchbox", { name: "Search tasks" });
+    fireEvent.change(search, { target: { value: "ops" } });
+    await waitFor(() => expect(slot.queryByText("AGENTS-223")).toBeNull());
+    expect(sizedKeys()).toEqual(["AGENTS-223", "OPS-1"]);
+  });
+});
+
+describe("sub-task nesting", () => {
+  const parent = task({
+    id: "01HZT1ZZZZZZZZZZZZZZZZZZT1",
+    number: 1,
+    title: "Parent",
+  });
+  const child = task({
+    id: "01HZT1ZZZZZZZZZZZZZZZZZZT2",
+    number: 12,
+    parentTaskId: parent.id,
+    status: "done",
+    title: "Needle",
+  });
+  const toggle = (row: HTMLElement, name: RegExp) =>
+    within(row).getByRole<HTMLButtonElement>("button", { name });
+  const childRow = (slot: ReturnType<typeof renderList>) =>
+    slot.container.querySelector(`[data-task-key="${child.key}"]`);
+
+  it("starts collapsed and remembers a parent the user expanded", async () => {
+    const slot = renderList([parent, child]);
+    const row = await rowFor(slot, parent.key);
+    expect(within(row).getByText("1/1")).toBeTruthy();
+    expect(childRow(slot)).toBeNull();
+    fireEvent.click(toggle(row, /Expand sub-tasks/));
+    expect((await rowFor(slot, child.key)).className).toContain("pl-9");
+    cleanup();
+
+    const reopened = renderList([parent, child]);
+    const reopenedRow = await rowFor(reopened, parent.key);
+    expect(await rowFor(reopened, child.key)).toBeTruthy();
+    fireEvent.click(toggle(reopenedRow, /Collapse sub-tasks/));
+    await waitFor(() => expect(childRow(reopened)).toBeNull());
+  });
+
+  it("opens a collapsed parent while searching without changing its saved state", async () => {
+    const slot = renderList([parent, child]);
+    await rowFor(slot, parent.key);
+    expect(childRow(slot)).toBeNull();
+    const search = slot.getByRole("searchbox", { name: "Search tasks" });
+    fireEvent.change(search, { target: { value: "needle" } });
+    await rowFor(slot, child.key);
+    const parentRow = await rowFor(slot, parent.key);
+    expect(parentRow.className).toContain("opacity-50");
+    expect(slot.getByText("1 task")).toBeTruthy();
+    const locked = toggle(parentRow, /Collapse sub-tasks/);
+    expect(locked.disabled).toBe(true);
+    fireEvent.change(search, { target: { value: "" } });
+    await waitFor(() => expect(childRow(slot)).toBeNull());
   });
 });

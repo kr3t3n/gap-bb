@@ -1,9 +1,3 @@
-/**
- * Gruvbox palette (https://github.com/morhetz/gruvbox). Warm retro earth tones;
- * light mode uses the "faded" accent set for contrast on the cream canvas, dark
- * mode uses the "bright" set. See nord.ts for how the minimal override set
- * cascades to the rest of the tokens.
- */
 export const gruvboxThemeCss = `
 :root, .light {
   --canvas: #fbf1c7;
@@ -21,6 +15,7 @@ export const gruvboxThemeCss = `
   --warning-text: #af3a03;
   --attention: #b57614;
   --success: #79740e;
+  --success-foreground: #736e00;
   --diff-added: #79740e;
   --diff-removed: #9d0006;
   --pr-merged: #8f3f71;
@@ -71,6 +66,7 @@ export const gruvboxThemeCss = `
   --warning-text: #fe8019;
   --attention: #fabd2f;
   --success: #b8bb26;
+  --success-foreground: #b8bb26;
   --diff-added: #b8bb26;
   --diff-removed: #fb4934;
   --pr-merged: #d3869b;

@@ -1,223 +1,240 @@
+import { registerUsageSource } from "./src/usage-source.js";
 import type {
   BbPluginApi,
   PluginProviderDeclaration,
 } from "@get-bb/plugin-sdk";
+import type { AcpAgentProbe } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import { z } from "zod";
+import { type AcpAgentDefinition } from "./src/agents.js";
+import { resolveConfiguredAcpAgents } from "./src/configured-agents.js";
+import { acpHostContract } from "./src/contract.js";
+import { acpProviderDeclaration } from "./src/declaration.js";
+import { applyAcpAgentProbe } from "./src/probe-capabilities.js";
+import { registerAcpRegistry } from "./src/registry-service.js";
+import {
+  KNOWN_ACP_AGENTS,
+  RESERVED_ACP_PROVIDER_IDS,
+} from "./src/known-agents.js";
 
-const ACP_BASE_CAPABILITIES = {
-  experimental_providerHealth: true,
-  experimental_providerUsage: false,
-  experimental_providerInstallation: false,
-  supportsServiceTier: true,
-  supportsNativeUserQuestion: false,
-  // ACP session/fork clones a whole session (tip only, no checkpoint rewind),
-  // and it is an unstable ACP extension that not every agent implements. The
-  // bridge refuses `session/fork` for an agent whose `initialize` reply does
-  // not advertise `sessionCapabilities.fork`, but only after the server has
-  // already created and started the fork thread. So this declaration, which
-  // is the server's fork gate and the app's fork affordance, must match what
-  // the agent actually advertises: override it with "none" for agents that
-  // do not (#1833).
-  fork: "tip" as const,
-  supportsManualCompaction: false,
-  supportsThreadArchive: false,
-  supportsThreadRename: false,
-  permissionModes: ["accept-edits", "full"] as const,
-  reasoningLevels: ["low", "medium", "high", "xhigh", "max"] as const,
-};
+const CUSTOM_AGENTS_SETTING_DESCRIPTION =
+  "A JSON array of ACP agents to add. Each entry needs id, displayName and command; see the guide for the optional fields.";
 
-/** Cursor exposes a `-fast` model tail the bridge resolves from the tier. */
-const ACP_SERVICE_TIERS = [
-  { id: "default", label: "Default" },
-  { id: "fast", label: "Fast" },
-] as const;
+const PROBEABLE_ACP_AGENTS = new Map(
+  KNOWN_ACP_AGENTS.filter((agent) => (agent.fork ?? "none") !== "none").map(
+    (agent) => [agent.id, agent],
+  ),
+);
 
-/** Provider copy for core surfaces, per agent: how to sign in and install. */
-function acpStrings(args: {
-  name: string;
-  signInCommand: string;
-  installUrl: string;
-  iconTint?: { light: string; dark: string };
-}) {
-  return {
-    signInHint: `Run \`${args.signInCommand}\` on the machine to sign in.`,
-    expiredHint: `Your ${args.name} session expired. Run \`${args.signInCommand}\`, then reload.`,
-    installUrl: args.installUrl,
-    ...(args.iconTint === undefined ? {} : { iconTint: args.iconTint }),
-  };
-}
+const REGISTRY_PROVIDER_IDS_OF_SHIPPED_AGENTS = ["acp-grok-build"];
 
-export const CURSOR_PRIMARY_MODELS = [
-  "auto",
-  "cursor-grok-4.6-medium",
-  "gpt-5.6-sol-medium",
-  "claude-opus-5-thinking-medium",
-  "claude-fable-5-thinking-medium",
-  "composer-2.5",
-];
+export default async function acpProvidersPlugin(
+  bb: BbPluginApi,
+): Promise<void> {
+  registerUsageSource(bb);
+  const host = bb.hosts.experimental_client({ contract: acpHostContract });
+  const settings = bb.settings.define({
+    customAgents: {
+      type: "string",
+      label: "Custom agents",
+      description: CUSTOM_AGENTS_SETTING_DESCRIPTION,
+      experimental_multiline: true,
+      experimental_schema: z.string().superRefine((value, context) => {
+        const { warnings } = resolveConfiguredAcpAgents({
+          settingValue: value,
+          reservedProviderIds: RESERVED_ACP_PROVIDER_IDS,
+          shippedAgents: KNOWN_ACP_AGENTS,
+        });
+        const errors = warnings.map((warning) => {
+          if (warning.includes("not valid JSON")) {
+            return "Custom agents must be valid JSON.";
+          }
+          if (warning.includes("must be a JSON array")) {
+            return "Custom agents must be a JSON array.";
+          }
+          return warning.replace(/^ACP custom agent setting: /u, "");
+        });
+        if (errors.length > 0) {
+          context.addIssue({ code: "custom", message: errors.join(" ") });
+        }
+      }),
+      default: "",
+    },
+  });
 
-const ACP_PROVIDERS: readonly PluginProviderDeclaration[] = [
-  {
-    id: "acp-cursor",
-    displayName: "Cursor",
-    icon: "./icons/cursor.svg",
-    experimental_strings: acpStrings({
-      name: "Cursor",
-      signInCommand: "cursor-agent login",
-      installUrl: "https://cursor.com/docs/cli/installation",
-      iconTint: { light: "#111827", dark: "#F5F5F5" },
-    }),
-    experimental_serviceTiers: [...ACP_SERVICE_TIERS],
-    experimental_bridgeOptions: {
-      acpLaunchSpec: {
-        displayName: "Cursor",
-        command: "cursor-agent",
-        args: ["acp"],
-        env: {},
-        modelCli: {
-          listArgs: ["--list-models"],
-          selectFlag: "--model",
-          primaryModels: CURSOR_PRIMARY_MODELS,
-        },
-      },
+  registerAcpRegistry({
+    bb,
+    readCustomAgents: async () => (await settings.get()).customAgents,
+    writeCustomAgents: async (value) => {
+      await settings.experimental_set({ customAgents: value });
     },
-    capabilities: {
-      ...ACP_BASE_CAPABILITIES,
-      experimental_providerUsage: true,
-      experimental_providerInstallation: true,
-      // cursor-agent (2026.08.11) advertises `sessionCapabilities: { list }`
-      // only; no session/fork.
-      fork: "none",
-    },
-    composerActions: [],
-  },
-  {
-    id: "acp-opencode",
-    displayName: "opencode",
-    experimental_visibility: "installed",
-    experimental_strings: acpStrings({
-      name: "opencode",
-      signInCommand: "opencode auth login",
-      installUrl: "https://opencode.ai/docs",
-      iconTint: { light: "#2563EB", dark: "#2563EB" },
-    }),
-    experimental_serviceTiers: [...ACP_SERVICE_TIERS],
-    experimental_bridgeOptions: {
-      acpLaunchSpec: {
-        displayName: "opencode",
-        command: "opencode",
-        args: ["acp"],
-        env: {},
-      },
-    },
-    capabilities: {
-      ...ACP_BASE_CAPABILITIES,
-      supportsManualCompaction: true,
-    },
-    composerActions: [],
-  },
-  {
-    id: "acp-omp",
-    displayName: "omp",
-    experimental_visibility: "installed",
-    experimental_strings: acpStrings({
-      name: "omp",
-      signInCommand: "omp login",
-      installUrl: "https://github.com/can1357/omp",
-      iconTint: { light: "#9333EA", dark: "#9333EA" },
-    }),
-    experimental_serviceTiers: [...ACP_SERVICE_TIERS],
-    experimental_bridgeOptions: {
-      acpLaunchSpec: {
-        displayName: "omp",
-        command: "omp",
-        args: ["acp"],
-        env: {},
-      },
-    },
-    capabilities: ACP_BASE_CAPABILITIES,
-    composerActions: [],
-  },
-  {
-    id: "acp-grok",
-    displayName: "Grok Build",
-    experimental_visibility: "installed",
-    experimental_strings: acpStrings({
-      name: "Grok Build",
-      signInCommand: "grok login",
-      installUrl: "https://docs.x.ai/docs/grok-build",
-    }),
-    experimental_serviceTiers: [...ACP_SERVICE_TIERS],
-    experimental_bridgeOptions: {
-      acpLaunchSpec: {
-        displayName: "Grok Build",
-        command: "grok",
-        args: ["agent", "stdio"],
-        env: {},
-        modelCli: {
-          listArgs: ["models"],
-          selectFlag: "--model",
-          primaryModels: ["grok-4.5", "grok-composer-2.5-fast"],
-        },
-        permissionCli: {
-          full: ["--always-approve"],
-          insertAfterArgs: 1,
-        },
-        reasoningCli: {
-          flag: "--reasoning-effort",
-          supportedLevels: ["low", "medium", "high"],
-          levelValues: {
-            none: "low",
-            xhigh: "high",
-            ultracode: "high",
-            max: "high",
-          },
-          defaultLevel: "high",
-        },
-      },
-    },
-    capabilities: {
-      ...ACP_BASE_CAPABILITIES,
-      // `grok agent stdio` advertises `sessionCapabilities: { list, resume,
-      // close }`; no session/fork.
-      fork: "none",
-      reasoningLevels: ["low", "medium", "high"],
-    },
-    composerActions: [],
-  },
-  {
-    id: "acp-hermes-agent",
-    displayName: "Hermes Agent",
-    experimental_visibility: "installed",
-    experimental_strings: acpStrings({
-      name: "Hermes Agent",
-      signInCommand: "hermes login",
-      installUrl: "https://hermes-agent.nousresearch.com",
-    }),
-    experimental_serviceTiers: [...ACP_SERVICE_TIERS],
-    experimental_bridgeOptions: {
-      acpLaunchSpec: {
-        displayName: "Hermes Agent",
-        command: "hermes",
-        args: ["acp"],
-        env: {},
-        nativeReasoning: {
-          configId: "reasoning_effort",
-          supportedLevels: ["none", "low", "medium", "high", "xhigh", "max"],
-          defaultLevel: "medium",
-        },
-      },
-    },
-    capabilities: {
-      ...ACP_BASE_CAPABILITIES,
-      reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
-    },
-    composerActions: [],
-  },
-];
+    reservedProviderIds: new Set([
+      ...KNOWN_ACP_AGENTS.map((agent) => agent.id),
+      ...REGISTRY_PROVIDER_IDS_OF_SHIPPED_AGENTS,
+    ]),
+  });
 
-/** Registers every built-in ACP launch profile; the bridge owns discovery. */
-export default function plugin(bb: BbPluginApi) {
-  for (const provider of ACP_PROVIDERS) {
-    bb.providers.register(provider);
+  const registered = new Map<string, { key: string; dispose(): void }>();
+
+  const narrowed = new Map<string, AcpAgentDefinition>();
+  let configuredAgents: readonly AcpAgentDefinition[] = [];
+
+  function desiredAgents(): AcpAgentDefinition[] {
+    const configuredIds = new Set(configuredAgents.map((agent) => agent.id));
+    return [
+      ...KNOWN_ACP_AGENTS.filter((agent) => !configuredIds.has(agent.id)).map(
+        (agent) => narrowed.get(agent.id) ?? agent,
+      ),
+      ...configuredAgents,
+    ];
   }
+
+  function register(declaration: PluginProviderDeclaration): void {
+    try {
+      const { dispose } = bb.providers.register(declaration);
+      registered.set(declaration.id, {
+        key: JSON.stringify(declaration),
+        dispose,
+      });
+    } catch (error) {
+      bb.log.error(
+        `Could not register ACP provider "${declaration.id}": ${String(error)}`,
+      );
+    }
+  }
+
+  function reconcile(agents: readonly AcpAgentDefinition[]): void {
+    const desired = new Map(
+      agents.map((agent) => [agent.id, acpProviderDeclaration(agent)]),
+    );
+    for (const [id, entry] of [...registered]) {
+      const next = desired.get(id);
+      if (next !== undefined && JSON.stringify(next) === entry.key) {
+        continue;
+      }
+      entry.dispose();
+      registered.delete(id);
+    }
+    for (const [id, declaration] of desired) {
+      if (registered.has(id)) {
+        continue;
+      }
+      register(declaration);
+    }
+  }
+
+  function resolveAndReconcile(settingValue: string): void {
+    const resolved = resolveConfiguredAcpAgents({
+      settingValue,
+      reservedProviderIds: RESERVED_ACP_PROVIDER_IDS,
+      shippedAgents: KNOWN_ACP_AGENTS,
+    });
+    for (const warning of resolved.warnings) {
+      bb.log.warn(warning);
+    }
+    configuredAgents = resolved.agents;
+    reconcile(desiredAgents());
+    if (resolved.agents.length > 0) {
+      bb.log.info(
+        `Registered ${resolved.agents.length} configured ACP agent(s).`,
+      );
+    }
+  }
+
+  let pending: Promise<void> = Promise.resolve();
+  function queueReconcile(settingValue: string): Promise<void> {
+    pending = pending
+      .catch(() => undefined)
+      .then(() => resolveAndReconcile(settingValue));
+    return pending;
+  }
+
+  async function probeAgent(
+    shipped: AcpAgentDefinition,
+    hostId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const agent = narrowed.get(shipped.id) ?? shipped;
+    if ((agent.fork ?? "none") === "none") return;
+    let probe: AcpAgentProbe;
+    try {
+      probe = await host.call(
+        "probeAgent",
+        {
+          command: agent.launch.command,
+          args: agent.launch.args,
+          env: agent.launch.env,
+        },
+        { hostId, signal },
+      );
+    } catch (error) {
+      bb.log.debug(
+        `Could not probe ${agent.id} on host ${hostId}: ${String(error)}`,
+      );
+      return;
+    }
+    const applied = applyAcpAgentProbe(agent, probe);
+    if (applied === null) {
+      return;
+    }
+    bb.log.info(
+      `${agent.id} on host ${hostId}: ${applied.reason}; re-registering.`,
+    );
+    narrowed.set(agent.id, applied.agent);
+    reconcile(desiredAgents());
+  }
+
+  for (const agent of desiredAgents()) {
+    register(acpProviderDeclaration(agent));
+  }
+
+  const initial = await settings.get();
+  await queueReconcile(initial.customAgents);
+  settings.onChange((next) => {
+    void queueReconcile(next.customAgents).catch((error: unknown) => {
+      bb.log.error(
+        `Could not re-register the configured ACP agents: ${String(error)}`,
+      );
+    });
+  });
+
+  const probeAbort = new AbortController();
+  const probedAgentIdsByHostId = new Map<string, Set<string>>();
+  bb.events.on("thread.active", async ({ thread }) => {
+    const shipped = PROBEABLE_ACP_AGENTS.get(thread.providerId);
+    if (
+      shipped === undefined ||
+      thread.environmentId === null ||
+      configuredAgents.some((agent) => agent.id === shipped.id)
+    ) {
+      return;
+    }
+    let hostId: string;
+    try {
+      ({ hostId } = await bb.sdk.environments.get({
+        environmentId: thread.environmentId,
+      }));
+    } catch (error) {
+      bb.log.debug(
+        `Could not resolve the host of thread ${thread.id} to probe ${shipped.id}: ${String(error)}`,
+      );
+      return;
+    }
+    const probedAgentIds =
+      probedAgentIdsByHostId.get(hostId) ?? new Set<string>();
+    if (probeAbort.signal.aborted || probedAgentIds.has(shipped.id)) return;
+    probedAgentIds.add(shipped.id);
+    probedAgentIdsByHostId.set(hostId, probedAgentIds);
+    await probeAgent(shipped, hostId, probeAbort.signal);
+  });
+  bb.events.on("experimental_host.deleted", ({ host: deleted }) => {
+    probedAgentIdsByHostId.delete(deleted.id);
+  });
+
+  bb.onDispose(() => {
+    probeAbort.abort();
+    for (const [, entry] of registered) {
+      entry.dispose();
+    }
+    registered.clear();
+  });
 }

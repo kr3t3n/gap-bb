@@ -1,44 +1,12 @@
-/**
- * Declarative presentation for every item the codex bridge opens or closes
- * (grammar v3, docs/provider-plugin-api.md §3).
- *
- * This module is where codex's tool-name knowledge lives: which codex native
- * is a shell command, a file edit, a web search, a sub-agent, a bundled MCP
- * tool, or a bb-injected tool, and how each of those reads as a timeline row
- * (label while pending, label once settled, a host glyph, an optional
- * headline, and whether clients may collapse the row). Core keeps no table of
- * codex tool names; the persisted event carries this snapshot, so a row
- * renders the same way after the plugin is upgraded or removed.
- *
- * Icons are host glyph names from the shared icon registry
- * (`@bb/shared-ui/icon`); the persisted form is glyph-only by design.
- */
-import type { DeltaPresentation } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  type DeltaPresentation,
+  experimental_presentationDetail as presentationDetail,
+  experimental_presentationFileName as presentationFileName,
+  experimental_presentationTitle as presentationTitle,
+  experimental_toolPresentation as toolPresentation,
+  experimental_withTitle as withTitle,
+} from "@get-bb/plugin-sdk/provider-bridge";
 
-/** Row headlines stay one line and short; the item carries the full text. */
-const TITLE_MAX_LENGTH = 160;
-
-export function presentationTitle(text: string): string | undefined {
-  const firstLine = text.trim().split("\n", 1)[0]?.trim() ?? "";
-  if (firstLine.length === 0) {
-    return undefined;
-  }
-  return firstLine.length > TITLE_MAX_LENGTH
-    ? `${firstLine.slice(0, TITLE_MAX_LENGTH - 1)}…`
-    : firstLine;
-}
-
-function withTitle(
-  presentation: DeltaPresentation,
-  title: string | undefined,
-): DeltaPresentation {
-  return title === undefined ? presentation : { ...presentation, title };
-}
-
-/**
- * Codex wraps every shell command as `<shell> -lc "<command>"`; the headline
- * shows the command the agent wrote, not the wrapper.
- */
 const SHELL_WRAPPER_PATTERN =
   /^(?:\S*\/)?(?:sh|bash|zsh)\s+(?:-lc|-c)\s+([\s\S]+)$/;
 
@@ -60,23 +28,14 @@ function unwrapShellCommand(command: string): string {
   return inner;
 }
 
-function fileName(path: string): string {
-  const segments = path.split("/").filter((segment) => segment.length > 0);
-  return segments[segments.length - 1] ?? path;
-}
-
-// ---------------------------------------------------------------------------
-// Core-kind items
-// ---------------------------------------------------------------------------
-
 export const AGENT_MESSAGE_PRESENTATION: DeltaPresentation = {
   label: { pending: "Responding", completed: "Responded" },
   icon: { glyph: "MessageSquare" },
 };
 
-export const REASONING_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Thinking", completed: "Thought" },
-  icon: { glyph: "Brain" },
+export const SLEEP_PRESENTATION: DeltaPresentation = {
+  label: { pending: "Sleeping", completed: "Woke up" },
+  icon: { glyph: "Clock" },
 };
 
 export const PLAN_PRESENTATION: DeltaPresentation = {
@@ -84,15 +43,29 @@ export const PLAN_PRESENTATION: DeltaPresentation = {
   icon: { glyph: "ListTodo" },
 };
 
-export const COMPACTION_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Compacting context", completed: "Compacted context" },
-  icon: { glyph: "Archive" },
+export const IMAGE_GENERATION_PRESENTATION: DeltaPresentation = {
+  label: { pending: "Generating image", completed: "Generated image" },
+  icon: { glyph: "Palette" },
 };
 
-export const IMAGE_VIEW_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Viewing image", completed: "Viewed image" },
-  icon: { glyph: "Eye" },
-};
+export function backgroundCommandDescription(command: string): string {
+  return unwrapShellCommand(command);
+}
+
+export function backgroundCommandPresentation(
+  command: string,
+): DeltaPresentation {
+  return withTitle(
+    {
+      label: {
+        pending: "Running background command",
+        completed: "Background command finished",
+      },
+      icon: { glyph: "Terminal" },
+    },
+    presentationTitle(unwrapShellCommand(command)),
+  );
+}
 
 export function commandPresentation(command: string): DeltaPresentation {
   return withTitle(
@@ -107,7 +80,7 @@ export function commandPresentation(command: string): DeltaPresentation {
 export function fileChangePresentation(
   paths: readonly string[],
 ): DeltaPresentation {
-  const names = [...new Set(paths.map(fileName))];
+  const names = [...new Set(paths.map(presentationFileName))];
   const plural = names.length > 1;
   return withTitle(
     {
@@ -121,36 +94,18 @@ export function fileChangePresentation(
   );
 }
 
-export function webSearchPresentation(
-  queries: readonly string[],
-): DeltaPresentation {
-  return withTitle(
-    {
-      label: { pending: "Searching the web", completed: "Searched the web" },
-      icon: { glyph: "Globe" },
-    },
-    queries[0] === undefined ? undefined : presentationTitle(queries[0]),
-  );
+export function imageGenerationPresentation(args: {
+  path: string | null;
+  prompt: string | null;
+}): DeltaPresentation {
+  const title = args.path
+    ? presentationTitle(presentationFileName(args.path))
+    : args.prompt
+      ? presentationTitle(args.prompt)
+      : undefined;
+  return withTitle(IMAGE_GENERATION_PRESENTATION, title);
 }
 
-export function webFetchPresentation(url: string): DeltaPresentation {
-  return withTitle(
-    {
-      label: { pending: "Fetching page", completed: "Fetched page" },
-      icon: { glyph: "Browser" },
-    },
-    presentationTitle(url),
-  );
-}
-
-export function imageViewPresentation(path: string): DeltaPresentation {
-  return withTitle(IMAGE_VIEW_PRESENTATION, presentationTitle(fileName(path)));
-}
-
-/**
- * A plan-steps snapshot (codex `update_plan`). The headline is the step in
- * progress — what the agent is doing now — falling back to the explanation.
- */
 export function planStepsPresentation(args: {
   steps: readonly { step: string; status: string }[];
   explanation: string | null;
@@ -166,15 +121,6 @@ export function planStepsPresentation(args: {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Generic tools (MCP servers, dynamic tools)
-// ---------------------------------------------------------------------------
-
-/**
- * Codex bundles a Node REPL (`node_repl` server: `js`, `js_reset`) whose
- * calls carry a human title in their arguments; that title is the row
- * headline, and the row reads as "Ran JavaScript" rather than "Ran js".
- */
 const NODE_REPL_SERVER = "node_repl";
 
 function nodeReplPresentation(
@@ -220,35 +166,9 @@ export function mcpToolPresentation(args: {
       return nodeRepl;
     }
   }
-  return withTitle(
-    {
-      label: { pending: `Running ${args.tool}`, completed: `Ran ${args.tool}` },
-      icon: { glyph: "Toolbox" },
-    },
-    args.server,
-  );
+  return withTitle(toolPresentation(args.tool), args.server);
 }
 
-/**
- * A dynamic tool that is codex's own (a bb-injected tool carries its own
- * presentation on its definition instead).
- */
-export function dynamicToolPresentation(tool: string): DeltaPresentation {
-  return {
-    label: { pending: `Running ${tool}`, completed: `Ran ${tool}` },
-    icon: { glyph: "Toolbox" },
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Extension items
-// ---------------------------------------------------------------------------
-
-/**
- * The macOS permission profile a codex approval asked for, as its own row
- * beside the approval: what was requested goes in the detail, since bb's
- * permission layer cannot grant it and the approval itself never shows it.
- */
 export function macOsPermissionPresentation(
   requested: readonly string[],
 ): DeltaPresentation {
@@ -265,19 +185,6 @@ export function macOsPermissionPresentation(
       : `Requested: ${requested.join(", ")}. bb cannot grant macOS permissions; the approval covers the command only.`;
   return { ...presentation, detail: presentationDetail(detail) };
 }
-
-/** Row details are capped by the persisted presentation schema. */
-const DETAIL_MAX_LENGTH = 280;
-
-export function presentationDetail(text: string): string {
-  return text.length > DETAIL_MAX_LENGTH
-    ? `${text.slice(0, DETAIL_MAX_LENGTH - 1)}…`
-    : text;
-}
-
-// ---------------------------------------------------------------------------
-// Sub-agents (collab tool calls and subAgentActivity)
-// ---------------------------------------------------------------------------
 
 const COLLAB_AGENT_LABELS: Readonly<
   Record<string, DeltaPresentation["label"]>
@@ -303,7 +210,6 @@ export function collabAgentPresentation(args: {
   );
 }
 
-/** The synthesized spawn row for a codex native sub-agent (`agentPath`). */
 export function subAgentPresentation(agentPath: string): DeltaPresentation {
   return withTitle(
     {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  formatDetailScheduleStatusLabel,
+  formatAutomationTrigger,
   formatOverviewScheduleMetadata,
   formatScheduleStatusLabel,
   getOneShotLifecycle,
@@ -8,31 +8,32 @@ import {
   oneShotLifecycleAllowsToggle,
 } from "../lib/format-schedule.js";
 
+describe("automation schedule cadence", () => {
+  it.each([
+    ["*/5 9-17 * * *", "Every 5 min, 9AM-5:59PM"],
+    ["0 9-17 * * 1-5", "Every hour, 9AM-5PM Mon-Fri"],
+    ["15 9-17 * * *", "15 min past the hour, 9AM-5:59PM"],
+    ["0 0-2 * * *", "Every hour, 12AM-2AM"],
+    ["0 9,17 * * 1,3,5", "9AM, 5PM Mon, Wed, Fri"],
+    ["30 9,12,17 * * *", "9:30AM, 12:30PM, 5:30PM"],
+    ["10-20 * * * *", "Minutes 10-20 past the hour"],
+    ["*/5 * * * *", "Every 5 min"],
+    ["0 9 * * 1-5", "9AM Mon-Fri"],
+    ["invalid", "Custom schedule"],
+  ])("formats %s as %s", (cron, expected) => {
+    expect(
+      formatAutomationTrigger({
+        triggerType: "schedule",
+        cron,
+        timezone: "UTC",
+      }),
+    ).toBe(expected);
+  });
+});
+
 const NOW = 2_000;
 
 describe("automation list and detail states", () => {
-  it("omits paused detail metadata without hiding an active next run", () => {
-    const pausedSchedule = {
-      enabled: false,
-      nextRunAt: null,
-      trigger: {
-        triggerType: "schedule" as const,
-        cron: "0 * * * *",
-        timezone: "UTC",
-      },
-      now: NOW,
-    };
-
-    expect(formatDetailScheduleStatusLabel(pausedSchedule)).toBeNull();
-    expect(
-      formatDetailScheduleStatusLabel({
-        ...pausedSchedule,
-        enabled: true,
-        nextRunAt: NOW + 60_000,
-      }),
-    ).toMatch(/^Next /);
-  });
-
   it("filters active versus paused automations", () => {
     expect(
       matchesAutomationStatusFilters({ enabled: true, nextRunAt: NOW }, []),

@@ -20,6 +20,16 @@ const paneContentSchema = z.discriminatedUnion("kind", [
       pluginId: z.string().min(1),
       panelPath: z.string().min(1),
       subPath: z.string(),
+      search: z
+        .string()
+        .regex(/^\?[^#]*$/)
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("plugin-detail"),
+      pluginId: z.string().min(1),
     })
     .strict(),
 ]);

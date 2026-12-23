@@ -1,5 +1,14 @@
+import { appQueryClient } from "./lib/app-query-client";
+import { preloadCoreContributionParts } from "./lib/core-contribution-parts";
+import { environmentProvidersQueryOptions } from "./hooks/queries/environment-provider-queries";
+import { machineProvidersQueryOptions } from "./hooks/queries/machine-provider-queries";
+import { LazyThreadDetailView } from "./views/thread-detail/LazyThreadDetailView";
+import { LazyRootComposeView } from "./views/LazyRootComposeView";
+import { useRouteState } from "./hooks/useRouteState";
 import { lazy, Suspense, useEffect } from "react";
+import { parseMessageLink } from "@bb/client-core";
 import {
+  matchPath,
   Navigate,
   Route,
   Routes,
@@ -9,21 +18,24 @@ import {
 import { AppLayout } from "./components/layout/AppLayout";
 import { AuthCallbackView } from "./views/AuthCallbackView";
 import { QuickCreateProjectProvider } from "./hooks/useQuickCreateProject";
-import { RouteNavigationProvider } from "./components/ui/app-route-anchor";
+import { RouteNavigationIndicator } from "./components/ui/route-navigation-indicator";
 import { AppNavigationUrlHost } from "./lib/url-open-routing";
+import { NativeShellNavigator, NativeShellReporter } from "./lib/native-shell";
+import { UiPreferencesSync } from "@/lib/ui-preferences/UiPreferencesSync";
 import { AppFileExternalNavigationHost } from "./components/plugin/AppFileExternalNavigationHost";
+import { pluginDetailKeyFromRoute } from "./components/plugin/plugin-detail-key";
 import { useAppTheme } from "./hooks/useAppTheme";
 import { useFaviconColorSync } from "./lib/favicon-color-preference";
 import { useDesktopThemeSync } from "./hooks/useDesktopThemeSync";
 import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
-import { markRouteContentPainted } from "./lib/route-content-paint";
+import { useCodeRendererPreloads } from "./hooks/useCodeRendererPreloads";
+import { ScreenPaintSignal } from "./components/ScreenPaintSignal";
 import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import { useWebSocket } from "./hooks/useWebSocket";
 import {
   AUTH_CALLBACK_ROUTE_PATH,
   LEGACY_AUTOMATION_DETAIL_ROUTE_PATH,
   LEGACY_AUTOMATIONS_ROUTE_PATH,
-  LEGACY_SKILLS_ROUTE_PATH,
   LEGACY_TOOLS_AUTOMATION_BROWSE_ROUTE_PATH,
   LEGACY_TOOLS_AUTOMATION_DETAIL_ROUTE_PATH,
   LEGACY_TOOLS_AUTOMATION_EDIT_ROUTE_PATH,
@@ -33,12 +45,27 @@ import {
   LEGACY_TOOLS_SPLAT_ROUTE_PATH,
   PROJECT_ARCHIVED_ROUTE_PATH,
   PROJECTLESS_ARCHIVED_ROUTE_PATH,
-  PROJECT_SETTINGS_ROUTE_PATH,
+  LEGACY_PROJECT_SETTINGS_ROUTE_PATH,
+  PLUGIN_DETAIL_ROUTE_PATH,
+  PLUGINS_ROUTE_PATH,
+  REGISTRY_SKILL_DETAIL_ROUTE_PATH,
+  REGISTRY_SKILLS_ROUTE_PATH,
   SETTINGS_PLUGIN_ROUTE_PATH,
   SETTINGS_PLUGINS_ROUTE_PATH,
   SETTINGS_MACHINE_ROUTE_PATH,
+  SETTINGS_PROJECT_ROUTE_PATH,
   SETTINGS_ROUTE_PATH,
   SETTINGS_SECTION_ROUTE_PATH,
+  SKILL_DETAIL_ROUTE_PATH,
+  LEGACY_SHORT_SKILL_DETAIL_ROUTE_PATH,
+  getSkillsRoutePath,
+  getSkillsLibraryRoutePath,
+  getRegistrySkillsRoutePath,
+  getSkillDetailRoutePath,
+  getRegistrySkillDetailRoutePath,
+  getPluginDetailRoutePath,
+  getPluginsRoutePath,
+  LEGACY_MARKETPLACE_ROUTE_PATH,
   SKILLS_ROUTE_PATH,
   TOOLS_PLUGIN_BROWSE_ROUTE_PATH,
   TOOLS_PLUGIN_DETAIL_ROUTE_PATH,
@@ -46,26 +73,39 @@ import {
   TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH,
   TOOLS_REGISTRY_SKILLS_ROUTE_PATH,
   TOOLS_ROUTE_PATH,
+  APP_ROOT_ROUTE_PATH,
   TOOLS_SKILL_DETAIL_ROUTE_PATH,
+  TOOLS_SKILLS_ROUTE_PATH,
   getAutomationDetailRoutePath,
   getAutomationEditRoutePath,
   getAutomationsRoutePath,
-  getSettingsRoutePath,
-  getSkillDetailRoutePath,
 } from "./lib/route-paths";
 import { AppCommandProvider } from "./components/commands/AppCommandProvider";
-import { ProviderCliInstallLogDialogHost } from "./components/provider-cli/provider-cli-install";
-import { PluginSettingsCompatibilityRoute } from "./components/settings/PluginSettingsCompatibilityRoute";
+import { WindowFindHost } from "./components/layout/WindowFindHost";
+import { DesktopZoomIndicator } from "./components/layout/DesktopZoomIndicator";
+import { ProviderCliInstallLogDialogHost } from "./components/provider-cli/ProviderCliInstallLogDialogHost";
+import { ServerMoveOverlay } from "./components/machines/ServerMoveOverlay";
+import { OnboardingGate } from "./components/onboarding/OnboardingGate";
+import { AppUpdateHost } from "./components/app-update/AppUpdateHost";
+import { PluginJobsHost } from "./components/plugin/PluginJobsHost";
 import { RouteLoadingSkeleton } from "./components/ui/route-loading-skeleton";
+import { ThreadTimelineLoadingSkeleton } from "./components/thread/timeline/ThreadTimelineLoadingSkeleton";
+import { trackCriticalLoad } from "./lib/split-prefetch";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
 
 const SettingsView = lazy(() =>
   import("./views/SettingsView").then((m) => ({
     default: m.SettingsView,
   })),
 );
-const ToolsView = lazy(() =>
+const PluginsView = lazy(() =>
   import("./views/ToolsView").then((m) => ({
-    default: m.ToolsView,
+    default: m.PluginsView,
+  })),
+);
+const ProjectDetailSettingsView = lazy(() =>
+  import("./views/ProjectDetailSettingsView").then((m) => ({
+    default: m.ProjectDetailSettingsView,
   })),
 );
 const MachineSettingsView = lazy(() =>
@@ -73,24 +113,60 @@ const MachineSettingsView = lazy(() =>
     default: m.MachineSettingsView,
   })),
 );
-const ProjectSettingsView = lazy(() =>
-  import("./views/ProjectSettingsView").then((m) => ({
-    default: m.ProjectSettingsView,
-  })),
+const splitWorkspaceRouteModule = trackCriticalLoad(
+  import("./views/SplitWorkspaceRoute"),
 );
-// Start fetching the split-workspace route chunk (and, through Vite's preload
-// helper, its static closure) as soon as the boot chunk evaluates instead of
-// waiting for the first React render to reach the lazy element. Nearly every
-// page load ends up on this route, so the request is never wasted, and on a
-// phone the boot parse + first render otherwise adds a serialized round trip
-// before the largest transfer even starts. The trailing catch only keeps a
-// failed fetch from surfacing as an unhandled rejection while no route has
-// rendered yet; React.lazy still receives the rejection when it renders.
-const splitWorkspaceRouteModule = import("./views/SplitWorkspaceRoute");
 splitWorkspaceRouteModule.catch(() => {});
 const SplitWorkspaceRoute = lazy(() => splitWorkspaceRouteModule);
 
-export function LegacyAutomationDetailRedirect() {
+function NavigatePreservingLocation({ pathname }: { pathname: string }) {
+  const location = useLocation();
+  return (
+    <Navigate
+      to={{ pathname, search: location.search, hash: location.hash }}
+      replace
+    />
+  );
+}
+
+function SkillsPanelRedirect() {
+  const { skillId, registrySkillId } = useParams();
+  const { pathname, search, hash } = useLocation();
+  const params = new URLSearchParams(search);
+  const library = params.get("view") === "library";
+  if (library) params.delete("view");
+  const target =
+    registrySkillId !== undefined
+      ? getRegistrySkillDetailRoutePath({ registrySkillId })
+      : skillId !== undefined
+        ? getSkillDetailRoutePath({ skillId })
+        : matchPath(REGISTRY_SKILLS_ROUTE_PATH, pathname)
+          ? getRegistrySkillsRoutePath()
+          : library
+            ? getSkillsLibraryRoutePath()
+            : getSkillsRoutePath();
+  return (
+    <Navigate
+      to={{ pathname: target, search: params.toString(), hash }}
+      replace
+    />
+  );
+}
+
+function LegacyProjectSettingsRedirect() {
+  const { projectId } = useParams<{ projectId: string }>();
+  return (
+    <NavigatePreservingLocation
+      pathname={
+        projectId
+          ? getSettingsTargetPath({ projectId: projectId })
+          : getSettingsTargetPath({ section: "projects" })
+      }
+    />
+  );
+}
+
+function LegacyAutomationDetailRedirect() {
   const location = useLocation();
   const { projectId, automationId } = useParams<{
     projectId?: string;
@@ -112,7 +188,7 @@ export function LegacyAutomationDetailRedirect() {
   );
 }
 
-export function LegacyAutomationCollectionRedirect() {
+function LegacyAutomationCollectionRedirect() {
   const location = useLocation();
   const browse =
     location.pathname.endsWith("/browse") ||
@@ -129,40 +205,53 @@ export function LegacyAutomationCollectionRedirect() {
   );
 }
 
-export function LegacySkillDetailRedirect() {
-  const { skillId } = useParams<{ skillId?: string }>();
+function normalizeLegacyPluginSuffix(suffix: string): string {
+  return matchPath("/browse", suffix) !== null ? "" : suffix;
+}
+
+export function LegacyPluginsPathRedirect() {
+  const location = useLocation();
+  const suffix = normalizeLegacyPluginSuffix(
+    location.pathname.slice(TOOLS_PLUGINS_ROUTE_PATH.length),
+  );
   return (
-    <Navigate
-      to={skillId ? getSkillDetailRoutePath({ skillId }) : SKILLS_ROUTE_PATH}
-      replace
-    />
+    <NavigatePreservingLocation pathname={`${PLUGINS_ROUTE_PATH}${suffix}`} />
   );
 }
 
-export function ExtensionsLandingRedirect() {
-  return <Navigate to={TOOLS_PLUGINS_ROUTE_PATH} replace />;
+function normalizeLegacySkillSuffix(suffix: string): string {
+  if (suffix === "/installed") return "/library";
+  if (suffix.startsWith("/installed/")) {
+    return `/library/${suffix.slice("/installed/".length)}`;
+  }
+  return suffix;
 }
 
-/**
- * /tools/* → /extensions/* preserving the subpath, query, and hash, so every
- * pre-rename deep link lands on its renamed page. The /tools/automations
- * routes keep their own more-specific redirects (React Router ranks static
- * segments above this splat), since those left Extensions for the plugin
- * panel rather than moving with the rename.
- */
+export function LegacySkillsPathRedirect() {
+  const location = useLocation();
+  const suffix = normalizeLegacySkillSuffix(
+    location.pathname.slice(TOOLS_SKILLS_ROUTE_PATH.length),
+  );
+  return (
+    <NavigatePreservingLocation pathname={`${SKILLS_ROUTE_PATH}${suffix}`} />
+  );
+}
+
 export function LegacyToolsPathRedirect() {
   const location = useLocation();
   const suffix = location.pathname.slice(LEGACY_TOOLS_PREFIX_ROUTE_PATH.length);
-  return (
-    <Navigate
-      to={{
-        pathname: `${TOOLS_ROUTE_PATH}${suffix}`,
-        search: location.search,
-        hash: location.hash,
-      }}
-      replace
-    />
-  );
+  const pathname = suffix.startsWith("/plugins")
+    ? `${PLUGINS_ROUTE_PATH}${normalizeLegacyPluginSuffix(
+        suffix.slice("/plugins".length),
+      )}`
+    : suffix.startsWith("/skills")
+      ? `${SKILLS_ROUTE_PATH}${normalizeLegacySkillSuffix(
+          suffix.slice("/skills".length),
+        )}`
+      : suffix === "" || suffix === "/"
+        ? PLUGINS_ROUTE_PATH
+        : `${TOOLS_ROUTE_PATH}${suffix}`;
+  return <NavigatePreservingLocation pathname={pathname} />;
 }
 
 function hashTargetId(hash: string): string | null {
@@ -180,15 +269,15 @@ export function HashNavigationScroll() {
   const location = useLocation();
 
   useEffect(() => {
+    if (parseMessageLink(`${location.pathname}${location.hash}`) !== null) {
+      return;
+    }
     const targetId = hashTargetId(location.hash);
     if (targetId === null) return;
 
     const scrollToTarget = (): boolean => {
       const target = document.getElementById(targetId);
       if (target === null) return false;
-      // Fragment destinations are navigation landmarks. Move keyboard focus as
-      // well as the viewport, including for semantic sections that are not
-      // normally focusable.
       if (target.tabIndex < 0 && !target.hasAttribute("tabindex")) {
         target.tabIndex = -1;
       }
@@ -199,8 +288,6 @@ export function HashNavigationScroll() {
 
     if (scrollToTarget()) return;
 
-    // Lazy routes and plugin slots may mount after the URL changes. Observe the
-    // app until the destination exists instead of dropping the navigation.
     let observer: MutationObserver | null = null;
     let timeoutId: number | null = null;
     const stopWaiting = () => {
@@ -217,16 +304,45 @@ export function HashNavigationScroll() {
     observer.observe(document.body, { childList: true, subtree: true });
     timeoutId = window.setTimeout(stopWaiting, HASH_NAVIGATION_WAIT_MS);
     return stopWaiting;
-  }, [location.hash, location.key]);
+  }, [location.hash, location.key, location.pathname]);
 
   return null;
 }
 
-function AppRoutes() {
+function preloadMarkdownHtml() {
+  void import("./components/ui/lazy-markdown-html").then(
+    ({ LazyMarkdownHtml }) => LazyMarkdownHtml.preload(),
+  );
+}
+
+export function AppRoutes() {
+  const { isThreadView } = useRouteState();
+  const isRootComposeView = useLocation().pathname === APP_ROOT_ROUTE_PATH;
+  useEffect(() => {
+    if (!isThreadView) return;
+    void trackCriticalLoad(LazyThreadDetailView.preload());
+    preloadMarkdownHtml();
+    preloadCoreContributionParts();
+  }, [isThreadView]);
+  useEffect(() => {
+    if (!isRootComposeView) return;
+    void appQueryClient.prefetchQuery(environmentProvidersQueryOptions({}));
+    void appQueryClient.prefetchQuery(machineProvidersQueryOptions());
+    void trackCriticalLoad(LazyRootComposeView.preload());
+  }, [isRootComposeView]);
   return (
     <AppLayout>
       <Suspense fallback={null}>
         <Routes>
+          <Route
+            path="/settings/usage"
+            element={
+              <Navigate
+                to={getSettingsTargetPath({ pluginId: "bb--provider-usage" })}
+                replace
+              />
+            }
+          />
           <Route path={SETTINGS_ROUTE_PATH} element={<SettingsView />} />
           <Route
             path={SETTINGS_SECTION_ROUTE_PATH}
@@ -234,35 +350,38 @@ function AppRoutes() {
           />
           <Route
             path={SETTINGS_PLUGINS_ROUTE_PATH}
-            element={
-              <PluginSettingsCompatibilityRoute>
-                <SettingsView />
-              </PluginSettingsCompatibilityRoute>
-            }
+            element={<SettingsView />}
           />
-          <Route
-            path={SETTINGS_PLUGIN_ROUTE_PATH}
-            element={
-              <PluginSettingsCompatibilityRoute>
-                <SettingsView />
-              </PluginSettingsCompatibilityRoute>
-            }
-          />
+          <Route path={SETTINGS_PLUGIN_ROUTE_PATH} element={<SettingsView />} />
           <Route
             path={SETTINGS_MACHINE_ROUTE_PATH}
             element={<MachineSettingsView />}
           />
           <Route
-            path={PROJECT_SETTINGS_ROUTE_PATH}
-            element={<ProjectSettingsView />}
+            path={SETTINGS_PROJECT_ROUTE_PATH}
+            element={<ProjectDetailSettingsView />}
+          />
+          <Route
+            path={LEGACY_PROJECT_SETTINGS_ROUTE_PATH}
+            element={<LegacyProjectSettingsRedirect />}
           />
           <Route
             path={PROJECT_ARCHIVED_ROUTE_PATH}
-            element={<Navigate to={getSettingsRoutePath("archived")} replace />}
+            element={
+              <Navigate
+                to={getSettingsTargetPath({ section: "archived" })}
+                replace
+              />
+            }
           />
           <Route
             path={PROJECTLESS_ARCHIVED_ROUTE_PATH}
-            element={<Navigate to={getSettingsRoutePath("archived")} replace />}
+            element={
+              <Navigate
+                to={getSettingsTargetPath({ section: "archived" })}
+                replace
+              />
+            }
           />
           <Route
             path={LEGACY_TOOLS_AUTOMATIONS_ROUTE_PATH}
@@ -290,7 +409,41 @@ function AppRoutes() {
           />
           <Route
             path={TOOLS_ROUTE_PATH}
-            element={<ExtensionsLandingRedirect />}
+            element={
+              <NavigatePreservingLocation pathname={PLUGINS_ROUTE_PATH} />
+            }
+          />
+          <Route
+            path={TOOLS_PLUGINS_ROUTE_PATH}
+            element={<LegacyPluginsPathRedirect />}
+          />
+          <Route
+            path={TOOLS_PLUGIN_BROWSE_ROUTE_PATH}
+            element={<LegacyPluginsPathRedirect />}
+          />
+          <Route
+            path={TOOLS_PLUGIN_DETAIL_ROUTE_PATH}
+            element={<LegacyPluginsPathRedirect />}
+          />
+          <Route
+            path={TOOLS_SKILLS_ROUTE_PATH}
+            element={<LegacySkillsPathRedirect />}
+          />
+          <Route
+            path={TOOLS_SKILL_DETAIL_ROUTE_PATH}
+            element={<LegacySkillsPathRedirect />}
+          />
+          <Route
+            path={LEGACY_TOOLS_SKILL_DETAIL_ROUTE_PATH}
+            element={<LegacySkillsPathRedirect />}
+          />
+          <Route
+            path={TOOLS_REGISTRY_SKILLS_ROUTE_PATH}
+            element={<LegacySkillsPathRedirect />}
+          />
+          <Route
+            path={TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH}
+            element={<LegacySkillsPathRedirect />}
           />
           <Route
             path={LEGACY_TOOLS_PREFIX_ROUTE_PATH}
@@ -300,100 +453,138 @@ function AppRoutes() {
             path={LEGACY_TOOLS_SPLAT_ROUTE_PATH}
             element={<LegacyToolsPathRedirect />}
           />
-          <Route path={SKILLS_ROUTE_PATH} element={<ToolsView />} />
-          <Route path={TOOLS_SKILL_DETAIL_ROUTE_PATH} element={<ToolsView />} />
+          <Route path={SKILLS_ROUTE_PATH} element={<SkillsPanelRedirect />} />
           <Route
-            path={LEGACY_TOOLS_SKILL_DETAIL_ROUTE_PATH}
-            element={<LegacySkillDetailRedirect />}
+            path={SKILL_DETAIL_ROUTE_PATH}
+            element={<SkillsPanelRedirect />}
           />
           <Route
-            path={TOOLS_REGISTRY_SKILLS_ROUTE_PATH}
-            element={<ToolsView />}
+            path={REGISTRY_SKILLS_ROUTE_PATH}
+            element={<SkillsPanelRedirect />}
           />
           <Route
-            path={TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH}
-            element={<ToolsView />}
-          />
-          <Route path={TOOLS_PLUGINS_ROUTE_PATH} element={<ToolsView />} />
-          <Route
-            path={TOOLS_PLUGIN_BROWSE_ROUTE_PATH}
-            element={<ExtensionsLandingRedirect />}
+            path={REGISTRY_SKILL_DETAIL_ROUTE_PATH}
+            element={<SkillsPanelRedirect />}
           />
           <Route
-            path={TOOLS_PLUGIN_DETAIL_ROUTE_PATH}
-            element={<ToolsView />}
+            path={LEGACY_SHORT_SKILL_DETAIL_ROUTE_PATH}
+            element={<SkillsPanelRedirect />}
           />
+          <Route path={PLUGINS_ROUTE_PATH} element={<PluginsRoute />} />
+          <Route path={PLUGIN_DETAIL_ROUTE_PATH} element={<PluginsRoute />} />
           <Route
-            path={LEGACY_SKILLS_ROUTE_PATH}
-            element={<Navigate to={SKILLS_ROUTE_PATH} replace />}
+            path={LEGACY_MARKETPLACE_ROUTE_PATH}
+            element={<LegacyMarketplaceRedirect />}
           />
           <Route
             path="*"
             element={
-              // The thread / new-thread pane draws its own header, so while
-              // its chunk loads the content area would otherwise be blank.
-              // Settings and tools routes keep the outer null fallback: the
-              // AppLayout header is already on screen for them.
-              <Suspense fallback={<RouteLoadingSkeleton />}>
+              <Suspense
+                fallback={
+                  <RouteLoadingSkeleton
+                    isBoundedPane={false}
+                    variant={
+                      isRootComposeView
+                        ? "root-compose"
+                        : isThreadView
+                          ? "thread"
+                          : "page"
+                    }
+                  >
+                    {isThreadView ? <ThreadTimelineLoadingSkeleton /> : null}
+                  </RouteLoadingSkeleton>
+                }
+              >
                 <SplitWorkspaceRoute />
               </Suspense>
             }
           />
         </Routes>
-        <RouteContentPaintSignal />
+        <ScreenPaintSignal />
       </Suspense>
     </AppLayout>
   );
 }
 
-/**
- * Sibling of the lazy routes inside their Suspense boundary: React commits
- * it (and runs its effect) only once the first route content has resolved,
- * which is the signal deferred plugin frontend boot waits on.
- */
-function RouteContentPaintSignal() {
-  useEffect(() => {
-    markRouteContentPainted();
-  }, []);
-  return null;
+function PluginsRoute() {
+  const { pluginId } = useParams<{ pluginId?: string }>();
+  const { search } = useLocation();
+  return (
+    <PluginsView
+      detailKey={
+        pluginId === undefined
+          ? undefined
+          : pluginDetailKeyFromRoute(pluginId, search)
+      }
+    />
+  );
+}
+
+function LegacyMarketplaceRedirect() {
+  const location = useLocation();
+  const { search, hash } = location;
+  const params = new URLSearchParams(search);
+  const prefix = LEGACY_MARKETPLACE_ROUTE_PATH.replace(/\/\*$/u, "");
+  const rest = location.pathname.startsWith(prefix)
+    ? location.pathname.slice(prefix.length)
+    : "";
+  const [kind, ...segments] = rest.split("/").filter(Boolean);
+  let id = "";
+  try {
+    id = segments.map((segment) => decodeURIComponent(segment)).join("/");
+  } catch {}
+  let pathname = getPluginsRoutePath();
+  if (kind === "entry" && id) {
+    pathname = getPluginDetailRoutePath({ pluginId: id });
+  } else if (kind === "author" && id) {
+    params.set("author", id);
+  }
+  return (
+    <Navigate to={{ pathname, search: params.toString(), hash }} replace />
+  );
 }
 
 export function App() {
-  // Connect WebSocket for real-time invalidation
   useWebSocket();
-  // Keep the Electron window chrome (traffic lights, inactive title bar)
-  // in sync with bb's theme preference.
   useDesktopThemeSync();
-  // Apply the server-stored app palette (built-in or custom CSS) app-wide.
   useAppTheme();
-  // Reconcile the favicon tint with the server-stored appearance (and migrate
-  // any legacy localStorage-only preference on first load).
   useFaviconColorSync();
-  // Load plugin frontend bundles once system config resolves.
   usePluginFrontendBoot();
+  useCodeRendererPreloads();
   useRememberPluginNavPanelChrome();
 
   return (
     <QuickCreateProjectProvider>
       <AppCommandProvider>
-        <RouteNavigationProvider>
-          <AppNavigationUrlHost>
-            <AppFileExternalNavigationHost>
-              <HashNavigationScroll />
-              <Routes>
-                <Route
-                  path={AUTH_CALLBACK_ROUTE_PATH}
-                  element={<AuthCallbackView />}
-                />
-                <Route path="*" element={<AppRoutes />} />
-              </Routes>
-              {/* Outside <Routes>: a provider CLI install outlives the page that
-                started it, so its failure toast can be clicked from any route —
-                including auth callback, which renders no app shell. */}
-               <ProviderCliInstallLogDialogHost />
-             </AppFileExternalNavigationHost>
-          </AppNavigationUrlHost>
-        </RouteNavigationProvider>
+        <RouteNavigationIndicator />
+        <AppNavigationUrlHost>
+          <AppFileExternalNavigationHost>
+            <HashNavigationScroll />
+            <NativeShellReporter />
+            <NativeShellNavigator />
+            <UiPreferencesSync />
+            <Routes>
+              <Route
+                path={AUTH_CALLBACK_ROUTE_PATH}
+                element={<AuthCallbackView />}
+              />
+              <Route
+                path="*"
+                element={
+                  <OnboardingGate>
+                    <AppRoutes />
+                  </OnboardingGate>
+                }
+              />
+            </Routes>
+            <WindowFindHost />
+            <DesktopZoomIndicator />
+            <ProviderCliInstallLogDialogHost />
+            <ServerMoveOverlay />
+            <AppUpdateHost />
+            <PluginJobsHost />
+          </AppFileExternalNavigationHost>
+        </AppNavigationUrlHost>
       </AppCommandProvider>
     </QuickCreateProjectProvider>
   );

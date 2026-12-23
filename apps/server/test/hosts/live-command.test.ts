@@ -1,14 +1,18 @@
+import { createEnvironment, getEnvironment } from "@bb/db";
+import { buildEnvironmentProvisionCommand } from "../../src/services/threads/thread-create-helpers.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   startLiveHostCommand,
+  runLiveHostCommand,
 } from "../../src/services/hosts/live-command.js";
 import {
   reportQueuedCommandError,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
-import { seedHostSession } from "../helpers/seed.js";
+import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { ApiError } from "../../src/errors.js";
 
 describe("live host command logging", () => {
   it("logs expected live command failures without calling warning handlers", async () => {
@@ -24,7 +28,6 @@ describe("live host command logging", () => {
         id: "host-live-command-expected-error",
       });
       const onError = vi.fn();
-      const onExpectedError = vi.fn();
 
       startLiveHostCommand(harness.deps, {
         command: {
@@ -36,7 +39,6 @@ describe("live host command logging", () => {
         hostId: host.id,
         timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
         onError,
-        onExpectedError,
       });
 
       const queued = await waitForQueuedCommand(
@@ -45,7 +47,7 @@ describe("live host command logging", () => {
       );
       await reportQueuedCommandError(harness, queued, {
         errorCode: "provision_cancelled",
-        errorMessage: "Workspace provisioning was cancelled",
+        errorMessage: "Environment setup was cancelled",
       });
 
       expect(logger.debug).toHaveBeenCalledWith(
@@ -53,7 +55,7 @@ describe("live host command logging", () => {
           commandType: "thread.rename",
           environmentId: "env-live-command-expected-error",
           errorCode: "provision_cancelled",
-          errorMessage: "Workspace provisioning was cancelled",
+          errorMessage: "Environment setup was cancelled",
           errorStatus: 502,
           executionId: expect.stringMatching(/^rpc_/),
           hostId: host.id,
@@ -61,23 +63,43 @@ describe("live host command logging", () => {
         }),
         "Expected live host command failure",
       );
-      expect(onExpectedError).toHaveBeenCalledWith(
-        expect.objectContaining({
-          command: expect.objectContaining({
-            type: "thread.rename",
-            threadId: "thr-live-command-expected-error",
-          }),
-          error: expect.objectContaining({
-            message: "Workspace provisioning was cancelled",
-          }),
-          execution: expect.objectContaining({
-            id: expect.stringMatching(/^rpc_/),
-          }),
-          hostId: host.id,
-        }),
-      );
       expect(onError).not.toHaveBeenCalled();
       expect(logger.warn).not.toHaveBeenCalled();
     });
+  });
+});
+
+it("preserves provisioning when the host transport disappears", async () => {
+  await withTestHarness(async (harness) => {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, {
+      hostId: host.id,
+    });
+    const environment = createEnvironment(harness.db, harness.hub, {
+      projectId: project.id,
+      hostId: host.id,
+      providerOwnsPath: false,
+    });
+    const command = buildEnvironmentProvisionCommand({
+      environmentId: environment.id,
+      hostId: host.id,
+      initiator: null,
+      path: "/tmp/preserve-disconnected-setup",
+    });
+    vi.spyOn(harness.hub, "requestHostOnlineRpc").mockRejectedValue(
+      new ApiError(502, "host_unavailable", "Host is not connected"),
+    );
+
+    await expect(
+      runLiveHostCommand(harness.deps, {
+        command,
+        hostId: host.id,
+        preserveOnHostUnavailable: true,
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow("Host is not connected");
+    expect(getEnvironment(harness.db, environment.id)?.status).toBe(
+      "provisioning",
+    );
   });
 });

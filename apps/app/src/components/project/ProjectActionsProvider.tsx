@@ -5,7 +5,6 @@ import {
   useMemo,
   type ReactNode,
 } from "react";
-import { useSetAtom } from "jotai";
 import { useNavigate } from "react-router-dom";
 import type { ProjectResponse } from "@bb/server-contract";
 import { useRouteState } from "@/hooks/useRouteState";
@@ -14,22 +13,46 @@ import {
   useDeleteProject,
   useUpdateProject,
 } from "@/hooks/mutations/project-mutations";
-import { useDialogState } from "@/hooks/useDialogState";
+import { useDialogState } from "@bb/shared-ui/use-dialog-state";
 import {
   useLocalPathPicker,
   type LocalPathSubmitParams,
 } from "@/hooks/useLocalPathPicker";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
-import {
-  ProjectDeleteDialog,
-  type ProjectDeleteDialogTarget,
+import { LazyProjectPathDialog } from "@/components/dialogs/LazyProjectPathDialog";
+import type {
+  ProjectDeleteDialogProps,
+  ProjectDeleteDialogTarget,
 } from "@/components/dialogs/ProjectDeleteDialog";
-import {
-  ProjectRenameDialog,
-  type ProjectRenameDialogTarget,
+import type {
+  ProjectRenameDialogProps,
+  ProjectRenameDialogTarget,
 } from "@/components/dialogs/ProjectRenameDialog";
-import { collapsedProjectIdsAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { defineSplit } from "@/lib/define-split";
 import { getRootComposeRoutePath } from "@/lib/route-paths";
+
+const ProjectRenameDialog = defineSplit<ProjectRenameDialogProps>({
+  id: "project-rename-dialog",
+  tier: "preload",
+  load: () =>
+    import("@/components/dialogs/ProjectRenameDialog").then(
+      (module) => module.ProjectRenameDialog,
+    ),
+  loading: () => null,
+  mountWhen: (props) => props.target !== null,
+  keepMounted: true,
+});
+
+const ProjectDeleteDialog = defineSplit<ProjectDeleteDialogProps>({
+  id: "project-delete-dialog",
+  tier: "preload",
+  load: () =>
+    import("@/components/dialogs/ProjectDeleteDialog").then(
+      (module) => module.ProjectDeleteDialog,
+    ),
+  loading: () => null,
+  mountWhen: (props) => props.target !== null,
+  keepMounted: true,
+});
 
 interface ProjectActionsContextValue {
   requestRename: (project: ProjectResponse) => void;
@@ -60,14 +83,9 @@ export function ProjectActionsProvider({
 }: ProjectActionsProviderProps) {
   const navigate = useNavigate();
   const { projectId: routeProjectId } = useRouteState();
-  const setCollapsedProjectIdList = useSetAtom(collapsedProjectIdsAtom);
   const updateProject = useUpdateProject();
   const deleteProject = useDeleteProject();
   const addLocalSource = useAddLocalProjectSource();
-  // Destructure `.mutate` so useCallback deps see a stable reference across
-  // renders. Depending on the full mutation object would churn the callback
-  // identity on every isPending flip and force every useProjectActions()
-  // consumer to re-render.
   const { mutate: updateProjectMutate } = updateProject;
   const { mutate: deleteProjectMutate } = deleteProject;
   const { mutate: addLocalSourceMutate } = addLocalSource;
@@ -122,24 +140,13 @@ export function ProjectActionsProvider({
       deleteProjectMutate(projectId, {
         onSuccess: () => {
           closeDeleteDialog();
-          // Drop the deleted project from the collapsed-state set so stale
-          // ids don't accumulate in localStorage.
-          setCollapsedProjectIdList((current) =>
-            current.filter((id) => id !== projectId),
-          );
           if (routeProjectId === projectId) {
-            navigate(getRootComposeRoutePath(), { replace: true });
+            void navigate(getRootComposeRoutePath(), { replace: true });
           }
         },
       });
     },
-    [
-      closeDeleteDialog,
-      deleteProjectMutate,
-      navigate,
-      routeProjectId,
-      setCollapsedProjectIdList,
-    ],
+    [closeDeleteDialog, deleteProjectMutate, navigate, routeProjectId],
   );
 
   const requestAddLocalPath = useCallback(
@@ -177,7 +184,7 @@ export function ProjectActionsProvider({
         onOpenChange={deleteDialog.onOpenChange}
         onDelete={confirmDelete}
       />
-      <ProjectPathDialog
+      <LazyProjectPathDialog
         target={addLocalSourcePicker.projectPathDialog.target}
         pending={addLocalSource.isPending}
         platform={addLocalSourcePicker.platform}

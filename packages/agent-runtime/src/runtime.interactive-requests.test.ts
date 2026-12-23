@@ -1,3 +1,4 @@
+import { RuntimeProviderRequests } from "./runtime-provider-requests.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,7 +38,6 @@ function readChildStdoutLine(child: ChildProcess): Promise<string> {
   });
 }
 
-/** A canonical command-approval `interaction/request`, as a bridge sends it. */
 function commandApprovalRequest(
   id: number,
   overrides: { turnId?: string | null } = {},
@@ -75,11 +75,14 @@ const deniedEscalationOptions = {
   permissionEscalation: "deny",
 } as const;
 
-/**
- * Drive `handleRuntimeProviderRequest` directly: the real bridge-protocol
- * adapter decodes the request and a pipe child echoes the runtime's answer
- * back so the test can read exactly what the bridge would receive.
- */
+const askEscalationOptions = {
+  ...fullRuntimeOptions,
+  permissionMode: "accept-edits",
+  permissionScope: "workspace",
+  approvalReviewer: "user",
+  permissionEscalation: "ask",
+} as const;
+
 async function answerDirectRequest(args: {
   rawRequest: JsonRpcMessage;
   handshake?: Record<string, unknown>;
@@ -96,10 +99,8 @@ async function answerDirectRequest(args: {
     "process.stdin.pipe(process.stdout)",
   ]);
   const adapter = createProviderForId("fake", {
-    additionalWorkspaceWriteRoots: [],
     bridgeLaunch: createScriptedEchoLaunch(),
   });
-  // The handshake decides where approval policy is enforced.
   const [initialize] = adapter.buildPostInitializeRequests();
   initialize?.onResult({
     protocolVersion: 2,
@@ -111,10 +112,13 @@ async function answerDirectRequest(args: {
   }
   try {
     handleRuntimeProviderRequest({
+      interactiveRequests: new RuntimeProviderRequests(),
+      toolCalls: new RuntimeProviderRequests(),
       getActiveTurnId: args.getActiveTurnId ?? (() => "bb-turn-1"),
       getThreadExecutionOptions:
         args.getThreadExecutionOptions ?? (() => undefined),
       onInteractiveRequest: args.onInteractiveRequest,
+      onStderr: undefined,
       onToolCall: async () => ({
         contentItems: [{ type: "inputText", text: "tool result" }],
         success: true,
@@ -168,6 +172,8 @@ describe("createAgentRuntime interactive requests", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222224h",
       threadId: "t1",
       input: [promptTextInput({ text: "approve:command ship it" })],
@@ -179,8 +185,6 @@ describe("createAgentRuntime interactive requests", () => {
       runtime,
       threadId: "t1",
     });
-    // The allow reached the bridge as the canonical resolution: the scripted
-    // turn resumes with its answer instead of "Denied".
     await waitForThreadAgentMessageText({
       events,
       providerId: "fake",
@@ -190,6 +194,7 @@ describe("createAgentRuntime interactive requests", () => {
     });
 
     expect(requests).toHaveLength(1);
+    expect(turnId).not.toBe("turn-1");
     expect(requests[0]).toMatchObject({
       threadId: "t1",
       turnId,
@@ -197,9 +202,121 @@ describe("createAgentRuntime interactive requests", () => {
       providerThreadId,
       payload: {
         kind: "approval",
-        subject: { kind: "command", command: "echo hi" },
+        subject: { kind: "command", command: "echo hi", sessionGrant: null },
+        reason: null,
+        availableDecisions: ["allow_once", "allow_for_session", "deny"],
       },
     });
+    expect(events).not.toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({ type: "agentMessage", text: "Denied" }),
+      }),
+    );
+    await runtime.shutdown();
+  });
+
+  it("aborts the pending interactive request when the bridge withdraws it", async () => {
+    const signals: AbortSignal[] = [];
+    const events: ThreadEvent[] = [];
+    const runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        onInteractiveRequest: (_request, signal) => {
+          signals.push(signal);
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          });
+        },
+      },
+    });
+
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      clientRequestId: "creq_222222224w",
+      threadId: "t1",
+      input: [
+        promptTextInput({ text: "approve:command withdraw_approval delay:20" }),
+      ],
+      options: fullRuntimeOptions,
+    });
+    await waitForThreadAgentMessageText({
+      events,
+      providerId: "fake",
+      runtime,
+      text: "Approval withdrawn",
+      threadId: "t1",
+    });
+
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(true);
+    await runtime.shutdown();
+  });
+
+  it("completes the turn with Denied when the user denies the approval", async () => {
+    const requests: PendingInteractionCreate[] = [];
+    const events: ThreadEvent[] = [];
+    const runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        onInteractiveRequest: async (request) => {
+          requests.push(request);
+          return { decision: "deny" };
+        },
+      },
+    });
+
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      clientRequestId: "creq_222222224i",
+      threadId: "t1",
+      input: [promptTextInput({ text: "approve:command hello" })],
+      options: fullRuntimeOptions,
+    });
+    await waitForThreadTurnCompleted({
+      events,
+      providerId: "fake",
+      runtime,
+      threadId: "t1",
+    });
+    await waitForThreadAgentMessageText({
+      events,
+      providerId: "fake",
+      runtime,
+      text: "Denied",
+      threadId: "t1",
+    });
+
+    expect(requests).toHaveLength(1);
+    expect(events).not.toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "agentMessage",
+          text: "Response to: approve:command hello",
+        }),
+      }),
+    );
     await runtime.shutdown();
   });
 
@@ -229,6 +346,65 @@ describe("createAgentRuntime interactive requests", () => {
   it("denies interactive requests when permission escalation is deny", async () => {
     const requests: string[] = [];
     const events: ThreadEvent[] = [];
+    const stderr: string[] = [];
+    const runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        onStderr: (line) => stderr.push(line),
+        onInteractiveRequest: async (request) => {
+          requests.push(request.providerRequestId);
+          return { decision: "allow_once", grantedPermissions: null };
+        },
+      },
+    });
+
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: deniedEscalationOptions,
+    });
+    await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      clientRequestId: "creq_222222224j",
+      threadId: "t1",
+      input: [promptTextInput({ text: "approve:command denied" })],
+      options: deniedEscalationOptions,
+    });
+    await waitForThreadAgentMessageText({
+      events,
+      providerId: "fake",
+      runtime,
+      text: "Denied",
+      threadId: "t1",
+    });
+
+    expect(requests).toEqual([]);
+    expect(stderr).toContainEqual(
+      expect.stringMatching(
+        /^Declined approval request ".+" on turn ".+" for thread "t1" without asking: the turn runs with permission escalation "deny"\.$/u,
+      ),
+    );
+    await runtime.shutdown();
+  });
+
+  it.each([
+    {
+      name: "keeps a running ask turn asking after a deny-escalation steer joins it",
+      running: askEscalationOptions,
+      steer: { ...askEscalationOptions, permissionEscalation: "deny" },
+    },
+    {
+      name: "lets an ask-escalation steer raise a running deny turn to asking",
+      running: { ...askEscalationOptions, permissionEscalation: "deny" },
+      steer: askEscalationOptions,
+    },
+  ] as const)("$name", async ({ running, steer }) => {
+    const requests: string[] = [];
+    const events: ThreadEvent[] = [];
     const runtime = createScriptedEchoRuntime({
       runtime: {
         workspacePath: tmpDir,
@@ -245,50 +421,44 @@ describe("createAgentRuntime interactive requests", () => {
       threadId: "t1",
       projectId: "p1",
       providerId: "fake",
-      options: deniedEscalationOptions,
+      options: running,
     });
     await runtime.runTurn({
-      clientRequestId: "creq_222222224j",
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      clientRequestId: "creq_222222225a",
       threadId: "t1",
-      input: [promptTextInput({ text: "approve:command denied" })],
-      options: deniedEscalationOptions,
+      input: [promptTextInput({ text: "approve_after_steer:command" })],
+      options: running,
     });
-    // The runtime answered the bridge with a denial itself; the handler
-    // never saw the request and the scripted turn resumed denied.
+    const { turnId } = await waitForThreadTurnStarted({
+      events,
+      providerId: "fake",
+      runtime,
+      threadId: "t1",
+    });
+    await expect(
+      runtime.steerTurn({
+        interrupt: true,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        threadId: "t1",
+        expectedTurnId: turnId,
+        clientRequestId: "creq_222222225b",
+        input: [promptTextInput({ text: "FYI, my build finished" })],
+        options: steer,
+      }),
+    ).resolves.toEqual({ status: "steered" });
     await waitForThreadAgentMessageText({
       events,
       providerId: "fake",
       runtime,
-      text: "Denied",
+      text: "Response to: approve_after_steer:command",
       threadId: "t1",
     });
 
-    expect(requests).toEqual([]);
+    expect(requests).toHaveLength(1);
     await runtime.shutdown();
-  });
-
-  it("does not reclassify provider-filtered approvals against mutable thread settings", async () => {
-    const onInteractiveRequest = vi.fn(
-      async (): Promise<PendingInteractionResolution> => ({
-        decision: "allow_once",
-        grantedPermissions: null,
-      }),
-    );
-    // The bridge's handshake says the provider already enforced the policy
-    // before forwarding: the runtime must hand the request to the user even
-    // though the thread's current settings would auto-deny it.
-    const answer = await answerDirectRequest({
-      rawRequest: commandApprovalRequest(78),
-      handshake: { approvalEnforcedBy: "provider" },
-      getThreadExecutionOptions: () => deniedEscalationOptions,
-      onInteractiveRequest,
-    });
-    expect(answer).toMatchObject({
-      jsonrpc: "2.0",
-      id: 78,
-      result: { decision: "allow_once" },
-    });
-    expect(onInteractiveRequest).toHaveBeenCalledTimes(1);
   });
 
   it("reaches the user through a provider-enforcing bridge end to end", async () => {
@@ -313,6 +483,8 @@ describe("createAgentRuntime interactive requests", () => {
       options: deniedEscalationOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222224k",
       threadId: "t1",
       input: [promptTextInput({ text: "approve:command provider-enforced" })],
@@ -362,9 +534,9 @@ describe("createAgentRuntime interactive requests", () => {
       providerId: "fake",
       options: deniedEscalationOptions,
     });
-    // Escalation policy governs approvals only: a question is never
-    // auto-denied, it always reaches the user.
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222224m",
       threadId: "t1",
       input: [promptTextInput({ text: "ask_user" })],
@@ -444,6 +616,8 @@ describe("createAgentRuntime interactive requests", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222224n",
       threadId: "t1",
       input: [promptTextInput({ text: "approve:command boom" })],
@@ -455,7 +629,6 @@ describe("createAgentRuntime interactive requests", () => {
       runtime,
       threadId: "t1",
     });
-    // The bridge received the error answer and surfaced it as a failed turn.
     expect(events).toContainEqual(
       expect.objectContaining({
         type: "provider/error",
@@ -473,41 +646,105 @@ describe("createAgentRuntime interactive requests", () => {
     await runtime.shutdown();
   });
 
-  it("responds to unsupported interactive requests with a JSON-RPC error instead of dropping them", async () => {
-    // A request method outside the bridge protocol's inbound vocabulary.
-    const answer = await answerDirectRequest({
-      rawRequest: {
+  it.each([
+    ["explicit turn", "turn-1", "turn-1"],
+    ["active turn", null, "bb-active-turn"],
+  ])(
+    "forwards a plugin-defined request for an %s even under a deny escalation",
+    async (_name, providerTurnId, expectedTurnId) => {
+      const onInteractiveRequest = vi.fn(
+        async (): Promise<PendingInteractionResolution> => ({
+          kind: "request_answer",
+          value: { TOKEN: "x" },
+        }),
+      );
+      const answer = await answerDirectRequest({
+        rawRequest: {
+          jsonrpc: "2.0",
+          id: 90,
+          method: "interaction/request",
+          params: {
+            providerThreadId: "prov-1",
+            threadId: "t1",
+            turnId: providerTurnId,
+            payload: {
+              kind: "secrets/secret-request",
+              title: "Add a token",
+              data: { fields: ["TOKEN"] },
+            },
+          },
+        },
+        handshake: { approvalEnforcedBy: "runtime" },
+        getActiveTurnId: () => "bb-active-turn",
+        getThreadExecutionOptions: () => deniedEscalationOptions,
+        onInteractiveRequest,
+      });
+      expect(onInteractiveRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          turnId: expectedTurnId,
+          payload: expect.objectContaining({ kind: "secrets/secret-request" }),
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(answer).toMatchObject({
         jsonrpc: "2.0",
-        id: 80,
-        method: "interaction/unsupported",
-        params: { providerThreadId: "prov-1", turnId: "turn-1" },
-      },
-    });
-    expect(answer).toMatchObject({
-      jsonrpc: "2.0",
-      id: 80,
-      error: { code: expect.any(Number) },
-    });
-  });
+        id: 90,
+        result: { kind: "request_answer", value: { TOKEN: "x" } },
+      });
+    },
+  );
 
-  it("responds to invalid interactive request params with a JSON-RPC invalid params error", async () => {
-    // The right method, a payload the canonical schema refuses.
-    const answer = await answerDirectRequest({
-      rawRequest: {
-        jsonrpc: "2.0",
-        id: 81,
-        method: "interaction/request",
-        params: {
-          providerThreadId: "prov-1",
-          turnId: "turn-1",
-          payload: { kind: "approval", subject: { kind: "nonsense" } },
+  it.each([
+    {
+      name: "a plugin-defined request whose data exceeds 64 KiB",
+      method: "interaction/request",
+      params: {
+        providerThreadId: "prov-1",
+        threadId: "t1",
+        turnId: "turn-1",
+        payload: {
+          kind: "secrets/secret-request",
+          title: "Add a token",
+          data: { blob: "x".repeat(64 * 1024) },
         },
       },
-    });
-    expect(answer).toMatchObject({
-      jsonrpc: "2.0",
-      id: 81,
-      error: { code: expect.any(Number) },
-    });
-  });
+    },
+    {
+      name: "an unsupported interaction method",
+      method: "interaction/unsupported",
+      params: { providerThreadId: "prov-1", turnId: "turn-1" },
+    },
+    {
+      name: "an interaction request with invalid params",
+      method: "interaction/request",
+      params: {
+        providerThreadId: "prov-1",
+        turnId: "turn-1",
+        payload: { kind: "approval", subject: { kind: "nonsense" } },
+      },
+    },
+  ])(
+    "answers $name with a JSON-RPC error instead of dropping it",
+    async ({ method, params }) => {
+      const onInteractiveRequest = vi.fn(
+        async (): Promise<PendingInteractionResolution> => ({
+          kind: "request_answer",
+          value: null,
+        }),
+      );
+      const answer = await answerDirectRequest({
+        rawRequest: { jsonrpc: "2.0", id: 91, method, params },
+        onInteractiveRequest,
+      });
+      expect(answer).toMatchObject({
+        jsonrpc: "2.0",
+        id: 91,
+        error: {
+          code: -32601,
+          message: `Unsupported provider request "${method}"`,
+        },
+      });
+      expect(onInteractiveRequest).not.toHaveBeenCalled();
+    },
+  );
 });

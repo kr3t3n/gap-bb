@@ -1,5 +1,10 @@
 import { PassThrough, type Readable } from "node:stream";
-import type { ExperimentalProviderInstallationCommand } from "@bb/provider-bridge-protocol";
+import {
+  prepareHostPtyCommand,
+  hostToolchain,
+  resolvePortableCommand,
+} from "@bb/process-utils";
+import type { ProviderInstallationCommand } from "@bb/provider-bridge-protocol";
 import {
   providerCliInstallEventSchema,
   type ProviderCliInstallEvent,
@@ -50,16 +55,24 @@ function createPtyProviderInstallationProcessSpawner(): ProviderInstallationProc
     spawn(args) {
       const stdout = new PassThrough();
       const stderr = new PassThrough();
+      const cwd = process.cwd();
+      const env = args.env ?? process.env;
+      const command = resolvePortableCommand(args.command, { cwd, env });
+      if (command === undefined) {
+        throw new Error(`Command not found: ${args.command}`);
+      }
       ensureNodePtySpawnHelperExecutable(nodePtyLogger);
-      const pty = spawnPty(args.command, args.args, {
+      const launch = prepareHostPtyCommand(command, args.args, { cwd, env });
+      const pty = spawnPty(launch.command, launch.args, {
         cols: 120,
-        cwd: process.cwd(),
-        env: args.env ?? process.env,
+        cwd,
+        env: launch.env,
         name: "xterm-256color",
         rows: 30,
       });
       pty.onData((data) => stdout.write(data));
-      pty.onExit(() => {
+      pty.onExit(({ exitCode }) => {
+        hostToolchain.invalidateFailure(exitCode);
         stdout.end();
         stderr.end();
       });
@@ -71,6 +84,7 @@ function createPtyProviderInstallationProcessSpawner(): ProviderInstallationProc
           return true;
         },
         onError(listener) {
+          // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
           void listener;
         },
         onClose(listener) {
@@ -83,7 +97,7 @@ function createPtyProviderInstallationProcessSpawner(): ProviderInstallationProc
 
 export function streamProviderInstallation(args: {
   providerId: string;
-  plan: ExperimentalProviderInstallationCommand;
+  plan: ProviderInstallationCommand;
   env?: NodeJS.ProcessEnv;
   processSpawner?: ProviderInstallationProcessSpawner;
 }): ReadableStream<Uint8Array> {

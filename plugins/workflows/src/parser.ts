@@ -7,6 +7,7 @@ import {
 import { ancestor } from "acorn-walk";
 import type { JsonObject, JsonValue, ParsedWorkflow } from "./types.js";
 import {
+  AGENT_OPTION_KEYS,
   assertValidJsonSchema,
   assertValidWorkflowSourceText,
 } from "./validation.js";
@@ -66,13 +67,7 @@ function literalValue(node: Expression, path: string): JsonValue {
         ) {
           throw new Error(`${path} must use plain literal properties`);
         }
-        const key =
-          property.key.type === "Identifier"
-            ? property.key.name
-            : property.key.type === "Literal" &&
-                typeof property.key.value === "string"
-              ? property.key.value
-              : null;
+        const key = propertyName(property);
         if (key === null) throw new Error(`${path} contains an invalid key`);
         if (seen.has(key)) {
           throw new Error(
@@ -124,16 +119,6 @@ function inspectAgentOptions(
   node: ObjectExpression,
   selections: LiteralAgentSelection[],
 ): void {
-  const allowed = new Set([
-    "provider",
-    "model",
-    "reasoningLevel",
-    "outputSchema",
-    "schema",
-    "title",
-    "label",
-    "phase",
-  ]);
   const properties = new Map<string, Expression>();
   for (const property of node.properties) {
     if (
@@ -146,7 +131,7 @@ function inspectAgentOptions(
     }
     const key = propertyName(property);
     if (key === null) throw new Error("agent options contain an invalid key");
-    if (!allowed.has(key)) {
+    if (!AGENT_OPTION_KEYS.has(key)) {
       throw new Error(`Unknown agent option ${JSON.stringify(key)}`);
     }
     if (properties.has(key)) {
@@ -240,7 +225,7 @@ function inspectAgentOptions(
   }
 }
 
-function readMetadata(node: ObjectExpression): ParsedWorkflow["metadata"] {
+function readMetadata(node: ObjectExpression) {
   const value = literalValue(node, "meta");
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("meta must be an object literal");
@@ -270,12 +255,6 @@ function readMetadata(node: ObjectExpression): ParsedWorkflow["metadata"] {
   ) {
     throw new Error("meta.description must be a non-empty string");
   }
-  const inputSchema = value.inputSchema ?? null;
-  const outputSchema = value.outputSchema ?? null;
-  if (inputSchema !== null)
-    assertValidJsonSchema(inputSchema, "meta.inputSchema");
-  if (outputSchema !== null)
-    assertValidJsonSchema(outputSchema, "meta.outputSchema");
   const phasesValue = value.phases === undefined ? [] : value.phases;
   if (!Array.isArray(phasesValue)) {
     throw new Error("meta.phases must be an array");
@@ -304,11 +283,7 @@ function readMetadata(node: ObjectExpression): ParsedWorkflow["metadata"] {
     let detail: string | null;
     if (phase.detail === undefined) {
       detail = null;
-    } else if (typeof phase.detail !== "string") {
-      throw new Error(
-        `meta.phases[${index}].detail must be a non-empty string when provided`,
-      );
-    } else if (phase.detail.trim() === "") {
+    } else if (typeof phase.detail !== "string" || phase.detail.trim() === "") {
       throw new Error(
         `meta.phases[${index}].detail must be a non-empty string when provided`,
       );
@@ -320,8 +295,8 @@ function readMetadata(node: ObjectExpression): ParsedWorkflow["metadata"] {
   return {
     name: value.name,
     description: value.description,
-    inputSchema,
-    outputSchema,
+    inputSchema: value.inputSchema ?? null,
+    outputSchema: value.outputSchema ?? null,
     phases,
   };
 }
@@ -432,7 +407,7 @@ function rejectUnsafeSyntax(
   });
 }
 
-export function inspectWorkflowSource(source: string): InspectedWorkflowSource {
+function parseWorkflowProgram(source: string) {
   assertValidWorkflowSourceText(source);
   let program: Program;
   try {
@@ -477,12 +452,26 @@ export function inspectWorkflowSource(source: string): InspectedWorkflowSource {
     }
   }
 
+  return { program, metaEnd: declaration.end, meta: binding.init };
+}
+
+export function readWorkflowMetadata(source: string) {
+  return readMetadata(parseWorkflowProgram(source).meta);
+}
+
+export function inspectWorkflowSource(source: string): InspectedWorkflowSource {
+  const { program, metaEnd, meta } = parseWorkflowProgram(source);
   const literalSelections: LiteralAgentSelection[] = [];
   rejectUnsafeSyntax(program, literalSelections);
-  const body = source.slice(declaration.end).trim();
+  const body = source.slice(metaEnd).trim();
   if (body === "") throw new Error("Workflow body cannot be empty");
+  const { inputSchema, outputSchema, ...metadata } = readMetadata(meta);
+  if (inputSchema !== null)
+    assertValidJsonSchema(inputSchema, "meta.inputSchema");
+  if (outputSchema !== null)
+    assertValidJsonSchema(outputSchema, "meta.outputSchema");
   return {
-    workflow: { metadata: readMetadata(binding.init), body },
+    workflow: { metadata: { ...metadata, inputSchema, outputSchema }, body },
     literalSelections,
   };
 }

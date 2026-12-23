@@ -1,27 +1,51 @@
+import { sweepProviderLifecycles } from "../../../apps/server/src/services/environments/environment-engine.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
-import type { DbConnection } from "@bb/db";
-import { defaultFeatureFlags } from "@bb/domain";
+import {
+  ensurePersonalProject,
+  getAppSettings,
+  getAutoAppUpdate,
+  getSkippedAppUpdate,
+  setAutoAppUpdate,
+  setExperiments,
+  setSkippedAppUpdate,
+  listRunningThreads,
+  startWalCheckpointer,
+  type DbConnection,
+} from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
+import { defaultFeatureFlags, type ExperimentUpdates } from "@bb/domain";
 import {
   acquireDaemonLock,
   createHostDaemonApp,
   loadHostIdentity,
   persistHostId,
+  persistServerRoutes,
+  readPersistedServerRoutes,
+  ServerRouteResolver,
   type HostDaemon,
   type HostDaemonApp,
 } from "@bb/host-daemon/test";
-import { createHostDaemonClient } from "@bb/host-daemon-contract";
-import { initDb } from "../../../apps/server/src/db.js";
 import { createLifecycleDedupers } from "../../../apps/server/src/lifecycle-dedupers.js";
 import { createApp } from "../../../apps/server/src/server.js";
+import {
+  createAccessService,
+  readOrCreateAccessSigningKey,
+  readOrCreateLocalAccessToken,
+} from "../../../apps/server/src/services/access/access-service.js";
+import { createAiServiceRegistry } from "../../../apps/server/src/services/ai/ai-service-registry.js";
 import { PendingInteractionLifecycle } from "../../../apps/server/src/services/interactions/pending-interactions.js";
 import { createMachineAuthService } from "../../../apps/server/src/services/machine-auth.js";
-import { createProviderRegistryService } from "../../../apps/server/src/services/providers/provider-registry.js";
-import { resolveAcpAgentCapabilitiesForProviderId } from "../../../apps/server/src/services/system/acp-launch-spec.js";
+import { createThreadTokens } from "../../../apps/server/src/services/threads/thread-tokens.js";
+import {
+  createProviderRegistryService,
+  type ProviderRegistryService,
+} from "../../../apps/server/src/services/providers/provider-registry.js";
 import {
   recordFirstPartyProviderBridgeArtifacts,
   registerFakeProviders,
@@ -33,7 +57,17 @@ import {
 } from "../../../apps/server/src/services/skills/builtin-skills-copy.js";
 import { SkillTreeRegistry } from "../../../apps/server/src/services/skills/injected-skills.js";
 import { PluginHostArtifactRegistry } from "../../../apps/server/src/services/plugins/plugin-host-artifact-registry.js";
+import {
+  PluginToolCallRegistry,
+  setPluginToolCallRegistry,
+} from "../../../apps/server/src/services/plugins/plugin-tool-calls.js";
+import { createAppUpdateService } from "../../../apps/server/src/services/system/app-update.js";
+import { createScheduledAppUpdateService } from "../../../apps/server/src/services/system/app-update-schedule.js";
+import { createAppUpdateSendHold } from "../../../apps/server/src/services/system/app-update-send-hold.js";
+import { createCliCommandService } from "../../../apps/server/src/services/system/cli-command.js";
 import { createAppVersionService } from "../../../apps/server/src/services/system/app-version.js";
+import { createProjectSkillIndexCache } from "../../../apps/server/src/services/skills/skill-listing.js";
+import { createProviderLiveCommandsCache } from "../../../apps/server/src/services/providers/provider-live-commands.js";
 import { createBbAppManagedConfigReloader } from "../../../apps/server/src/services/system/bb-app-managed-config.js";
 import { createNoopTelemetryService } from "../../../apps/server/src/services/system/telemetry.js";
 import { TerminalSessionLifecycle } from "../../../apps/server/src/services/terminals/terminal-session-lifecycle.js";
@@ -44,12 +78,22 @@ import type {
 import { HostSharedPortCoordinator } from "../../../apps/server/src/ws/host-shared-ports.js";
 import { NotificationHub } from "../../../apps/server/src/ws/hub.js";
 import { WatchInterestCoordinator } from "../../../apps/server/src/ws/watch-interests.js";
-import { WorkspaceReadCaches } from "../../../apps/server/src/services/environments/workspace-read-cache.js";
 import { createPublicApiClient } from "@bb/server-contract";
+import {
+  killProcessesReferencingPath,
+  resolveProjectEnvCandidates,
+} from "@bb/test-helpers";
 import { waitForHostConnected } from "./assertions.js";
 import { createIntegrationFetch } from "./fetch.js";
 import { isNodeError, removePathWithRetry } from "./remove-path.js";
 import { createTestGitRepo } from "./seed.js";
+import {
+  copyBuiltinHostBuildRecords,
+  INTEGRATION_APP_VERSION,
+  INTEGRATION_BUILTIN_PLUGINS,
+} from "./builtin-plugin-fixture.js";
+
+export { PROJECT_CHECKOUT_BUILTIN_PLUGIN } from "./builtin-plugin-fixture.js";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -62,7 +106,6 @@ const TEST_SERVER_HOST = "127.0.0.1";
 let loadedProjectEnvPath: string | null | undefined;
 
 type PublicApiClient = ReturnType<typeof createPublicApiClient>;
-type InternalHostDaemonClient = ReturnType<typeof createHostDaemonClient>;
 
 const testLogger: ServerLogger = {
   debug(): void {},
@@ -72,46 +115,42 @@ const testLogger: ServerLogger = {
 };
 
 export interface RunningTestServer {
+  sweepEnvironments(): Promise<void>;
   baseUrl: string;
+  localAuthorization: string;
   close(): Promise<void>;
   config: ServerRuntimeConfig;
   db: DbConnection;
   hub: NotificationHub;
   machineAuth: Awaited<ReturnType<typeof createMachineAuthService>>;
+  pendingInteractions: PendingInteractionLifecycle;
+  providerRegistry: ProviderRegistryService;
 }
 
 export interface IntegrationHarness {
   api: PublicApiClient;
   cleanup(): Promise<void>;
   crashDaemon(): Promise<void>;
-  daemon: HostDaemon;
   daemonApp: HostDaemonApp;
-  daemonDataDir: string;
+  dropDaemonConnections(): number;
   db: DbConnection;
   hostId: string;
   hub: NotificationHub;
-  internal: InternalHostDaemonClient;
   repoDir: string;
   restartDaemon(reason?: string): Promise<void>;
   server: RunningTestServer;
   serverUrl: string;
   shutdownDaemon(reason?: string): Promise<void>;
   startDaemon(): Promise<void>;
-  threadStorageRootPath: string;
 }
 
-export interface CreateHarnessOptions {
-  /**
-   * Bind the server to a fixed port instead of an ephemeral one. Long-lived
-   * harness backends (mobile e2e) need a stable URL for the app under test.
-   */
+interface CreateHarnessOptions {
+  experiments?: ExperimentUpdates;
+  proxyDaemonConnection?: boolean;
   serverPort?: number;
-  /**
-   * Bind host. Defaults to loopback. `0.0.0.0` lets a physical phone on the
-   * same network reach the harness server; the client base URL stays on
-   * 127.0.0.1 either way.
-   */
   bindHost?: "127.0.0.1" | "0.0.0.0";
+  staticDir?: string;
+  builtinPlugins?: readonly string[];
 }
 
 export type WithHarnessCallback<T> = (
@@ -123,7 +162,6 @@ interface HarnessDaemonResources {
   daemon: HostDaemon;
   daemonApp: HostDaemonApp;
   hostId: string;
-  hostKey: string;
   releaseLock: () => Promise<void>;
 }
 
@@ -147,41 +185,12 @@ function isRetryableSessionOpenFailure(error: unknown): boolean {
   );
 }
 
-async function resolveProjectEnvCandidates(): Promise<string[]> {
-  const candidates = new Set<string>([path.join(repoRoot, ".env")]);
-  const gitMetadataPath = path.join(repoRoot, ".git");
-
-  try {
-    const gitMetadata = await fs.stat(gitMetadataPath);
-    if (!gitMetadata.isFile()) {
-      return [...candidates];
-    }
-
-    const gitdirPointer = await fs.readFile(gitMetadataPath, "utf8");
-    const match = /^gitdir:\s*(.+)\s*$/m.exec(gitdirPointer);
-    if (!match?.[1]) {
-      return [...candidates];
-    }
-
-    const worktreeGitDir = path.resolve(repoRoot, match[1]);
-    const commonGitDir = path.dirname(path.dirname(worktreeGitDir));
-    candidates.add(path.join(path.dirname(commonGitDir), ".env"));
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return [...candidates];
-    }
-    throw error;
-  }
-
-  return [...candidates];
-}
-
 export async function loadProjectEnvFile(): Promise<string | null> {
   if (loadedProjectEnvPath !== undefined) {
     return loadedProjectEnvPath;
   }
 
-  for (const candidate of await resolveProjectEnvCandidates()) {
+  for (const candidate of await resolveProjectEnvCandidates(repoRoot)) {
     try {
       await fs.access(candidate);
       process.loadEnvFile(candidate);
@@ -205,42 +214,36 @@ async function startIntegrationServer(
 ): Promise<RunningTestServer> {
   const serverDataDir = path.join(tmpRoot, "server-data");
   await fs.mkdir(serverDataDir, { recursive: true });
+  await copyBuiltinHostBuildRecords(serverDataDir);
   const builtinSkillsRootPath = path.join(serverDataDir, "builtin-skills");
   await copyBuiltinSkills({
     skillsRootPath: resolveBuiltinSkillsRootPath(),
     targetPath: builtinSkillsRootPath,
   });
 
-  const db = initDb(":memory:");
+  const db = createMigratedConnection();
+  const walCheckpointer = startWalCheckpointer({ logger: testLogger });
+  ensurePersonalProject(db);
+  if (options.experiments !== undefined) {
+    setExperiments(db, options.experiments);
+  }
   const hub = new NotificationHub();
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
   const watchInterests = new WatchInterestCoordinator({ db, hub });
-  const workspaceReadCaches = new WorkspaceReadCaches({ hub });
   const config: ServerRuntimeConfig = {
-    appVersion: "0.0.0-dev",
+    appVersion: INTEGRATION_APP_VERSION,
     builtinSkillsRootPath,
-    customAcpAgents: [],
     customModels: [],
     dataDir: serverDataDir,
     featureFlags: defaultFeatureFlags,
     hostDaemonPort: 3001,
-    inferenceFallbackModel: "test/mock-fallback-model",
-    inferenceModel: "test/mock-model",
     inheritedSkillsRootPaths: [],
-    // Integration tests never refresh the catalog; an unroutable host keeps
-    // an accidental refresh off the network.
     marketplaceUrl: "https://marketplace.invalid/marketplace.json",
-    openAiApiKey: process.env.OPENAI_API_KEY ?? "test-openai-key",
     appUrl: "https://bb.example.test",
     serverPort: 0,
     sharedSkillRoots: { user: [], project: [] },
-    transcriptionModel: "test/mock-transcription",
     isDevelopment: false,
-    // The integration harness runs no periodic sweep and has no time control, so
-    // the archive grace window is disabled here: archiving the last live thread
-    // tears down its workspace immediately, as these tests expect. The grace
-    // window itself is covered by the server-level cleanup tests.
-    managedEnvironmentRetireGraceMs: 0,
+    performanceDiagnosticsAvailable: false,
   };
   const terminalSessions = new TerminalSessionLifecycle({
     attachTimeoutMs: 50,
@@ -256,6 +259,10 @@ async function startIntegrationServer(
     logger: testLogger,
   });
   await machineAuth.ensureReady();
+  const threadTokens = await createThreadTokens({
+    dataDir: serverDataDir,
+    db,
+  });
   const lifecycleDedupers = createLifecycleDedupers();
   const bbAppManagedConfig = await createBbAppManagedConfigReloader({
     config,
@@ -264,26 +271,12 @@ async function startIntegrationServer(
   });
   const telemetry = createNoopTelemetryService();
   const skillTreeRegistry = new SkillTreeRegistry();
-  const providerRegistry = createProviderRegistryService({
-    resolveAcpAgentCapabilities: (providerId) =>
-      resolveAcpAgentCapabilitiesForProviderId({ config }, providerId),
-  });
-  // Providers come only from plugin declarations. This harness runs no plugin
-  // service, so it registers the first-party declarations directly, exactly as
-  // their plugins would.
+  const providerRegistry = createProviderRegistryService({});
   await registerFirstPartyProviders(providerRegistry);
   const pluginHostArtifacts = new PluginHostArtifactRegistry();
-  // The fake providers these tests drive are declarations too, each backed
-  // by the scripted echo bridge artifact: every bridge-bound command carries
-  // a `bridgeLaunch`, and the daemon runs that artifact through the real
-  // bridge-protocol adapter exactly as it would a product provider's.
   await registerFakeProviders(providerRegistry, pluginHostArtifacts);
-  // Every first-party bridge except Pi's ships as a plugin artifact, and the
-  // daemon has no bridge for those providers without one on the wire. The
-  // dynamic ACP tier depends on it most: `acp-<slug>` ids are never
-  // registered, so the ACP plugin's artifact is the only thing that launches
-  // a configured agent.
   await recordFirstPartyProviderBridgeArtifacts(pluginHostArtifacts);
+  const aiServices = createAiServiceRegistry();
   const pendingInteractions = new PendingInteractionLifecycle({
     config,
     db,
@@ -291,44 +284,118 @@ async function startIntegrationServer(
     lifecycleDedupers,
     logger: testLogger,
     machineAuth,
+    threadTokens,
     providerRegistry,
     pluginHostArtifacts,
+    aiServices,
     skillTreeRegistry,
     telemetry,
     terminalSessions,
   });
   pendingInteractions.start();
   const appVersion = createAppVersionService({
+    installKind: null,
+    sourceCommit: null,
     config,
     logger: testLogger,
   });
-  const { app, injectWebSocket } = createApp({
+  const countRunningThreads = (): number => listRunningThreads(db).length;
+  const notifyAppUpdateChanged = (): void =>
+    hub.notifySystem(["app-update-changed"]);
+  const appUpdate = createScheduledAppUpdateService({
+    autoCheckMs: null,
+    countRunningThreads,
+    inner: createAppUpdateService({
+      currentCommit: null,
+      appSurface: "web",
+      appVersion,
+      config,
+      countRunningThreads,
+      launcher: null,
+      logger: testLogger,
+      mode: null,
+      notifyChanged: notifyAppUpdateChanged,
+      threadsResumeAfterRestart: () =>
+        getAppSettings(db).resumeThreadsAfterRestart,
+      sendHold: createAppUpdateSendHold({
+        aiServices,
+        config,
+        db,
+        hub,
+        lifecycleDedupers,
+        logger: testLogger,
+        machineAuth,
+        threadTokens,
+        pendingInteractions,
+        pluginHostArtifacts,
+        providerRegistry,
+        skillTreeRegistry,
+        telemetry,
+        terminalSessions,
+      }),
+    }),
+    logger: testLogger,
+    notifyChanged: notifyAppUpdateChanged,
+    onChangedMessage: (listener) => hub.onChangedMessage(listener),
+    autoUpdate: {
+      get: () => getAutoAppUpdate(db),
+      set: (enabled) => setAutoAppUpdate(db, enabled),
+    },
+    skippedUpdate: {
+      get: () => getSkippedAppUpdate(db),
+      set: (key) => setSkippedAppUpdate(db, key),
+    },
+  });
+  const serverDeps = {
+    access: createAccessService({
+      db,
+      localToken: await readOrCreateLocalAccessToken(serverDataDir),
+      signingKey: await readOrCreateAccessSigningKey(serverDataDir),
+    }),
+    appUpdate,
+    cliCommand: createCliCommandService({
+      env: {},
+      homeDir: serverDataDir,
+      launcherPath: null,
+      platform: process.platform,
+      windowsUserPath: {
+        read: () => Promise.reject(new Error("no Windows PATH in tests")),
+        write: () => Promise.reject(new Error("no Windows PATH in tests")),
+      },
+    }),
     appVersion,
     bbAppManagedConfig,
     providerRegistry,
+    projectSkillIndexes: createProjectSkillIndexCache(),
+    providerLiveCommands: createProviderLiveCommandsCache(),
     pluginHostArtifacts,
+    aiServices,
     config,
     db,
     hub,
     lifecycleDedupers,
     logger: testLogger,
     machineAuth,
+    threadTokens,
     pendingInteractions,
     sharedPorts,
     skillTreeRegistry,
     telemetry,
     terminalSessions,
+    walCheckpointer,
     watchInterests,
-    workspaceReadCaches,
-  });
+  };
+  setPluginToolCallRegistry(new PluginToolCallRegistry({ logger: testLogger }));
+  const { app, closeWebSockets, injectWebSocket, pluginService } = createApp(
+    serverDeps,
+    options.staticDir === undefined
+      ? undefined
+      : { staticDir: options.staticDir },
+  );
 
   let addressInfo: ListeningAddress | null = null;
   const server = serve(
     {
-      // The client always connects to 127.0.0.1, so bind the test server to
-      // 127.0.0.1 too. If we leave the host unspecified, this server can end
-      // up on ::1 while another local process owns 127.0.0.1 on the same
-      // port, and the client will hit that other process instead.
       hostname: options.bindHost ?? TEST_SERVER_HOST,
       port: options.serverPort ?? 0,
       fetch: app.fetch,
@@ -347,14 +414,35 @@ async function startIntegrationServer(
   config.serverPort = port;
   const baseUrl = `http://${TEST_SERVER_HOST}:${port}`;
 
+  pluginService.bindSdk({ baseUrl });
+  const builtinPlugins = new Set([
+    ...INTEGRATION_BUILTIN_PLUGINS,
+    ...(options.builtinPlugins ?? []),
+  ]);
+  for (const name of builtinPlugins) {
+    const entry = await pluginService.install(`builtin:${name}`, {
+      kind: "root",
+    });
+    if (entry.status !== "running") {
+      throw new Error(
+        `builtin plugin ${name} did not start: ${entry.statusDetail ?? entry.status}`,
+      );
+    }
+  }
+
   return {
+    sweepEnvironments: () => sweepProviderLifecycles(serverDeps),
     baseUrl,
+    localAuthorization: `Bearer ${await readOrCreateLocalAccessToken(serverDataDir)}`,
     config,
     db,
     hub,
     machineAuth,
+    pendingInteractions,
+    providerRegistry,
     async close(): Promise<void> {
-      await new Promise<void>((resolve, reject) => {
+      await pluginService.stop();
+      const closed = new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) {
             reject(error);
@@ -363,6 +451,53 @@ async function startIntegrationServer(
           resolve();
         });
       });
+      await closeWebSockets();
+      await closed;
+      await walCheckpointer.stop();
+    },
+  };
+}
+
+interface DaemonConnectionProxy {
+  close(): Promise<void>;
+  dropConnections(): number;
+  url: string;
+}
+
+async function startDaemonConnectionProxy(
+  serverUrl: string,
+): Promise<DaemonConnectionProxy> {
+  const upstream = new URL(serverUrl);
+  const sockets = new Set<net.Socket>();
+  const track = (socket: net.Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  };
+  const proxy = net.createServer((client) => {
+    const target = net.connect(Number(upstream.port), upstream.hostname);
+    track(client);
+    track(target);
+    client.on("error", () => target.destroy());
+    target.on("error", () => client.destroy());
+    client.pipe(target).pipe(client);
+  });
+  await new Promise<void>((resolve) =>
+    proxy.listen(0, upstream.hostname, resolve),
+  );
+  const address = proxy.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Daemon connection proxy has no port");
+  }
+  return {
+    url: `http://${upstream.hostname}:${address.port}`,
+    dropConnections() {
+      const dropped = sockets.size;
+      for (const socket of sockets) socket.resetAndDestroy();
+      return dropped;
+    },
+    close() {
+      for (const socket of sockets) socket.destroy();
+      return new Promise((resolve) => proxy.close(() => resolve()));
     },
   };
 }
@@ -370,8 +505,7 @@ async function startIntegrationServer(
 async function startHarnessDaemon(
   dataDir: string,
   server: RunningTestServer,
-  threadStorageRootPath: string,
-  options: CreateHarnessOptions,
+  serverUrl: string,
 ): Promise<HarnessDaemonResources> {
   const releaseLock = await acquireDaemonLock(dataDir);
 
@@ -379,23 +513,24 @@ async function startHarnessDaemon(
     const identity = await loadHostIdentity({ dataDir });
     const hostKey = await server.machineAuth.issueDaemonHostKey({
       hostId: identity.hostId,
-      hostType: "persistent",
     });
-    // The harness issues an in-memory host key instead of running persistent
-    // enrollment. Once that succeeds, persist the generated host ID so daemon
-    // restarts stay attached to the same host.
     await persistHostId({ dataDir, hostId: identity.hostId });
     const daemonApp = await createHostDaemonApp({
       dataDir,
       hostKey,
       hostId: identity.hostId,
       hostName: identity.hostName,
-      hostType: "persistent",
       instanceId: randomUUID(),
       localApiConfig: null,
       logger: testLogger,
       releaseLock,
-      serverUrl: server.baseUrl,
+      routes: new ServerRouteResolver({
+        anchorUrl: serverUrl,
+        anchorHeaders: {},
+        persisted: await readPersistedServerRoutes(dataDir, testLogger),
+        persist: persistServerRoutes(dataDir),
+        logger: testLogger,
+      }),
     });
     for (
       let attempt = 1;
@@ -421,7 +556,6 @@ async function startHarnessDaemon(
       daemon: daemonApp.daemon,
       daemonApp,
       hostId: identity.hostId,
-      hostKey,
       releaseLock,
     };
   } catch (error) {
@@ -449,6 +583,7 @@ export async function createIntegrationHarness(
   });
 
   let server: RunningTestServer | null = null;
+  let daemonProxy: DaemonConnectionProxy | null = null;
   let daemonResources: HarnessDaemonResources | null = null;
   let cleanedUp = false;
   let harness: IntegrationHarness | null = null;
@@ -467,26 +602,20 @@ export async function createIntegrationHarness(
     daemonResources = await startHarnessDaemon(
       daemonDataDir,
       server,
-      threadStorageRootPath,
-      options,
+      daemonProxy?.url ?? server.baseUrl,
     );
     if (daemonResources.hostId !== harness.hostId) {
       const mismatchedResources = daemonResources;
       daemonResources = null;
       await mismatchedResources.daemon
-        .shutdown("integration-host-id-mismatch")
+        .shutdown("integration-host-id-mismatch", 0)
         .catch(() => undefined);
       throw new Error(
         `Restarted daemon host ID ${mismatchedResources.hostId} did not match existing harness host ID ${harness.hostId}`,
       );
     }
-    harness.daemon = daemonResources.daemon;
     harness.daemonApp = daemonResources.daemonApp;
     harness.hostId = daemonResources.hostId;
-    harness.internal = createHostDaemonClient(
-      server.baseUrl,
-      daemonResources.hostKey,
-    );
     await waitForHostConnected(harness.api);
   }
 
@@ -498,7 +627,7 @@ export async function createIntegrationHarness(
     }
     const currentResources = daemonResources;
     daemonResources = null;
-    await currentResources.daemon.shutdown(reason);
+    await currentResources.daemon.shutdown(reason, 0);
   }
 
   async function restartDaemon(reason = "integration-restart"): Promise<void> {
@@ -515,12 +644,7 @@ export async function createIntegrationHarness(
     await currentResources.daemonApp.connection
       .shutdown()
       .catch(() => undefined);
-    await currentResources.daemonApp.localApi?.close().catch(() => undefined);
-    await currentResources.daemonApp.runtimeManager
-      .shutdownAll()
-      .catch(() => undefined);
-    await currentResources.daemonApp.eventSink.dispose().catch(() => undefined);
-    await currentResources.releaseLock().catch(() => undefined);
+    await currentResources.daemon.shutdown("integration-crash", 0);
   }
 
   async function cleanup(): Promise<void> {
@@ -530,41 +654,51 @@ export async function createIntegrationHarness(
     cleanedUp = true;
 
     await shutdownDaemon("integration-cleanup").catch(() => undefined);
+    await daemonProxy?.close().catch(() => undefined);
     await server?.close().catch(() => undefined);
+    await killProcessesReferencingPath(tmpRoot);
     await removePathWithRetry(tmpRoot);
   }
 
   try {
     server = await startIntegrationServer(tmpRoot, options);
     const api = createPublicApiClient(server.baseUrl, {
-      fetch: createIntegrationFetch(),
+      fetch: createIntegrationFetch(server.localAuthorization),
     });
+    if (options.proxyDaemonConnection === true) {
+      daemonProxy = await startDaemonConnectionProxy(server.baseUrl);
+    }
     daemonResources = await startHarnessDaemon(
       daemonDataDir,
       server,
-      threadStorageRootPath,
-      options,
+      daemonProxy?.url ?? server.baseUrl,
     );
     await waitForHostConnected(api);
+    await persistHostId({
+      dataDir: server.config.dataDir,
+      hostId: daemonResources.hostId,
+    });
 
     harness = {
       api,
       cleanup,
       crashDaemon,
-      daemon: daemonResources.daemon,
       daemonApp: daemonResources.daemonApp,
-      daemonDataDir,
       db: server.db,
+      dropDaemonConnections() {
+        if (daemonProxy === null) {
+          throw new Error("Pass proxyDaemonConnection to drop connections");
+        }
+        return daemonProxy.dropConnections();
+      },
       hostId: daemonResources.hostId,
       hub: server.hub,
-      internal: createHostDaemonClient(server.baseUrl, daemonResources.hostKey),
       repoDir,
       restartDaemon,
       server,
       serverUrl: server.baseUrl,
       shutdownDaemon,
       startDaemon,
-      threadStorageRootPath,
     };
 
     return harness;

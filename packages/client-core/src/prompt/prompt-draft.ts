@@ -3,17 +3,35 @@ import {
   type PromptInput,
   type PromptTextMention,
 } from "@bb/domain";
-import {
-  uploadedPromptAttachmentSchema,
-  type UploadedPromptAttachment,
-} from "@bb/server-contract";
+import { uploadedPromptAttachmentSchema } from "@bb/server-contract";
 import { z } from "zod";
-import {
-  isAutomationPromptCommandResource,
-  SUBMITTED_AUTOMATION_PROMPT_PREFIX,
-} from "./automation-prompt.js";
 
-export type PromptDraftAttachment = UploadedPromptAttachment;
+const draftAttachmentFields = uploadedPromptAttachmentSchema
+  .omit({ sourceProjectId: true })
+  .extend({ sizeBytes: z.number().nonnegative().optional() });
+
+const promptDraftAttachmentSchema = z.union([
+  draftAttachmentFields.extend({
+    hostId: z.string().min(1),
+    sourceProjectId: z.undefined().optional(),
+  }),
+  draftAttachmentFields.extend({
+    sourceProjectId: z.string().min(1).optional(),
+    hostId: z.undefined().optional(),
+  }),
+]);
+
+export type PromptDraftAttachment = z.infer<typeof promptDraftAttachmentSchema>;
+
+function attachmentOwner(attachment: {
+  sourceProjectId?: string;
+  hostId?: string;
+}) {
+  if (attachment.hostId !== undefined) return { hostId: attachment.hostId };
+  return attachment.sourceProjectId === undefined
+    ? {}
+    : { sourceProjectId: attachment.sourceProjectId };
+}
 
 export interface PromptDraftState {
   text: string;
@@ -37,8 +55,14 @@ const promptDraftStorageSchema = z.object({
     .default([])
     .transform((items) =>
       items.flatMap((item) => {
-        const result = uploadedPromptAttachmentSchema.safeParse(item);
-        return result.success ? [result.data] : [];
+        const result = promptDraftAttachmentSchema.safeParse(item);
+        if (!result.success) return [];
+        const { sizeBytes, ...attachment } = result.data;
+        return [
+          sizeBytes === undefined || sizeBytes === 0
+            ? attachment
+            : { ...attachment, sizeBytes },
+        ];
       }),
     ),
 });
@@ -51,80 +75,59 @@ export function emptyPromptDraftState(): PromptDraftState {
   };
 }
 
-function normalizeQuotedSelectionText(text: string): string {
-  const lines = text.replace(/\r\n|\r/gu, "\n").split("\n");
-  const normalizedLines: string[] = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!;
-    const previousLine = normalizedLines.at(-1);
-    const nextLine = lines[index + 1];
-    if (
-      line.trim().length === 0 &&
-      previousLine?.startsWith(">") === true &&
-      nextLine?.startsWith(">") === true
-    ) {
-      continue;
-    }
-    normalizedLines.push(line);
-  }
-
-  return normalizedLines.join("\n").trim();
-}
-
-/**
- * Append a quoted selection to the draft text as a `> `-prefixed blockquote
- * block. The editor parses these blocks into real blockquote nodes; the user
- * types their reply in the paragraph below. Appending to the END of the text
- * keeps every existing mention offset unchanged.
- */
-export function appendQuoteToDraftText(
-  state: PromptDraftState,
-  quotedText: string,
-): PromptDraftState {
-  // Guard the boundary: an empty/whitespace-only selection would otherwise
-  // emit a bare "> " block and make an empty draft look dirty.
-  const trimmed = normalizeQuotedSelectionText(quotedText);
-  if (trimmed === "") return state;
-
-  const block = trimmed
-    .split("\n")
-    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
-    .join("\n");
-
-  // Trailing newline so the reply paragraph sits below the quote.
-  const text = state.text === "" ? `${block}\n` : `${state.text}\n${block}\n`;
-
-  return { ...state, text };
-}
-
-export function appendQuoteAndAttachmentsToDraft(
-  state: PromptDraftState,
-  quotedText: string,
-  attachments: readonly PromptDraftAttachment[],
-): PromptDraftState {
-  const quotedState = appendQuoteToDraftText(state, quotedText);
-  if (attachments.length === 0) {
-    return quotedState;
-  }
-
+function appendMissingAttachments(
+  existing: readonly PromptDraftAttachment[],
+  additions: readonly PromptDraftAttachment[],
+): PromptDraftAttachment[] {
   const existingAttachmentPaths = new Set(
-    quotedState.attachments.map((attachment) => attachment.path),
+    existing.map((attachment) => attachment.path),
   );
-  const mergedAttachments = [...quotedState.attachments];
-  for (const attachment of attachments) {
+  const mergedAttachments = [...existing];
+  for (const attachment of additions) {
     if (existingAttachmentPaths.has(attachment.path)) {
       continue;
     }
     existingAttachmentPaths.add(attachment.path);
     mergedAttachments.push(attachment);
   }
+  return mergedAttachments;
+}
 
-  if (mergedAttachments.length === quotedState.attachments.length) {
-    return quotedState;
+const UNSENT_DRAFT_SEPARATOR = "\n\n";
+
+export function mergeUnsentPromptDraft(
+  unsent: PromptDraftState,
+  current: PromptDraftState,
+): PromptDraftState {
+  if (
+    isPromptDraftEmpty(unsent) ||
+    arePromptDraftStatesEqual(unsent, current)
+  ) {
+    return current;
   }
-
-  return { ...quotedState, attachments: mergedAttachments };
+  if (isPromptDraftEmpty(current)) {
+    return unsent;
+  }
+  const separator =
+    unsent.text.length > 0 && current.text.length > 0
+      ? UNSENT_DRAFT_SEPARATOR
+      : "";
+  const offset = unsent.text.length + separator.length;
+  return {
+    text: `${unsent.text}${separator}${current.text}`,
+    mentions: [
+      ...unsent.mentions,
+      ...current.mentions.map((mention) => ({
+        ...mention,
+        start: mention.start + offset,
+        end: mention.end + offset,
+      })),
+    ],
+    attachments: appendMissingAttachments(
+      unsent.attachments,
+      current.attachments,
+    ),
+  };
 }
 
 export function isPromptDraftEmpty(draft: PromptDraftState): boolean {
@@ -165,13 +168,33 @@ export function serializePromptDraftStorage(
   });
 }
 
+function sortObjectKeys(_key: string, value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value).sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    ),
+  );
+}
+
+function canonicalPromptDraftJson(draft: PromptDraftState): string {
+  return JSON.stringify(
+    {
+      text: draft.text,
+      mentions: draft.mentions,
+      attachments: draft.attachments,
+    },
+    sortObjectKeys,
+  );
+}
+
 export function arePromptDraftStatesEqual(
   left: PromptDraftState,
   right: PromptDraftState,
 ): boolean {
-  return (
-    serializePromptDraftStorage(left) === serializePromptDraftStorage(right)
-  );
+  return canonicalPromptDraftJson(left) === canonicalPromptDraftJson(right);
 }
 
 function getFileNameFromPath(path: string): string {
@@ -185,7 +208,7 @@ function getFileNameFromPath(path: string): string {
   return lastSegment && lastSegment.length > 0 ? lastSegment : trimmedPath;
 }
 
-function normalizePromptTextMentions(
+export function normalizePromptTextMentions(
   mentions: readonly PromptTextMention[],
   textLength: number,
 ): PromptTextMention[] {
@@ -199,69 +222,6 @@ function normalizePromptTextMentions(
     .sort((left, right) => left.start - right.start || left.end - right.end);
 }
 
-interface ExpandedPromptText {
-  text: string;
-  mentions: PromptTextMention[];
-}
-
-function expandAutomationPromptCommandMentions(
-  text: string,
-  mentions: readonly PromptTextMention[],
-): ExpandedPromptText {
-  const automationMentions = mentions
-    .filter((mention) => isAutomationPromptCommandResource(mention.resource))
-    .sort((left, right) => left.start - right.start || left.end - right.end);
-
-  if (automationMentions.length === 0) {
-    return { text, mentions: [...mentions] };
-  }
-
-  const replacements: Array<{ start: number; end: number }> = [];
-  let cursor = 0;
-  let nextText = "";
-  for (const mention of automationMentions) {
-    if (mention.start < cursor) {
-      continue;
-    }
-    replacements.push({ start: mention.start, end: mention.end });
-    nextText += text.slice(cursor, mention.start);
-    nextText += SUBMITTED_AUTOMATION_PROMPT_PREFIX;
-    cursor = mention.end;
-  }
-  nextText += text.slice(cursor);
-
-  const nextMentions = mentions.flatMap((mention) => {
-    if (isAutomationPromptCommandResource(mention.resource)) {
-      return [];
-    }
-
-    let offset = 0;
-    for (const replacement of replacements) {
-      if (mention.start < replacement.end && mention.end > replacement.start) {
-        return [];
-      }
-      if (replacement.end <= mention.start) {
-        offset +=
-          SUBMITTED_AUTOMATION_PROMPT_PREFIX.length -
-          (replacement.end - replacement.start);
-      }
-    }
-
-    return [
-      {
-        ...mention,
-        start: mention.start + offset,
-        end: mention.end + offset,
-      },
-    ];
-  });
-
-  return {
-    text: nextText,
-    mentions: normalizePromptTextMentions(nextMentions, nextText.length),
-  };
-}
-
 export function promptDraftToInput(draft: PromptDraftState): PromptInput[] {
   const input: PromptInput[] = [];
 
@@ -269,8 +229,17 @@ export function promptDraftToInput(draft: PromptDraftState): PromptInput[] {
   const trimEndIndex = draft.text.trimEnd().length;
   const text = draft.text.slice(trimStartLength, trimEndIndex);
   if (text.length > 0) {
+    const attachedPaths = new Set(
+      draft.attachments.map((attachment) => attachment.path),
+    );
     const mentions = normalizePromptTextMentions(
       draft.mentions.flatMap((mention) => {
+        if (
+          mention.resource.kind === "attachment" &&
+          !attachedPaths.has(mention.resource.path)
+        ) {
+          return [];
+        }
         const visibleStart = Math.max(mention.start, trimStartLength);
         const visibleEnd = Math.min(mention.end, trimEndIndex);
         return visibleStart < visibleEnd
@@ -285,12 +254,7 @@ export function promptDraftToInput(draft: PromptDraftState): PromptInput[] {
       }),
       text.length,
     );
-    const expandedText = expandAutomationPromptCommandMentions(text, mentions);
-    input.push({
-      type: "text",
-      text: expandedText.text,
-      mentions: expandedText.mentions,
-    });
+    input.push({ type: "text", text, mentions });
   }
 
   for (const attachment of draft.attachments) {
@@ -298,6 +262,7 @@ export function promptDraftToInput(draft: PromptDraftState): PromptInput[] {
       input.push({
         type: "localImage",
         path: attachment.path,
+        ...attachmentOwner(attachment),
       });
       continue;
     }
@@ -305,8 +270,9 @@ export function promptDraftToInput(draft: PromptDraftState): PromptInput[] {
     input.push({
       type: "localFile",
       path: attachment.path,
+      ...attachmentOwner(attachment),
       name: attachment.name,
-      ...(attachment.sizeBytes > 0 ? { sizeBytes: attachment.sizeBytes } : {}),
+      ...(attachment.sizeBytes ? { sizeBytes: attachment.sizeBytes } : {}),
       ...(attachment.mimeType ? { mimeType: attachment.mimeType } : {}),
     });
   }
@@ -351,8 +317,8 @@ export function promptInputToDraft(
       attachments.push({
         type: "localImage",
         path: chunk.path,
+        ...attachmentOwner(chunk),
         name: getFileNameFromPath(chunk.path),
-        sizeBytes: 0,
       });
       continue;
     }
@@ -361,8 +327,11 @@ export function promptInputToDraft(
       attachments.push({
         type: "localFile",
         path: chunk.path,
+        ...attachmentOwner(chunk),
         name: chunk.name ?? getFileNameFromPath(chunk.path),
-        sizeBytes: chunk.sizeBytes ?? 0,
+        ...(chunk.sizeBytes === undefined
+          ? {}
+          : { sizeBytes: chunk.sizeBytes }),
         ...(chunk.mimeType ? { mimeType: chunk.mimeType } : {}),
       });
     }
@@ -381,6 +350,7 @@ export function getProjectStoredPromptAttachmentPaths(
   return [
     ...new Set(
       attachments.flatMap((attachment) => {
+        if (attachment.sourceProjectId !== undefined) return [];
         const path = attachment.path;
         const isRuntimeReadable =
           /^[\\/]/u.test(path) ||

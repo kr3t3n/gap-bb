@@ -16,15 +16,23 @@
   "name": "bb-web-staging",
   "compatibility_date": "2026-06-11",
   "compatibility_flags": ["nodejs_compat"],
-  "main": "@tanstack/react-start/server-entry",
+  "main": "./src/server-entry.ts",
   "workers_dev": false,
-  "observability": { "enabled": true },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1,
+    },
+  },
   "vars": {
     "BASE_DOMAIN": "vibecodethis.site",
     "APP_URL": "https://vibecodethis.site",
     // Resend audience that /api/subscribe adds emails to ("bb users").
     // Not a secret — only the API key is.
     "RESEND_AUDIENCE_ID": "299db4ee-f3db-476d-9847-0bf4344d9c44",
+    "PRESENCE_WRITES": "on-change",
   },
   "secrets": {
     "required": [
@@ -35,11 +43,11 @@
       "RESEND_API_KEY",
     ],
   },
-  "d1_databases": [
+  "hyperdrive": [
     {
-      "binding": "DB",
-      "database_name": "bb-connect-staging",
-      "database_id": "1aaa5562-457d-43a7-b11f-18b4f19bd62c",
+      "binding": "HYPERDRIVE",
+      "id": "c4123f16fa6d4ef084d4531996012f1b",
+      "localConnectionString": "postgresql://bb:bb@localhost:5432/bb_connect",
     },
   ],
   "durable_objects": {
@@ -56,9 +64,17 @@
   // The route answers 404 until the bucket exists, so this binding can land
   // before the bucket is provisioned.
   "r2_buckets": [
+    { "binding": "MODEL_CATALOG", "bucket_name": "bb-models-staging" },
     {
       "binding": "MARKETPLACE",
       "bucket_name": "bb-marketplace-staging",
+    },
+  ],
+  "ratelimits": [
+    {
+      "name": "LINK_START_RATE_LIMITER",
+      "namespace_id": "4203",
+      "simple": { "limit": 10, "period": 60 },
     },
   ],
   "routes": [{ "pattern": "vibecodethis.site", "custom_domain": true }],
@@ -69,7 +85,14 @@
     "production": {
       "name": "bb-web",
       "workers_dev": true,
-      "observability": { "enabled": true },
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "invocation_logs": false,
+          "head_sampling_rate": 1,
+        },
+      },
       // Override the inherited staging custom domain; prod domains attach at
       // cutover. Never leave this to inheritance — a prod deploy would steal
       // vibecodethis.site from bb-web-staging.
@@ -86,13 +109,14 @@
       "vars": {
         "BASE_DOMAIN": "getbb.app",
         "APP_URL": "https://getbb.app",
+        "PRESENCE_WRITES": "on-change",
         "RESEND_AUDIENCE_ID": "299db4ee-f3db-476d-9847-0bf4344d9c44",
       },
-      "d1_databases": [
+      "hyperdrive": [
         {
-          "binding": "DB",
-          "database_name": "bb-connect-prod",
-          "database_id": "5e37a076-93e9-4dcf-933f-761c22f7cf8b",
+          "binding": "HYPERDRIVE",
+          "id": "1645c9edadb74b8cb593218030fac7f2",
+          "localConnectionString": "postgresql://bb:bb@localhost:5432/bb_connect",
         },
       ],
       "durable_objects": {
@@ -105,9 +129,17 @@
         ],
       },
       "r2_buckets": [
+        { "binding": "MODEL_CATALOG", "bucket_name": "bb-models" },
         {
           "binding": "MARKETPLACE",
           "bucket_name": "bb-marketplace",
+        },
+      ],
+      "ratelimits": [
+        {
+          "name": "LINK_START_RATE_LIMITER",
+          "namespace_id": "4204",
+          "simple": { "limit": 10, "period": 60 },
         },
       ],
     },

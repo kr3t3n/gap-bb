@@ -1,12 +1,22 @@
+import { getLatestThreadSequence, getOwnerUserId } from "@bb/db";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { threadScope, turnScope } from "@bb/domain";
-import { applyLoggedThreadLifecycleEvent } from "../../../src/services/threads/lifecycle-outcome.js";
+import { moveThreadStatus } from "../../helpers/thread-status.js";
+import { beginProjectDeletion } from "../../../src/services/projects/project-deletion.js";
 import { createThreadRecord } from "../../../src/services/threads/thread-create-helpers.js";
+import { archiveThreadAndReleaseChildren } from "../../../src/services/threads/thread-ownership.js";
 import type { ThreadCreateServiceRequest } from "../../../src/services/threads/thread-create-request.js";
-import { seedEvent, seedThreadFixture } from "../../helpers/seed.js";
+import {
+  seedEvent,
+  seedThreadFixture,
+  seedThreadRuntimeState,
+  seedTurnStarted,
+  seedThread,
+} from "../../helpers/seed.js";
+import { createUserQuestionPayload } from "../../helpers/pending-interactions.js";
 import {
   createTestAppHarness,
   testLogger,
@@ -25,13 +35,17 @@ interface RecordedThreadPayload {
   error?: string | null;
 }
 
+interface RecordedInteractionPayload extends RecordedThreadPayload {
+  interaction: {
+    id: string;
+    payload: { kind: string };
+    status: string;
+    threadId: string;
+  };
+}
+
 const globals = globalThis as Record<string, unknown>;
 
-/**
- * Full-app harness (createApp registers the lifecycle→plugin bridge) with one
- * path plugin installed and running. Events land through the REAL seams:
- * applyLoggedThreadLifecycleEvent and createThreadRecord.
- */
 async function setUpPluginHarness(serverSource: string): Promise<{
   harness: TestAppHarness;
   cleanup(): Promise<void>;
@@ -91,19 +105,16 @@ describe("plugin thread lifecycle events", () => {
         thread: { status: "starting" },
       });
 
-      const started = applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      const started = moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.started",
         threadId: thread.id,
-        event: { type: "run.started" },
       });
       expect(started.applied).toBe(true);
 
-      const duplicate = applyLoggedThreadLifecycleEvent(
-        lifecycleDeps(harness),
-        {
-          threadId: thread.id,
-          event: { type: "run.started" },
-        },
-      );
+      const duplicate = moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.started",
+        threadId: thread.id,
+      });
       expect(duplicate.applied).toBe(false);
 
       await vi.waitFor(() => expect(recorded).toHaveLength(1));
@@ -129,23 +140,34 @@ describe("plugin thread lifecycle events", () => {
       const { environment, thread } = seedThreadFixture(harness, {
         thread: { status: "active" },
       });
+      seedTurnStarted(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        turnId: "turn-1",
+      });
       seedEvent(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
         providerThreadId: "provider-1",
         scope: turnScope("turn-1"),
-        sequence: 1,
+        sequence: 2,
         type: "item/completed",
         data: {
           item: { type: "agentMessage", id: "assistant-1", text: "All done." },
         },
       });
 
-      const outcome = applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      const outcome = moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.succeeded",
         threadId: thread.id,
-        event: { type: "run.succeeded" },
       });
       expect(outcome.applied).toBe(true);
+      expect(
+        moveThreadStatus(lifecycleDeps(harness), {
+          move: "run.succeeded",
+          threadId: thread.id,
+        }).applied,
+      ).toBe(false);
 
       await vi.waitFor(() => expect(recorded).toHaveLength(1));
       expect(recorded[0]?.thread.id).toBe(thread.id);
@@ -159,6 +181,93 @@ describe("plugin thread lifecycle events", () => {
       expect(entry?.handlerStats.errorCount).toBe(0);
     } finally {
       delete globals.__idleEvents;
+      await cleanup();
+    }
+  });
+
+  it("reports only the ended turn's root reply in thread.idle and the output route", async () => {
+    const recorded: RecordedThreadPayload[] = [];
+    globals.__turnIdleEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("thread.idle", (payload: any) => {
+          (globalThis as any).__turnIdleEvents.push(payload);
+        });
+      }
+    `);
+    try {
+      const { environment, thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const runTurn = async (
+        turnId: string,
+        messages: { text: string; parentToolCallId?: string }[],
+      ) => {
+        seedTurnStarted(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          turnId,
+        });
+        for (const [index, message] of messages.entries()) {
+          seedEvent(harness.deps, {
+            threadId: thread.id,
+            environmentId: environment.id,
+            providerThreadId: `provider-${turnId}`,
+            scope: turnScope(turnId),
+            sequence:
+              getLatestThreadSequence(harness.db, {
+                threadId: thread.id,
+              }) + 1,
+            type: "item/completed",
+            data: {
+              item: {
+                type: "agentMessage",
+                id: `${turnId}-message-${index}`,
+                text: message.text,
+                ...(message.parentToolCallId
+                  ? { parentToolCallId: message.parentToolCallId }
+                  : {}),
+              },
+            },
+          });
+        }
+        moveThreadStatus(lifecycleDeps(harness), {
+          move: "run.succeeded",
+          threadId: thread.id,
+        });
+        await vi.waitFor(() => expect(recorded.length).toBeGreaterThan(0));
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}/output`,
+        );
+        const { output } = (await response.json()) as { output: string | null };
+        const idleText = recorded.pop()?.lastAssistantText;
+        moveThreadStatus(lifecycleDeps(harness), {
+          move: "run.started",
+          threadId: thread.id,
+        });
+        return { idleText, output };
+      };
+
+      await expect(
+        runTurn("turn-1", [
+          { text: "Subagent detail.", parentToolCallId: "spawn-1" },
+          { text: "First result." },
+        ]),
+      ).resolves.toEqual({
+        idleText: "First result.",
+        output: "First result.",
+      });
+      await expect(runTurn("turn-2", [])).resolves.toEqual({
+        idleText: null,
+        output: null,
+      });
+      await expect(
+        runTurn("turn-3", [
+          { text: "Nested only.", parentToolCallId: "spawn-3" },
+        ]),
+      ).resolves.toEqual({ idleText: null, output: null });
+    } finally {
+      delete globals.__turnIdleEvents;
       await cleanup();
     }
   });
@@ -186,11 +295,17 @@ describe("plugin thread lifecycle events", () => {
         data: { code: "provider_process_exited", message: "provider exploded" },
       });
 
-      const outcome = applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      const outcome = moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.failed",
         threadId: thread.id,
-        event: { type: "run.failed" },
       });
       expect(outcome.applied).toBe(true);
+      expect(
+        moveThreadStatus(lifecycleDeps(harness), {
+          move: "run.failed",
+          threadId: thread.id,
+        }).applied,
+      ).toBe(false);
 
       await vi.waitFor(() => expect(recorded).toHaveLength(1));
       expect(recorded[0]?.thread.id).toBe(thread.id);
@@ -198,6 +313,174 @@ describe("plugin thread lifecycle events", () => {
       expect(recorded[0]?.error).toBe("provider exploded");
     } finally {
       delete globals.__failedEvents;
+      await cleanup();
+    }
+  });
+
+  it("delivers thread.failed with the failed turn's provider/error and its classification", async () => {
+    const recorded: RecordedThreadPayload[] = [];
+    globals.__failedEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("thread.failed", (payload: any) => {
+          (globalThis as any).__failedEvents.push(payload);
+        });
+      }
+    `);
+    try {
+      const { environment, thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const providerThreadId = "pi-session";
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        scope: threadScope(),
+        sequence: 1,
+        type: "system/error",
+        data: { code: "provider_process_exited", message: "earlier turn" },
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId,
+        sequenceStart: 2,
+        threadId: thread.id,
+      });
+      const rateLimitDetail =
+        '429: {"code":"1302","message":"Rate limit reached for requests"}';
+      for (const [sequence, willRetry] of [
+        [4, true],
+        [5, true],
+        [6, undefined],
+      ] as const) {
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId,
+          scope: threadScope(),
+          sequence,
+          type: "provider/error",
+          data: {
+            providerThreadId,
+            message: "Provider error",
+            detail: willRetry === undefined ? rateLimitDetail : "retrying 429",
+            ...(willRetry === undefined ? {} : { willRetry }),
+            errorInfo: {
+              category: "rate-limit",
+              providerCode: null,
+              httpStatusCode: 429,
+            },
+          },
+        });
+      }
+
+      expect(
+        moveThreadStatus(lifecycleDeps(harness), {
+          move: "run.failed",
+          threadId: thread.id,
+        }).applied,
+      ).toBe(true);
+
+      await vi.waitFor(() => expect(recorded).toHaveLength(1));
+      expect(recorded[0]?.error).toBe(
+        `${rateLimitDetail} (rate-limit, HTTP 429)`,
+      );
+    } finally {
+      delete globals.__failedEvents;
+      await cleanup();
+    }
+  });
+
+  it("does not report an earlier turn's error for a failure without one", async () => {
+    const recorded: RecordedThreadPayload[] = [];
+    globals.__failedEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("thread.failed", (payload: any) => {
+          (globalThis as any).__failedEvents.push(payload);
+        });
+      }
+    `);
+    try {
+      const { environment, thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        scope: threadScope(),
+        sequence: 1,
+        type: "system/error",
+        data: { code: "provider_process_exited", message: "earlier turn" },
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-session",
+        sequenceStart: 2,
+        threadId: thread.id,
+      });
+
+      expect(
+        moveThreadStatus(lifecycleDeps(harness), {
+          move: "run.failed",
+          threadId: thread.id,
+        }).applied,
+      ).toBe(true);
+
+      await vi.waitFor(() => expect(recorded).toHaveLength(1));
+      expect(recorded[0]?.error).toBeNull();
+    } finally {
+      delete globals.__failedEvents;
+      await cleanup();
+    }
+  });
+
+  it("delivers interaction.pending after the interaction is committed", async () => {
+    const recorded: RecordedInteractionPayload[] = [];
+    globals.__pendingInteractionEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("interaction.pending", (payload: any) => {
+          (globalThis as any).__pendingInteractionEvents.push(payload);
+        });
+      }
+    `);
+    try {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      seedTurnStarted(harness.deps, {
+        threadId: thread.id,
+        turnId: "turn-pending-event",
+        providerThreadId: "provider-thread-pending-event",
+      });
+
+      const result =
+        harness.deps.pendingInteractions.registerPendingInteraction({
+          interaction: {
+            threadId: thread.id,
+            turnId: "turn-pending-event",
+            providerId: "codex",
+            providerThreadId: "provider-thread-pending-event",
+            providerRequestId: "request-pending-event",
+            payload: createUserQuestionPayload({
+              prompt: "Deploy to production?",
+            }),
+          },
+        });
+
+      expect(result.outcome).toBe("created");
+      await vi.waitFor(() => expect(recorded).toHaveLength(1));
+      expect(recorded[0]?.thread).toMatchObject({
+        id: thread.id,
+        status: "active",
+      });
+      if (result.outcome === "rejected") {
+        throw new Error(result.reason);
+      }
+      expect(recorded[0]?.interaction).toEqual(result.interaction);
+    } finally {
+      delete globals.__pendingInteractionEvents;
       await cleanup();
     }
   });
@@ -217,12 +500,15 @@ describe("plugin thread lifecycle events", () => {
       const request: ThreadCreateServiceRequest = {
         environment: { type: "reuse", environmentId: environment.id },
         input: [],
+        createdByUserId: getOwnerUserId(harness.db),
         origin: null,
+        pluginMetadata: null,
         projectId: project.id,
         providerId: "codex",
         startedOnBehalfOf: null,
         titleFallback: "Plugin event test thread",
         visibility: "visible",
+        parentNotifications: "auto",
       };
       const thread = createThreadRecord(
         { db: harness.db, hub: harness.hub },
@@ -231,7 +517,7 @@ describe("plugin thread lifecycle events", () => {
 
       await vi.waitFor(() => expect(recorded).toHaveLength(1));
       expect(recorded[0]?.thread.id).toBe(thread.id);
-      expect(recorded[0]?.thread.status).toBe("starting");
+      expect(recorded[0]?.thread.status).toBe("pending");
     } finally {
       delete globals.__createdEvents;
       await cleanup();
@@ -258,13 +544,16 @@ describe("plugin thread lifecycle events", () => {
             request: {
               environment: { type: "reuse", environmentId: environment.id },
               input: [],
+              createdByUserId: getOwnerUserId(harness.db),
               origin: "plugin",
               originPluginId,
+              pluginMetadata: null,
               projectId: project.id,
               providerId: "codex",
               startedOnBehalfOf: null,
               titleFallback: "Hidden plugin worker",
               visibility: "hidden",
+              parentNotifications: "auto",
             },
           },
         );
@@ -308,7 +597,6 @@ describe("plugin thread lifecycle events", () => {
           title: "Rollback event test",
           input: [{ type: "text", text: "hello", mentions: [] }],
           model: "gpt-5",
-          // Force validation failure after insert so the create rolls back.
           reasoningLevel: "ultracode",
           environment: { type: "reuse", environmentId: environment.id },
         }),
@@ -325,7 +613,7 @@ describe("plugin thread lifecycle events", () => {
     }
   });
 
-  it("delivers thread.deleted from route-driven deletion", async () => {
+  it("delivers one delete event per live dependent from route-driven deletion", async () => {
     const recorded: RecordedThreadPayload[] = [];
     globals.__deletedEvents = recorded;
     const { harness, cleanup } = await setUpPluginHarness(`
@@ -339,34 +627,216 @@ describe("plugin thread lifecycle events", () => {
       const { project, thread } = seedThreadFixture(harness, {
         thread: { status: "idle" },
       });
+      const alreadyDeleted = seedThread(harness.deps, {
+        projectId: project.id,
+        lifecycleOwnerThreadId: thread.id,
+      });
+      const liveChild = seedThread(harness.deps, {
+        projectId: project.id,
+        lifecycleOwnerThreadId: thread.id,
+      });
 
-      const response = await harness.app.request(
-        `/api/v1/threads/${thread.id}`,
+      const childResponse = await harness.app.request(
+        `/api/v1/threads/${alreadyDeleted.id}`,
         {
           method: "DELETE",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ childThreadsConfirmed: false }),
         },
       );
+      expect(childResponse.status).toBe(200);
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}`,
+        {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ childThreadsConfirmed: true }),
+        },
+      );
 
       expect(response.status).toBe(200);
-      await vi.waitFor(() => expect(recorded).toHaveLength(1));
-      expect(recorded[0]?.thread.id).toBe(thread.id);
-      expect(recorded[0]?.thread.projectId).toBe(project.id);
-      expect(recorded[0]?.thread.deletedAt).toEqual(expect.any(Number));
+      await vi.waitFor(() => expect(recorded).toHaveLength(3));
+      expect(recorded.map(({ thread }) => thread.id).sort()).toEqual(
+        [thread.id, alreadyDeleted.id, liveChild.id].sort(),
+      );
+      for (const event of recorded) {
+        expect(event.thread.projectId).toBe(project.id);
+        expect(event.thread.deletedAt).toEqual(expect.any(Number));
+      }
     } finally {
       delete globals.__deletedEvents;
       await cleanup();
     }
   });
 
-  it("delivers thread.archived from route-driven archiving", async () => {
-    const recorded: RecordedThreadPayload[] = [];
-    globals.__archivedEvents = recorded;
+  it("delivers one archive and unarchive event per transitioned thread", async () => {
+    const recorded: Array<{ kind: string; threadId: string }> = [];
+    const recordedProjectIds: string[] = [];
+    globals.__cascadeEvents = recorded;
+    globals.__cascadeProjectIds = recordedProjectIds;
     const { harness, cleanup } = await setUpPluginHarness(`
       export default function plugin(bb: any) {
-        bb.events.on("thread.archived", (payload: any) => {
-          (globalThis as any).__archivedEvents.push(payload);
+        for (const kind of ["thread.archived", "thread.unarchived"]) {
+          bb.events.on(kind, ({ thread }: any) => {
+            (globalThis as any).__cascadeEvents.push({ kind, threadId: thread.id });
+            (globalThis as any).__cascadeProjectIds.push(thread.projectId);
+          });
+        }
+      }
+    `);
+    try {
+      const { project, thread } = seedThreadFixture(harness, {
+        thread: { status: "idle" },
+      });
+      const child = seedThread(harness.deps, {
+        projectId: project.id,
+        lifecycleOwnerThreadId: thread.id,
+      });
+      const archived = await harness.app.request(
+        `/api/v1/threads/${thread.id}/archive-all`,
+        { method: "POST" },
+      );
+      expect(archived.status).toBe(200);
+      const repeatedArchive = await harness.app.request(
+        `/api/v1/threads/${thread.id}/archive-all`,
+        { method: "POST" },
+      );
+      expect(repeatedArchive.status).toBe(200);
+      await vi.waitFor(() => expect(recorded).toHaveLength(2));
+      expect(recorded).toEqual(
+        expect.arrayContaining([
+          { kind: "thread.archived", threadId: thread.id },
+          { kind: "thread.archived", threadId: child.id },
+        ]),
+      );
+      for (const threadId of [thread.id, child.id]) {
+        const response = await harness.app.request(
+          `/api/v1/threads/${threadId}/unarchive`,
+          { method: "POST" },
+        );
+        expect(response.status).toBe(200);
+        const repeated = await harness.app.request(
+          `/api/v1/threads/${threadId}/unarchive`,
+          { method: "POST" },
+        );
+        expect(repeated.status).toBe(200);
+      }
+      await vi.waitFor(() => expect(recorded).toHaveLength(4));
+      expect(recorded.slice(2)).toEqual([
+        { kind: "thread.unarchived", threadId: thread.id },
+        { kind: "thread.unarchived", threadId: child.id },
+      ]);
+      expect(new Set(recordedProjectIds)).toEqual(new Set([project.id]));
+    } finally {
+      delete globals.__cascadeEvents;
+      delete globals.__cascadeProjectIds;
+      await cleanup();
+    }
+  });
+
+  it("delivers a parent change for a moved thread and each child released by an archive", async () => {
+    const recorded: Array<{
+      threadId: string;
+      parentThreadId: string | null;
+      previousParentThreadId: string | null;
+    }> = [];
+    globals.__parentChangedEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("experimental_thread.parentChanged", ({ thread, previousParentThreadId }: any) => {
+          (globalThis as any).__parentChangedEvents.push({
+            threadId: thread.id,
+            parentThreadId: thread.parentThreadId,
+            previousParentThreadId,
+          });
+        });
+      }
+    `);
+    try {
+      const { project, thread: parent } = seedThreadFixture(harness, {
+        thread: { status: "idle" },
+      });
+      const child = seedThread(harness.deps, { projectId: project.id });
+      const sibling = seedThread(harness.deps, {
+        projectId: project.id,
+        parentThreadId: parent.id,
+      });
+      const move = (body: unknown) =>
+        harness.app.request(`/api/v1/threads/${child.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      expect((await move({ parentThreadId: parent.id })).status).toBe(200);
+      expect((await move({ parentThreadId: parent.id })).status).toBe(200);
+      expect((await move({ title: "Renamed" })).status).toBe(200);
+      await vi.waitFor(() => expect(recorded).toHaveLength(1));
+      archiveThreadAndReleaseChildren(harness.deps, { threadId: parent.id });
+      await vi.waitFor(() => expect(recorded).toHaveLength(3));
+      expect(recorded[0]).toEqual({
+        threadId: child.id,
+        parentThreadId: parent.id,
+        previousParentThreadId: null,
+      });
+      expect(recorded.slice(1)).toEqual(
+        expect.arrayContaining(
+          [child.id, sibling.id].map((threadId) => ({
+            threadId,
+            parentThreadId: null,
+            previousParentThreadId: parent.id,
+          })),
+        ),
+      );
+    } finally {
+      delete globals.__parentChangedEvents;
+      await cleanup();
+    }
+  });
+
+  it("delivers a read event when a thread is marked read but not unread", async () => {
+    const recorded: Array<{ threadId: string; read: boolean }> = [];
+    globals.__readEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("experimental_thread.read", ({ thread }: any) => {
+          (globalThis as any).__readEvents.push({
+            threadId: thread.id,
+            read: (thread.lastReadAt ?? 0) >= thread.latestAttentionAt,
+          });
+        });
+      }
+    `);
+    try {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "idle" },
+      });
+      const post = (action: "read" | "unread") =>
+        harness.app.request(`/api/v1/threads/${thread.id}/${action}`, {
+          method: "POST",
+        });
+
+      expect((await post("unread")).status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(recorded).toEqual([]);
+      expect((await post("read")).status).toBe(200);
+      await vi.waitFor(() =>
+        expect(recorded).toEqual([{ threadId: thread.id, read: true }]),
+      );
+    } finally {
+      delete globals.__readEvents;
+      await cleanup();
+    }
+  });
+
+  it("delivers one delete event per thread when deleting a project", async () => {
+    const recorded: string[] = [];
+    globals.__projectDeletedEvents = recorded;
+    const { harness, cleanup } = await setUpPluginHarness(`
+      export default function plugin(bb: any) {
+        bb.events.on("thread.deleted", ({ thread }: any) => {
+          (globalThis as any).__projectDeletedEvents.push(thread.id);
         });
       }
     `);
@@ -374,18 +844,16 @@ describe("plugin thread lifecycle events", () => {
       const { project, thread } = seedThreadFixture(harness, {
         thread: { status: "idle" },
       });
-
-      const response = await harness.app.request(
-        `/api/v1/threads/${thread.id}/archive`,
-        { method: "POST" },
-      );
-
-      expect(response.status).toBe(200);
-      await vi.waitFor(() => expect(recorded).toHaveLength(1));
-      expect(recorded[0]?.thread.id).toBe(thread.id);
-      expect(recorded[0]?.thread.projectId).toBe(project.id);
+      const child = seedThread(harness.deps, {
+        projectId: project.id,
+        lifecycleOwnerThreadId: thread.id,
+      });
+      beginProjectDeletion(harness.deps, { projectId: project.id });
+      beginProjectDeletion(harness.deps, { projectId: project.id });
+      await vi.waitFor(() => expect(recorded).toHaveLength(2));
+      expect(recorded.sort()).toEqual([thread.id, child.id].sort());
     } finally {
-      delete globals.__archivedEvents;
+      delete globals.__projectDeletedEvents;
       await cleanup();
     }
   });
@@ -445,11 +913,10 @@ describe("plugin thread lifecycle events", () => {
         thread: { status: "active" },
       });
 
-      const outcome = applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      const outcome = moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.succeeded",
         threadId: thread.id,
-        event: { type: "run.succeeded" },
       });
-      // The plugin handler exploding must not disturb the transition.
       expect(outcome.applied).toBe(true);
 
       await vi.waitFor(() => expect(recorded).toHaveLength(1));
@@ -466,7 +933,6 @@ describe("plugin thread lifecycle events", () => {
         expect(entry?.statusDetail).toContain("thread.idle handler failed");
       });
 
-      // The stats travel through GET /api/v1/plugins for bb plugin list.
       const response = await harness.app.request("/api/v1/plugins");
       expect(response.status).toBe(200);
       const body = (await response.json()) as {
@@ -496,20 +962,20 @@ describe("plugin thread lifecycle events", () => {
       const { thread } = seedThreadFixture(harness, {
         thread: { status: "active" },
       });
-      applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.succeeded",
         threadId: thread.id,
-        event: { type: "run.succeeded" },
       });
       await vi.waitFor(() => expect(recorded).toHaveLength(1));
 
       await harness.pluginService.setEnabled("observer", false);
-      applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.started",
         threadId: thread.id,
-        event: { type: "run.started" },
       });
-      applyLoggedThreadLifecycleEvent(lifecycleDeps(harness), {
+      moveThreadStatus(lifecycleDeps(harness), {
+        move: "run.succeeded",
         threadId: thread.id,
-        event: { type: "run.succeeded" },
       });
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(recorded).toHaveLength(1);

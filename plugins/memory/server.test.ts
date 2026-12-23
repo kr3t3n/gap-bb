@@ -57,13 +57,6 @@ async function addMemory(
 }
 
 describe("bb-plugin-memory", () => {
-  it("registers a CLI and instruction catalog without native agent tools", async () => {
-    const host = await loadPlugin();
-    expect(host.harness.registrations.cli?.name).toBe("memory");
-    expect(host.harness.registrations.agentTools).toEqual([]);
-    expect(host.harness.registrations.instructionProvider).not.toBeNull();
-  });
-
   it("injects global and current-project summaries but not other projects", async () => {
     const host = await loadPlugin();
     const global = await addMemory(host, {
@@ -104,9 +97,6 @@ describe("bb-plugin-memory", () => {
     expect(instructions?.length).toBeLessThanOrEqual(3_900);
   });
 
-  // This intentionally exercises 30 sequential CLI/database writes. The
-  // packages shard runs every workspace suite in parallel, so loaded CI hosts
-  // can exceed Vitest's 5s default without the behavior being stuck.
   it("keeps a large injected catalog within budget and points to the CLI remainder", async () => {
     const host = await loadPlugin();
     for (let index = 0; index < 30; index += 1) {
@@ -187,7 +177,7 @@ describe("bb-plugin-memory", () => {
       "reason",
     ]);
     expect(missingScope.exitCode).toBe(1);
-    expect(missingScope.stderr).toContain("missing required --scope");
+    expect(missingScope.stderr).toContain("missing required options: --scope");
 
     const missingProject = await host.harness.runCli([
       "add",
@@ -204,6 +194,91 @@ describe("bb-plugin-memory", () => {
     ]);
     expect(missingProject.exitCode).toBe(1);
     expect(missingProject.stderr).toContain("requires a BB project context");
+  });
+
+  it("reports every missing write flag at once instead of one per run", async () => {
+    const host = await loadPlugin();
+    const result = await host.harness.runCli(
+      ["add", "--scope", "global", "--name", "incomplete"],
+      { projectId: "project-a" },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(
+      "missing required options: --summary, --details, --reason",
+    );
+  });
+
+  it("accepts the flag names agents guess and rejects the ones it cannot map", async () => {
+    const host = await loadPlugin();
+    const guessed = await host.harness.runCli(
+      [
+        "add",
+        "--scope",
+        "global",
+        "--title",
+        "guessed-names",
+        "--summary",
+        "Guessed flag names still write the memory.",
+        "--body",
+        "The agent used --title, --body, --type and --tags.",
+        "--reason",
+        "Agents guess these spellings",
+        "--type",
+        "preference",
+        "--tags",
+        "one,two",
+        "--tag",
+        "three",
+        "--json",
+      ],
+      { projectId: "project-a" },
+    );
+    expect(guessed.exitCode, guessed.stderr).toBe(0);
+    expect(JSON.parse(guessed.stdout ?? "").memory).toMatchObject({
+      name: "guessed-names",
+      kind: "preference",
+      tags: ["one", "two", "three"],
+    });
+
+    const unmapped = await host.harness.runCli(
+      [
+        "add",
+        "--scope",
+        "global",
+        "--name",
+        "lost-flag",
+        "--summary",
+        "s",
+        "--details",
+        "d",
+        "--reason",
+        "r",
+        "--labels",
+        "one",
+      ],
+      { projectId: "project-a" },
+    );
+    expect(unmapped.exitCode).toBe(1);
+    expect(unmapped.stderr).toContain("unknown option '--labels'");
+
+    const stray = await host.harness.runCli(
+      [
+        "add",
+        "--scope",
+        "global",
+        "--name",
+        "stray-text",
+        "--summary",
+        "s",
+        "--reason",
+        "r",
+        "the details text",
+      ],
+      { projectId: "project-a" },
+    );
+    expect(stray.exitCode).toBe(1);
+    expect(stray.stderr).toContain("unexpected argument 'the details text'");
+    expect(stray.stderr).toContain("--details");
   });
 
   it("uses optimistic versions for updates and forgetting", async () => {

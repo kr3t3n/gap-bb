@@ -1,56 +1,5 @@
-/**
- * Scope a compiled plugin stylesheet's `utilities` layer to that plugin's own
- * mounts by rewriting selectors, replacing the `@scope` at-rule that used to
- * do the same job.
- *
- * `@scope` is the semantically exact tool and it is why this code is not just
- * a nesting wrapper — but Safari 26 resolves scope containment per element per
- * scoped rule, with no selector bucketing. A plugin's whole utilities layer
- * inside one `@scope` block therefore turns every full style recalculation
- * into `elements × utilities` work. Measured on a 2,635-element page with the
- * `ask-user-question` plugin's 91KB sheet: 306ms as `@scope`, 11ms with no
- * scoping at all, 7ms with this rewrite. Eight plugin sheets pushed a single
- * style pass to 838ms, which is the dominant cost of the app in Safari and
- * invisible in Blink. bugs.webkit.org carries six `@scope` bugs, all
- * correctness, so there is no upstream fix to wait for.
- *
- * Each selector becomes two zero-specificity arms:
- *
- *     :where(<roots>) .flex-col,      // subject sits inside a scope root
- *     :where(<roots>).flex-col        // subject IS a scope root
- *
- * The second arm is load-bearing, not cosmetic. Portaled overlays put the
- * scope attribute on the very element that carries the plugin's utility
- * classes — shared-ui's `dialog.tsx` spreads `usePortalScopeProps()` onto the
- * styled `DialogPrimitive.Overlay` — so a descendant combinator alone would
- * leave every plugin dialog, sheet, dropdown, and tooltip unstyled.
- *
- * `:where()` adds no specificity, exactly like `@scope`, so cascade order
- * within the plugin's own sheet is unchanged: a later plain `.grid` still
- * loses to an earlier `@md:flex`.
- *
- * Versus `@scope` the second arm is marginally more permissive for a compound
- * selector whose subject is not its first compound (`@scope` would require a
- * strict ancestor to match `.a > .b`, this matches when the root itself is
- * `.a`). Descendant and child combinators keep that widening inside the scope
- * root's own subtree, so it cannot leak onto the host or another plugin's
- * pane — which is the property the scoping exists to guarantee.
- *
- * Sibling combinators are the exception. `[&~*]:hidden` compiles to
- * `.X { &~* { … } }`, and with the root itself as `.X` the subject is a
- * sibling of the root — a host element or another plugin's portal in
- * `document.body`. `@scope` never matched that (the subject must be in
- * scope), so the self arm is omitted when the selector, or any style rule
- * nested in it, has a top-level `+` or `~` combinator after its `&`. The
- * descendant arm still covers siblings that live inside a root.
- */
+import { HOST_TAILWIND_CSS } from "./generated/plugin-theme.generated.js";
 
-/**
- * At-rules whose bodies hold style rules that must be scoped too. Everything
- * else is copied verbatim on purpose: rewriting a `from`/`50%` keyframe
- * selector, a `@property` descriptor, or a `@font-face` block would corrupt
- * it.
- */
 const NESTED_STYLE_RULE_AT_RULES = new Set([
   "media",
   "supports",
@@ -60,32 +9,15 @@ const NESTED_STYLE_RULE_AT_RULES = new Set([
   "starting-style",
 ]);
 
-/** A `prelude { body }` rule, or a `prelude ;` declaration when body is null. */
 interface Statement {
   prelude: string;
   body: string | null;
 }
 
-/** The scope-root selector list a plugin's utilities are confined to. */
 export function pluginScopeRoots(pluginId: string): string {
-  // Second arm keeps portals styled on hosts whose portal-scope predates the
-  // per-plugin id attribute (see shared-ui/src/lib/portal-scope.ts).
   return `[data-bb-plugin="${pluginId}"], [data-bb-plugin-root]:not([data-bb-plugin])`;
 }
 
-/**
- * Rewrite every selector in `css`'s top-level `@layer utilities` blocks so the
- * rules only reach elements at or inside `scopeRoots`. Other top-level blocks
- * — `@layer theme`, `@layer properties`, `@property`, `@keyframes` — are left
- * alone: theme variables must stay on `:root`, the registered-property
- * fallbacks are universal by design, and `@property` is invalid when nested.
- *
- * A plugin that uses no utility classes compiles to no utilities layer at
- * all, which is fine — there is nothing to leak. What is not fine is a class
- * rule landing OUTSIDE that layer, so this throws on one. That is the
- * difference between a loud build failure and silently shipping a plugin's
- * generic `.flex-col` as a global rule that collapses host layouts.
- */
 export function scopePluginUtilities(css: string, scopeRoots: string): string {
   const scope = `:where(${scopeRoots})`;
 
@@ -101,12 +33,181 @@ export function scopePluginUtilities(css: string, scopeRoots: string): string {
     .join("");
 }
 
-/**
- * Tailwind emits every class selector into the `utilities` layer; the theme
- * layers carry variables and the registered-property fallbacks carry
- * universal selectors. A class rule anywhere else means a Tailwind change has
- * moved utilities out from under the scoping.
- */
+const PLUGIN_ROOT_MARKER = /data-bb-plugin-root/g;
+const PLUGIN_NAME_MARKER = /data-bb-plugin(?![-\w])/g;
+const PLUGIN_NAME_SEARCH_RADIUS = 120;
+
+export function findUnnamedPluginRoots(js: string): number[] {
+  const names = [...js.matchAll(PLUGIN_NAME_MARKER)].map(
+    (match) => match.index,
+  );
+  const claimed = new Set<number>();
+  return [...js.matchAll(PLUGIN_ROOT_MARKER)]
+    .map((match) => match.index)
+    .filter((root) => {
+      let nearest: number | undefined;
+      for (const name of names) {
+        const distance = Math.abs(name - root);
+        if (
+          distance <= PLUGIN_NAME_SEARCH_RADIUS &&
+          !claimed.has(name) &&
+          (nearest === undefined || distance < Math.abs(nearest - root))
+        ) {
+          nearest = name;
+        }
+      }
+      if (nearest === undefined) return true;
+      claimed.add(nearest);
+      return false;
+    });
+}
+
+const ANONYMOUS_PLUGIN_ROOT_ARM =
+  /,\s*\[data-bb-plugin-root\]:not\(\[data-bb-plugin\]\)/g;
+const NAMED_PLUGIN_ROOT = /\[data-bb-plugin=("?)([a-z0-9][a-z0-9-]*)\1\]/g;
+
+export function dropAnonymousPluginRootScope(css: string): string {
+  return rewriteUtilitiesLayers(css, (body) =>
+    body.replace(ANONYMOUS_PLUGIN_ROOT_ARM, ""),
+  );
+}
+
+export function keyPluginScopeOnAttribute(css: string): string {
+  return rewriteUtilitiesLayers(css, (body) =>
+    body
+      .replace(ANONYMOUS_PLUGIN_ROOT_ARM, "")
+      .replace(
+        NAMED_PLUGIN_ROOT,
+        (_match, _quote, pluginId: string) =>
+          `[data-bb-plugin-scope-${pluginId}]`,
+      ),
+  );
+}
+
+function rewriteUtilitiesLayers(
+  css: string,
+  rewrite: (body: string) => string,
+): string {
+  return splitStatements(css)
+    .map((statement) => {
+      if (statement.body === null) return statement.prelude;
+      const body = isUtilitiesLayer(statement.prelude)
+        ? rewrite(statement.body)
+        : statement.body;
+      return `${statement.prelude}{${body}}`;
+    })
+    .join("");
+}
+
+interface HostProvidedTailwind {
+  source: string;
+  registrations: Set<string>;
+  themeDeclarations: Set<string>;
+}
+
+let hostProvided: HostProvidedTailwind | null = null;
+
+function hostProvidedTailwind(hostCss: string): HostProvidedTailwind {
+  if (hostProvided?.source === hostCss) return hostProvided;
+  const statements = splitStatements(hostCss);
+  hostProvided = {
+    source: hostCss,
+    registrations: new Set(
+      statements.flatMap((statement) => {
+        const registration = propertyRegistration(statement);
+        return registration === null ? [] : [registration.key];
+      }),
+    ),
+    themeDeclarations: new Set(
+      statements
+        .filter((statement) => isLayer(statement, "theme"))
+        .flatMap((statement) => declarationsIn(statement.body ?? "")),
+    ),
+  };
+  return hostProvided;
+}
+
+export function dropHostProvidedTailwind(
+  css: string,
+  hostCss: string = HOST_TAILWIND_CSS,
+): string {
+  const {
+    registrations: hostRegistrations,
+    themeDeclarations: hostThemeDeclarations,
+  } = hostProvidedTailwind(hostCss);
+  const dropped = new Set<string>();
+  const kept = splitStatements(css).filter((statement) => {
+    const registration = propertyRegistration(statement);
+    if (registration === null || !hostRegistrations.has(registration.key))
+      return true;
+    dropped.add(registration.name);
+    return false;
+  });
+  return kept
+    .map((statement) => {
+      if (statement.body === null) return statement.prelude;
+      const body = isLayer(statement, "properties")
+        ? dropDeclarations(statement.body, (declaration) =>
+            dropped.has(declaration.slice(0, declaration.indexOf(":"))),
+          )
+        : isLayer(statement, "theme")
+          ? dropDeclarations(statement.body, (declaration) =>
+              hostThemeDeclarations.has(declaration),
+            )
+          : statement.body;
+      return body === null ? "" : `${statement.prelude}{${body}}`;
+    })
+    .join("");
+}
+
+function isLayer(statement: Statement, name: string): boolean {
+  return (
+    statement.body !== null &&
+    statement.prelude.trim().replace(/\s+/g, " ") === `@layer ${name}`
+  );
+}
+
+function propertyRegistration(
+  statement: Statement,
+): { name: string; key: string } | null {
+  if (statement.body === null) return null;
+  const name = /^@property\s+(--[\w-]+)$/.exec(statement.prelude.trim())?.[1];
+  if (name === undefined) return null;
+  return { name, key: `${name}{${declarationsIn(statement.body).join(";")}}` };
+}
+
+function normalizeDeclaration(declaration: string): string | null {
+  const text = declaration.replace(/\s+/g, " ").trim().replace(/;$/, "");
+  const colon = text.indexOf(":");
+  if (colon <= 0) return null;
+  return `${text.slice(0, colon).trim()}:${text.slice(colon + 1).trim()}`;
+}
+
+function declarationsIn(css: string): string[] {
+  return splitStatements(css).flatMap((statement) => {
+    if (statement.body !== null) return declarationsIn(statement.body);
+    const declaration = normalizeDeclaration(statement.prelude);
+    return declaration === null ? [] : [declaration];
+  });
+}
+
+function dropDeclarations(
+  css: string,
+  drop: (declaration: string) => boolean,
+): string | null {
+  const kept = splitStatements(css).flatMap((statement) => {
+    if (statement.body === null) {
+      const declaration = normalizeDeclaration(statement.prelude);
+      return declaration !== null && drop(declaration)
+        ? []
+        : [statement.prelude];
+    }
+    const body = dropDeclarations(statement.body, drop);
+    return body === null ? [] : [`${statement.prelude}{${body}}`];
+  });
+  return kept.length === 0 ? null : kept.join("");
+}
+
 function assertNoUnscopedClassRule(statement: Statement): void {
   if (statement.body === null) return;
   const prelude = statement.prelude.trim();
@@ -146,22 +247,21 @@ function scopeStatements(css: string, scope: string): string {
       }
 
       const nestedSibling = hasNestedSiblingRule(statement.body);
-      const selectors = splitSelectorList(prelude)
-        .flatMap((selector) =>
-          nestedSibling || hasSiblingCombinator(selector)
-            ? [`${scope} ${selector}`]
-            : [`${scope} ${selector}`, `${scope}${selector}`],
-        )
-        .join(",");
-      return `${selectors}{${statement.body}}`;
+      const originalSelectors = splitSelectorList(prelude);
+      const selectors = originalSelectors.flatMap((selector) =>
+        nestedSibling || hasSiblingCombinator(selector)
+          ? [`${scope} ${selector}`]
+          : [`${scope} ${selector}`, `${scope}${selector}`],
+      );
+      return (
+        originalSelectors.length === 1 ? selectors : [selectors.join(",")]
+      )
+        .map((selector) => `${selector}{${statement.body}}`)
+        .join("");
     })
     .join("");
 }
 
-/**
- * Split a block body into top-level statements. String, escape, and paren
- * aware, so `content: "}"`, `.w-\[50\%\]`, and `:is(a, b)` all survive.
- */
 function splitStatements(css: string): Statement[] {
   const statements: Statement[] = [];
   let preludeStart = 0;
@@ -169,6 +269,23 @@ function splitStatements(css: string): Statement[] {
 
   for (let index = 0; index < css.length; index += 1) {
     const char = css[index];
+    if (char === "/" && css[index + 1] === "*") {
+      const end = css.indexOf("*/", index + 2);
+      if (end < 0)
+        throw new Error("Unterminated comment in compiled plugin CSS.");
+      if (
+        parenDepth === 0 &&
+        css.slice(preludeStart, index).trim().length === 0
+      ) {
+        statements.push({
+          prelude: css.slice(preludeStart, end + 2),
+          body: null,
+        });
+        preludeStart = end + 2;
+      }
+      index = end + 1;
+      continue;
+    }
     if (char === "\\") {
       index += 1;
       continue;
@@ -201,7 +318,6 @@ function splitStatements(css: string): Statement[] {
   return statements;
 }
 
-/** Split a selector list on its top-level commas. */
 function splitSelectorList(selectors: string): string[] {
   const parts: string[] = [];
   let start = 0;
@@ -229,12 +345,6 @@ function splitSelectorList(selectors: string): string[] {
   return parts.map((part) => part.trim()).filter((part) => part.length > 0);
 }
 
-/**
- * Whether any style rule nested in a rule body (directly or under a
- * conditional at-rule) can place its subject outside the parent's element —
- * i.e. has a sibling combinator after its `&`. Tailwind emits variants such
- * as `[&~*]:hidden` as nested `&~*` rules rather than flat selectors.
- */
 function hasNestedSiblingRule(body: string): boolean {
   return splitStatements(body).some((statement) => {
     if (statement.body === null) return false;
@@ -253,14 +363,6 @@ function hasNestedSiblingRule(body: string): boolean {
   });
 }
 
-/**
- * Whether a selector has a top-level `+` or `~` combinator after its last
- * top-level `&` (or anywhere, for a selector without `&` — including a
- * relative nested selector such as `~ *`). `.a ~ &` keeps its subject on the
- * parent element, so it does not count. Escapes, strings, `(...)` and `[...]`
- * are skipped so `.\[\&\~\*\]`, `[data-x~="a"]`, `calc(1px\+2px)` and
- * `:is(.peer ~ *)` do not count either.
- */
 function hasSiblingCombinator(selector: string): boolean {
   let depth = 0;
   let found = false;
@@ -282,7 +384,6 @@ function hasSiblingCombinator(selector: string): boolean {
   return found;
 }
 
-/** Index of the `}` closing the block that opens at `openIndex`. */
 function findBlockEnd(css: string, openIndex: number): number {
   let depth = 0;
   for (let index = openIndex; index < css.length; index += 1) {
@@ -304,7 +405,6 @@ function findBlockEnd(css: string, openIndex: number): number {
   throw new Error("Unbalanced braces in compiled plugin CSS.");
 }
 
-/** Index of the quote closing the string that opens at `openIndex`. */
 function findStringEnd(css: string, openIndex: number): number {
   const quote = css[openIndex];
   for (let index = openIndex + 1; index < css.length; index += 1) {

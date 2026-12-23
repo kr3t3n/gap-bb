@@ -1,88 +1,55 @@
-import { useCallback, useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { SidebarBootstrapResponse } from "@bb/server-contract";
-import { useDebounceValue } from "usehooks-ts";
-import {
-  buildSectionMentionSuggestions,
-  type SectionMentionCandidate,
-} from "./sectionMentionSuggestions";
-import { buildPathMentionSuggestions } from "./pathMentionSuggestions";
-import { buildPluginMentionSuggestions } from "./pluginMentionSuggestions";
 import {
   buildProjectMentionSuggestions,
-  type ProjectMentionCandidate,
-} from "./projectMentionSuggestions";
+  buildSectionMentionSuggestions,
+  type NamedMentionCandidate,
+} from "./namedMentionSuggestions";
+import { buildPathMentionSuggestions } from "./pathMentionSuggestions";
+import { buildPluginMentionSuggestions } from "./pluginMentionSuggestions";
+import type { PluginMentionSearchEntry } from "./cache-owners/plugin-cache-owner";
 import {
   usePluginContributions,
   usePluginMentionSearch,
 } from "./queries/plugin-contribution-queries";
+import type { PluginMentionSearchGroup } from "./queries/plugin-contribution-requests";
 import { useSidebarNavigation } from "./queries/sidebar-navigation-query";
 import { useThreadMentionCandidates } from "./queries/thread-queries";
 import { buildThreadMentionSuggestions } from "./threadMentionSuggestions";
+import { useResolveThreadTitle } from "@/components/thread/ThreadTitleMentions";
 import {
   usePathSuggestions,
   PATH_SUGGESTION_DEBOUNCE_MS,
 } from "./usePathSuggestions";
-import type { PromptMentionSuggestion } from "@bb/client-core";
+import { useDebouncedValue } from "./useDebouncedValue";
 import {
   DEFAULT_PLUGIN_MENTION_TRIGGER,
   PLUGIN_MENTION_TRIGGER_VALUES,
+  type OrderedMentionSuggestions,
   type PluginMentionTrigger,
 } from "@bb/client-core";
+import { buildPromptMentionResults } from "./promptMentionCandidates";
 
 const PROMPT_MENTION_SOURCE_LIMIT = 8;
 
-interface UsePromptMentionsOptions {
-  /** Existing thread that owns the composer and must not mention itself. */
+export interface PromptMentionSource {
+  projectId: string | undefined;
   currentThreadId?: string;
-  /** Thread whose storage files are available to the composer. */
   threadStorageThreadId?: string;
   environmentId: string | null;
   hostId?: string | null;
 }
 
+interface PromptMentionQuery {
+  text: string;
+  trigger: PluginMentionTrigger;
+}
+
 interface UsePromptMentionsResult {
-  query: string | null;
-  triggers: readonly PluginMentionTrigger[];
-  setQuery: (
-    query: string | null,
-    trigger: PluginMentionTrigger | null,
-  ) => void;
-  suggestions: PromptMentionSuggestion[];
+  results: OrderedMentionSuggestions;
   isLoading: boolean;
+  isRefreshing: boolean;
   isError: boolean;
-}
-
-interface BuildPromptMentionSuggestionsArgs {
-  pathSuggestions: readonly PromptMentionSuggestion[];
-  threadSuggestions: readonly PromptMentionSuggestion[];
-  projectSuggestions: readonly PromptMentionSuggestion[];
-  sectionSuggestions: readonly PromptMentionSuggestion[];
-  pluginSuggestions: readonly PromptMentionSuggestion[];
-  trimmedQuery: string;
-}
-
-function buildPromptMentionSuggestions(
-  args: BuildPromptMentionSuggestionsArgs,
-): PromptMentionSuggestion[] {
-  // A query containing "/" reads as a file path, so paths lead; otherwise the
-  // named entities (threads then projects) lead and paths trail. Plugin
-  // provider rows always trail the built-in sources (they render in their
-  // own labeled sections at the bottom of the menu).
-  return args.trimmedQuery.includes("/")
-    ? [
-        ...args.pathSuggestions,
-        ...args.threadSuggestions,
-        ...args.projectSuggestions,
-        ...args.sectionSuggestions,
-        ...args.pluginSuggestions,
-      ]
-    : [
-        ...args.threadSuggestions,
-        ...args.projectSuggestions,
-        ...args.sectionSuggestions,
-        ...args.pathSuggestions,
-        ...args.pluginSuggestions,
-      ];
 }
 
 function buildProjectNamesById(
@@ -99,11 +66,9 @@ function buildProjectNamesById(
   return projectNamesById;
 }
 
-// The sidebar bootstrap keeps the personal project separate from the named
-// project list; project mentions offer both so every project is reachable.
 function buildProjectMentionCandidates(
   sidebarNavigation: SidebarBootstrapResponse | undefined,
-): ProjectMentionCandidate[] {
+): NamedMentionCandidate[] {
   if (!sidebarNavigation) {
     return [];
   }
@@ -115,7 +80,7 @@ function buildProjectMentionCandidates(
 
 function buildSectionMentionCandidates(
   sidebarNavigation: SidebarBootstrapResponse | undefined,
-): SectionMentionCandidate[] {
+): NamedMentionCandidate[] {
   return (
     sidebarNavigation?.sections.map((section) => ({
       id: section.id,
@@ -140,29 +105,36 @@ function buildPluginMentionTriggers(
   );
 }
 
-export function usePromptMentions(
-  projectId: string | undefined,
-  options: UsePromptMentionsOptions,
-): UsePromptMentionsResult {
-  const [activeMention, setActiveMention] = useState<{
-    query: string;
-    trigger: PluginMentionTrigger;
-  } | null>(null);
-  const setQuery = useCallback(
-    (query: string | null, trigger: PluginMentionTrigger | null) => {
-      if (query === null) {
-        setActiveMention(null);
-        return;
-      }
-      setActiveMention({
-        query,
-        trigger: trigger ?? DEFAULT_PLUGIN_MENTION_TRIGGER,
-      });
-    },
-    [],
+function orderMentionGroups(
+  entries: readonly PluginMentionSearchEntry[],
+  providers: readonly { pluginId: string; id: string }[],
+): PluginMentionSearchGroup[] {
+  const rank = (group: PluginMentionSearchGroup) => {
+    const index = providers.findIndex(
+      (provider) =>
+        provider.pluginId === group.pluginId &&
+        provider.id === group.providerId,
+    );
+    return index === -1 ? providers.length : index;
+  };
+  return entries.map((entry) => entry.group).sort((a, b) => rank(a) - rank(b));
+}
+
+export function usePromptMentionTriggers(): readonly PluginMentionTrigger[] {
+  const mentionProviders = usePluginContributions().data?.mentionProviders;
+  return useMemo(
+    () => buildPluginMentionTriggers(mentionProviders ?? []),
+    [mentionProviders],
   );
-  const query = activeMention?.query ?? null;
-  const trigger = activeMention?.trigger ?? DEFAULT_PLUGIN_MENTION_TRIGGER;
+}
+
+export function usePromptMentions(
+  options: PromptMentionSource,
+  mention: PromptMentionQuery | null,
+): UsePromptMentionsResult {
+  const projectId = options.projectId;
+  const query = mention?.text ?? null;
+  const trigger = mention?.trigger ?? DEFAULT_PLUGIN_MENTION_TRIGGER;
   const includeBuiltInSources = trigger === DEFAULT_PLUGIN_MENTION_TRIGGER;
   const hasQuery = (query?.trim().length ?? 0) > 0;
   const trimmedQuery = query?.trim() ?? "";
@@ -175,6 +147,7 @@ export function usePromptMentions(
     hostId: options.hostId,
     currentThreadId: options.threadStorageThreadId,
     includeDirectories: true,
+    includeExtraFolders: true,
   });
   const projectNamesQuery = useSidebarNavigation({
     enabled: includeBuiltInSources && hasQuery,
@@ -182,22 +155,12 @@ export function usePromptMentions(
   const threadsQuery = useThreadMentionCandidates({
     enabled: includeBuiltInSources && hasQuery,
   });
-  // Plugin mention providers (plugin design §4.9): searched server-side on
-  // the debounced query, only when at least one provider is registered for the
-  // active trigger.
   const pluginContributions = usePluginContributions();
   const hasMentionProviders =
     pluginContributions.data?.mentionProviders.some((provider) =>
       provider.triggers.includes(trigger),
     ) ?? false;
-  const mentionTriggers = useMemo(
-    () =>
-      buildPluginMentionTriggers(
-        pluginContributions.data?.mentionProviders ?? [],
-      ),
-    [pluginContributions.data?.mentionProviders],
-  );
-  const [debouncedQuery] = useDebounceValue(
+  const debouncedQuery = useDebouncedValue(
     trimmedQuery,
     PATH_SUGGESTION_DEBOUNCE_MS,
   );
@@ -230,6 +193,7 @@ export function usePromptMentions(
   );
 
   const currentThreadId = options.currentThreadId;
+  const resolveTitle = useResolveThreadTitle();
   const pathSuggestions = useMemo(
     () =>
       includeBuiltInSources
@@ -246,14 +210,18 @@ export function usePromptMentions(
       query: trimmedQuery,
       currentProjectId: projectId,
       currentThreadId,
+      currentEnvironmentId: options.environmentId,
       projectNamesById,
       limit: PROMPT_MENTION_SOURCE_LIMIT,
+      resolveTitle,
     });
   }, [
     currentThreadId,
     includeBuiltInSources,
+    options.environmentId,
     projectId,
     projectNamesById,
+    resolveTitle,
     threadsQuery.data,
     trimmedQuery,
   ]);
@@ -273,25 +241,31 @@ export function usePromptMentions(
       limit: PROMPT_MENTION_SOURCE_LIMIT,
     });
   }, [sectionCandidates, includeBuiltInSources, trimmedQuery]);
+  const mentionProviders = pluginContributions.data?.mentionProviders;
   const pluginSuggestions = useMemo(
     () =>
       hasMentionProviders && pluginSearchMatchesInput
-        ? buildPluginMentionSuggestions(pluginSearch.data ?? [])
+        ? buildPluginMentionSuggestions(
+            orderMentionGroups(pluginSearch.data ?? [], mentionProviders ?? []),
+          )
         : [],
-    [hasMentionProviders, pluginSearch.data, pluginSearchMatchesInput],
+    [
+      hasMentionProviders,
+      mentionProviders,
+      pluginSearch.data,
+      pluginSearchMatchesInput,
+    ],
   );
-  const suggestions = useMemo(
+  const results = useMemo(
     () =>
-      hasQuery
-        ? buildPromptMentionSuggestions({
-            pathSuggestions,
-            threadSuggestions,
-            projectSuggestions,
-            sectionSuggestions,
-            pluginSuggestions,
-            trimmedQuery,
-          })
-        : [],
+      buildPromptMentionResults({
+        query: hasQuery ? trimmedQuery : "",
+        paths: hasQuery ? pathSuggestions : [],
+        threads: hasQuery ? threadSuggestions : [],
+        projects: hasQuery ? projectSuggestions : [],
+        sections: hasQuery ? sectionSuggestions : [],
+        plugins: hasQuery ? pluginSuggestions : [],
+      }),
     [
       hasQuery,
       pathSuggestions,
@@ -303,40 +277,36 @@ export function usePromptMentions(
     ],
   );
 
-  // Loading flips on only when there are zero suggestions to show. Once the
-  // first fetch returns (or placeholderData carries prior results across a
-  // refetch), suggestions stay populated and the menu never collapses back
-  // to the loading state mid-typing.
-  const isLoading =
-    hasQuery &&
-    suggestions.length === 0 &&
-    ((includeBuiltInSources &&
+  const isSearching =
+    (includeBuiltInSources &&
       (pathSearch.isDebouncing ||
         pathSearch.isLoading ||
+        pathSearch.isRefreshing ||
+        projectNamesQuery.isLoading ||
+        projectNamesQuery.isFetching ||
         threadsQuery.isLoading ||
         threadsQuery.isFetching)) ||
-      // Plugin mention search failures fall back to "no plugin results"
-      // (the built-in sources still render), so only its loading state
-      // participates here.
-      (hasMentionProviders &&
-        (!pluginSearchMatchesInput ||
-          pluginSearch.isLoading ||
-          pluginSearch.isFetching)));
-  const isThreadError =
-    includeBuiltInSources &&
-    hasQuery &&
-    threadsQuery.isError &&
-    !threadsQuery.isLoading &&
-    !threadsQuery.isFetching;
+    (hasMentionProviders &&
+      (!pluginSearchMatchesInput ||
+        pluginSearch.isLoading ||
+        pluginSearch.isFetching));
+  const isLoading = hasQuery && results.suggestions.length === 0 && isSearching;
+  const isRefreshing =
+    hasQuery && results.suggestions.length > 0 && isSearching;
   const isError =
-    (includeBuiltInSources && pathSearch.isError) || isThreadError;
+    hasQuery &&
+    results.suggestions.length === 0 &&
+    !isSearching &&
+    ((includeBuiltInSources &&
+      (pathSearch.isError ||
+        threadsQuery.isError ||
+        projectNamesQuery.isError)) ||
+      (hasMentionProviders && pluginSearch.isError));
 
   return {
-    query,
-    triggers: mentionTriggers,
-    setQuery,
-    suggestions,
+    results,
     isLoading,
+    isRefreshing,
     isError,
   };
 }

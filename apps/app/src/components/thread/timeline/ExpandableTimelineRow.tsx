@@ -2,7 +2,9 @@ import {
   memo,
   useCallback,
   useEffect,
+  useRef,
   useState,
+  type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
   type MouseEvent,
@@ -13,11 +15,14 @@ import {
   COLLAPSIBLE_HEADER_STATIC_TONE_CLASS,
   ExpandablePanel,
   getCollapsibleHeaderToneClass,
+  type ExpandablePanelIntentHandlers,
 } from "../../ui/disclosure.js";
-import { Icon, type IconName } from "@bb/shared-ui/icon";
+import type { IconName } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { useTimelineReasoningExpansion } from "./TimelineReasoningExpansion.js";
 import {
   TIMELINE_ROW_HEADER_CONTENT_CLASS_NAME,
+  TimelineLeadingIcon,
   timelineRowHeaderClassName,
   timelineRowHorizontalPaddingClassName,
   type TimelineRowHorizontalPadding,
@@ -25,32 +30,30 @@ import {
 import {
   TimelineTitleView,
   type TimelineTitleActionResolver,
-  type TimelineTitleLinkResolver,
 } from "./TimelineTitleView.js";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 interface ExpandableTimelineRowProps {
+  reasoningExpansionKey?: string;
   autoExpanded?: boolean;
   forceExpanded?: boolean;
-  /**
-   * Opens terminal frontier rows when they arrive, then latches that visible
-   * state until the user toggles the row or the row unmounts.
-   */
   terminalAutoExpanded?: boolean;
   renderBody: () => ReactNode;
   title: TimelineTitle;
-  /** Replaces the generic timeline-title renderer for a specialized header. */
   titleContent?: ReactNode;
   collapsedPreview?: ReactNode;
   expandable?: boolean;
   horizontalPadding?: TimelineRowHorizontalPadding;
   leadingIcon?: IconName;
-  /** Extra classes on the header summary line only (not the expanded body). */
+  leadingIconFallback?: IconName;
+  leadingIconUrl?: string;
+  leadingIconStyle?: CSSProperties;
+  headerClassName?: string;
   summaryClassName?: string;
   onTitleAction?: TimelineTitleActionResolver;
-  resolveSegmentLinkHref?: TimelineTitleLinkResolver;
+  onIntent?: () => void;
 }
 
-type ManualExpansionOverride = boolean | null;
 type CollapsedPreviewClickEvent = MouseEvent<HTMLDivElement>;
 type CollapsedPreviewFocusEvent = FocusEvent<HTMLDivElement>;
 type CollapsedPreviewKeyboardEvent = KeyboardEvent<HTMLDivElement>;
@@ -77,46 +80,95 @@ function isInteractivePreviewTarget({
   return target.closest("a,button,input,select,textarea") !== null;
 }
 
+const HOVER_INTENT_DELAY_MS = 80;
+
+function useRowIntentHandlers(
+  onIntent: (() => void) | undefined,
+): ExpandablePanelIntentHandlers | undefined {
+  const hoverTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+    },
+    [],
+  );
+  if (onIntent === undefined) {
+    return undefined;
+  }
+  const cancelHover = (): void => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+  return {
+    onPointerEnter: (event) => {
+      if (event.pointerType !== "mouse") {
+        return;
+      }
+      cancelHover();
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        onIntent();
+      }, HOVER_INTENT_DELAY_MS);
+    },
+    onPointerLeave: cancelHover,
+    onPointerDown: () => {
+      cancelHover();
+      onIntent();
+    },
+    onFocus: onIntent,
+  };
+}
+
 function ExpandableTimelineRowComponent({
   autoExpanded = false,
   collapsedPreview,
   expandable = true,
   forceExpanded = false,
+  headerClassName,
   horizontalPadding = "default",
+  onIntent,
   leadingIcon,
+  leadingIconFallback,
+  leadingIconUrl,
+  leadingIconStyle,
   onTitleAction,
   renderBody,
-  resolveSegmentLinkHref,
+  reasoningExpansionKey,
   summaryClassName,
   terminalAutoExpanded = false,
   title,
   titleContent,
 }: ExpandableTimelineRowProps) {
   const [manualExpansionOverride, setManualExpansionOverride] =
-    useState<ManualExpansionOverride>(null);
+    useTimelineReasoningExpansion(reasoningExpansionKey);
   const [terminalAutoExpandedLatch, setTerminalAutoExpandedLatch] =
     useState(terminalAutoExpanded);
   const [collapsedPreviewActive, setCollapsedPreviewActive] = useState(false);
-  useEffect(() => {
-    if (terminalAutoExpanded) {
-      setTerminalAutoExpandedLatch(true);
-    }
-  }, [terminalAutoExpanded]);
+  if (terminalAutoExpanded && !terminalAutoExpandedLatch) {
+    setTerminalAutoExpandedLatch(true);
+  }
   const isExpanded =
     expandable &&
     (forceExpanded ||
       (manualExpansionOverride ??
         (autoExpanded || terminalAutoExpanded || terminalAutoExpandedLatch)));
-  useEffect(() => {
+  const [previewResetExpanded, setPreviewResetExpanded] = useState(isExpanded);
+  if (previewResetExpanded !== isExpanded) {
+    setPreviewResetExpanded(isExpanded);
     if (isExpanded) {
       setCollapsedPreviewActive(false);
     }
-  }, [isExpanded]);
+  }
+  const intentHandlers = useRowIntentHandlers(onIntent);
   const horizontalPaddingClass =
     timelineRowHorizontalPaddingClassName(horizontalPadding);
   const handleToggle = useCallback((): void => {
     setManualExpansionOverride(!isExpanded);
-  }, [isExpanded]);
+  }, [isExpanded, setManualExpansionOverride]);
   const handleCollapsedPreviewClick = useCallback(
     (event: CollapsedPreviewClickEvent): void => {
       if (
@@ -136,7 +188,7 @@ function ExpandableTimelineRowComponent({
       if (event.target !== event.currentTarget) {
         return;
       }
-      if (event.key !== "Enter" && event.key !== " ") {
+      if (!isNonImeKey(event, "Enter") && event.key !== " ") {
         return;
       }
       event.preventDefault();
@@ -159,6 +211,8 @@ function ExpandableTimelineRowComponent({
 
   return (
     <ExpandablePanel
+      animate={manualExpansionOverride !== null || forceExpanded}
+      intentHandlers={intentHandlers}
       isExpanded={isExpanded}
       onToggle={expandable ? handleToggle : undefined}
       headerToneClass={
@@ -188,9 +242,7 @@ function ExpandableTimelineRowComponent({
               expandable ? () => setCollapsedPreviewActive(true) : undefined
             }
             onBlur={expandable ? handleCollapsedPreviewBlur : undefined}
-            onKeyDown={
-              expandable ? handleCollapsedPreviewKeyDown : undefined
-            }
+            onKeyDown={expandable ? handleCollapsedPreviewKeyDown : undefined}
           >
             {collapsedPreview}
           </div>
@@ -203,19 +255,14 @@ function ExpandableTimelineRowComponent({
             summaryClassName,
           )}
         >
-          {leadingIcon ? (
-            <Icon
-              name={leadingIcon}
-              className="size-3.5 shrink-0 text-muted-foreground"
-              aria-hidden
-            />
-          ) : null}
+          <TimelineLeadingIcon
+            icon={leadingIcon}
+            fallback={leadingIconFallback}
+            iconUrl={leadingIconUrl}
+            style={leadingIconStyle}
+          />
           {titleContent ?? (
-            <TimelineTitleView
-              title={title}
-              onTitleAction={onTitleAction}
-              resolveSegmentLinkHref={resolveSegmentLinkHref}
-            />
+            <TimelineTitleView title={title} onTitleAction={onTitleAction} />
           )}
         </span>
       }
@@ -224,7 +271,10 @@ function ExpandableTimelineRowComponent({
         expandable && !isExpanded && collapsedPreviewActive
       }
       className="w-full"
-      headerClassName={timelineRowHeaderClassName(horizontalPadding)}
+      headerClassName={cn(
+        timelineRowHeaderClassName(horizontalPadding),
+        headerClassName,
+      )}
       contentClassName={cn(horizontalPaddingClass, "pb-1 pt-0.5")}
       renderBody={renderBody}
     />

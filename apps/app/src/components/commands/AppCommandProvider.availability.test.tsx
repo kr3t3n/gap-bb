@@ -15,6 +15,7 @@ import {
   useAppCommandContext,
   useAppCommandHandler,
   useAppCommandRunner,
+  useIsAppCommandAvailable,
 } from "./AppCommandProvider";
 
 const MOD_P = {
@@ -48,6 +49,7 @@ function defaultBinding(
 
 const testState = vi.hoisted(() => ({
   isDesktop: false,
+  setSplitNavigationEnabled: vi.fn(),
 }));
 
 vi.mock("@/hooks/queries/system-queries", () => ({
@@ -57,14 +59,13 @@ vi.mock("@/hooks/queries/system-queries", () => ({
         ...defaultAppSettings,
         showKeyboardHints: false,
       },
-      // Empty on purpose: availability must not depend on these.
       keybindings: [],
       defaultKeybindings: [
         defaultBinding("thread.new", { none: ["modalOpen"] }),
         defaultBinding("thread.rename", { unassigned: true }),
         defaultBinding("pane.close", { all: ["mainSurface", "splitActive"] }),
         defaultBinding("window.new", { desktopOnly: true }),
-        defaultBinding("diff.toggle", {
+        defaultBinding("terminal.open", {
           none: ["modalOpen", "editableFocus", "terminalFocus"],
         }),
       ],
@@ -73,7 +74,9 @@ vi.mock("@/hooks/queries/system-queries", () => ({
 }));
 
 vi.mock("@/lib/bb-desktop", () => ({
-  getBbDesktopInfo: () => (testState.isDesktop ? {} : null),
+  getBbDesktopInfo: () => (testState.isDesktop ? {
+    setSplitNavigationEnabled: testState.setSplitNavigationEnabled,
+  } : null),
 }));
 
 function Handler({ command }: { command: AppCommandId }) {
@@ -86,8 +89,6 @@ function SplitContext() {
   return null;
 }
 
-// Asks on click, as the palette does: reading during render would run before
-// sibling handlers have registered.
 function Availability({
   command,
   target = null,
@@ -127,6 +128,7 @@ function availabilityOf(command: AppCommandId): string | null {
 afterEach(() => {
   cleanup();
   testState.isDesktop = false;
+  testState.setSplitNavigationEnabled.mockClear();
 });
 
 describe("isCommandAvailable", () => {
@@ -167,23 +169,21 @@ describe("isCommandAvailable", () => {
   });
 
   it("ignores `none` guards, which exist to stop chords stealing keystrokes", () => {
-    // The palette is itself a modal with a focused input.
     renderProvider(
       <>
         <div aria-modal="true" />
         <input aria-label="query" />
-        <Handler command="diff.toggle" />
+        <Handler command="terminal.open" />
         <Availability
-          command="diff.toggle"
+          command="terminal.open"
           target={document.createElement("input")}
         />
       </>,
     );
-    expect(availabilityOf("diff.toggle")).toBe("yes");
+    expect(availabilityOf("terminal.open")).toBe("yes");
   });
 
   it("is true for a command the user left unbound", () => {
-    // Ships with a null shortcut, so it is absent from the merged bindings.
     renderProvider(
       <>
         <Handler command="thread.rename" />
@@ -213,4 +213,84 @@ describe("isCommandAvailable", () => {
     );
     expect(availabilityOf("window.new")).toBe("yes");
   });
+});
+
+function RenderedAvailability({ command }: { command: AppCommandId }) {
+  const available = useIsAppCommandAvailable(command);
+  return (
+    <span data-testid={`rendered-${command}`}>{available ? "yes" : "no"}</span>
+  );
+}
+
+function renderedAvailabilityOf(command: AppCommandId): string | null {
+  return screen.getByTestId(`rendered-${command}`).textContent;
+}
+
+function renderWithin(children: ReactNode) {
+  return (
+    <MemoryRouter>
+      <AppCommandProvider>{children}</AppCommandProvider>
+    </MemoryRouter>
+  );
+}
+
+describe("useIsAppCommandAvailable", () => {
+  it("re-renders when a handler mounts or unmounts after the reader rendered", () => {
+    const { rerender } = render(
+      renderWithin(<RenderedAvailability command="thread.new" />),
+    );
+    expect(renderedAvailabilityOf("thread.new")).toBe("no");
+
+    rerender(
+      renderWithin(
+        <>
+          <RenderedAvailability command="thread.new" />
+          <Handler command="thread.new" />
+        </>,
+      ),
+    );
+    expect(renderedAvailabilityOf("thread.new")).toBe("yes");
+
+    rerender(renderWithin(<RenderedAvailability command="thread.new" />));
+    expect(renderedAvailabilityOf("thread.new")).toBe("no");
+  });
+
+  it("re-renders when a precondition context registers after the reader rendered", () => {
+    const { rerender } = render(
+      renderWithin(
+        <>
+          <RenderedAvailability command="pane.close" />
+          <Handler command="pane.close" />
+        </>,
+      ),
+    );
+    expect(renderedAvailabilityOf("pane.close")).toBe("no");
+
+    rerender(
+      renderWithin(
+        <>
+          <RenderedAvailability command="pane.close" />
+          <Handler command="pane.close" />
+          <SplitContext />
+        </>,
+      ),
+    );
+    expect(renderedAvailabilityOf("pane.close")).toBe("yes");
+  });
+});
+
+it("keeps native split availability until the last registered split unmounts", () => {
+  testState.isDesktop = true;
+  const { rerender, unmount } = renderProvider(
+    <><SplitContext key="first" /><SplitContext key="second" /></>,
+  );
+  expect(testState.setSplitNavigationEnabled).toHaveBeenLastCalledWith(true);
+  rerender(
+    <MemoryRouter>
+      <AppCommandProvider><SplitContext key="first" /></AppCommandProvider>
+    </MemoryRouter>,
+  );
+  expect(testState.setSplitNavigationEnabled).toHaveBeenLastCalledWith(true);
+  unmount();
+  expect(testState.setSplitNavigationEnabled).toHaveBeenLastCalledWith(false);
 });

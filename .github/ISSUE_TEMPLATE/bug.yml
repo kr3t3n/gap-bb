@@ -40,7 +40,6 @@ body:
     attributes:
       label: Expected vs actual
       description: Paste actual output verbatim (terminal, logs, HTTP responses, `bb thread log` excerpts). Attach a screenshot for visual bugs and say what to look at. Then state what you expected.
-      render: text
     validations:
       required: true
   - type: textarea
@@ -52,7 +51,9 @@ body:
     id: ruled-out
     attributes:
       label: What you ruled out
-      description: One line each. "Not #N because …", "still happens on main at <sha>", "does not happen with provider X", "clean data dir does not help".
+      description: >-
+        One line each. "Not #N because …", "still happens on main at <sha>",
+        "does not happen with provider X", "clean data dir does not help".
   - type: input
     id: priority
     attributes:

@@ -1,0 +1,94 @@
+// @vitest-environment jsdom
+
+import { cleanup, render, screen } from "@testing-library/react";
+import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@bb/domain";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
+import { afterEach, describe, expect, it } from "vitest";
+import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
+import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
+import {
+  archivedThreadsListQueryKey,
+  sidebarNavigationQueryKey,
+} from "@/hooks/queries/query-keys";
+import { PluginThreadTitle } from "./PluginThreadTitle";
+
+function harnessWithThreads(threads: ThreadListEntry[]) {
+  const harness = createQueryClientTestHarness();
+  harness.queryClient.setQueryData(sidebarNavigationQueryKey(), {
+    sections: [],
+    projects: [{ id: "proj_app", name: "App", threads }],
+    personalProject: {
+      id: PERSONAL_PROJECT_ID,
+      name: "Personal",
+      threads: [],
+    },
+  });
+  return harness;
+}
+
+afterEach(cleanup);
+
+describe("PluginThreadTitle", () => {
+  it("renders the display title with section mentions resolved to chips", () => {
+    const { wrapper } = harnessWithThreads([
+      makeThreadListEntry({
+        id: "thr_1",
+        projectId: "proj_app",
+        title: "Triage @section:sec_slop",
+      }),
+    ]);
+    render(
+      <ThreadTitleMentionResourcesProvider
+        sectionNamesById={new Map([["sec_slop", "Slop Cop"]])}
+        projectNamesById={new Map()}
+        threadById={new Map()}
+      >
+        <PluginThreadTitle threadId="thr_1" />
+      </ThreadTitleMentionResourcesProvider>,
+      { wrapper },
+    );
+    expect(screen.getByText("Triage")).toBeTruthy();
+    expect(screen.getByText("Slop Cop")).toBeTruthy();
+    expect(screen.queryByText(/@section/)).toBeNull();
+  });
+
+  it("falls back to the title fallback and renders nothing for an unknown id", () => {
+    const { wrapper } = harnessWithThreads([
+      makeThreadListEntry({
+        id: "thr_2",
+        projectId: "proj_app",
+        title: null,
+        titleFallback: "Untitled work",
+      }),
+    ]);
+    const { container } = render(
+      <>
+        <PluginThreadTitle threadId="thr_2" />
+        <PluginThreadTitle threadId="thr_missing" />
+      </>,
+      { wrapper },
+    );
+    expect(screen.getByText("Untitled work")).toBeTruthy();
+    expect(container.textContent).toBe("Untitled work");
+  });
+  it("renders titles from cached archived threads", () => {
+    const { wrapper, queryClient } = createQueryClientTestHarness();
+    queryClient.setQueryData(archivedThreadsListQueryKey({}), {
+      pageParams: [0],
+      pages: [
+        [
+          makeThreadListEntry({
+            id: "thr_archived",
+            title: "Archived investigation",
+            archivedAt: 42,
+          }),
+        ],
+      ],
+    });
+    render(
+      <PluginThreadTitle threadId="thr_archived" />,
+      { wrapper },
+    );
+    expect(screen.getByText("Archived investigation")).toBeTruthy();
+  });
+});

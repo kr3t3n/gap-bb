@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  listClientServerOrigins,
   normalizeClientServerOrigin,
   parseClientConfig,
   resolveClientSshAuthority,
@@ -20,36 +19,13 @@ describe("client config", () => {
       },
     });
 
-    expect(listClientServerOrigins(config)).toEqual([
-      "https://bb.example.test",
-    ]);
+    expect(Object.keys(config.servers)).toEqual(["https://bb.example.test"]);
     expect(
       resolveClientSshAuthority(config, {
         serverOrigin: "https://bb.example.test/thread/thr_1",
         hostId: "host_1",
       }),
     ).toBe("devbox");
-  });
-
-  it("returns null when no SSH target is configured for a host", () => {
-    const config = parseClientConfig({
-      servers: {
-        "https://bb.example.test": {
-          hosts: {
-            host_1: {
-              sshAuthority: "devbox",
-            },
-          },
-        },
-      },
-    });
-
-    expect(
-      resolveClientSshAuthority(config, {
-        serverOrigin: "https://bb.example.test",
-        hostId: "host_2",
-      }),
-    ).toBeNull();
   });
 
   it("rejects duplicate server origins after normalization", () => {

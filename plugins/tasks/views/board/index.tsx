@@ -11,12 +11,7 @@ import {
   type TaskStatus,
   type TaskThread,
 } from "../../shared/contract.js";
-import {
-  listAllTasks,
-  useTasksQuery,
-  useTasksRpc,
-  type TasksRpc,
-} from "../../shell/data.js";
+import { useTasksRpc } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import {
@@ -27,111 +22,16 @@ import {
   visibleBoardStatuses,
 } from "./drop-position.js";
 import { PriorityIcon, StatusIcon } from "./icons.js";
+import { EMPTY_META, useBoard, type BoardCardMeta } from "./board-data.js";
 import { STATUS_LABELS } from "../list/lib.js";
-import { Button } from "@bb/shared-ui/button";
-import { DelayedLoading } from "@bb/shared-ui/delayed-loading";
-import { Icon } from "@bb/shared-ui/icon";
-import { Skeleton } from "@bb/shared-ui/skeleton";
-import { cn } from "@bb/shared-ui/lib/utils";
+import { Button } from "@/components/ui/button";
+import { DelayedLoading } from "@/components/ui/delayed-loading";
+import { ActivityMotion } from "@/components/ui/activity-motion";
+import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
 
 const DRAG_THRESHOLD_PX = 5;
-
-interface BoardCardMeta {
-  workingThreads: TaskThread[];
-  attachmentCount: number;
-  subDone: number;
-  subTotal: number;
-}
-
-interface BoardData {
-  /** Top-level tasks in server order (status, then ascending position). */
-  tasks: Task[];
-  labelsById: Map<string, Label>;
-  metaByTaskId: Map<string, BoardCardMeta>;
-}
-
-const EMPTY_META: BoardCardMeta = {
-  workingThreads: [],
-  attachmentCount: 0,
-  subDone: 0,
-  subTotal: 0,
-};
-
-async function fetchBoard(
-  rpc: TasksRpc,
-  projectId: string,
-): Promise<BoardData> {
-  const tasks = await listAllTasks(rpc, { projectId });
-  const topLevel = tasks.filter((task) => task.parentTaskId === null);
-
-  // Everything below decorates cards; a failure hides chips, never the board.
-  const labels = await rpc.call("listLabels", { projectId }).then(
-    (result) => result.labels,
-    () => [],
-  );
-  const subProgress = new Map<string, { done: number; total: number }>();
-  for (const task of tasks) {
-    if (task.parentTaskId === null) continue;
-    const entry = subProgress.get(task.parentTaskId) ?? { done: 0, total: 0 };
-    entry.total += 1;
-    if (task.status === "done") entry.done += 1;
-    subProgress.set(task.parentTaskId, entry);
-  }
-  const activeTaskIds = await listAllTasks(rpc, {
-    projectId,
-    activeOnly: true,
-  }).then(
-    (result) => new Set(result.map((task) => task.id)),
-    () => new Set<string>(),
-  );
-  const workingByTaskId = new Map<string, TaskThread[]>();
-  await Promise.all(
-    topLevel
-      .filter((task) => activeTaskIds.has(task.id))
-      .map(async (task) => {
-        const threads = await rpc
-          .call("listTaskThreads", { taskId: task.id })
-          .then(
-            (result) => result.taskThreads,
-            () => [],
-          );
-        workingByTaskId.set(
-          task.id,
-          threads.filter(
-            (thread) =>
-              thread.liveStatus === "working" ||
-              thread.liveStatus === "starting",
-          ),
-        );
-      }),
-  );
-  const attachmentCounts = new Map<string, number>();
-  await Promise.all(
-    topLevel.map(async (task) => {
-      const count = await rpc.call("listAttachments", { taskId: task.id }).then(
-        (result) => result.attachments.length,
-        () => 0,
-      );
-      attachmentCounts.set(task.id, count);
-    }),
-  );
-
-  return {
-    tasks: topLevel,
-    labelsById: new Map(labels.map((label) => [label.id, label])),
-    metaByTaskId: new Map(
-      topLevel.map((task) => [
-        task.id,
-        {
-          workingThreads: workingByTaskId.get(task.id) ?? [],
-          attachmentCount: attachmentCounts.get(task.id) ?? 0,
-          subDone: subProgress.get(task.id)?.done ?? 0,
-          subTotal: subProgress.get(task.id)?.total ?? 0,
-        },
-      ]),
-    ),
-  };
-}
 
 type ColumnMap = Record<TaskStatus, Task[]>;
 
@@ -163,9 +63,10 @@ function WorkingAgentsChip({ threads }: { threads: TaskThread[] }) {
   if (threads.length === 0) return null;
   return (
     <span className="flex min-w-0 items-center gap-1 font-medium text-success">
-      <span
+      <ActivityMotion
+        motion="pulse"
         aria-hidden
-        className="size-1.5 shrink-0 animate-pulse rounded-full bg-success"
+        className="size-1.5 shrink-0 rounded-full bg-success"
       />
       <span className="truncate">
         {threads.length === 1
@@ -281,14 +182,8 @@ interface BoardViewProps {
 export function BoardView({ projectId }: BoardViewProps) {
   const rpc = useTasksRpc();
   const navigation = useTasksNavigation();
-  const board = useTasksQuery(
-    (queryRpc) => fetchBoard(queryRpc, projectId),
-    ["tasks:changed", "projects:changed", "threads:changed"],
-    [projectId],
-  );
+  const board = useBoard(projectId);
 
-  // Local column state renders instantly on drop; realtime refetches replace
-  // it with the server's authoritative fractional-position order.
   const [columns, setColumns] = useState<ColumnMap | undefined>(undefined);
   useEffect(() => {
     setColumns(undefined);
@@ -315,8 +210,6 @@ export function BoardView({ projectId }: BoardViewProps) {
   ): { status: TaskStatus; index: number } | null => {
     const current = columnsRef.current;
     if (!current) return null;
-    // Each column's drop zone is its full-height strip of the board, so a
-    // pointer below a short column's last card still targets that column.
     const boardRect = boardRef.current?.getBoundingClientRect();
     if (
       boardRect &&
@@ -345,6 +238,11 @@ export function BoardView({ projectId }: BoardViewProps) {
     return null;
   };
 
+  const restoreColumns = () => {
+    if (board.data) setColumns(groupColumns(board.data.tasks));
+    board.refresh();
+  };
+
   const commitDrop = (
     taskId: string,
     toStatus: TaskStatus,
@@ -366,12 +264,9 @@ export function BoardView({ projectId }: BoardViewProps) {
         afterTaskId: neighbors.afterTaskId,
         authorName: "You",
       })
-      .then(
-        (result) => {
-          if (!result.ok) board.refresh();
-        },
-        () => board.refresh(),
-      );
+      .then((result) => {
+        if (!result.ok) restoreColumns();
+      }, restoreColumns);
   };
 
   const handleCardPointerDown = (
@@ -432,7 +327,6 @@ export function BoardView({ projectId }: BoardViewProps) {
         if (target) commitDrop(task.id, target.status, target.index);
       }
       setDrag(null);
-      // The click event fires right after pointerup; swallow that one only.
       suppressClickRef.current = true;
       setTimeout(() => {
         suppressClickRef.current = false;
@@ -482,8 +376,6 @@ export function BoardView({ projectId }: BoardViewProps) {
   const renderColumn = (status: TaskStatus) => {
     const cards = columns[status];
     const isDragOver = drag !== null && drag.overStatus === status;
-    // The dragged card stays in place (dimmed), so the insertion indicator is
-    // positioned among the remaining cards.
     const remaining = drag
       ? cards.filter((task) => task.id !== drag.taskId)
       : cards;

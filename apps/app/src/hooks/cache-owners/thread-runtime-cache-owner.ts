@@ -1,26 +1,37 @@
-import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import { cancelOptimisticQueries } from "./optimistic-query-cancellation";
+import {
+  beginThreadEntityPrediction,
+  getThreadEntity,
+  patchThreadEntity,
+  type ThreadEntityPrediction,
+} from "./thread-entity-store";
+import type { QueryClient } from "@tanstack/react-query";
 import { nanoid } from "nanoid";
 import type {
+  Environment,
   PromptHistoryEntry,
   ResolvedThreadExecutionOptions,
-  ThreadListEntry,
   ThreadQueuedMessage,
   ThreadWithRuntime,
 } from "@bb/domain";
 import type {
   CreateQueuedMessageRequest,
   PromptHistoryResponse,
+  SendMessageResponse,
+  SendQueuedMessageResponse,
   SendQueuedMessageMode,
   ThreadQueuedMessageListResponse,
   ThreadResponse,
-  ThreadSearchResponse,
   ThreadTimelineResponse,
   TimelineConversationAttachments,
   TimelineRow,
   UpdateQueuedMessageRequest,
 } from "@bb/server-contract";
 import type { AppCreateThreadRequest } from "@bb/client-core";
-import { OPTIMISTIC_TIMELINE_ROW_ID_PREFIX } from "@bb/client-core";
+import {
+  OPTIMISTIC_TIMELINE_ROW_ID_PREFIX,
+  shouldQueueFollowUpMessage,
+} from "@bb/client-core";
 import { collectPromptAttachments } from "@/lib/prompt-attachments";
 import { prependPromptHistoryEntry } from "@/lib/prompt-history";
 import {
@@ -32,23 +43,17 @@ import {
 import type { SendThreadMessageMutationRequest } from "../mutations/mutation-request-types";
 import {
   insertOptimisticTimelineRow,
+  insertOptimisticTimelineRowUnlessDelivered,
   optimisticallyInsertThread,
   removeOptimisticTimelineRow,
-  applyToCachedThreadListsAndSidebarNavigation,
-  updateCachedThread,
 } from "./query-cache";
 import {
-  applyToCachedThreadLists,
-  getCachedThreadLists,
-  type ThreadListCacheData,
-} from "./thread-list-cache-data";
-import {
+  environmentQueryKey,
   projectPromptHistoryQueryKey,
   projectSourceBranchesQueryKeyPrefix,
   threadPromptHistoryQueryKey,
   threadQueryKey,
   threadQueuedMessagesQueryKey,
-  threadSearchQueryKeyPrefix,
   threadsQueryKey,
   threadTimelineQueryKeyPrefix,
   threadTimelineTurnSummaryDetailsQueryKeyPrefix,
@@ -61,16 +66,19 @@ import {
   invalidateThreadQueueQueries,
   markThreadAcceptedMessageQueriesStale,
   invalidateThreadQueuedMessageSendQueries,
-  invalidateThreadStopQueries,
+  invalidateThreadListQueries,
   refetchThreadListsAfterComposerThreadCreate,
 } from "./mutation-cache-effects";
+import { readThreadBack } from "./thread-read-back";
 
 interface ThreadIdCacheArgs {
   queryClient: QueryClient;
   threadId: string;
 }
 
-type ThreadBannerActivityKind = "goal" | "plan";
+interface PrefetchThreadQueuedMessagesArgs extends ThreadIdCacheArgs {
+  load: (signal: AbortSignal) => Promise<ThreadQueuedMessageListResponse>;
+}
 
 interface BeginCreateThreadTransactionArgs {
   queryClient: QueryClient;
@@ -78,7 +86,9 @@ interface BeginCreateThreadTransactionArgs {
 
 interface CreateThreadSuccessArgs {
   queryClient: QueryClient;
-  request: AppCreateThreadRequest;
+  request: Pick<AppCreateThreadRequest, "input" | "projectId"> & {
+    environment: AppCreateThreadRequest["environment"] | null;
+  };
   thread: ThreadResponse;
 }
 
@@ -89,11 +99,6 @@ interface SendThreadMessageTransactionArgs {
 
 interface CreateQueuedMessageRequestWithThreadId extends CreateQueuedMessageRequest {
   id: string;
-}
-
-interface CreateQueuedMessageTransactionArgs {
-  queryClient: QueryClient;
-  request: CreateQueuedMessageRequestWithThreadId;
 }
 
 interface UpdateQueuedMessageRequestWithThreadId extends UpdateQueuedMessageRequest {
@@ -137,15 +142,16 @@ interface RollbackSendThreadMessageTransactionArgs {
   transaction: SendThreadMessageTransaction | undefined;
 }
 
-interface RollbackCreateQueuedMessageTransactionArgs {
-  queryClient: QueryClient;
-  request: CreateQueuedMessageRequestWithThreadId;
-  transaction: CreateQueuedMessageTransaction | undefined;
-}
-
 interface RollbackRemoveQueuedMessageTransactionArgs {
   queryClient: QueryClient;
   request: RemoveQueuedMessageRequest;
+  transaction: RemoveQueuedMessageTransaction | undefined;
+}
+
+interface ApplyQueuedMessageSendResultArgs {
+  queryClient: QueryClient;
+  request: SendQueuedMessageRequest;
+  result: SendQueuedMessageResponse;
   transaction: RemoveQueuedMessageTransaction | undefined;
 }
 
@@ -153,14 +159,14 @@ interface ApplySendThreadMessageSuccessArgs {
   queryClient: QueryClient;
   realtimeConnected: boolean;
   request: SendThreadMessageMutationRequest;
+  result: SendMessageResponse;
   transaction: SendThreadMessageTransaction | undefined;
 }
 
-interface QueuedMessageSuccessArgs {
+interface QueuedMessageResultArgs {
   queryClient: QueryClient;
   queuedMessage: ThreadQueuedMessage;
   threadId: string;
-  transaction: CreateQueuedMessageTransaction | undefined;
 }
 
 interface ReorderQueuedMessageRequest extends QueuedMessageReorderRequest {
@@ -188,16 +194,10 @@ interface RollbackQueuedMessageTransactionArgs {
   transaction: ReorderQueuedMessageTransaction | undefined;
 }
 
-interface ApplyQueuedMessageReorderResultArgs {
+interface ApplyQueuedMessagesResultArgs {
   queryClient: QueryClient;
   queuedMessages: ThreadQueuedMessageListResponse;
-  request: ReorderQueuedMessageRequest;
-}
-
-interface ApplyQueuedMessageGroupBoundaryResultArgs {
-  queryClient: QueryClient;
-  queuedMessages: ThreadQueuedMessageListResponse;
-  request: SetQueuedMessageGroupBoundaryRequest;
+  request: Pick<ReorderQueuedMessageRequest, "id">;
 }
 
 interface StopThreadTransactionArgs extends ThreadIdCacheArgs {
@@ -208,19 +208,10 @@ interface RollbackStopThreadTransactionArgs extends ThreadIdCacheArgs {
   transaction: StopThreadTransaction | undefined;
 }
 
-interface ThreadListSnapshotEntry {
-  data: ThreadListCacheData;
-  queryKey: QueryKey;
-}
-
-type ThreadListSnapshot = ThreadListSnapshotEntry[];
-
 interface BuildAcceptedPromptHistoryEntryArgs {
   createdAt: number;
   input: PromptHistoryEntry["input"];
 }
-
-interface ApplyOptimisticStopRequestArgs extends StopThreadTransactionArgs {}
 
 interface BuildOptimisticUserMessageRowParams {
   createdAt: number;
@@ -233,7 +224,7 @@ interface BuildOptimisticUserMessageRowParams {
 interface BuildOptimisticQueuedMessageParams {
   createdAt: number;
   queryClient: QueryClient;
-  request: CreateQueuedMessageRequestWithThreadId;
+  request: CreateQueuedMessageRequestWithThreadId & { sendAt?: number };
 }
 
 type OptimisticTurnRequestKind = "message" | "steer";
@@ -247,13 +238,14 @@ interface SendThreadMessageAcceptedTurnTransaction {
   kind: "accepted-turn";
   optimisticCreatedAt: number;
   optimisticRowId: string;
-  previousThread: ThreadResponse | undefined;
+  prediction: ThreadEntityPrediction;
 }
 
 interface SendThreadMessageQueuedTransaction {
   kind: "queued-message";
+  optimisticCreatedAt: number;
   optimisticQueuedMessageId: string;
-  previousQueuedMessages: ThreadQueuedMessageListResponse | undefined;
+  previousThreadStatus: ThreadWithRuntime["status"] | null;
 }
 
 export type SendThreadMessageTransaction =
@@ -264,9 +256,9 @@ export interface ReorderQueuedMessageTransaction {
   previousQueuedMessages: ThreadQueuedMessageListResponse | undefined;
 }
 
-export interface CreateQueuedMessageTransaction {
+interface OptimisticQueuedMessageInsertion {
+  optimisticCreatedAt: number;
   optimisticQueuedMessageId: string;
-  previousQueuedMessages: ThreadQueuedMessageListResponse | undefined;
 }
 
 export interface UpdateQueuedMessageTransaction {
@@ -275,14 +267,15 @@ export interface UpdateQueuedMessageTransaction {
 }
 
 export interface RemoveQueuedMessageTransaction {
+  optimisticCreatedAt: number | null;
+  optimisticQueueDataUpdateCount: number;
   optimisticRowId: string | null;
+  prediction: ThreadEntityPrediction | null;
   previousQueuedMessages: ThreadQueuedMessageListResponse | undefined;
-  previousThread: ThreadResponse | undefined;
 }
 
 export interface StopThreadTransaction {
-  previousThread: ThreadResponse | undefined;
-  previousThreadLists: ThreadListSnapshot;
+  prediction: ThreadEntityPrediction;
 }
 
 function buildAcceptedPromptHistoryEntry({
@@ -293,16 +286,6 @@ function buildAcceptedPromptHistoryEntry({
     id: `optimistic-prompt-history:${nanoid()}`,
     createdAt,
     input,
-  };
-}
-
-function buildQueuedPromptHistoryEntry(
-  queuedMessage: ThreadQueuedMessage,
-): PromptHistoryEntry {
-  return {
-    id: `queued-message:${queuedMessage.id}`,
-    createdAt: queuedMessage.createdAt,
-    input: queuedMessage.content,
   };
 }
 
@@ -388,9 +371,18 @@ function buildOptimisticQueuedMessage({
     queryClient,
     request.id,
   );
+  const scheduledSendAt =
+    request.sendAt !== undefined && request.sendAt > createdAt
+      ? request.sendAt
+      : null;
 
   return {
     id: `optimistic-queued-${nanoid()}`,
+    origin: null,
+    originPluginId: null,
+    initiator: "user",
+    senderThreadId: null,
+    threadId: request.id,
     content: request.input,
     model: request.model ?? defaultExecutionOptions?.model ?? "pending",
     reasoningLevel:
@@ -404,6 +396,13 @@ function buildOptimisticQueuedMessage({
     serviceTier:
       request.serviceTier ?? defaultExecutionOptions?.serviceTier ?? "default",
     groupWithNext: false,
+    sendAt: scheduledSendAt,
+    state: scheduledSendAt === null ? "queued" : "scheduled",
+    waitingOn: scheduledSendAt === null ? null : { kind: "time" },
+    failureReason: null,
+    payload: { kind: "inline" },
+    systemNotice: null,
+    editable: true,
     createdAt,
     updatedAt: createdAt,
   };
@@ -412,12 +411,14 @@ function buildOptimisticQueuedMessage({
 function insertOptimisticQueuedMessage({
   queryClient,
   request,
-}: CreateQueuedMessageTransactionArgs): CreateQueuedMessageTransaction {
+}: {
+  queryClient: QueryClient;
+  request: CreateQueuedMessageRequestWithThreadId & { sendAt?: number };
+}): OptimisticQueuedMessageInsertion {
   const queryKey = threadQueuedMessagesQueryKey(request.id);
-  const previousQueuedMessages =
-    queryClient.getQueryData<ThreadQueuedMessageListResponse>(queryKey);
+  const optimisticCreatedAt = Date.now();
   const optimisticQueuedMessage = buildOptimisticQueuedMessage({
-    createdAt: Date.now(),
+    createdAt: optimisticCreatedAt,
     queryClient,
     request,
   });
@@ -431,23 +432,99 @@ function insertOptimisticQueuedMessage({
   );
 
   return {
+    optimisticCreatedAt,
     optimisticQueuedMessageId: optimisticQueuedMessage.id,
-    previousQueuedMessages,
   };
 }
 
-function restoreQueuedMessageSnapshot({
+function restoreQueuedMessageSnapshotIfUnchanged({
+  optimisticQueueDataUpdateCount,
   previousQueuedMessages,
   queryClient,
   threadId,
 }: {
+  optimisticQueueDataUpdateCount: number;
   previousQueuedMessages: ThreadQueuedMessageListResponse | undefined;
   queryClient: QueryClient;
+  threadId: string;
+}): boolean {
+  const queryKey = threadQueuedMessagesQueryKey(threadId);
+  if (
+    queryClient.getQueryState(queryKey)?.dataUpdateCount !==
+    optimisticQueueDataUpdateCount
+  ) {
+    return false;
+  }
+  queryClient.setQueryData<ThreadQueuedMessageListResponse>(
+    queryKey,
+    previousQueuedMessages ?? [],
+  );
+  return true;
+}
+
+function removeOptimisticQueuedMessage(
+  queryClient: QueryClient,
+  threadId: string,
+  optimisticQueuedMessageId: string,
+): boolean {
+  let removed = false;
+  queryClient.setQueryData<ThreadQueuedMessageListResponse>(
+    threadQueuedMessagesQueryKey(threadId),
+    (currentQueuedMessages) => {
+      if (!currentQueuedMessages) return currentQueuedMessages;
+      const nextQueuedMessages = currentQueuedMessages.filter(
+        (queuedMessage) => queuedMessage.id !== optimisticQueuedMessageId,
+      );
+      removed = nextQueuedMessages.length !== currentQueuedMessages.length;
+      return removed ? nextQueuedMessages : currentQueuedMessages;
+    },
+  );
+  return removed;
+}
+
+function reconcileAuthoritativeQueuedMessage({
+  insertWhenMissing,
+  optimisticQueuedMessageId,
+  queryClient,
+  queuedMessage,
+  threadId,
+}: {
+  insertWhenMissing: boolean;
+  optimisticQueuedMessageId: string | null;
+  queryClient: QueryClient;
+  queuedMessage: ThreadQueuedMessage;
   threadId: string;
 }): void {
   queryClient.setQueryData<ThreadQueuedMessageListResponse>(
     threadQueuedMessagesQueryKey(threadId),
-    previousQueuedMessages ?? [],
+    (currentQueuedMessages) => {
+      if (!currentQueuedMessages) {
+        return insertWhenMissing ? [queuedMessage] : currentQueuedMessages;
+      }
+      const authoritativeIndex = currentQueuedMessages.findIndex(
+        (currentQueuedMessage) => currentQueuedMessage.id === queuedMessage.id,
+      );
+      if (authoritativeIndex !== -1) {
+        const nextQueuedMessages = [...currentQueuedMessages];
+        nextQueuedMessages[authoritativeIndex] = queuedMessage;
+        return nextQueuedMessages;
+      }
+      const optimisticIndex =
+        optimisticQueuedMessageId === null
+          ? -1
+          : currentQueuedMessages.findIndex(
+              (currentQueuedMessage) =>
+                currentQueuedMessage.id === optimisticQueuedMessageId,
+            );
+      if (optimisticIndex !== -1) {
+        const nextQueuedMessages = [...currentQueuedMessages];
+        nextQueuedMessages[optimisticIndex] = queuedMessage;
+        return nextQueuedMessages;
+      }
+      return insertWhenMissing
+        ? [...currentQueuedMessages, queuedMessage]
+        : currentQueuedMessages;
+    },
   );
 }
 
@@ -469,9 +546,12 @@ function removeCachedQueuedMessage({
   );
 
   return {
+    optimisticCreatedAt: null,
+    optimisticQueueDataUpdateCount:
+      queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0,
     optimisticRowId: null,
+    prediction: null,
     previousQueuedMessages,
-    previousThread: undefined,
   };
 }
 
@@ -497,25 +577,15 @@ function prependThreadPromptHistory(
   );
 }
 
-function hasUnmanagedCheckoutIntent(request: AppCreateThreadRequest): boolean {
+function hasUnmanagedCheckoutIntent(
+  request: CreateThreadSuccessArgs["request"],
+): boolean {
   return (
+    request.environment !== null &&
     request.environment.type === "host" &&
     request.environment.workspace.type === "unmanaged" &&
     request.environment.workspace.branch !== undefined
   );
-}
-
-function snapshotThreadLists(queryClient: QueryClient): ThreadListSnapshot {
-  return getCachedThreadLists(queryClient, { queryKey: threadsQueryKey() });
-}
-
-function restoreThreadLists(
-  queryClient: QueryClient,
-  threadLists: ThreadListSnapshot,
-): void {
-  for (const { queryKey, data } of threadLists) {
-    queryClient.setQueryData(queryKey, data);
-  }
 }
 
 function optimisticTurnRequestKind({
@@ -525,17 +595,25 @@ function optimisticTurnRequestKind({
   if (mode === "steer" || mode === "steer-if-active") {
     return "steer";
   }
-  if (mode === "auto" && threadStatus === "active") {
+  if (
+    (mode === "auto" || mode === "steer-if-supported") &&
+    threadStatus === "active"
+  ) {
     return "steer";
   }
   return "message";
 }
 
-function requestWillQueueForActiveThread(
+function requestWillOptimisticallyQueue(
   request: SendThreadMessageMutationRequest,
   thread: ThreadWithRuntime | undefined,
 ): boolean {
-  return request.mode === "queue-if-active" && thread?.status === "active";
+  return (
+    (request.sendAt !== undefined && request.sendAt > Date.now()) ||
+    (request.mode === "queue-if-active" &&
+      thread !== undefined &&
+      shouldQueueFollowUpMessage(thread.runtime.displayStatus))
+  );
 }
 
 function buildOptimisticUserMessageRow({
@@ -563,6 +641,7 @@ function buildOptimisticUserMessageRow({
           imageUrls: attachments.imageUrls ?? [],
           localImagePaths: attachments.localImagePaths ?? [],
           localFilePaths: attachments.localFilePaths ?? [],
+          localFileDetails: attachments.localFileDetails ?? [],
         }
       : null;
   return {
@@ -571,6 +650,7 @@ function buildOptimisticUserMessageRow({
     role: "user",
     threadId,
     turnId: null,
+    messageSeq: 0,
     sourceSeqStart: 0,
     sourceSeqEnd: 0,
     startedAt: createdAt,
@@ -590,7 +670,7 @@ function buildOptimisticUserMessageRow({
   };
 }
 
-function applyOptimisticAcceptedTurnThreadState({
+function predictAcceptedTurnThreadState({
   createdAt,
   queryClient,
   threadId,
@@ -598,77 +678,73 @@ function applyOptimisticAcceptedTurnThreadState({
   createdAt: number;
   queryClient: QueryClient;
   threadId: string;
-}): void {
-  updateCachedThread(queryClient, threadId, (thread) => ({
-    ...thread,
-    status: "active",
-    updatedAt: Math.max(thread.updatedAt, createdAt),
-    runtime: {
-      ...thread.runtime,
-      // Flip displayStatus so the working indicator mounts with the optimistic
-      // user-message row. Preserve host blockers because promoting them to
-      // "active" would misrepresent host readiness.
-      displayStatus:
-        thread.runtime.displayStatus === "host-reconnecting" ||
-        thread.runtime.displayStatus === "waiting-for-host"
-          ? thread.runtime.displayStatus
-          : "active",
-    },
-  }));
-}
-
-function applyOptimisticStopRequest({
-  queryClient,
-  requestedAt,
-  threadId,
-}: ApplyOptimisticStopRequestArgs): void {
-  updateCachedThread(queryClient, threadId, (thread) => ({
-    ...thread,
-    status: "stopping",
-    runtime: { ...thread.runtime, displayStatus: "stopping" },
-    updatedAt: Math.max(thread.updatedAt, requestedAt),
-  }));
-
-  applyToCachedThreadLists(queryClient, {
-    queryKey: threadsQueryKey(),
-    mapper: (list) =>
-      list.map((thread) =>
-        thread.id === threadId
-          ? {
-              ...thread,
-              status: "stopping",
-              runtime: { ...thread.runtime, displayStatus: "stopping" },
-              updatedAt: Math.max(thread.updatedAt, requestedAt),
-            }
-          : thread,
-      ),
+}): ThreadEntityPrediction {
+  return beginThreadEntityPrediction(queryClient, {
+    threadIds: [threadId],
+    update: (entity) => ({
+      ...entity,
+      thread: {
+        ...entity.thread,
+        status: "active",
+        updatedAt: Math.max(entity.thread.updatedAt ?? createdAt, createdAt),
+        ...(entity.thread.runtime && {
+          runtime: {
+            ...entity.thread.runtime,
+            displayStatus:
+              entity.thread.runtime.displayStatus === "waiting-for-host"
+                ? entity.thread.runtime.displayStatus
+                : "active",
+          },
+        }),
+      },
+    }),
   });
 }
 
-function clearThreadBannerActivity(
-  thread: ThreadListEntry,
+function removeOptimisticTimelineRowIfPresent(
+  queryClient: QueryClient,
   threadId: string,
-  kind: ThreadBannerActivityKind,
-): ThreadListEntry {
-  if (thread.id !== threadId) {
-    return thread;
-  }
-  return {
-    ...thread,
-    activity: {
-      ...thread.activity,
-      ...(kind === "plan"
-        ? { activePlanModeCount: 0 }
-        : { activeGoalCount: 0 }),
-    },
-  };
+  optimisticRowId: string,
+): boolean {
+  const wasPresent = queryClient
+    .getQueriesData<ThreadTimelineResponse>({
+      queryKey: threadTimelineQueryKeyPrefix(threadId),
+    })
+    .some(([, timeline]) =>
+      timeline?.rows.some((row) => row.id === optimisticRowId),
+    );
+  removeOptimisticTimelineRow(queryClient, threadId, optimisticRowId);
+  return wasPresent;
 }
 
-function applyAuthoritativeThreadBannerCancellation({
-  kind,
+function predictStopRequest({
+  queryClient,
+  requestedAt,
+  threadId,
+}: StopThreadTransactionArgs): ThreadEntityPrediction {
+  return beginThreadEntityPrediction(queryClient, {
+    threadIds: [threadId],
+    update: (entity) => ({
+      ...entity,
+      thread: {
+        ...entity.thread,
+        status: "stopping",
+        updatedAt: Math.max(
+          entity.thread.updatedAt ?? requestedAt,
+          requestedAt,
+        ),
+        ...(entity.thread.runtime && {
+          runtime: { ...entity.thread.runtime, displayStatus: "stopping" },
+        }),
+      },
+    }),
+  });
+}
+
+export function applyThreadPlanCancellationResult({
   queryClient,
   threadId,
-}: ThreadIdCacheArgs & { kind: ThreadBannerActivityKind }): void {
+}: ThreadIdCacheArgs): void {
   for (const [
     queryKey,
     timeline,
@@ -680,49 +756,32 @@ function applyAuthoritativeThreadBannerCancellation({
     }
     queryClient.setQueryData<ThreadTimelineResponse>(queryKey, {
       ...timeline,
-      ...(kind === "plan" ? { activePromptMode: null } : { goal: null }),
+      activePromptMode: null,
     });
   }
 
-  applyToCachedThreadListsAndSidebarNavigation(queryClient, (threads) =>
-    threads.map((thread) => clearThreadBannerActivity(thread, threadId, kind)),
-  );
-
-  queryClient.setQueriesData<ThreadSearchResponse>(
-    { queryKey: threadSearchQueryKeyPrefix() },
-    (response) => {
-      if (!response) {
-        return response;
-      }
-      const mapGroup = (group: ThreadSearchResponse["active"]) => ({
-        ...group,
-        results: group.results.map((result) => ({
-          ...result,
-          thread: clearThreadBannerActivity(result.thread, threadId, kind),
-        })),
-      });
-      return {
-        active: mapGroup(response.active),
-        archived: mapGroup(response.archived),
-      };
-    },
-  );
-}
-
-export function applyThreadPlanCancellationResult(
-  args: ThreadIdCacheArgs,
-): void {
-  applyAuthoritativeThreadBannerCancellation({ ...args, kind: "plan" });
-}
-
-export function applyThreadGoalClearResult(args: ThreadIdCacheArgs): void {
-  applyAuthoritativeThreadBannerCancellation({ ...args, kind: "goal" });
+  const activity = getThreadEntity(queryClient, threadId)?.list?.activity;
+  if (activity !== undefined)
+    patchThreadEntity(queryClient, threadId, {
+      activity: { ...activity, activePlanModeCount: 0 },
+    });
 }
 
 export async function beginCreateThreadTransaction({
   queryClient,
 }: BeginCreateThreadTransactionArgs): Promise<void> {
-  await queryClient.cancelQueries({ queryKey: threadsQueryKey() });
+  await cancelOptimisticQueries(queryClient, { queryKey: threadsQueryKey() });
+}
+
+export function prefetchThreadQueuedMessages({
+  load,
+  queryClient,
+  threadId,
+}: PrefetchThreadQueuedMessagesArgs): Promise<void> {
+  return queryClient.prefetchQuery<ThreadQueuedMessageListResponse>({
+    queryKey: threadQueuedMessagesQueryKey(threadId),
+    queryFn: ({ signal }) => load(signal),
+  });
 }
 
 export function applyCreateThreadResult({
@@ -731,21 +790,44 @@ export function applyCreateThreadResult({
   thread,
 }: CreateThreadSuccessArgs): void {
   queryClient.setQueryData<ThreadResponse>(threadQueryKey(thread.id), thread);
-  optimisticallyInsertThread(queryClient, thread);
-  prependProjectPromptHistory(
+  const environmentId =
+    request.environment?.type === "reuse"
+      ? request.environment.environmentId
+      : thread.environmentId;
+  const cachedHostId =
+    environmentId === null
+      ? null
+      : (queryClient.getQueryData<Environment>(
+          environmentQueryKey(environmentId),
+        )?.hostId ?? null);
+  const selectedHostId =
+    request.environment?.type === "provider" &&
+    request.environment.machine?.type === "existing"
+      ? request.environment.machine.hostId
+      : request.environment?.type === "host"
+        ? (request.environment.hostId ?? null)
+        : null;
+  optimisticallyInsertThread(
     queryClient,
-    request.projectId,
-    buildAcceptedPromptHistoryEntry({
-      createdAt: thread.createdAt,
-      input: request.input,
-    }),
+    thread,
+    cachedHostId ?? selectedHostId,
   );
+  if (request.input.length > 0) {
+    prependProjectPromptHistory(
+      queryClient,
+      request.projectId,
+      buildAcceptedPromptHistoryEntry({
+        createdAt: thread.createdAt,
+        input: request.input,
+      }),
+    );
+  }
   invalidateProjectPromptHistoryQueries({
     queryClient,
     projectId: request.projectId,
   });
   if (hasUnmanagedCheckoutIntent(request)) {
-    queryClient.invalidateQueries({
+    void queryClient.invalidateQueries({
       queryKey: projectSourceBranchesQueryKeyPrefix(request.projectId),
     });
   }
@@ -756,15 +838,24 @@ export async function beginSendThreadMessageTransaction({
   queryClient,
   request,
 }: SendThreadMessageTransactionArgs): Promise<SendThreadMessageTransaction> {
-  await queryClient.cancelQueries({ queryKey: threadQueryKey(request.id) });
+  await Promise.all([
+    cancelOptimisticQueries(queryClient, {
+      queryKey: threadQueryKey(request.id),
+    }),
+    cancelOptimisticQueries(queryClient, {
+      queryKey: threadTimelineQueryKeyPrefix(request.id),
+    }),
+    cancelOptimisticQueries(queryClient, {
+      queryKey: threadTimelineTurnSummaryDetailsQueryKeyPrefix(request.id),
+    }),
+  ]);
 
   const previousThread = queryClient.getQueryData<ThreadResponse>(
     threadQueryKey(request.id),
   );
-  if (requestWillQueueForActiveThread(request, previousThread)) {
-    const queryKey = threadQueuedMessagesQueryKey(request.id);
-    await queryClient.cancelQueries({
-      queryKey,
+  if (requestWillOptimisticallyQueue(request, previousThread)) {
+    await cancelOptimisticQueries(queryClient, {
+      queryKey: threadQueuedMessagesQueryKey(request.id),
     });
     const transaction = insertOptimisticQueuedMessage({
       queryClient,
@@ -772,21 +863,14 @@ export async function beginSendThreadMessageTransaction({
     });
     return {
       kind: "queued-message",
+      previousThreadStatus: previousThread?.status ?? null,
       ...transaction,
     };
   }
 
-  await Promise.all([
-    queryClient.cancelQueries({
-      queryKey: threadTimelineQueryKeyPrefix(request.id),
-    }),
-    queryClient.cancelQueries({
-      queryKey: threadTimelineTurnSummaryDetailsQueryKeyPrefix(request.id),
-    }),
-  ]);
   const optimisticCreatedAt = Date.now();
 
-  applyOptimisticAcceptedTurnThreadState({
+  const prediction = predictAcceptedTurnThreadState({
     createdAt: optimisticCreatedAt,
     queryClient,
     threadId: request.id,
@@ -803,9 +887,9 @@ export async function beginSendThreadMessageTransaction({
 
   return {
     kind: "accepted-turn",
-    previousThread,
     optimisticCreatedAt,
     optimisticRowId: optimisticRow.id,
+    prediction,
   };
 }
 
@@ -815,67 +899,103 @@ export function rollbackSendThreadMessageTransaction({
   transaction,
 }: RollbackSendThreadMessageTransactionArgs): void {
   if (transaction?.kind === "queued-message") {
-    restoreQueuedMessageSnapshot({
-      previousQueuedMessages: transaction.previousQueuedMessages,
+    removeOptimisticQueuedMessage(
       queryClient,
-      threadId: request.id,
-    });
+      request.id,
+      transaction.optimisticQueuedMessageId,
+    );
     return;
   }
   if (transaction?.kind !== "accepted-turn") {
     return;
   }
-  if (transaction.optimisticRowId) {
-    removeOptimisticTimelineRow(
-      queryClient,
-      request.id,
-      transaction.optimisticRowId,
-    );
-  }
-  if (!transaction?.previousThread) {
-    return;
-  }
-
-  queryClient.setQueryData<ThreadResponse>(
-    threadQueryKey(request.id),
-    transaction.previousThread,
+  removeOptimisticTimelineRow(
+    queryClient,
+    request.id,
+    transaction.optimisticRowId,
   );
+  transaction.prediction.fail();
 }
 
 export function applySendThreadMessageSuccess({
   queryClient,
   realtimeConnected,
   request,
+  result,
   transaction,
 }: ApplySendThreadMessageSuccessArgs): void {
-  if (transaction?.kind === "queued-message") {
-    // Queued prompts enter recall too; prepend locally instead of refetching.
+  const optimisticCreatedAt = transaction?.optimisticCreatedAt ?? Date.now();
+  if (result.delivery === "queued") {
+    const optimisticTimelineRowRemoved =
+      transaction?.kind === "accepted-turn"
+        ? removeOptimisticTimelineRowIfPresent(
+            queryClient,
+            request.id,
+            transaction.optimisticRowId,
+          )
+        : false;
+    reconcileAuthoritativeQueuedMessage({
+      insertWhenMissing:
+        transaction === undefined || optimisticTimelineRowRemoved,
+      optimisticQueuedMessageId:
+        transaction?.kind === "queued-message"
+          ? transaction.optimisticQueuedMessageId
+          : null,
+      queryClient,
+      queuedMessage: result.queuedMessage,
+      threadId: request.id,
+    });
+    if (transaction?.kind === "accepted-turn") transaction.prediction.fail();
     prependThreadPromptHistory(
       queryClient,
       request.id,
       buildAcceptedPromptHistoryEntry({
-        createdAt: Date.now(),
+        createdAt: optimisticCreatedAt,
         input: request.input,
       }),
     );
-    if (realtimeConnected) {
-      // Enqueuing does not write the thread record, and `queue-changed`
-      // refreshes prompt history; only the queue list needs a read to swap
-      // the optimistic row for the server row.
-      invalidateThreadQueuedMessageListQuery({
-        queryClient,
-        threadId: request.id,
-      });
-    } else {
-      invalidateThreadQueueQueries({ queryClient, threadId: request.id });
-    }
+    invalidateThreadQueueQueries({ queryClient, threadId: request.id });
     return;
   }
+
+  if (transaction?.kind === "queued-message") {
+    const optimisticQueuedMessageRemoved = removeOptimisticQueuedMessage(
+      queryClient,
+      request.id,
+      transaction.optimisticQueuedMessageId,
+    );
+    if (optimisticQueuedMessageRemoved) {
+      predictAcceptedTurnThreadState({
+        createdAt: optimisticCreatedAt,
+        queryClient,
+        threadId: request.id,
+      }).confirm([], readThreadBack(queryClient));
+      insertOptimisticTimelineRowUnlessDelivered({
+        messageSequence: result.messageSequence,
+        queryClient,
+        row: buildOptimisticUserMessageRow({
+          createdAt: optimisticCreatedAt,
+          input: request.input,
+          mode: request.mode,
+          threadId: request.id,
+          threadStatus: transaction.previousThreadStatus,
+        }),
+        threadId: request.id,
+      });
+    }
+    invalidateThreadQueuedMessageListQuery({
+      queryClient,
+      threadId: request.id,
+    });
+  }
+
+  if (transaction?.kind === "accepted-turn")
+    transaction.prediction.confirm([], readThreadBack(queryClient));
   prependThreadPromptHistory(
     queryClient,
     request.id,
     buildAcceptedPromptHistoryEntry({
-      createdAt: transaction?.optimisticCreatedAt ?? Date.now(),
+      createdAt: optimisticCreatedAt,
       input: request.input,
     }),
   );
@@ -889,83 +1009,12 @@ export function applySendThreadMessageSuccess({
   });
 }
 
-export async function beginCreateQueuedMessageTransaction({
-  queryClient,
-  request,
-}: CreateQueuedMessageTransactionArgs): Promise<CreateQueuedMessageTransaction> {
-  await queryClient.cancelQueries({
-    queryKey: threadQueuedMessagesQueryKey(request.id),
-  });
-  return insertOptimisticQueuedMessage({ queryClient, request });
-}
-
-export function rollbackCreateQueuedMessageTransaction({
-  queryClient,
-  request,
-  transaction,
-}: RollbackCreateQueuedMessageTransactionArgs): void {
-  if (!transaction) {
-    return;
-  }
-  restoreQueuedMessageSnapshot({
-    previousQueuedMessages: transaction.previousQueuedMessages,
-    queryClient,
-    threadId: request.id,
-  });
-}
-
-export function applyQueuedMessageCreateResult({
-  queryClient,
-  queuedMessage,
-  threadId,
-  transaction,
-}: QueuedMessageSuccessArgs): void {
-  queryClient.setQueryData<ThreadQueuedMessageListResponse>(
-    threadQueuedMessagesQueryKey(threadId),
-    (currentQueuedMessages) => {
-      if (!currentQueuedMessages) {
-        return [queuedMessage];
-      }
-      if (
-        currentQueuedMessages.some(
-          (currentQueuedMessage) =>
-            currentQueuedMessage.id === queuedMessage.id,
-        )
-      ) {
-        return currentQueuedMessages;
-      }
-
-      const optimisticQueuedMessageId =
-        transaction?.optimisticQueuedMessageId ?? null;
-      if (optimisticQueuedMessageId !== null) {
-        const optimisticIndex = currentQueuedMessages.findIndex(
-          (currentQueuedMessage) =>
-            currentQueuedMessage.id === optimisticQueuedMessageId,
-        );
-        if (optimisticIndex !== -1) {
-          const nextQueuedMessages = [...currentQueuedMessages];
-          nextQueuedMessages[optimisticIndex] = queuedMessage;
-          return nextQueuedMessages;
-        }
-      }
-
-      return [...currentQueuedMessages, queuedMessage];
-    },
-  );
-  prependThreadPromptHistory(
-    queryClient,
-    threadId,
-    buildQueuedPromptHistoryEntry(queuedMessage),
-  );
-  invalidateThreadQueueQueries({ queryClient, threadId });
-}
-
 export async function beginUpdateQueuedMessageTransaction({
   queryClient,
   request,
 }: UpdateQueuedMessageTransactionArgs): Promise<UpdateQueuedMessageTransaction> {
   const queryKey = threadQueuedMessagesQueryKey(request.id);
-  await queryClient.cancelQueries({ queryKey });
+  await cancelOptimisticQueries(queryClient, { queryKey });
   const previousQueuedMessage = queryClient
     .getQueryData<ThreadQueuedMessageListResponse>(queryKey)
     ?.find((queuedMessage) => queuedMessage.id === request.queuedMessageId);
@@ -979,7 +1028,13 @@ export async function beginUpdateQueuedMessageTransaction({
         queuedMessage.id === request.queuedMessageId
           ? {
               ...queuedMessage,
-              content: request.input,
+              content: request.input ?? queuedMessage.content,
+              model: request.model ?? queuedMessage.model,
+              permissionMode:
+                request.permissionMode ?? queuedMessage.permissionMode,
+              reasoningLevel:
+                request.reasoningLevel ?? queuedMessage.reasoningLevel,
+              serviceTier: request.serviceTier ?? queuedMessage.serviceTier,
               updatedAt: optimisticUpdatedAt ?? queuedMessage.updatedAt,
             }
           : queuedMessage,
@@ -1009,6 +1064,10 @@ export function rollbackUpdateQueuedMessageTransaction({
             ? {
                 ...queuedMessage,
                 content: previousQueuedMessage.content,
+                model: previousQueuedMessage.model,
+                permissionMode: previousQueuedMessage.permissionMode,
+                reasoningLevel: previousQueuedMessage.reasoningLevel,
+                serviceTier: previousQueuedMessage.serviceTier,
                 updatedAt: previousQueuedMessage.updatedAt,
               }
             : queuedMessage,
@@ -1022,7 +1081,7 @@ export function applyQueuedMessageUpdateResult({
   queryClient,
   queuedMessage,
   threadId,
-}: Omit<QueuedMessageSuccessArgs, "transaction">): void {
+}: QueuedMessageResultArgs): void {
   queryClient.setQueryData<ThreadQueuedMessageListResponse>(
     threadQueuedMessagesQueryKey(threadId),
     (currentQueuedMessages) =>
@@ -1039,7 +1098,7 @@ export async function beginRemoveQueuedMessageTransaction({
   queryClient,
   request,
 }: RemoveQueuedMessageTransactionArgs): Promise<RemoveQueuedMessageTransaction> {
-  await queryClient.cancelQueries({
+  await cancelOptimisticQueries(queryClient, {
     queryKey: threadQueuedMessagesQueryKey(request.id),
   });
   return removeCachedQueuedMessage({ queryClient, request });
@@ -1050,14 +1109,16 @@ export async function beginSendQueuedMessageTransaction({
   request,
 }: SendQueuedMessageTransactionArgs): Promise<RemoveQueuedMessageTransaction> {
   await Promise.all([
-    queryClient.cancelQueries({
+    cancelOptimisticQueries(queryClient, {
       queryKey: threadQueuedMessagesQueryKey(request.id),
     }),
-    queryClient.cancelQueries({ queryKey: threadQueryKey(request.id) }),
-    queryClient.cancelQueries({
+    cancelOptimisticQueries(queryClient, {
+      queryKey: threadQueryKey(request.id),
+    }),
+    cancelOptimisticQueries(queryClient, {
       queryKey: threadTimelineQueryKeyPrefix(request.id),
     }),
-    queryClient.cancelQueries({
+    cancelOptimisticQueries(queryClient, {
       queryKey: threadTimelineTurnSummaryDetailsQueryKeyPrefix(request.id),
     }),
   ]);
@@ -1084,26 +1145,33 @@ export async function beginSendQueuedMessageTransaction({
     (currentQueuedMessages) =>
       removeQueuedMessagesAndRepairGroupEdges(currentQueuedMessages, sendIds),
   );
+  const optimisticQueueDataUpdateCount =
+    queryClient.getQueryState(threadQueuedMessagesQueryKey(request.id))
+      ?.dataUpdateCount ?? 0;
 
   if (!queuedMessage) {
     return {
+      optimisticCreatedAt: null,
+      optimisticQueueDataUpdateCount,
       optimisticRowId: null,
+      prediction: null,
       previousQueuedMessages,
-      previousThread,
     };
   }
 
   const optimisticCreatedAt = Date.now();
-  applyOptimisticAcceptedTurnThreadState({
+  const prediction = predictAcceptedTurnThreadState({
     createdAt: optimisticCreatedAt,
     queryClient,
     threadId: request.id,
   });
   if (queuedMessageGroup.length > 1) {
     return {
+      optimisticCreatedAt,
+      optimisticQueueDataUpdateCount,
       optimisticRowId: null,
+      prediction,
       previousQueuedMessages,
-      previousThread,
     };
   }
   const optimisticRow = buildOptimisticUserMessageRow({
@@ -1116,9 +1184,11 @@ export async function beginSendQueuedMessageTransaction({
   insertOptimisticTimelineRow(queryClient, request.id, optimisticRow);
 
   return {
+    optimisticCreatedAt,
+    optimisticQueueDataUpdateCount,
     optimisticRowId: optimisticRow.id,
+    prediction,
     previousQueuedMessages,
-    previousThread,
   };
 }
 
@@ -1137,24 +1207,58 @@ export function rollbackRemoveQueuedMessageTransaction({
       transaction.optimisticRowId,
     );
   }
-  if (transaction.previousThread) {
-    queryClient.setQueryData<ThreadResponse>(
-      threadQueryKey(request.id),
-      transaction.previousThread,
-    );
-  }
-  restoreQueuedMessageSnapshot({
+  transaction.prediction?.fail();
+  const queueRestored = restoreQueuedMessageSnapshotIfUnchanged({
+    optimisticQueueDataUpdateCount: transaction.optimisticQueueDataUpdateCount,
     previousQueuedMessages: transaction.previousQueuedMessages,
     queryClient,
     threadId: request.id,
   });
+  if (!queueRestored) {
+    invalidateThreadQueueQueries({ queryClient, threadId: request.id });
+  }
 }
 
 export function applyQueuedMessageSendResult({
   queryClient,
-  threadId,
-}: ThreadIdCacheArgs): void {
-  invalidateThreadQueuedMessageSendQueries({ queryClient, threadId });
+  request,
+  result,
+  transaction,
+}: ApplyQueuedMessageSendResultArgs): void {
+  if (result.delivery === "queued") {
+    const optimisticQueueUnchanged =
+      transaction !== undefined &&
+      queryClient.getQueryState(threadQueuedMessagesQueryKey(request.id))
+        ?.dataUpdateCount === transaction.optimisticQueueDataUpdateCount;
+    if (optimisticQueueUnchanged && transaction !== undefined) {
+      restoreQueuedMessageSnapshotIfUnchanged({
+        optimisticQueueDataUpdateCount:
+          transaction.optimisticQueueDataUpdateCount,
+        previousQueuedMessages: transaction.previousQueuedMessages,
+        queryClient,
+        threadId: request.id,
+      });
+    }
+    reconcileAuthoritativeQueuedMessage({
+      insertWhenMissing: transaction === undefined || optimisticQueueUnchanged,
+      optimisticQueuedMessageId: null,
+      queryClient,
+      queuedMessage: result.queuedMessage,
+      threadId: request.id,
+    });
+    if (transaction !== undefined && transaction.optimisticRowId !== null) {
+      removeOptimisticTimelineRow(
+        queryClient,
+        request.id,
+        transaction.optimisticRowId,
+      );
+    }
+    transaction?.prediction?.fail();
+  } else transaction?.prediction?.confirm([], readThreadBack(queryClient));
+  invalidateThreadQueuedMessageSendQueries({
+    queryClient,
+    threadId: request.id,
+  });
 }
 
 export async function beginReorderQueuedMessageTransaction({
@@ -1165,11 +1269,6 @@ export async function beginReorderQueuedMessageTransaction({
   const previousQueuedMessages =
     queryClient.getQueryData<ThreadQueuedMessageListResponse>(queryKey);
 
-  // Apply the optimistic reorder synchronously — before awaiting cancelQueries
-  // — so the list re-renders in its new order within the same tick as the drop.
-  // If this write lands a microtask late (after the await), dnd-kit has already
-  // animated the dragged row back to its original slot, producing a visible
-  // snap-back before it settles into place.
   queryClient.setQueryData<ThreadQueuedMessageListResponse>(
     queryKey,
     (currentQueuedMessages) => {
@@ -1193,7 +1292,7 @@ export async function beginReorderQueuedMessageTransaction({
     },
   );
 
-  await queryClient.cancelQueries({ queryKey });
+  await cancelOptimisticQueries(queryClient, { queryKey });
 
   return { previousQueuedMessages };
 }
@@ -1215,11 +1314,11 @@ export function rollbackReorderQueuedMessageTransaction({
   });
 }
 
-export function applyQueuedMessageReorderResult({
+export function applyQueuedMessagesResult({
   queryClient,
   queuedMessages,
   request,
-}: ApplyQueuedMessageReorderResultArgs): void {
+}: ApplyQueuedMessagesResultArgs): void {
   queryClient.setQueryData<ThreadQueuedMessageListResponse>(
     threadQueuedMessagesQueryKey(request.id),
     queuedMessages,
@@ -1249,24 +1348,9 @@ export async function beginSetQueuedMessageGroupBoundaryTransaction({
         : currentQueuedMessages,
   );
 
-  await queryClient.cancelQueries({ queryKey });
+  await cancelOptimisticQueries(queryClient, { queryKey });
 
   return { previousQueuedMessages };
-}
-
-export function applyQueuedMessageGroupBoundaryResult({
-  queryClient,
-  queuedMessages,
-  request,
-}: ApplyQueuedMessageGroupBoundaryResultArgs): void {
-  queryClient.setQueryData<ThreadQueuedMessageListResponse>(
-    threadQueuedMessagesQueryKey(request.id),
-    queuedMessages,
-  );
-  invalidateThreadQueueQueries({
-    queryClient,
-    threadId: request.id,
-  });
 }
 
 export function applyQueuedMessageDeleteResult({
@@ -1276,52 +1360,25 @@ export function applyQueuedMessageDeleteResult({
   invalidateThreadQueueQueries({ queryClient, threadId });
 }
 
-export async function beginStopThreadTransaction({
-  queryClient,
-  requestedAt,
-  threadId,
-}: StopThreadTransactionArgs): Promise<StopThreadTransaction> {
-  await Promise.all([
-    queryClient.cancelQueries({ queryKey: threadQueryKey(threadId) }),
-    queryClient.cancelQueries({ queryKey: threadsQueryKey() }),
-  ]);
-
-  const previousThread = queryClient.getQueryData<ThreadResponse>(
-    threadQueryKey(threadId),
-  );
-  const previousThreadLists = snapshotThreadLists(queryClient);
-
-  applyOptimisticStopRequest({
-    queryClient,
-    requestedAt,
-    threadId,
-  });
-
-  return {
-    previousThread,
-    previousThreadLists,
-  };
+export async function beginStopThreadTransaction(
+  args: StopThreadTransactionArgs,
+): Promise<StopThreadTransaction> {
+  return { prediction: predictStopRequest(args) };
 }
 
 export function rollbackStopThreadTransaction({
-  queryClient,
-  threadId,
   transaction,
 }: RollbackStopThreadTransactionArgs): void {
-  if (!transaction) {
-    return;
-  }
-
-  queryClient.setQueryData(
-    threadQueryKey(threadId),
-    transaction.previousThread,
-  );
-  restoreThreadLists(queryClient, transaction.previousThreadLists);
+  transaction?.prediction.fail();
 }
 
 export function settleStopThreadTransaction({
   queryClient,
-  threadId,
-}: ThreadIdCacheArgs): void {
-  invalidateThreadStopQueries({ queryClient, threadId });
+  transaction,
+}: {
+  queryClient: QueryClient;
+  transaction?: StopThreadTransaction | undefined;
+}): void {
+  transaction?.prediction.confirm([], readThreadBack(queryClient));
+  invalidateThreadListQueries({ queryClient });
 }

@@ -1,27 +1,25 @@
+import { definePlugin } from "@get-bb/plugin-sdk/next";
+import { fileOpener, type FileOpenerProps } from "@get-bb/plugin-sdk/next/app";
 import { useEffect, useMemo, useState } from "react";
-import {
-  definePluginApp,
-  type PluginFileOpenerProps,
-} from "@get-bb/plugin-sdk/app";
-import { loadPdfBlob, resolvePdfReadTarget } from "./pdf-source.js";
+import { ActivityMotion } from "@/components/ui/activity-motion";
+import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
+import { loadPdfBlob, resolvePdfUrl } from "./pdf-source.js";
 
 type PreviewState =
   | { status: "loading" }
   | { status: "ready"; frameLoaded: boolean; url: string }
   | { status: "error"; message: string };
 
-function PdfFileOpener({
-  path,
-  source,
-  experimental_Original: Original,
-}: PluginFileOpenerProps) {
+function PdfFileOpener({ path, source, Original }: FileOpenerProps) {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [state, setState] = useState<PreviewState>({ status: "loading" });
-  const target = useMemo(
-    () => resolvePdfReadTarget(path, source),
+  const url = useMemo(
+    () => resolvePdfUrl(path, source),
+    // oxlint-disable-next-line react/exhaustive-deps
     [
       path,
       source.environmentId,
+      source.hostId,
       source.kind,
       source.projectId,
       source.threadId,
@@ -29,13 +27,13 @@ function PdfFileOpener({
   );
 
   useEffect(() => {
-    if (target === null) return;
+    if (url === null) return;
 
     const controller = new AbortController();
     let objectUrl: string | null = null;
     setState({ status: "loading" });
 
-    void loadPdfBlob(target, controller.signal)
+    void loadPdfBlob(url, controller.signal)
       .then((blob) => {
         if (controller.signal.aborted) return;
         objectUrl = URL.createObjectURL(blob);
@@ -53,9 +51,9 @@ function PdfFileOpener({
       controller.abort();
       if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
     };
-  }, [reloadNonce, target]);
+  }, [reloadNonce, url]);
 
-  if (target === null) return <Original />;
+  if (url === null) return <Original />;
 
   if (state.status === "error") {
     return (
@@ -83,7 +81,12 @@ function PdfFileOpener({
         role="status"
         aria-label={`Loading ${path}`}
       >
-        <span className="size-4 animate-spin rounded-full border-2 border-border border-t-foreground" />
+        <ActivityMotion
+          motion="spin"
+          icon="Spinner"
+          iconClassName="size-4"
+          aria-hidden
+        />
         Loading PDF…
       </div>
     );
@@ -97,7 +100,12 @@ function PdfFileOpener({
           role="status"
           aria-label={`Rendering ${path}`}
         >
-          <span className="size-4 animate-spin rounded-full border-2 border-border border-t-foreground" />
+          <ActivityMotion
+            motion="spin"
+            icon="Spinner"
+            iconClassName="size-4"
+            aria-hidden
+          />
           Rendering PDF…
         </div>
       )}
@@ -123,11 +131,15 @@ function PdfFileOpener({
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.fileOpener({
-    id: "pdf",
-    title: "PDF viewer",
-    extensions: ["pdf"],
-    component: PdfFileOpener,
-  });
+export default definePlugin({
+  runtime: "app",
+  inject: ["slots"],
+  apply(ctx) {
+    ctx.slots.register(fileOpener, {
+      id: "pdf",
+      title: "PDF viewer",
+      extensions: ["pdf"],
+      component: PdfFileOpener,
+    });
+  },
 });

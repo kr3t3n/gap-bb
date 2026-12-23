@@ -1,13 +1,13 @@
-import { getThread, listEvents } from "@bb/db";
+import { getThread, threadPruningCursors } from "@bb/db";
+import { eq } from "drizzle-orm";
 import { turnScope } from "@bb/domain";
 import { groupHostDaemonEvents } from "@bb/host-daemon-contract";
-import { describe, expect, it, vi } from "vitest";
-import { applyTurnCompletedEvent } from "../../src/internal/turn-completed-events.js";
-import {
-  pruneThreadEventHistory,
-  pruneThreadEventHistoryBestEffort,
-} from "../../src/services/system/event-pruning.js";
-import { buildThreadTimeline } from "../../src/services/threads/timeline.js";
+import { performance } from "node:perf_hooks";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { hasRootStoredTurnStarted } from "@bb/db";
+import { runThreadLifecycleTransaction } from "../../src/services/threads/lifecycle/run.js";
+import { pruneThreadEventHistoryBestEffort } from "../../src/services/system/event-pruning.js";
+import { buildThreadTimelineWithProfile } from "../../src/services/threads/timeline.js";
 import {
   createTestDaemonEventEnvelope,
   internalAuthHeaders,
@@ -21,6 +21,7 @@ import {
   seedThread,
 } from "../helpers/seed.js";
 import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 interface SeedNoiseRowsArgs {
   endingSequence: number;
@@ -88,6 +89,22 @@ function listEventSequencesForType(
         (args.itemId === undefined || event.itemId === args.itemId),
     )
     .map((event) => event.sequence);
+}
+
+function drainLivePruning(
+  deps: Parameters<typeof pruneThreadEventHistoryBestEffort>[0],
+  args: Parameters<typeof pruneThreadEventHistoryBestEffort>[1],
+) {
+  let totalRemoved = 0;
+  let passesSinceRemoval = 0;
+  for (let i = 0; i < 1000 && passesSinceRemoval < 256; i++) {
+    const result = pruneThreadEventHistoryBestEffort(deps, args);
+    if (result === null) throw new Error("Live cleanup failed");
+    expect(result.scanned).toBeLessThanOrEqual(32);
+    totalRemoved += result.totalRemoved;
+    passesSinceRemoval = result.totalRemoved > 0 ? 0 : passesSinceRemoval + 1;
+  }
+  return { totalRemoved };
 }
 
 function seedNoiseRows(
@@ -160,57 +177,8 @@ function seedResolvedAssistantMessage(
 }
 
 describe("thread event pruning", () => {
-  it("prunes idle-thread noise rows and resolved item deltas", async () => {
-    await withTestHarness(async (harness) => {
-      const host = seedHost(harness.deps);
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-      });
-      const thread = seedThread(harness.deps, {
-        projectId: project.id,
-        environmentId: environment.id,
-      });
-
-      seedNoiseRows(harness, {
-        threadId: thread.id,
-        endingSequence: 305,
-      });
-      seedResolvedAssistantMessage(harness, {
-        threadId: thread.id,
-        itemId: "msg-1",
-        deltaSequences: [306, 307, 308],
-        completedSequence: 309,
-      });
-
-      const result = pruneThreadEventHistory(harness.deps, {
-        mode: "idle",
-        threadId: thread.id,
-      });
-
-      expect(result).toMatchObject({
-        latestSequence: 309,
-        sequenceCutoff: 9,
-        removedAgePrunableEvents: 9,
-        removedResolvedItemDeltas: 2,
-        totalRemoved: 11,
-      });
-      expect(
-        listEventSequencesForType(harness, {
-          threadId: thread.id,
-          type: "thread/tokenUsage/updated",
-        }).at(0),
-      ).toBe(10);
-      expect(
-        listEventSequencesForType(harness, {
-          threadId: thread.id,
-          type: "item/agentMessage/delta",
-        }),
-      ).toEqual([306]);
-    });
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("preserves context window usage when idle pruning removes old context-usage rows", async () => {
@@ -245,28 +213,32 @@ describe("thread event pruning", () => {
         });
       }
 
-      const result = pruneThreadEventHistory(harness.deps, {
+      const result = drainLivePruning(harness.deps, {
         mode: "idle",
         threadId: thread.id,
       });
-      const timeline = buildThreadTimeline(harness.db, thread, {
+      const timeline = buildThreadTimelineWithProfile(harness.db, thread, {
+        completedTurnDisplay: "collapse",
         eventBudget: 1_000_000,
-        includeProviderUnhandledOperations: true,
+        includeClearedContextHistory: false,
+        includeDiagnosticOperations: true,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         maxInlineOutputChars: null,
-      maxSeq: 0,
+        maxSeq: 0,
         page: {
           kind: "latest",
           segmentLimit: Number.MAX_SAFE_INTEGER,
         },
-      });
+      }).response;
 
-      expect(result.removedAgePrunableEvents).toBe(4);
+      expect(result.totalRemoved).toBe(303);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
           type: "thread/contextWindowUsage/updated",
-        }).slice(0, 3),
-      ).toEqual([1, 6, 7]);
+        }),
+      ).toEqual([1, 305]);
       expect(timeline.contextWindowUsage).toEqual({
         usedTokens: 305,
         modelContextWindow: 200_000,
@@ -324,21 +296,20 @@ describe("thread event pruning", () => {
         },
       });
 
-      applyTurnCompletedEvent(harness.deps, {
-        type: "turn/completed",
-        threadId: thread.id,
-        providerThreadId: "provider-thread-1",
-        scope: turnScope("turn-1"),
+      runThreadLifecycleTransaction(harness.deps, thread.id, {
+        type: "turn.completed",
+        turnId: "turn-1",
         status: "completed",
       });
 
       expect(getThread(harness.db, thread.id)?.status).toBe("idle");
+      drainLivePruning(harness.deps, { threadId: thread.id, mode: "idle" });
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
           type: "thread/tokenUsage/updated",
         }).at(0),
-      ).toBe(11);
+      ).toBe(305);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
@@ -386,21 +357,32 @@ describe("thread event pruning", () => {
         },
       });
 
-      const result = applyTurnCompletedEvent(harness.deps, {
-        type: "turn/completed",
+      const payload = {
+        type: "turn/completed" as const,
         threadId: thread.id,
         providerThreadId: "provider-thread-1",
         scope: turnScope("turn-1"),
-        status: "completed",
-      });
+        status: "completed" as const,
+      };
 
-      expect(result.isRootTurnCompletion).toBe(true);
-      expect(result.nextStatus).toBeNull();
+      expect(
+        hasRootStoredTurnStarted(harness.db, {
+          threadId: payload.threadId,
+          turnId: "turn-1",
+        }),
+      ).toBe(true);
+      expect(
+        runThreadLifecycleTransaction(harness.deps, payload.threadId, {
+          type: "turn.completed",
+          turnId: "turn-1",
+          status: payload.status,
+        }).statusChanged,
+      ).toBe(false);
       expect(getThread(harness.db, thread.id)?.status).toBe("idle");
     });
   });
 
-  it("prunes thread history on archive with the archived retention window", async () => {
+  it("prunes thread history on archive using the same usage retention rule", async () => {
     await withTestHarness(async (harness) => {
       const host = seedHost(harness.deps);
       const { project } = seedProjectWithSource(harness.deps, {
@@ -428,7 +410,7 @@ describe("thread event pruning", () => {
       });
 
       const response = await harness.app.request(
-        `/api/v1/threads/${thread.id}/archive`,
+        `/api/v1/threads/${thread.id}/archive-all`,
         {
           method: "POST",
         },
@@ -437,17 +419,73 @@ describe("thread event pruning", () => {
       expect(response.status).toBe(200);
       expect(getThread(harness.db, thread.id)?.archivedAt).toBeTypeOf("number");
       expect(
+        harness.db
+          .select()
+          .from(threadPruningCursors)
+          .where(eq(threadPruningCursors.scope, thread.id))
+          .all(),
+      ).toEqual([]);
+      drainLivePruning(harness.deps, { threadId: thread.id, mode: "archived" });
+      expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
           type: "thread/tokenUsage/updated",
         }).at(0),
-      ).toBe(14);
+      ).toBe(130);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
           type: "item/agentMessage/delta",
         }),
       ).toEqual([131]);
+    });
+  });
+
+  it("reports a live advance's bounded work without notifying viewers", async () => {
+    await withTestHarness(async (harness) => {
+      const host = seedHost(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+      });
+      for (let sequence = 1; sequence <= 100; sequence++)
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          providerThreadId: "provider-thread",
+          sequence,
+          scope: turnScope("turn"),
+          type: "provider/rateLimits/updated",
+          itemId: null,
+          itemKind: null,
+          data: {},
+        });
+      vi.spyOn(performance, "now").mockReturnValue(0);
+      const notify = vi
+        .spyOn(harness.deps.hub, "notifyThread")
+        .mockImplementation(() => {});
+      const first = pruneThreadEventHistoryBestEffort(harness.deps, {
+        threadId: thread.id,
+        mode: "active",
+      });
+      expect(first).toMatchObject({
+        policy: "rate-limits",
+        scanned: 32,
+        totalRemoved: 32,
+      });
+      expect(notify).not.toHaveBeenCalled();
+      const second = pruneThreadEventHistoryBestEffort(harness.deps, {
+        threadId: thread.id,
+        mode: "active",
+      });
+      expect(second).toMatchObject({ policy: "usage", totalRemoved: 0 });
+      notify.mockRestore();
     });
   });
 
@@ -480,7 +518,6 @@ describe("thread event pruning", () => {
       expect(loggerWarn).toHaveBeenCalledWith(
         expect.objectContaining({
           err: expect.any(Error),
-          step: "get_latest_thread_sequence",
         }),
         "Failed to prune thread event history",
       );
@@ -513,10 +550,6 @@ describe("thread event pruning", () => {
         deltaSequences: [1_001, 1_002],
         completedSequence: 1_003,
       });
-      // The append validator requires `turn/started` to be stored before any
-      // turn-scoped event can be appended for that turn. Without this seed,
-      // the new `thread/tokenUsage/updated` event we POST below — which is
-      // turn-scoped on `turn-1` — gets a 409 from the validator.
       seedStoredEvent(harness.deps, {
         threadId: thread.id,
         scope: turnScope("turn-1"),
@@ -580,12 +613,16 @@ describe("thread event pruning", () => {
       });
 
       expect(response.status).toBe(200);
+      drainLivePruning(harness.deps, {
+        threadId: thread.id,
+        mode: "active",
+      });
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,
           type: "thread/tokenUsage/updated",
         }).at(0),
-      ).toBe(8);
+      ).toBe(1007);
       expect(
         listEventSequencesForType(harness, {
           threadId: thread.id,

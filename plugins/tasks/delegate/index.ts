@@ -1,4 +1,8 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import {
+  experimental_BbHttpError,
+  type BbPluginApi,
+  type PluginRpcHandlers,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type {
   Attachment,
@@ -10,17 +14,20 @@ import type {
   TaskThreadLiveStatus,
 } from "../db";
 import {
-  publishCommentsChanged,
-  publishTasksChanged,
+  invalidateComments,
+  invalidateTaskChanged,
+  invalidateThreads,
   type TasksApiStore,
 } from "../api";
 import {
   presetPermissionModeSchema,
-  type ThreadsChangedEvent,
+  presetReasoningLevelSchema,
+  presetServiceTierSchema,
 } from "../shared/contract";
+import { truncateToWidth } from "../shared/text-measure";
 import { delegationRpcContract } from "./contract";
 
-const MAX_DELEGATED_THREAD_TITLE_LENGTH = 120;
+const MAX_DELEGATED_THREAD_TITLE_WIDTH = 120;
 const SYSTEM_AUTHOR_NAME = "Tasks";
 const MANUAL_PRESET_NAME = "Attached";
 
@@ -28,17 +35,8 @@ const presetExecutionSchema = z
   .object({
     providerId: z.string().trim().min(1),
     model: z.string().trim().min(1),
-    reasoningLevel: z.enum([
-      "none",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "ultracode",
-      "max",
-      "ultra",
-    ]),
-    serviceTier: z.enum(["default", "fast"]).nullable(),
+    reasoningLevel: presetReasoningLevelSchema,
+    serviceTier: presetServiceTierSchema.nullable(),
     permissionMode: presetPermissionModeSchema,
   })
   .strict();
@@ -137,9 +135,9 @@ export function buildSeedPrompt(input: SeedPromptInput): string {
 }
 
 function delegatedThreadTitle(task: Task): string {
-  return `${task.key} · ${task.title}`.slice(
-    0,
-    MAX_DELEGATED_THREAD_TITLE_LENGTH,
+  return truncateToWidth(
+    `${task.key} · ${task.title}`,
+    MAX_DELEGATED_THREAD_TITLE_WIDTH,
   );
 }
 
@@ -219,18 +217,6 @@ async function presetSpawnEnvironment(
   };
 }
 
-function isBbHttpError(
-  error: unknown,
-): error is Error & { code: string | null; status: number } {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    (typeof error.code === "string" || error.code === null) &&
-    "status" in error &&
-    typeof error.status === "number"
-  );
-}
-
 const SPAWN_TARGET_ERROR_CODES = new Set([
   "host_not_found",
   "host_unavailable",
@@ -243,7 +229,7 @@ const SPAWN_TARGET_ERROR_CODES = new Set([
 function mapSpawnTargetError(error: unknown, preset: Preset): never {
   if (
     preset.environmentKind === "new-worktree" &&
-    isBbHttpError(error) &&
+    error instanceof experimental_BbHttpError &&
     error.code !== null &&
     SPAWN_TARGET_ERROR_CODES.has(error.code)
   ) {
@@ -274,13 +260,7 @@ export function createSystemComment(
     presetName: input.presetName,
     threadId: input.threadId,
     body: input.body,
-    notifiedCount: 0,
   });
-}
-
-export function publishThreadsChanged(bb: BbPluginApi, taskId: string): void {
-  const payload: ThreadsChangedEvent = { taskId };
-  bb.realtime.publish("threads:changed", payload);
 }
 
 type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
@@ -288,6 +268,7 @@ type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
   if (thread.deletedAt != null) return "completed";
   switch (thread.status) {
+    case "pending":
     case "starting":
       return "starting";
     case "active":
@@ -347,8 +328,8 @@ export function handlers(
         })
         .catch((error: unknown) => mapSpawnTargetError(error, preset));
 
-      const taskThread = store.transaction(() => {
-        const attached = store.tasks.upsertTaskThread({
+      store.transaction(() => {
+        store.tasks.upsertTaskThread({
           taskId: task.id,
           threadId: thread.id,
           presetName: preset.name,
@@ -372,37 +353,21 @@ export function handlers(
           threadId: thread.id,
           body: `Dispatched to ${preset.name}`,
         });
-        return attached;
       });
 
-      try {
-        const currentThread = await bb.sdk.threads.get({ threadId: thread.id });
-        const currentLiveStatus = taskThreadLiveStatus(currentThread);
-        if (currentLiveStatus !== taskThread.liveStatus) {
-          store.tasks.updateTaskThreadStatus(taskThread.id, currentLiveStatus);
-        }
-      } catch (error) {
-        bb.log.warn(
-          `Could not read delegated thread ${thread.id} after attach: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      }
-
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
-      publishCommentsChanged(bb, task.id);
+      invalidateThreads(bb, task.id);
+      invalidateTaskChanged(bb, task);
+      invalidateComments(bb, task.id);
       return { threadId: thread.id };
     },
 
     async taskThreadsAttach(input) {
       const task = requireTask(store.tasks, input.taskId);
       const thread = await bb.sdk.threads.get({ threadId: input.threadId });
-      const title = (
-        thread.title ??
-        thread.titleFallback ??
-        delegatedThreadTitle(task)
-      ).slice(0, MAX_DELEGATED_THREAD_TITLE_LENGTH);
+      const title = truncateToWidth(
+        thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task),
+        MAX_DELEGATED_THREAD_TITLE_WIDTH,
+      );
 
       store.tasks.upsertTaskThread({
         taskId: task.id,
@@ -412,8 +377,8 @@ export function handlers(
         liveStatus: taskThreadLiveStatus(thread),
       });
 
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
+      invalidateThreads(bb, task.id);
+      invalidateTaskChanged(bb, task);
       return { threadId: thread.id };
     },
 
@@ -430,8 +395,8 @@ export function handlers(
       }
       store.tasks.deleteTaskThread(taskThread.id);
 
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
+      invalidateThreads(bb, task.id);
+      invalidateTaskChanged(bb, task);
       return { threadId: taskThread.threadId };
     },
   };

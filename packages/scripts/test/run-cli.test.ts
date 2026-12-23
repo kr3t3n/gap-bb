@@ -15,14 +15,17 @@ afterEach(() => {
 });
 
 describe("run-cli", () => {
-  it("runs the built CLI in development mode", () => {
+  it("runs the source CLI in development mode without a watched build", () => {
     vi.stubEnv("NODE_ENV", "development");
 
     const execution = resolveCliExecution(["thread", "list"]);
 
     expect(execution.command).toBe(process.execPath);
     expect(execution.args).toEqual([
-      "apps/cli/dist/index.js",
+      "--conditions=source",
+      "--import",
+      "tsx",
+      "apps/cli/src/index.ts",
       "thread",
       "list",
     ]);
@@ -40,6 +43,26 @@ describe("run-cli", () => {
     expect(execution.command).toBe(process.execPath);
     expect(execution.args).toEqual(["apps/cli/dist/index.js", "--help"]);
     expect(execution.env.NODE_ENV).toBe("production");
+  });
+
+  it("removes the package-manager argument separator", () => {
+    vi.stubEnv("NODE_ENV", "production");
+
+    const execution = resolveCliExecution([
+      "--",
+      "project",
+      "show",
+      "slopcop-probe",
+      "--json",
+    ]);
+
+    expect(execution.args).toEqual([
+      "apps/cli/dist/index.js",
+      "project",
+      "show",
+      "slopcop-probe",
+      "--json",
+    ]);
   });
 
   it("lets explicit development CLI targets win", () => {

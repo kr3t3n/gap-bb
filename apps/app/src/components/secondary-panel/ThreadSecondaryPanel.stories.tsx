@@ -1,17 +1,10 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ReactNode,
-} from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { PanelGroup } from "react-resizable-panels";
 import {
   ThreadSecondaryPanel,
   type SecondaryPanelFixedTab,
   type SecondaryPanelRenderableTab,
 } from "./ThreadSecondaryPanel";
-import type { ThreadSecondaryPanel as ThreadSecondaryPanelTab } from "@/lib/thread-secondary-panel";
 import { Icon } from "@bb/shared-ui/icon";
 import { TooltipProvider } from "@bb/shared-ui/tooltip";
 import { SidebarProvider } from "@/components/ui/sidebar";
@@ -29,19 +22,12 @@ import {
   serializeSidebarSplitState,
   sidebarSplitStorageKey,
 } from "./sidebarSplitLayout";
-import type { WorkspaceFile } from "@bb/server-contract";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
-import {
-  ThreadMetadataContent,
-  type ThreadMetadataContentProps,
-} from "./ThreadMetadataContent";
-import {
-  baseProps as baseMetadataProps,
-  makePullRequest,
-  makeWorkspaceStatus,
-} from "./ThreadMetadataContent.fixtures";
-import { resolveRightPanelFileVisual } from "./rightPanelFileVisuals";
-import { useThreadStorageBrowser } from "./useThreadStorageBrowser";
+import { RepresentativeThreadInfo } from "@/test/fixtures/thread-info";
+import { resolveRightPanelFileIconName } from "@bb/shared-ui/right-panel-file-visuals";
+import { FilePreview } from "./FilePreview";
+
+type ThreadSecondaryPanelTab = "git-diff" | "thread-info";
 
 export default {
   title: "right-panel/Tabbed shell",
@@ -52,7 +38,6 @@ const noop = () => {};
 function createStoryFixedPanelTab(
   panel: ThreadSecondaryPanelTab,
 ): SecondaryFixedPanelTab {
-  // Stories exercise only the built-in fixed views, not plugin panel keys.
   return panel === "git-diff"
     ? createGitDiffFixedPanelTab()
     : createThreadInfoFixedPanelTab();
@@ -66,6 +51,8 @@ function createStoryFixedTabs(
     {
       ariaLabel: "Show thread info panel",
       label: "Info",
+      contentFillsRegion: true,
+      renderContent: () => <RepresentativeThreadInfo />,
       leadingVisual: <Icon name="Info" />,
       onSelect: () => onSelectPanel("thread-info"),
       tab: createThreadInfoFixedPanelTab(),
@@ -76,6 +63,8 @@ function createStoryFixedTabs(
           {
             ariaLabel: "Show diff panel",
             label: "Diff",
+            contentFillsRegion: true,
+            renderContent: () => null,
             leadingVisual: <Icon name="FileDiff" />,
             onSelect: () => onSelectPanel("git-diff"),
             tab: createGitDiffFixedPanelTab(),
@@ -98,20 +87,20 @@ function createStoryFileTab(path: string): HostFilePreviewFixedPanelTab {
   };
 }
 
-// The shell is inline, matching the desktop surface without introducing the
-// drawer-only close button or the conversation-collapse affordance.
 function PanelStage({
   children,
   height = "compact",
+  width = "wide",
 }: {
   children: ReactNode;
   height?: "compact" | "info";
+  width?: "wide" | "shelf";
 }) {
   return (
     <div
-      className={`flex w-full max-w-[640px] min-w-0 flex-col overflow-hidden rounded-md border border-border bg-background ${
-        height === "info" ? "h-[520px]" : "h-[160px]"
-      }`}
+      className={`flex min-w-0 flex-col overflow-hidden rounded-md border border-border bg-background ${
+        width === "shelf" ? "w-[299px]" : "w-full max-w-[640px]"
+      } ${height === "info" ? "h-[520px]" : "h-[160px]"}`}
     >
       <PanelGroup direction="horizontal">{children}</PanelGroup>
     </div>
@@ -128,134 +117,27 @@ interface PanelHarnessProps {
 
 function PanelHarness({ initialPanel, children }: PanelHarnessProps) {
   const [panel, setPanel] = useState(initialPanel);
-  useEffect(() => {
+  const [appliedInitialPanel, setAppliedInitialPanel] = useState(initialPanel);
+  if (appliedInitialPanel !== initialPanel) {
+    setAppliedInitialPanel(initialPanel);
     setPanel(initialPanel);
-  }, [initialPanel]);
+  }
   return children(panel, setPanel);
-}
-
-const INFO_STORAGE_FILES: readonly WorkspaceFile[] = [
-  { path: "plans/sidebar-surface-qa.md", name: "sidebar-surface-qa.md" },
-  { path: "reports/visual-regression.md", name: "visual-regression.md" },
-  { path: "screenshots/right-panel-light.png", name: "right-panel-light.png" },
-];
-
-const INFO_COMMITS = [
-  {
-    sha: "48a1bd6700000000000000000000000000000000",
-    shortSha: "48a1bd67",
-    subject: "Match right panel surfaces to the themed sidebar",
-    authorName: "Ada Lovelace",
-    authoredAt: 1_785_733_200_000,
-  },
-  {
-    sha: "e6cf24b100000000000000000000000000000000",
-    shortSha: "e6cf24b1",
-    subject: "Keep tab overflow controls visible",
-    authorName: "Grace Hopper",
-    authoredAt: 1_785_729_600_000,
-  },
-];
-
-const representativeWorkspaceStatus = makeWorkspaceStatus({
-  workingTree: {
-    hasUncommittedChanges: true,
-    state: "dirty_and_committed_unmerged",
-    insertions: 41,
-    deletions: 12,
-    lineStatsComplete: true,
-    files: [
-      {
-        path: "apps/app/src/components/secondary-panel/ThreadSecondaryPanel.stories.tsx",
-        status: "M",
-        insertions: 34,
-        deletions: 8,
-      },
-      {
-        path: "apps/app/src/components/secondary-panel/SecondaryPanelTabStrip.tsx",
-        status: "M",
-        insertions: 7,
-        deletions: 4,
-      },
-    ],
-  },
-  mergeBase: {
-    mergeBaseBranch: "main",
-    baseRef: "main",
-    aheadCount: INFO_COMMITS.length,
-    behindCount: 0,
-    hasCommittedUnmergedChanges: true,
-    commits: INFO_COMMITS,
-    insertions: 86,
-    deletions: 19,
-    lineStatsComplete: true,
-    files: [
-      {
-        path: "apps/app/src/components/secondary-panel/ThreadSecondaryPanel.tsx",
-        status: "M",
-        insertions: 58,
-        deletions: 11,
-      },
-      {
-        path: "apps/app/src/components/secondary-panel/NewTabPage.tsx",
-        status: "M",
-        insertions: 28,
-        deletions: 8,
-      },
-    ],
-  },
-});
-
-function RepresentativeInfoContent() {
-  const [selectedStoragePath, setSelectedStoragePath] = useState<string | null>(
-    null,
-  );
-  const storageController = useThreadStorageBrowser({
-    files: INFO_STORAGE_FILES,
-    onSelectPath: setSelectedStoragePath,
-    selectedPath: selectedStoragePath,
-  });
-  const props: ThreadMetadataContentProps = {
-    ...baseMetadataProps,
-    pullRequest: makePullRequest({
-      number: 947,
-      title: "Use the sidebar surface throughout the right panel",
-    }),
-    selectedMergeBaseBranch: "main",
-    workspaceStatus: representativeWorkspaceStatus,
-    storage: {
-      controller: storageController,
-      filesError: null,
-      isFilesLoading: false,
-    },
-    onCommitClick: noop,
-  };
-
-  return <ThreadMetadataContent {...props} />;
 }
 
 interface ShellArgs {
   initialPanel: ThreadSecondaryPanelTab;
   includeGitDiffTab?: boolean;
-  canUseGitUi?: boolean;
 }
 
-function ShellRow({
-  initialPanel,
-  includeGitDiffTab = true,
-  canUseGitUi = true,
-}: ShellArgs) {
+function ShellRow({ initialPanel, includeGitDiffTab = true }: ShellArgs) {
   return (
     <PanelHarness initialPanel={initialPanel}>
       {(panel, setPanel) => (
         <PanelStage height="info">
           <ThreadSecondaryPanel
             activeTab={createStoryFixedPanelTab(panel)}
-            canUseGitUi={canUseGitUi}
-            requestedMergeBaseBranch="main"
-            environmentId={undefined}
             isOpen
-            metadataContent={<RepresentativeInfoContent />}
             fixedTabs={createStoryFixedTabs(setPanel, includeGitDiffTab)}
             tabs={[]}
             onPanelFocus={noop}
@@ -275,14 +157,27 @@ function ShellRow({
   );
 }
 
-const representativeFileContent = (
-  <div className="space-y-3 px-4 py-3 font-mono text-xs text-foreground">
-    <p className="text-muted-foreground">ThreadSecondaryPanel.tsx</p>
-    <pre className="whitespace-pre-wrap">{`export function ThreadSecondaryPanel() {
+const REPRESENTATIVE_FILE_SOURCE = `export function ThreadSecondaryPanel() {
   return <Panel className="bg-sidebar">…</Panel>;
-}`}</pre>
-  </div>
-);
+}`;
+
+function RepresentativeFileContent({ path }: { path: string }) {
+  return (
+    <FilePreview
+      path={path}
+      state={{
+        kind: "ready",
+        lineRange: null,
+        textPreviewKind: null,
+        file: {
+          cacheKey: `thread-secondary-panel-story:${path}`,
+          name: path.split("/").at(-1) ?? path,
+          contents: REPRESENTATIVE_FILE_SOURCE,
+        },
+      }}
+    />
+  );
+}
 
 interface TerminalTabFixture {
   terminalId: string;
@@ -314,16 +209,41 @@ function RepresentativeTerminalContent({
   );
 }
 
+const MANY_TAB_FILENAMES: string[] = [
+  "ThreadSecondaryPanel.tsx",
+  "SecondaryPanelTabStrip.tsx",
+  "CompactSecondaryPanelShelf.tsx",
+  "useGitDiffPanelState.ts",
+  "api.ts",
+  "ThreadDetailHeader.tsx",
+  "ThreadStorageBrowser.tsx",
+  "RootComposeMobileRecents.tsx",
+  "sidebar.tsx",
+  "theme.css",
+  "app.css",
+  "package.json",
+  "README.md",
+  "use-compact-viewport.ts",
+  "provider-registry.ts",
+  "schema.sql",
+  "an-unusually-long-component-filename-that-must-truncate.tsx",
+  "index.ts",
+];
+
 interface FileTabsShellRowProps {
   filenames: string[];
   initialActiveFilename: string | null;
   pinnedFilename?: string;
+  renderAsDrawer?: boolean;
+  stage?: "wide" | "shelf";
 }
 
 function FileTabsShellInner({
   filenames,
   initialActiveFilename,
   pinnedFilename,
+  renderAsDrawer = false,
+  stage = "wide",
 }: FileTabsShellRowProps) {
   const [activeFixedTab, setActiveFixedTab] = useState<SecondaryFixedPanelTab>(
     createThreadInfoFixedPanelTab(),
@@ -350,17 +270,20 @@ function FileTabsShellInner({
     () =>
       openFiles.map((filename) => {
         const tab = createStoryFileTab(filename);
-        const visual = resolveRightPanelFileVisual({ path: filename });
         return {
           label: filename,
           isPinned: filename === pinnedFilename,
           leadingVisual: (
-            <Icon name={visual.iconName} className="size-3.5" aria-hidden />
+            <Icon
+              name={resolveRightPanelFileIconName(filename)}
+              className="size-3.5"
+              aria-hidden
+            />
           ),
           statusLabel: null,
           onSelect: () => setActiveFilename(filename),
           onClose: () => handleCloseFile(filename),
-          renderContent: () => representativeFileContent,
+          renderContent: () => <RepresentativeFileContent path={filename} />,
           tab,
         };
       }),
@@ -368,14 +291,10 @@ function FileTabsShellInner({
   );
 
   return (
-    <PanelStage>
+    <PanelStage width={stage} height={stage === "shelf" ? "info" : "compact"}>
       <ThreadSecondaryPanel
         activeTab={activeTab}
-        canUseGitUi
-        requestedMergeBaseBranch="main"
-        environmentId={undefined}
         isOpen
-        metadataContent={<RepresentativeInfoContent />}
         tabs={panelTabs}
         fixedTabs={createStoryFixedTabs((panel) => {
           setActiveFilename(null);
@@ -388,7 +307,7 @@ function FileTabsShellInner({
         onOpenNewTab={noop}
         isConversationCollapsed={false}
         onToggleConversationCollapse={noop}
-        renderAsDrawer={false}
+        renderAsDrawer={renderAsDrawer}
         inlinePanelToggle="hidden"
         showConversationCollapseControl={false}
       />
@@ -417,10 +336,18 @@ function TerminalTabsShellInner({
   const [activeTerminalId, setActiveTerminalId] = useState(
     initialActiveTerminalId,
   );
-  useEffect(() => {
+  const [appliedTerminals, setAppliedTerminals] = useState(terminals);
+  const [appliedInitialActiveTerminalId, setAppliedInitialActiveTerminalId] =
+    useState(initialActiveTerminalId);
+  if (
+    appliedTerminals !== terminals ||
+    appliedInitialActiveTerminalId !== initialActiveTerminalId
+  ) {
+    setAppliedTerminals(terminals);
+    setAppliedInitialActiveTerminalId(initialActiveTerminalId);
     setOpenTerminals(terminals);
     setActiveTerminalId(initialActiveTerminalId);
-  }, [initialActiveTerminalId, terminals]);
+  }
   const activeTerminal =
     openTerminals.find(
       (terminal) => terminal.terminalId === activeTerminalId,
@@ -478,11 +405,7 @@ function TerminalTabsShellInner({
     <PanelStage>
       <ThreadSecondaryPanel
         activeTab={activeTab}
-        canUseGitUi
-        requestedMergeBaseBranch="main"
-        environmentId={undefined}
         isOpen
-        metadataContent={<RepresentativeInfoContent />}
         tabs={panelTabs}
         fixedTabs={createStoryFixedTabs((panel) => {
           setActiveTerminalId("");
@@ -572,7 +495,7 @@ function ProductionSplitPanesStory() {
           tab.kind === "terminal" ? (
             <RepresentativeTerminalContent title="pnpm dev" />
           ) : (
-            representativeFileContent
+            <RepresentativeFileContent path="ThreadSecondaryPanel.tsx" />
           ),
         tab,
       })),
@@ -585,11 +508,7 @@ function ProductionSplitPanesStory() {
         <PanelStage height="info">
           <ThreadSecondaryPanel
             activeTab={activeTab}
-            canUseGitUi
-            requestedMergeBaseBranch="main"
-            environmentId={undefined}
             isOpen
-            metadataContent={<RepresentativeInfoContent />}
             tabs={panelTabs}
             fixedTabs={createStoryFixedTabs((panel) =>
               setActiveTab(createStoryFixedPanelTab(panel)),
@@ -625,12 +544,73 @@ export function SplitPanes() {
   );
 }
 
+export function PhoneWidthTabs() {
+  return (
+    <StoryCard>
+      <StoryRow
+        label="phone-width panel — many tabs"
+        hint="the panel body at 299px, the --secondary-panel-width-mobile value at a 393px viewport. Shelf and full-page geometry live in right-panel/Compact shelf; this row isolates the tab strip, which scrolls horizontally while Info and Diff stay fixed"
+      >
+        <FileTabsShellRow
+          filenames={MANY_TAB_FILENAMES}
+          initialActiveFilename="ThreadSecondaryPanel.tsx"
+          renderAsDrawer
+          stage="shelf"
+        />
+      </StoryRow>
+      <StoryRow
+        label="phone-width panel — active tab far down the row"
+        hint="the strip should scroll the selected tab into view rather than leaving it offscreen"
+      >
+        <FileTabsShellRow
+          filenames={MANY_TAB_FILENAMES}
+          initialActiveFilename="an-unusually-long-component-filename-that-must-truncate.tsx"
+          renderAsDrawer
+          stage="shelf"
+        />
+      </StoryRow>
+      <StoryRow
+        label="phone-width panel — pinned first tab"
+        hint="pinned tab keeps its slot with no close affordance while the rest scroll past it"
+      >
+        <FileTabsShellRow
+          filenames={MANY_TAB_FILENAMES}
+          pinnedFilename="ThreadSecondaryPanel.tsx"
+          initialActiveFilename="theme.css"
+          renderAsDrawer
+          stage="shelf"
+        />
+      </StoryRow>
+      <StoryRow
+        label="phone-width panel — no file tab selected"
+        hint="Info stays active while the file tabs sit alongside as inactive pills"
+      >
+        <FileTabsShellRow
+          filenames={MANY_TAB_FILENAMES}
+          initialActiveFilename={null}
+          renderAsDrawer
+          stage="shelf"
+        />
+      </StoryRow>
+      <StoryRow
+        label="wide — the same tabs for comparison"
+        hint="same fixture at desktop width, so shelf-only truncation and scroll behavior is obvious"
+      >
+        <FileTabsShellRow
+          filenames={MANY_TAB_FILENAMES}
+          initialActiveFilename="ThreadSecondaryPanel.tsx"
+        />
+      </StoryRow>
+    </StoryCard>
+  );
+}
+
 export function Overview() {
   return (
     <StoryCard>
       <StoryRow
         label="thread"
-        hint="tab strip shows Info + Diff (Diff is exercised in the right-panel/Diff story)"
+        hint="tab strip shows Info + Diff (Diff is exercised in the right-panel/Diff File Card story)"
       >
         <ShellRow initialPanel="thread-info" />
       </StoryRow>
@@ -639,12 +619,6 @@ export function Overview() {
         hint="no Diff for this parent thread; workspace tree is rendered inside the info tab body"
       >
         <ShellRow initialPanel="thread-info" includeGitDiffTab={false} />
-      </StoryRow>
-      <StoryRow
-        label="git UI disabled"
-        hint="canUseGitUi=false hides the Diff tab and falls back to Info"
-      >
-        <ShellRow initialPanel="thread-info" canUseGitUi={false} />
       </StoryRow>
       <StoryRow
         label="file tab selected"

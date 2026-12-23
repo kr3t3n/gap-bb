@@ -1,27 +1,22 @@
+import { usePageTitleValue } from "@/components/layout/page-title";
+import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
 import { Component, type ReactNode } from "react";
 import type { PluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import type { PluginNavPanelSlot } from "@/lib/plugin-slots";
 import { usePluginCss } from "@/lib/plugin-css";
-import { PluginIcon } from "./PluginIcon";
+import { pluginRootProps } from "@/lib/portal-scope";
+import { PluginItemIcon } from "./PluginIcon";
 import { PluginContext } from "./plugin-context";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import { getPluginPagePanelStateId } from "./plugin-page-panel-state";
 
-/**
- * The plugin navPanel slices of the shared app header (AppPageHeader via
- * AppLayout's AppHeader): plugin panels get the SAME chrome as
- * Settings — compact plugin icon + panel title in the header center, the
- * registration's optional `headerContent` component in the header actions.
- * PluginPanelView renders only the panel body.
- */
-
-/**
- * Containment for `headerContent`: plugin code inside host chrome. A throw
- * hides the accessory (warn only) — never the header itself or the panel
- * body, whose own boundary latch stays untouched.
- */
 class HeaderContentBoundary extends Component<
-  { pluginId: string; children: ReactNode },
+  {
+    pluginId: string;
+    slotName: "headerContent" | "experimental_headerTitle";
+    fallback: ReactNode;
+    children: ReactNode;
+  },
   { crashed: boolean }
 > {
   override state = { crashed: false };
@@ -32,50 +27,78 @@ class HeaderContentBoundary extends Component<
 
   override componentDidCatch(error: Error): void {
     console.warn(
-      `[plugin:${this.props.pluginId}] navPanel headerContent crashed and is hidden: ${error.message}`,
+      `[plugin:${this.props.pluginId}] navPanel ${this.props.slotName} crashed and is hidden: ${error.message}`,
     );
   }
 
   override render(): ReactNode {
-    return this.state.crashed ? null : this.props.children;
+    return this.state.crashed ? this.props.fallback : this.props.children;
   }
 }
 
-/**
- * Header center for a plugin panel route: compact plugin icon + panel title.
- * Takes only the panel's chrome so it can paint from a live registration or
- * from the chrome remembered before plugin frontends have booted.
- */
 export function PluginPanelHeaderCenter({
+  chrome,
+  panel,
+  subPath,
+}: {
+  chrome: Pick<PluginNavPanelChrome, "pluginId" | "icon" | "title">;
+  panel: PluginNavPanelSlot | undefined;
+  subPath: string;
+}) {
+  const HeaderTitle = panel?.experimental_headerTitle;
+  usePluginCss(HeaderTitle === undefined ? null : chrome.pluginId);
+  const defaultCenter = <DefaultPluginPanelHeaderCenter chrome={chrome} />;
+  if (panel === undefined || HeaderTitle === undefined) return defaultCenter;
+  return (
+    <HeaderContentBoundary
+      key={`${panel.pluginId}/${panel.id}/${panel.generation}`}
+      pluginId={panel.pluginId}
+      slotName="experimental_headerTitle"
+      fallback={defaultCenter}
+    >
+      <PluginContext.Provider value={panel.pluginId}>
+        <div
+          {...pluginRootProps(panel.pluginId)}
+          className="flex min-w-0 flex-1 items-center"
+        >
+          <HeaderTitle subPath={subPath} />
+        </div>
+      </PluginContext.Provider>
+    </HeaderContentBoundary>
+  );
+}
+
+function DefaultPluginPanelHeaderCenter({
   chrome,
 }: {
   chrome: Pick<PluginNavPanelChrome, "pluginId" | "icon" | "title">;
 }) {
+  const pageTitle = usePageTitleValue();
   return (
-    <div className="flex min-w-0 flex-1 items-center gap-2">
-      <PluginIcon
-        pluginId={chrome.pluginId}
-        icon={chrome.icon}
-        className="text-muted-foreground"
-      />
-      <p className="truncate text-sm font-semibold">{chrome.title}</p>
-    </div>
+    <PageTitleHeader
+      icon={
+        <PluginItemIcon
+          pluginId={chrome.pluginId}
+          icon={chrome.icon}
+          className="text-muted-foreground"
+        />
+      }
+      title={chrome.title}
+      value={pageTitle}
+    />
   );
 }
 
-/**
- * Header actions for a plugin panel route: the registration's
- * `headerContent`, in its own boundary. Every panel uses this shared title bar
- * while its component owns the full-bleed body below.
- */
 export function PluginPanelHeaderActions({
   panel,
   paneId,
   subPath,
+  paneActions,
 }: {
   panel: PluginNavPanelSlot;
   paneId?: string;
   subPath: string;
+  paneActions?: ReactNode;
 }) {
   const paneContext = useOptionalPaneContext();
   const HeaderContent = panel.headerContent;
@@ -89,17 +112,14 @@ export function PluginPanelHeaderActions({
     <div className="flex shrink-0 items-center gap-2">
       {HeaderContent === undefined ? null : (
         <HeaderContentBoundary
-          // Generation in the key: a P3.4 reload remounts the accessory with
-          // fresh error-boundary state.
           key={`${panel.pluginId}/${panel.id}/${panel.generation}`}
           pluginId={panel.pluginId}
+          slotName="headerContent"
+          fallback={null}
         >
           <PluginContext.Provider value={panel.pluginId}>
-            {/* data-bb-plugin-root: the accessory is plugin code, so the
-                plugin's scoped stylesheet must apply here too. */}
             <div
-              data-bb-plugin-root=""
-              data-bb-plugin={panel.pluginId}
+              {...pluginRootProps(panel.pluginId)}
               className="flex shrink-0 items-center gap-2"
             >
               <HeaderContent subPath={subPath} />
@@ -107,6 +127,7 @@ export function PluginPanelHeaderActions({
           </PluginContext.Provider>
         </HeaderContentBoundary>
       )}
+      {paneActions}
       <div data-plugin-right-panel-toggle-portal={panelStateId} />
     </div>
   );

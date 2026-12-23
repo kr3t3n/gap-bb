@@ -1,16 +1,50 @@
 import {
+  projectConversationOutlineIncrementally,
+  type ConversationOutlineSelection,
+} from "./conversation-outline-cache.js";
+import { paginateTimelineContents } from "./timeline-content-pagination.js";
+import {
+  deferSettledTimelineRow,
+  timelineRowItemId,
+} from "./timeline-deferred-content.js";
+import {
+  previewTimelineRowOutput,
+  shortenTimelineRowOutput,
+} from "./timeline-output-shortening.js";
+import {
+  getTimelineGroupingContext,
+  rootTurnJoinedByThreadRow,
+  type TimelineTurnBlock,
+} from "./timeline-context-order.js";
+import {
+  bindTimelineCursor,
+  readTimelineContentCursor,
+  resolveTimelineSnapshot,
+  TIMELINE_CURSOR_UNAVAILABLE_MESSAGE,
+  timelineSnapshotKey,
+  type TimelineContentCursor,
+  type TimelineSnapshot,
+} from "./timeline-snapshot.js";
+import {
   buildThreadTimelineFromEvents,
+  buildThreadTimelineFromProjection,
+  projectThreadTimelineEvents,
+  startThreadTimelineProjectionFold,
   THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
   buildThreadTimelineTurnDetailsFromEvents,
   compactThreadTimelineSummaryEvents,
+  MIN_AGENT_MESSAGE_DELTAS_FOR_SUMMARY_COMPACTION,
   type AcceptedClientRequestContext,
+  type EventProjection,
   type ThreadEventWithMeta,
 } from "@bb/thread-view";
-import { LEGACY_CODEX_GOAL_EXTENSION_KIND } from "@bb/domain";
+import { sliceUtf16Head } from "@bb/text-utils";
 import type {
   ClientTurnRequestId,
+  CompletedTurnDisplay,
   ProviderComposerCommand,
   Thread,
+  ThreadEvent,
   ThreadEventItemType,
 } from "@bb/domain";
 import type {
@@ -18,60 +52,110 @@ import type {
   ThreadConversationOutlineResponse,
   TimelineConversationAttachments,
   ThreadConversationOutlineAttachmentSummary,
+  ThreadMessageResponse,
+  TimelineConversationRow,
   TimelineRow,
-  TimelineSystemRow,
+  TimelineOutputPreview,
   ThreadTimelineResponse,
   TimelineTurnSummaryDetailsResponse,
 } from "@bb/server-contract";
 import {
+  mapTimelineRowTree,
+  threadConversationOutlineItemSchema,
+  timelineRowChildren,
+} from "@bb/server-contract";
+import {
+  MAX_INLINE_OUTPUT_CHARS,
   findStoredTimelineWindowByteBudgetFloor,
   findTimelineWindowBudgetFloorSequence,
-  getStoredEventRowsByParentToolCallIdsDataBytes,
+  hydrateRetainedEventOutputRows,
+  hydrateRetainedEventOutputRowsWithinDataByteLimit,
   getEnvironment,
-  findUnfinishedTurnCoveringSequence,
-  hasParentedEventCrossingSequence,
-  getTimelineSegmentAnchorAtSequence,
-  listContextWindowUsageRows,
-  listRecentStoredEventRows,
-  listStoredConversationOutlineEventRows,
-  listStoredClientTurnRequestIdsInRange,
-  listStoredEventRowsByParentToolCallIds,
+  getLatestCompletedThreadContextClearSequence,
+  getThreadConversationOutlineRecord,
+  getThreadEventRewriteGeneration,
   isTimelineCursorSequencePresent,
+  listStoredConversationOutlineEventRows,
+  listStoredRootConversationOutlineEventRows,
+  getStoredConversationOutlineProjectionState,
+  listStoredClientTurnRequestIdsInRange,
+  listStoredEventRows,
+  listTimelineInterruptionRows,
+  listStoredClientTurnRequestRowsByKeys,
+  listStoredEventRowsByParentToolCallIds,
+  findStoredItemTurnIdInRange,
+  getStoredItemTreeSequenceRange,
   listItemEventSpansByItems,
   listStoredBufferedTextDeltaRowsByItems,
   listStoredItemLifecycleRowsByItems,
   listLatestBackgroundTaskStateRowsByItemIds,
-  listLatestThreadStateEventRowsByThreadIds,
   listLatestOpenBackgroundTaskStateRowsForThread,
   listStoredTimelineWindowEventRows,
-  listTodoSnapshotEventRowsForThread,
-  listStoredToolCallRowsByItemIds,
-  listStoredTurnCompletedRowsByTurnIds,
+  listStoredTimelineTurnEventRows,
+  listStoredThreadInteractionLifecycleRows,
+  listStoredThreadNoticeAndInteractionRows,
+  listStoredTimelineThreadWindowEventRows,
+  listTimelineRootWindowTurnIds,
+  listStoredDelegatingItemRowsByItemIds,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
   listStoredTurnRejectedRowsByClientRequestIds,
   listStoredTurnStartedRowsByTurnIdsUpToSequence,
-  listTimelineSegmentAnchorsDescending,
+  listTimelineWindowHintsDescending,
   scopedItemRefKey,
+  upsertThreadConversationOutlineRecord,
 } from "@bb/db";
 import type {
   DbConnection,
   InlineOutputCharLimit,
   ScopedItemRef,
-  StandardTimelineSegmentAnchorRow,
   StoredEventRow,
 } from "@bb/db";
 import { ApiError } from "../../errors.js";
-import { roundDurationMs } from "../lib/duration.js";
-import { runEventLoopWorkSync } from "../system/event-loop-work.js";
+import { roundDurationMs } from "@bb/process-utils";
+import {
+  finishMainThreadCost,
+  runEventLoopWorkSync,
+  startMainThreadCost,
+  type MainThreadCost,
+} from "../system/event-loop-work.js";
 import { parseStoredEvent } from "./thread-data.js";
+import { readThreadHeadState } from "./thread-head-state.js";
+import { decodeStoredEventRowCached } from "./stored-event-decode-cache.js";
+import {
+  keepTimelineProjection,
+  type BuiltTimelineProjection,
+  type TimelineProjection,
+} from "./timeline-projection-cache.js";
+import {
+  byteLengthOfStoredEventRows,
+  decodeTimelineSelectionRows,
+  withRowMeta,
+} from "./timeline-selection-decode.js";
+import { getOrProjectTimelineTurnDetails } from "./timeline-turn-details-cache.js";
+import {
+  forgetTimelineProjectionFolds,
+  keepTimelineProjectionFold,
+} from "./timeline-projection-fold.js";
+import {
+  selectTimelineWindowStart,
+  keepLatestTimelinePageableRows,
+  keepLatestTimelineHeadState,
+  lookupLatestTimelineSelection,
+  reuseKeptLatestTimelinePageableRows,
+  rememberDecodedLatestTimelineSelection,
+  rememberLatestTimelineSelection,
+  TimelineSelectionTrimFallback,
+  type LatestTimelineSelectionMemoArgs,
+  type TimelineSelectionRowSource,
+  type StandardTimelineEventRowSelection,
+  type ThreadTimelineEventSelectionStrategy,
+  type TimelineBudgetFloor,
+} from "./timeline-selection-memo.js";
 import {
   paginateTimelineRows,
-  readSequenceCursor,
   type ThreadTimelinePageKind,
   type ThreadTimelinePageRequest,
-  type TimelineSequenceWindowStart,
 } from "./timeline-pagination.js";
-import { DEFAULT_MAX_INLINE_OUTPUT_CHARS } from "./timeline-output-truncation.js";
 
 interface TimelineTurnSummarySelection {
   sourceSeqEnd: number;
@@ -79,11 +163,6 @@ interface TimelineTurnSummarySelection {
   turnId: string;
 }
 
-/**
- * The absolute path of the thread's workspace root, or null when the thread has
- * no environment. The projection uses it to relativize the absolute file paths
- * persisted by provider file-edit tool calls into workspace-relative paths.
- */
 function resolveThreadWorkspaceRoot(
   db: DbConnection,
   thread: Thread,
@@ -92,6 +171,38 @@ function resolveThreadWorkspaceRoot(
     return null;
   }
   return getEnvironment(db, thread.environmentId)?.path ?? null;
+}
+
+export function resolveThreadTimelineSurface(
+  db: DbConnection,
+  thread: Thread,
+  options: ThreadTimelineSurfaceOptions,
+): ThreadTimelineSurface {
+  const threadName = thread.title ?? thread.titleFallback ?? "";
+  const workspaceRoot = resolveThreadWorkspaceRoot(db, thread);
+  const cursorKey = JSON.stringify([
+    options.includeClearedContextHistory,
+    options.includeDiagnosticOperations,
+    options.includeNestedRows ?? false,
+    options.deferContent ?? false,
+    options.maxInlineOutputChars,
+    options.providerDisplayName ?? null,
+    options.completedTurnDisplay,
+    options.summarizeShellCommands,
+  ]);
+  return {
+    cursorKey,
+    cacheKey: JSON.stringify([
+      cursorKey,
+      threadName,
+      workspaceRoot,
+      options.planCommand ?? null,
+      options.compactionOfferEnabled,
+      options.extensionStateKinds ?? [],
+    ]),
+    threadName,
+    workspaceRoot,
+  };
 }
 
 interface PartitionAcceptedInputRowsByRequestedTurnArgs {
@@ -106,82 +217,72 @@ interface PartitionAcceptedInputRowsByRequestedTurnResult {
 
 interface FilterExactEventRowsForRequestedTurnArgs {
   acceptedClientRequestIdsForOtherTurns: ReadonlySet<ClientTurnRequestId>;
+  delegatedTurnIds: readonly string[];
   exactEventRows: readonly StoredEventRow[];
   turnId: string;
 }
 
-interface FilterExactEventRowsForRequestedTurnResult {
-  removedRows: boolean;
-  rows: readonly StoredEventRow[];
-}
-
-interface ResolveTurnSummaryDetailsSourceRangeArgs {
-  exactEventRows: readonly StoredEventRow[];
-  fallbackRange: TimelineTurnSummarySelection;
-  useExactEventRowBounds: boolean;
-}
-
-interface BuildThreadTimelineOptions {
-  /**
-   * Max events a page's window may span, on top of the segment (user-message)
-   * limit. Operator-tunable via the `timelineWindowEventBudget` feature flag.
-   */
-  eventBudget: number;
-  includeProviderUnhandledOperations: boolean;
+export interface ThreadTimelineSurfaceOptions {
+  compactionOfferEnabled: boolean;
+  completedTurnDisplay: CompletedTurnDisplay;
+  deferContent?: boolean;
+  includeClearedContextHistory: boolean;
+  includeDiagnosticOperations: boolean;
   includeNestedRows?: boolean;
-  /**
-   * Cap on the inline output a window reads out of SQLite, applied during the
-   * read rather than to the finished rows. The window renders a preview either
-   * way, so reading a 300 KB command output only to shorten it after projection
-   * is pure I/O and `JSON.parse` cost. `null` reads payloads as stored.
-   */
   maxInlineOutputChars: InlineOutputCharLimit;
-  /** Thread high-water event sequence this window reflects (echoed to clients). */
+  providerDisplayName?: string;
+  planCommand?: ProviderComposerCommand | null;
+  extensionStateKinds?: readonly string[];
+  summarizeShellCommands: boolean;
+}
+
+interface ThreadTimelineSurface {
+  cursorKey: string;
+  cacheKey: string;
+  threadName: string;
+  workspaceRoot: string | null;
+}
+
+interface BuildThreadTimelineOptions extends ThreadTimelineSurfaceOptions {
+  eventBudget: number;
+  responseByteBudget?: number;
   maxSeq: number;
   page: ThreadTimelinePageRequest;
-  /**
-   * When true, the response is built without rows (rows: []). The tail-only
-   * fields (`activeThinking`, `activeWorkflows`, `pendingTodos`,
-   * `contextWindowUsage`) are still populated. Saves the row-generation work +
-   * serialization bytes for
-   * consumers that only need tail state (e.g. `bb status` / `bb thread show`).
-   */
-  summaryOnly?: boolean;
-  providerDisplayName?: string;
-  /**
-   * The provider's declared `plan` composer command; null when it declares
-   * none. Gates plan-mode extraction — see
-   * `services/providers/provider-plan-command.ts`.
-   */
-  planCommand?: ProviderComposerCommand | null;
 }
 
 interface BuildTimelineTurnSummaryDetailsOptions extends TimelineTurnSummarySelection {
-  includeProviderUnhandledOperations: boolean;
+  beforeCursor?: string;
+  deferContent: boolean;
+  itemId: string | null;
+  completedTurnDisplay: CompletedTurnDisplay;
+  includeDiagnosticOperations: boolean;
+  summarizeShellCommands: boolean;
   providerDisplayName?: string;
 }
 
 export const THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT = 20;
+const MAX_EMPTY_TIMELINE_WINDOWS = 8;
 
 export const THREAD_TIMELINE_SEGMENT_LIMIT_MAX = 100;
 
-/**
- * Driver rows and decoded events can use several times their stored JSON size.
- * Bound each page before either representation enters the V8 heap.
- */
 export const THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT = 4 * 1024 * 1024;
+
+export const TIMELINE_TURN_DETAILS_PAGE_LEAF_LIMIT = 200;
+
+export const TIMELINE_TURN_DETAILS_PAGE_BYTE_LIMIT = 1024 * 1024;
 
 type ThreadTimelineBuildProfileStage =
   | "event-query"
+  | "selection-memo-lookup"
+  | "group-context-query"
+  | "ordering-context-query"
   | "accepted-client-request-context-query"
   | "event-json-decode"
   | "summary-compaction"
-  | "context-window-query"
-  | "context-window-json-decode"
+  | "head-state"
   | "thread-view-projection"
+  | "thread-view-rows"
   | "pagination-segmentation";
-
-type ThreadTimelineEventSelectionStrategy = "full" | "standard-window";
 
 interface ThreadTimelineBuildProfileStageTiming {
   durationMs: number;
@@ -190,8 +291,7 @@ interface ThreadTimelineBuildProfileStageTiming {
 
 export interface ThreadTimelineBuildProfile {
   compactedEventCount: number;
-  contextWindowEventDataBytes: number;
-  contextWindowEventRowCount: number;
+  foldedEventCount: number;
   decodedEventCount: number;
   eventDataBytes: number;
   eventRowCount: number;
@@ -205,15 +305,17 @@ export interface ThreadTimelineBuildProfile {
   totalDurationMs: number;
 }
 
+export type ThreadTimelineWindow = Omit<ThreadTimelineResponse, "tag">;
+
 interface BuildThreadTimelineInternalResult {
-  profile: ThreadTimelineBuildProfile | null;
-  response: ThreadTimelineResponse;
+  expiresAt: number | null;
+  profile: ThreadTimelineBuildProfile;
+  response: ThreadTimelineWindow;
 }
 
 interface ThreadTimelineBuildProfileAccumulator {
   compactedEventCount: number;
-  contextWindowEventDataBytes: number;
-  contextWindowEventRowCount: number;
+  foldedEventCount: number;
   decodedEventCount: number;
   eventDataBytes: number;
   eventRowCount: number;
@@ -224,77 +326,117 @@ interface ThreadTimelineBuildProfileAccumulator {
   stageTimings: ThreadTimelineBuildProfileStageTiming[];
 }
 
-interface BuildThreadTimelineInternalOptions extends BuildThreadTimelineOptions {
-  includeProfile: boolean;
-}
-
-interface TimelineEventRowSelection {
-  byteWindowSequenceEnd: number | null;
-  byteWindowSequenceStart: number | null;
-  contextOnlyToolCallIds: Set<string>;
-  /** See {@link paginateTimelineRows}. */
-  sequenceWindowStart: TimelineSequenceWindowStart | null;
-  /** See {@link paginateTimelineRows}. */
-  knownHasOlderSegments: boolean | null;
-  paginationPage: ThreadTimelinePageRequest;
-  responsePageKind: ThreadTimelinePageKind;
-  oversizedEventPlaceholder: TimelineSystemRow | null;
-  rows: StoredEventRow[];
-  strategy: ThreadTimelineEventSelectionStrategy;
-}
-
 interface TimelineWindowRowsArgs {
   rows: readonly StoredEventRow[];
   threadId: string;
 }
 
-/**
- * Parent/child backfill reads whole event payloads, so unlike the other window
- * backfills it has to say how much inline output it is willing to read.
- */
 interface TimelineWindowParentedRowsArgs extends TimelineWindowRowsArgs {
-  /** See {@link InlineOutputCharLimit}. */
+  excludeDiagnosticEvents: boolean;
+  source: TimelineSelectionRowSource;
   maxInlineOutputChars: InlineOutputCharLimit;
-  /** Extra byte budget for child rows outside `sequenceBounds`. */
-  outOfBoundsChildDataByteLimit?: number;
   sequenceBounds: {
     beforeSequence: number | undefined;
     sequenceStart: number;
   } | null;
+  lookups: TimelineWindowParentedRowLookups;
+}
+
+interface TimelineWindowParentedRowLookups {
+  childToolCallIds: Set<string>;
+  loadedTurnIds: ReadonlySet<string>;
+  parentToolCallIds: Set<string>;
+}
+
+function createTimelineWindowParentedRowLookups(
+  loadedTurnIds: ReadonlySet<string>,
+): TimelineWindowParentedRowLookups {
+  return {
+    childToolCallIds: new Set(),
+    loadedTurnIds,
+    parentToolCallIds: new Set(),
+  };
 }
 
 interface TimelineWindowParentedRowsResult {
-  contextOnlyToolCallIds: Set<string>;
   rows: StoredEventRow[];
-}
-
-interface SelectClientRequestContextRowsArgs {
-  rows: readonly StoredEventRow[];
-  threadId: string;
-}
-
-interface SelectedClientRequestContextRows {
-  acceptedRows: StoredEventRow[];
-  rejectedRows: StoredEventRow[];
 }
 
 export function toThreadEventWithMeta(
   row: StoredEventRow,
 ): ThreadEventWithMeta {
-  return {
-    event: parseStoredEvent(row),
-    meta: {
-      id: row.id,
-      seq: row.sequence,
-      createdAt: row.createdAt,
-    },
-  };
+  return withRowMeta(row, parseStoredEvent(row));
 }
+
+export interface RetainedOutputPreviews {
+  byCallId: ReadonlyMap<string, TimelineOutputPreview>;
+  expiresAt: number | null;
+}
+
+export function readRetainedOutputPreviews(
+  events: readonly ThreadEventWithMeta[],
+  availablePreview: Extract<
+    TimelineOutputPreview["experimental_fullOutputAvailability"],
+    "available" | "detail-limit"
+  >,
+  now: number,
+): RetainedOutputPreviews {
+  const byCallId = new Map<string, TimelineOutputPreview>();
+  let expiresAt: number | null = null;
+  for (const { event } of events) {
+    if (event.type !== "item/completed") {
+      continue;
+    }
+    const item = event.item;
+    if (item.type !== "commandExecution" && item.type !== "toolCall") {
+      continue;
+    }
+    const truncation =
+      item.type === "commandExecution"
+        ? item.truncation?.aggregatedOutput
+        : item.truncation?.result;
+    if (truncation === undefined) {
+      byCallId.delete(item.id);
+      continue;
+    }
+    const available = truncation.truncatedAt > now;
+    byCallId.set(item.id, {
+      experimental_fullOutputAvailability: available
+        ? availablePreview
+        : "retention-expired",
+      totalChars: truncation.originalLength,
+    });
+    if (
+      available &&
+      (expiresAt === null || truncation.truncatedAt < expiresAt)
+    ) {
+      expiresAt = truncation.truncatedAt;
+    }
+  }
+  return { byCallId, expiresAt };
+}
+
+export function withRetainedOutputPreview(
+  row: TimelineRow,
+  previews: ReadonlyMap<string, TimelineOutputPreview>,
+): TimelineRow {
+  if (
+    row.kind !== "work" ||
+    (row.workKind !== "command" && row.workKind !== "tool")
+  ) {
+    return row;
+  }
+  const outputPreview = previews.get(row.callId);
+  return outputPreview === undefined ? row : { ...row, outputPreview };
+}
+
+type StoredEventDecoder = (row: StoredEventRow) => ThreadEvent;
 
 function parseAcceptedInputClientRequestId(
   row: StoredEventRow,
+  decode: StoredEventDecoder = parseStoredEvent,
 ): ClientTurnRequestId {
-  const event = parseStoredEvent(row);
+  const event = decode(row);
   switch (event.type) {
     case "turn/input/accepted":
       return event.clientRequestId;
@@ -305,8 +447,9 @@ function parseAcceptedInputClientRequestId(
 
 function parseRejectedClientRequestId(
   row: StoredEventRow,
+  decode: StoredEventDecoder = parseStoredEvent,
 ): ClientTurnRequestId {
-  const event = parseStoredEvent(row);
+  const event = decode(row);
   if (event.type !== "client/turn/rejected") {
     throw new Error(`Expected client/turn/rejected row ${row.id}`);
   }
@@ -315,75 +458,81 @@ function parseRejectedClientRequestId(
 
 function tryReadClientTurnRequestedRequestId(
   row: StoredEventRow,
+  decode: StoredEventDecoder = parseStoredEvent,
 ): ClientTurnRequestId | null {
-  const event = parseStoredEvent(row);
+  if (row.type !== "client/turn/requested") {
+    return null;
+  }
+  const event = decode(row);
   if (event.type !== "client/turn/requested") {
     return null;
   }
   return event.requestId;
 }
 
-function tryReadSteerClientTurnRequestedRequestId(
-  row: StoredEventRow,
-): ClientTurnRequestId | null {
-  if (row.type !== "client/turn/requested") {
-    return null;
-  }
-  const event = parseStoredEvent(row);
-  if (event.type !== "client/turn/requested") {
-    return null;
-  }
-
-  switch (event.target.kind) {
-    case "auto":
-    case "steer":
-      return event.target.expectedTurnId === null ? null : event.requestId;
-    case "new-turn":
-    case "thread-start":
-      return null;
-  }
-}
-
 function collectSteerClientRequestIdsNeedingContext(
-  rows: readonly StoredEventRow[],
-): ClientTurnRequestId[] {
+  events: readonly ThreadEventWithMeta[],
+): Set<ClientTurnRequestId> {
   const terminalClientRequestIds = new Set<ClientTurnRequestId>();
   const clientRequestIds = new Set<ClientTurnRequestId>();
-  for (const row of rows) {
-    if (row.type === "turn/input/accepted") {
-      const clientRequestId = parseAcceptedInputClientRequestId(row);
-      terminalClientRequestIds.add(clientRequestId);
-      clientRequestIds.delete(clientRequestId);
-      continue;
-    }
-    if (row.type === "client/turn/rejected") {
-      const clientRequestId = parseRejectedClientRequestId(row);
-      terminalClientRequestIds.add(clientRequestId);
-      clientRequestIds.delete(clientRequestId);
-      continue;
-    }
-    const clientRequestId = tryReadSteerClientTurnRequestedRequestId(row);
+  for (const { event } of events) {
     if (
-      clientRequestId === null ||
-      terminalClientRequestIds.has(clientRequestId)
+      event.type === "turn/input/accepted" ||
+      event.type === "client/turn/rejected"
     ) {
-      continue;
+      const id =
+        event.type === "turn/input/accepted"
+          ? event.clientRequestId
+          : event.requestId;
+      terminalClientRequestIds.add(id);
+      clientRequestIds.delete(id);
+    } else if (
+      event.type === "client/turn/requested" &&
+      (event.target.kind === "auto" || event.target.kind === "steer") &&
+      event.target.expectedTurnId !== null &&
+      !terminalClientRequestIds.has(event.requestId)
+    ) {
+      clientRequestIds.add(event.requestId);
     }
-    clientRequestIds.add(clientRequestId);
   }
-  return [...clientRequestIds];
+  return clientRequestIds;
 }
 
 function mergeStoredEventRowsById(
   rows: readonly StoredEventRow[],
 ): StoredEventRow[] {
-  const rowsById = new Map<string, StoredEventRow>();
-  for (const row of rows) {
-    rowsById.set(row.id, row);
+  let ascending = true;
+  for (let index = 1; index < rows.length; index += 1) {
+    if (rows[index - 1]!.sequence >= rows[index]!.sequence) {
+      ascending = false;
+      break;
+    }
   }
-  return [...rowsById.values()].sort(
+  if (ascending) return [...rows];
+  const ordered = [...rows].sort(
     (left, right) => left.sequence - right.sequence,
   );
+  const merged: StoredEventRow[] = [];
+  for (const row of ordered) {
+    let position = merged.length - 1;
+    while (
+      position >= 0 &&
+      merged[position]!.sequence === row.sequence &&
+      merged[position]!.id !== row.id
+    ) {
+      position -= 1;
+    }
+    if (
+      position >= 0 &&
+      merged[position]!.sequence === row.sequence &&
+      merged[position]!.id === row.id
+    ) {
+      merged[position] = row;
+    } else {
+      merged.push(row);
+    }
+  }
+  return merged;
 }
 
 function getStoredEventParentToolCallId(
@@ -394,12 +543,19 @@ function getStoredEventParentToolCallId(
     : undefined;
 }
 
-function collectStoredToolCallItemIds(
+function isStoredDelegatingItemRow(row: StoredEventRow): boolean {
+  return (
+    (row.itemKind === "toolCall" || row.itemKind === "delegation") &&
+    row.itemId !== null
+  );
+}
+
+function collectStoredDelegatingItemIds(
   rows: readonly StoredEventRow[],
 ): string[] {
   const itemIds = new Set<string>();
   for (const row of rows) {
-    if (row.itemKind !== "toolCall" || row.itemId === null) {
+    if (!isStoredDelegatingItemRow(row) || row.itemId === null) {
       continue;
     }
     itemIds.add(row.itemId);
@@ -420,44 +576,51 @@ function collectStoredParentToolCallIds(
   return [...parentToolCallIds];
 }
 
+function databaseTimelineRowSource(
+  db: DbConnection,
+): TimelineSelectionRowSource {
+  return {
+    listChildRows: (args) => listStoredEventRowsByParentToolCallIds(db, args),
+    listContextRows: (args) =>
+      listStoredEventRows(db, { ...args, types: [...args.types] }),
+    listParentRows: (args) => listStoredDelegatingItemRowsByItemIds(db, args),
+    listRootWindowTurnIds: (args) => listTimelineRootWindowTurnIds(db, args),
+    listThreadNoticeAndInteractionRows: (args) =>
+      listStoredThreadNoticeAndInteractionRows(db, args),
+    listThreadInteractionRows: (args) =>
+      listStoredThreadInteractionLifecycleRows(db, args),
+    listThreadWindowRows: (args) =>
+      listStoredTimelineThreadWindowEventRows(db, args),
+    listTurnRows: (args) => listStoredTimelineTurnEventRows(db, args),
+  };
+}
+
 function ensureTimelineWindowParentedRows(
   db: DbConnection,
   args: TimelineWindowParentedRowsArgs,
 ): TimelineWindowParentedRowsResult {
   let rows = [...args.rows];
   const rowIds = new Set(rows.map((row) => row.id));
-  const visibleToolCallIds = new Set(collectStoredToolCallItemIds(rows));
-  const fetchedChildToolCallIds = new Set<string>();
-  let outOfBoundsChildDataBytesRemaining = args.outOfBoundsChildDataByteLimit;
+  const visibleToolCallIds = new Set(collectStoredDelegatingItemIds(rows));
+  const { lookups } = args;
 
   while (true) {
     const toolCallIdsToFetch = [...visibleToolCallIds].filter(
-      (toolCallId) => !fetchedChildToolCallIds.has(toolCallId),
+      (toolCallId) => !lookups.childToolCallIds.has(toolCallId),
     );
     if (toolCallIdsToFetch.length === 0) {
       break;
     }
     for (const toolCallId of toolCallIdsToFetch) {
-      fetchedChildToolCallIds.add(toolCallId);
+      lookups.childToolCallIds.add(toolCallId);
     }
 
-    let childSequenceBounds = args.sequenceBounds;
-    if (outOfBoundsChildDataBytesRemaining !== undefined) {
-      const unboundedChildDataBytes =
-        getStoredEventRowsByParentToolCallIdsDataBytes(db, {
-          excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
-          maxInlineOutputChars: args.maxInlineOutputChars,
-          parentToolCallIds: toolCallIdsToFetch,
-          threadId: args.threadId,
-        });
-      if (unboundedChildDataBytes <= outOfBoundsChildDataBytesRemaining) {
-        childSequenceBounds = null;
-        outOfBoundsChildDataBytesRemaining -= unboundedChildDataBytes;
-      }
-    }
-    const childRows = listStoredEventRowsByParentToolCallIds(db, {
+    const childSequenceBounds = args.sequenceBounds;
+    const childRows = args.source.listChildRows({
       beforeSequence: childSequenceBounds?.beforeSequence,
+      excludedTurnIds: [...lookups.loadedTurnIds],
       excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
+      excludeDiagnosticEvents: args.excludeDiagnosticEvents,
       maxInlineOutputChars: args.maxInlineOutputChars,
       parentToolCallIds: toolCallIdsToFetch,
       sequenceStart: childSequenceBounds?.sequenceStart,
@@ -469,31 +632,29 @@ function ensureTimelineWindowParentedRows(
     }
     for (const row of newChildRows) {
       rowIds.add(row.id);
-      if (row.itemKind === "toolCall" && row.itemId !== null) {
+      if (isStoredDelegatingItemRow(row) && row.itemId !== null) {
         visibleToolCallIds.add(row.itemId);
       }
     }
     rows = mergeStoredEventRowsById([...rows, ...newChildRows]);
   }
 
-  const contextOnlyToolCallIds = new Set<string>();
   const missingParentToolCallIds = collectStoredParentToolCallIds(rows).filter(
-    (parentToolCallId) => !visibleToolCallIds.has(parentToolCallId),
+    (parentToolCallId) =>
+      !visibleToolCallIds.has(parentToolCallId) &&
+      !lookups.parentToolCallIds.has(parentToolCallId),
   );
-  const parentRows = listStoredToolCallRowsByItemIds(db, {
+  for (const parentToolCallId of missingParentToolCallIds) {
+    lookups.parentToolCallIds.add(parentToolCallId);
+  }
+  const parentRows = args.source.listParentRows({
     itemIds: missingParentToolCallIds,
     maxInlineOutputChars: args.maxInlineOutputChars,
     threadId: args.threadId,
   });
   const newParentRows = parentRows.filter((row) => !rowIds.has(row.id));
-  for (const row of parentRows) {
-    if (row.itemId !== null && !visibleToolCallIds.has(row.itemId)) {
-      contextOnlyToolCallIds.add(row.itemId);
-    }
-  }
 
   return {
-    contextOnlyToolCallIds,
     rows:
       newParentRows.length > 0
         ? mergeStoredEventRowsById([...newParentRows, ...rows])
@@ -501,58 +662,61 @@ function ensureTimelineWindowParentedRows(
   };
 }
 
-/**
- * Lowest sequence any of these requests was made at.
- *
- * The accepted row for a request always follows the request itself, so this is
- * the only floor that is guaranteed not to skip one. Searching from the newest
- * row in the window instead looks safe and is not: the window carries rows
- * backfilled from *past* its own upper bound — the latest state of an in-window
- * background task, a tool call's children — and a floor taken from those can
- * sit above an accepted row the window is missing.
- */
-function minSequenceOfClientRequests(
-  rows: readonly StoredEventRow[],
-  clientRequestIds: ReadonlySet<ClientTurnRequestId>,
-): number {
-  let minSequence = Number.POSITIVE_INFINITY;
-  for (const row of rows) {
-    if (row.type !== "client/turn/requested") {
-      continue;
+function ensureTimelineAncestorRows(
+  db: DbConnection,
+  args: {
+    maxInlineOutputChars: InlineOutputCharLimit;
+    rows: StoredEventRow[];
+    threadId: string;
+  },
+): StoredEventRow[] {
+  let rows = args.rows;
+  const requestedItemIds = new Set<string>();
+  for (;;) {
+    const presentItemIds = new Set(collectStoredDelegatingItemIds(rows));
+    const missingItemIds = collectStoredParentToolCallIds(rows).filter(
+      (itemId) => !presentItemIds.has(itemId) && !requestedItemIds.has(itemId),
+    );
+    if (missingItemIds.length === 0) {
+      return rows;
     }
-    const requestId = tryReadClientTurnRequestedRequestId(row);
-    if (requestId !== null && clientRequestIds.has(requestId)) {
-      minSequence = Math.min(minSequence, row.sequence);
+    for (const itemId of missingItemIds) {
+      requestedItemIds.add(itemId);
     }
+    rows = mergeStoredEventRowsById([
+      ...listStoredDelegatingItemRowsByItemIds(db, {
+        itemIds: missingItemIds,
+        maxInlineOutputChars: args.maxInlineOutputChars,
+        threadId: args.threadId,
+      }),
+      ...rows,
+    ]);
   }
-  return Number.isFinite(minSequence) ? minSequence : 0;
 }
 
-function selectClientRequestContextRows(
+function selectClientRequestContext(
   db: DbConnection,
-  args: SelectClientRequestContextRowsArgs,
-): SelectedClientRequestContextRows {
-  const clientRequestIds = collectSteerClientRequestIdsNeedingContext(
-    args.rows,
-  );
-  if (clientRequestIds.length === 0) {
-    return { acceptedRows: [], rejectedRows: [] };
+  threadId: string,
+  events: readonly ThreadEventWithMeta[],
+): AcceptedClientRequestContext {
+  const pending = collectSteerClientRequestIdsNeedingContext(events);
+  if (pending.size === 0) {
+    return { acceptedClientRequestEvents: [], rejectedClientRequestEvents: [] };
   }
-  const afterSequence = minSequenceOfClientRequests(
-    args.rows,
-    new Set(clientRequestIds),
-  );
+  const afterSequence = events.find(
+    ({ event }) =>
+      event.type === "client/turn/requested" && pending.has(event.requestId),
+  )!.meta.seq;
+  const args = { afterSequence, clientRequestIds: [...pending], threadId };
   return {
-    acceptedRows: listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
-      afterSequence,
-      clientRequestIds,
-      threadId: args.threadId,
-    }),
-    rejectedRows: listStoredTurnRejectedRowsByClientRequestIds(db, {
-      afterSequence,
-      clientRequestIds,
-      threadId: args.threadId,
-    }),
+    acceptedClientRequestEvents:
+      listStoredTurnInputAcceptedRowsByClientRequestIds(db, args).map(
+        toThreadEventWithMeta,
+      ),
+    rejectedClientRequestEvents: listStoredTurnRejectedRowsByClientRequestIds(
+      db,
+      args,
+    ).map(toThreadEventWithMeta),
   };
 }
 
@@ -579,42 +743,46 @@ function partitionAcceptedInputRowsByRequestedTurn(
   };
 }
 
-/**
- * Item kinds the projection tracks by bare call id across turns. A tool can
- * outlive the turn that spawned it; its terminal row then arrives scoped to a
- * later turn, and the projection merges it into the spawning turn's row. File
- * edits are partitioned by scope, buffered text is keyed per turn, and
- * background tasks carry their own thread-scoped state rows, so none of those
- * cross turns.
- */
 const CROSS_TURN_TOOL_ITEM_KINDS: ReadonlySet<ThreadEventItemType> = new Set([
   "commandExecution",
   "toolCall",
   "webSearch",
   "webFetch",
   "imageView",
+  "fileRead",
+  "search",
+  "planSteps",
+  "delegation",
+  "extension",
 ]);
 
 function filterExactEventRowsForRequestedTurn(
   args: FilterExactEventRowsForRequestedTurnArgs,
-): FilterExactEventRowsForRequestedTurnResult {
+): StoredEventRow[] {
   const rows: StoredEventRow[] = [];
-  let removedRows = false;
-  // Tool calls the requested turn started that have not ended yet. A later
-  // turn's `item/*` row for one of these ids is the same lifecycle the
-  // projection merges into the spawning turn, so the details keep it; dropping
-  // it would render the call unfinished forever. The id leaves the set at its
-  // `item/completed`, so a later turn that reuses the id for a new item (a
-  // resumed ACP session restarting its counter) stays out of this turn.
   const openToolCallIds = new Set<string>();
+  const delegatingItemIds = new Set<string>();
+  const delegatedTurnIds = new Set<string>(args.delegatedTurnIds);
   for (const row of args.exactEventRows) {
-    if (row.scopeKind === "turn" && row.turnId !== args.turnId) {
+    const parentToolCallId = getStoredEventParentToolCallId(row);
+    if (
+      row.type === "turn/started" &&
+      row.turnId !== null &&
+      parentToolCallId !== undefined &&
+      delegatingItemIds.has(parentToolCallId)
+    ) {
+      delegatedTurnIds.add(row.turnId);
+    }
+    if (
+      row.scopeKind === "turn" &&
+      row.turnId !== args.turnId &&
+      (row.turnId === null || !delegatedTurnIds.has(row.turnId))
+    ) {
       const continuesOpenToolCall =
         row.itemId !== null &&
         row.type.startsWith("item/") &&
         openToolCallIds.has(row.itemId);
       if (!continuesOpenToolCall) {
-        removedRows = true;
         continue;
       }
     } else if (
@@ -634,68 +802,23 @@ function filterExactEventRowsForRequestedTurn(
       requestId !== null &&
       args.acceptedClientRequestIdsForOtherTurns.has(requestId)
     ) {
-      removedRows = true;
       continue;
+    }
+    if (isStoredDelegatingItemRow(row) && row.itemId !== null) {
+      delegatingItemIds.add(row.itemId);
     }
     rows.push(row);
   }
 
-  return {
-    removedRows,
-    rows,
-  };
-}
-
-function resolveTurnSummaryDetailsSourceRange(
-  args: ResolveTurnSummaryDetailsSourceRangeArgs,
-): TimelineTurnSummarySelection {
-  const fallbackRange = args.fallbackRange;
-  if (!args.useExactEventRowBounds) {
-    return fallbackRange;
-  }
-
-  const firstRow = args.exactEventRows[0];
-  const lastRow = args.exactEventRows.at(-1);
-  if (!firstRow || !lastRow) {
-    return fallbackRange;
-  }
-
-  return {
-    sourceSeqEnd: lastRow.sequence,
-    sourceSeqStart: firstRow.sequence,
-    turnId: fallbackRange.turnId,
-  };
-}
-
-function selectFullTimelineEventRows(
-  db: DbConnection,
-  thread: Thread,
-  page: ThreadTimelinePageRequest,
-  maxInlineOutputChars: InlineOutputCharLimit,
-): TimelineEventRowSelection {
-  return {
-    byteWindowSequenceEnd: null,
-    byteWindowSequenceStart: null,
-    contextOnlyToolCallIds: new Set(),
-    sequenceWindowStart: null,
-    knownHasOlderSegments: null,
-    paginationPage: page,
-    responsePageKind: page.kind,
-    oversizedEventPlaceholder: null,
-    rows: listRecentStoredEventRows(db, {
-      threadId: thread.id,
-      excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
-      maxInlineOutputChars,
-    }),
-    strategy: "full",
-  };
+  return rows;
 }
 
 function collectTurnIdsMissingStartedRows(
   rows: readonly StoredEventRow[],
+  requestTargetTurnIds: readonly string[],
 ): string[] {
   const startedTurnIds = new Set<string>();
-  const turnScopedIds = new Set<string>();
+  const turnScopedIds = new Set<string>(requestTargetTurnIds);
 
   for (const row of rows) {
     if (row.scopeKind !== "turn" || row.turnId === null) {
@@ -722,11 +845,12 @@ function maxStoredEventSequence(rows: readonly StoredEventRow[]): number {
 
 function ensureTimelineWindowTurnStartedRows(
   db: DbConnection,
-  args: TimelineWindowRowsArgs,
+  args: TimelineWindowRowsArgs & { requestTargetTurnIds: readonly string[] },
 ): StoredEventRow[] {
-  // Standard windows are selected by message anchors, while projection groups
-  // by turn roots. Add only the real lifecycle rows needed by selected events.
-  const missingTurnIds = collectTurnIdsMissingStartedRows(args.rows);
+  const missingTurnIds = collectTurnIdsMissingStartedRows(
+    args.rows,
+    args.requestTargetTurnIds,
+  );
   if (missingTurnIds.length === 0) {
     return [...args.rows];
   }
@@ -743,41 +867,6 @@ function ensureTimelineWindowTurnStartedRows(
   return mergeStoredEventRowsById([...turnStartedRows, ...args.rows]);
 }
 
-function ensureSequenceWindowTurnCompletedRows(
-  db: DbConnection,
-  args: TimelineWindowRowsArgs,
-): StoredEventRow[] {
-  const completedTurnIds = new Set<string>();
-  const selectedTurnIds = new Set<string>();
-  for (const row of args.rows) {
-    if (row.scopeKind !== "turn" || row.turnId === null) {
-      continue;
-    }
-    selectedTurnIds.add(row.turnId);
-    if (row.type === "turn/completed") {
-      completedTurnIds.add(row.turnId);
-    }
-  }
-  const missingTurnIds = [...selectedTurnIds].filter(
-    (turnId) => !completedTurnIds.has(turnId),
-  );
-  if (missingTurnIds.length === 0) {
-    return [...args.rows];
-  }
-
-  const completedRows = listStoredTurnCompletedRowsByTurnIds(db, {
-    threadId: args.threadId,
-    turnIds: missingTurnIds,
-  });
-  return completedRows.length === 0
-    ? [...args.rows]
-    : mergeStoredEventRowsById([...args.rows, ...completedRows]);
-}
-
-/**
- * The scoped identity of the item a row belongs to. Callers must have checked
- * that the row carries an item id.
- */
 function storedEventRowItemRef(row: StoredEventRow): ScopedItemRef {
   return {
     itemId: row.itemId ?? "",
@@ -787,11 +876,8 @@ function storedEventRowItemRef(row: StoredEventRow): ScopedItemRef {
 }
 
 interface SequenceWindowItemRowsArgs extends TimelineWindowRowsArgs {
-  /** Exclusive upper bound of the window, or undefined for the latest page. */
   beforeSequence: number | undefined;
-  /** See {@link InlineOutputCharLimit}. */
   maxInlineOutputChars: InlineOutputCharLimit;
-  /** Inclusive lower bound of the window. */
   sequenceStart: number;
 }
 
@@ -811,29 +897,10 @@ function rowIdentifiesBufferedTextItem(row: StoredEventRow): boolean {
   );
 }
 
-/**
- * Makes a sequence-cut window own whole items rather than halves of them.
- *
- * A cut on a user message never lands inside an item. A cut on the event budget
- * does: an `npm run dev` that starts at sequence 2,706 and fails at 5,450
- * straddles any cut in between, and each side then projects its own row under
- * the same row id — one of them permanently "pending", and whichever the client
- * merges last wins.
- *
- * The rule is that an item belongs to the newest window holding any of its real
- * rows. So this window drops the items that a newer window will also show, and
- * backfills the earlier lifecycle rows of the ones it keeps. Background-task
- * items are left alone: they deliberately outlive their window and
- * {@link ensureTimelineWindowBackgroundTaskStateRows} already carries their
- * current state forward.
- */
 function ensureSequenceWindowWholeItemRows(
   db: DbConnection,
   args: SequenceWindowItemRowsArgs,
 ): StoredEventRow[] {
-  // Keyed by scoped identity, not by item id: providers reuse item ids across
-  // turns (a resumed ACP session restarts its synthetic id counter), and a
-  // thread-wide span for such an id makes every window disown the item.
   const windowItems = new Map<string, ScopedItemRef>();
   for (const row of args.rows) {
     if (
@@ -849,10 +916,6 @@ function ensureSequenceWindowWholeItemRows(
     return [...args.rows];
   }
 
-  // Spans, not lifecycle rows. An item emits between its start and its end —
-  // output deltas, reasoning text, tool progress — and an unfinished item has
-  // no end at all, so "does this item reach past the cut" cannot be answered
-  // from `item/started` and `item/completed`.
   const spans = listItemEventSpansByItems(db, {
     items: [...windowItems.values()],
     threadId: args.threadId,
@@ -888,17 +951,6 @@ function ensureSequenceWindowWholeItemRows(
     return rows;
   }
 
-  // This window owns these items, so it needs the lifecycle rows that fell
-  // below the cut — without them a finished command renders "pending" and
-  // carries neither its command line nor its start time. Only the two lifecycle
-  // types are fetched for ordinary items: the rest of what an item emitted
-  // below the cut is the older page's content, and pulling all of it back would
-  // restore exactly the unbounded read this window exists to avoid.
-  //
-  // Unfinished buffered text is the exception. Its deltas are the only current
-  // snapshot of the message, so dropping the prefix would make text disappear
-  // as the event-budget floor advances. Carry that one item's prefix into the
-  // owning page until item/completed supplies the canonical final text.
   const backfillRows = listStoredItemLifecycleRowsByItems(db, {
     items: [...itemsStartingBeforeWindow.values()],
     maxInlineOutputChars: args.maxInlineOutputChars,
@@ -911,10 +963,6 @@ function ensureSequenceWindowWholeItemRows(
       completedItemKeys.add(scopedItemRefKey(storedEventRowItemRef(row)));
     }
   }
-  // Delta rows are stored with a null itemKind, and providers may begin an
-  // assistant, plan, or reasoning item with its first delta rather than an
-  // item/started event. Classify from either the backfilled lifecycle row or
-  // the in-window delta type so those delta-only items keep their prefix too.
   const bufferedTextItems = new Map<string, ScopedItemRef>();
   for (const row of [...backfillRows, ...rows]) {
     if (row.itemId === null || !rowIdentifiesBufferedTextItem(row)) {
@@ -937,20 +985,16 @@ function ensureSequenceWindowWholeItemRows(
     : mergeStoredEventRowsById([...prefixRows, ...rows]);
 }
 
-/**
- * Background tasks outlive their spawning turn: a window containing an
- * in-flight task's item/started may end long before the task's thread-scoped
- * progress/completed rows. Backfill the latest state row per in-window item so
- * the page renders the task's current (possibly terminal) state instead of
- * pinning it "running" forever.
- */
 function ensureTimelineWindowBackgroundTaskStateRows(
   db: DbConnection,
-  args: TimelineWindowRowsArgs,
+  args: TimelineWindowRowsArgs & { beforeSequence?: number },
 ): StoredEventRow[] {
   const itemIds = new Set<string>();
   for (const row of args.rows) {
-    if (row.itemKind === "backgroundTask" && row.itemId !== null) {
+    if (
+      (row.itemKind === "backgroundTask" || row.itemKind === "delegation") &&
+      row.itemId !== null
+    ) {
       itemIds.add(row.itemId);
     }
   }
@@ -961,6 +1005,7 @@ function ensureTimelineWindowBackgroundTaskStateRows(
   const stateRows = listLatestBackgroundTaskStateRowsByItemIds(db, {
     threadId: args.threadId,
     itemIds: [...itemIds],
+    beforeSequence: args.beforeSequence,
   });
   if (stateRows.length === 0) {
     return [...args.rows];
@@ -983,585 +1028,358 @@ function ensureLatestTimelineOpenBackgroundTaskStateRows(
   return mergeStoredEventRowsById([...args.rows, ...stateRows]);
 }
 
-/**
- * Merges the rows that establish head-state banners into the latest window.
- *
- * The timeline response carries tail state (`pendingTodos`, `goal`) that
- * describes the head of the thread but is extracted by scanning whatever events
- * the window happens to contain. That is fine when the window reaches the start
- * of the thread, which is what an unbudgeted window does on the threads where
- * this matters — but an event-budgeted window can begin *after* the turn that
- * set the goal or wrote the todos, silently dropping the banner mid-session.
- *
- * Background tasks (and therefore the workflow banner, since local workflows
- * are stored as background-task items) already avoid this via
- * `ensureLatestTimelineOpenBackgroundTaskStateRows`. `modelFallback` is
- * self-limiting: it resets on every `client/turn/requested`, and the newest
- * anchor is always inside the window. `contextWindowUsage` has its own
- * thread-scoped query. These two were the remaining gaps.
- */
-function ensureLatestTimelineHeadStateRows(
-  db: DbConnection,
-  args: TimelineWindowRowsArgs,
-): StoredEventRow[] {
-  const headStateRows = [
-    ...listLatestThreadStateEventRowsByThreadIds(db, {
-      threadIds: [args.threadId],
-      kind: LEGACY_CODEX_GOAL_EXTENSION_KIND,
-    }),
-    ...listTodoSnapshotEventRowsForThread(db, { threadId: args.threadId }),
-  ];
-  if (headStateRows.length === 0) {
-    return [...args.rows];
-  }
-
-  return mergeStoredEventRowsById([...args.rows, ...headStateRows]);
-}
-
-interface ResolveTimelineSegmentWindowArgs {
-  /** Max events the window may span. */
-  eventBudget: number;
-  page: ThreadTimelinePageRequest;
-  threadId: string;
-}
-
-interface ResolvedTimelineSegmentWindow {
-  beforeSequence: number | undefined;
-  byteWindowSequenceStart: number | null;
-  /**
-   * Whether the window boundary needs whole-item lifecycle closure.
-   * See {@link ensureSequenceWindowWholeItemRows}.
-   */
-  requiresWholeItemClosure: boolean;
-  /** Segments this page will actually return; ≤ `page.segmentLimit`. */
-  effectiveSegmentLimit: number;
-  hasAnchors: boolean;
-  /** See {@link paginateTimelineRows}; non-null for a sequence-cut window. */
-  sequenceWindowStart: TimelineSequenceWindowStart | null;
-  /** See {@link paginateTimelineRows}; null when the sentinel infers it. */
-  knownHasOlderSegments: boolean | null;
-  oversizedEventPlaceholder: TimelineSystemRow | null;
-  sequenceStart: number;
-}
-
-function applyTimelineWindowByteBudget(
-  db: DbConnection,
-  args: {
-    maxInlineOutputChars: InlineOutputCharLimit;
-    threadId: string;
-    window: ResolvedTimelineSegmentWindow;
-  },
-): ResolvedTimelineSegmentWindow {
-  const windowArgs = {
-    beforeSequence: args.window.beforeSequence,
-    excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
-    maxInlineOutputChars: args.maxInlineOutputChars,
-    sequenceStart: args.window.sequenceStart,
-    threadId: args.threadId,
-  };
-  const floor = findStoredTimelineWindowByteBudgetFloor(db, {
-    ...windowArgs,
-    maxDataBytes: THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
-  });
-  if (floor.kind === "single-event-too-large") {
-    const hasOlderRows =
-      floor.hasOlderRows || args.window.knownHasOlderSegments === true;
-    return {
-      ...args.window,
-      byteWindowSequenceStart: floor.sequenceStart,
-      knownHasOlderSegments: hasOlderRows,
-      oversizedEventPlaceholder: {
-        id: `${args.threadId}:oversized-event:${floor.sequenceStart}`,
-        threadId: args.threadId,
-        turnId: floor.turnId,
-        sourceSeqStart: floor.sequenceStart,
-        sourceSeqEnd: floor.sequenceStart,
-        startedAt: floor.createdAt,
-        createdAt: floor.createdAt,
-        kind: "system",
-        systemKind: "error",
-        title: "Timeline event is too large to display",
-        detail: `Event ${floor.sequenceStart} contains ${floor.eventDataBytes} bytes. BB omitted its content to keep this thread available.`,
-        status: "error",
-      },
-      sequenceStart: floor.sequenceStart + 1,
-      sequenceWindowStart: hasOlderRows
-        ? {
-            kind: "byte",
-            sequenceStart: floor.sequenceStart,
-            threadId: args.threadId,
-          }
-        : null,
-    };
-  }
-  if (floor.kind === "fits") {
-    return args.window;
-  }
-
-  return {
-    ...args.window,
-    byteWindowSequenceStart: floor.sequenceStart,
-    requiresWholeItemClosure: true,
-    sequenceWindowStart: {
-      kind: "byte",
-      sequenceStart: floor.sequenceStart,
-      threadId: args.threadId,
-    },
-    knownHasOlderSegments: true,
-    sequenceStart: floor.sequenceStart,
-  };
-}
-
-interface ResolveTimelineWindowBoundsArgs {
-  anchors: readonly StandardTimelineSegmentAnchorRow[];
-  budgetFloorSequence: number | undefined;
-  segmentLimit: number;
-  threadId: string;
-}
-
-/**
- * Number of leading (newest) anchors whose segments fit inside the event
- * budget. Zero means the newest turn on its own is larger than the whole
- * budget, which can force a sequence-cut window below.
- */
-function countAffordableAnchors(
-  anchors: readonly { sequence: number }[],
-  budgetFloorSequence: number | undefined,
-  segmentLimit: number,
-): number {
-  const maxSegments = Math.min(segmentLimit, anchors.length);
-  if (budgetFloorSequence === undefined) {
-    return maxSegments;
-  }
-  const affordable = anchors.filter(
-    (anchor) => anchor.sequence >= budgetFloorSequence,
-  ).length;
-  return Math.min(maxSegments, affordable);
-}
-
-/**
- * Where a page's window starts, given the anchors available to it.
- *
- * Normally that is an anchor: the oldest user message whose segment fits the
- * budget. When not one anchor fits, the newest turn alone is bigger than the
- * budget, and cutting on anchors bounds nothing — an agent working through a
- * 3,900-event turn re-reads and re-projects all of it on every update, and the
- * page reports no older rows, so nothing else can shrink it either. Such a
- * window starts at the budget floor instead, mid-turn, and pages backwards from
- * there.
- *
- * This event-count pass cuts only an unfinished turn. A finished turn collapses
- * into one summary row. The later byte-budget pass can cut either turn state.
- * The memory limit must take priority over the summary boundary.
- *
- * One row is still turn-scoped rather than per-item across an unfinished turn:
- * the context-compaction banner is keyed by turn id, deliberately, so a
- * `thread/compacted` event with no item id can join its lifecycle rows. A turn
- * that compacts twice on opposite sides of the cut therefore emits the banner
- * from both pages instead of once. The client keys rows by id and renders one,
- * so the effect is which of the two compactions it is dated from.
- *
- * Delegation children are another aggregate, but one that cannot tolerate the
- * same duplicate-id merge: each page would hold a different `childRows` subset
- * under the same parent row and the client would discard one. Parent closure
- * also follows every descendant without sequence bounds, so pretending to cut
- * there would silently restore the unbounded read. A cut crossed by a parented
- * event therefore keeps the whole turn, just like a finished turn, until
- * nested delegation rows have their own pagination contract.
- */
-function resolveTimelineWindowBounds(
-  db: DbConnection,
-  args: ResolveTimelineWindowBoundsArgs,
-): Pick<
-  ResolvedTimelineSegmentWindow,
-  "effectiveSegmentLimit" | "sequenceStart" | "sequenceWindowStart"
-> & { affordableAnchorCount: number } {
-  const { anchors, budgetFloorSequence, segmentLimit, threadId } = args;
-  const affordable = countAffordableAnchors(
-    anchors,
-    budgetFloorSequence,
-    segmentLimit,
-  );
-  const unfinishedTurnId =
-    affordable === 0 && budgetFloorSequence !== undefined
-      ? findUnfinishedTurnCoveringSequence(db, {
-          sequence: budgetFloorSequence,
-          threadId,
-        })
-      : null;
-  if (
-    affordable === 0 &&
-    budgetFloorSequence !== undefined &&
-    unfinishedTurnId !== null &&
-    !hasParentedEventCrossingSequence(db, {
-      sequence: budgetFloorSequence,
-      threadId,
-    })
-  ) {
-    return {
-      affordableAnchorCount: 0,
-      effectiveSegmentLimit: segmentLimit,
-      sequenceWindowStart: {
-        kind: "event",
-        sequenceStart: budgetFloorSequence,
-        threadId,
-      },
-      sequenceStart: budgetFloorSequence,
-    };
-  }
-
-  // At least one segment always comes back: returning zero would present an
-  // empty thread rather than a slow one.
-  const segmentCount = Math.max(1, affordable);
-  return {
-    affordableAnchorCount: segmentCount,
-    effectiveSegmentLimit: segmentCount,
-    sequenceWindowStart: null,
-    sequenceStart: anchors[segmentCount - 1]?.sequence ?? 0,
-  };
-}
-
-/**
- * Resolves the event-sequence window for a timeline page from segment anchors,
- * touching only the ~`segmentLimit` anchors around the page rather than every
- * anchor in the thread. `hasAnchors` is false only when the thread has no
- * qualifying anchors at all; a stale cursor (anchors exist but the cursor's
- * anchor is gone) throws, matching the previous behavior.
- *
- * Segment count alone is a weak bound on work: anchors are user messages, and
- * an agentic turn can be thousands of events, so "the last 20 turns" routinely
- * means "the entire thread". When `eventBudget` is set the window is
- * additionally clamped to that many events, and the page returns however many
- * whole segments fit.
- */
-function resolveTimelineSegmentWindow(
-  db: DbConnection,
-  args: ResolveTimelineSegmentWindowArgs,
-): ResolvedTimelineSegmentWindow {
-  const { eventBudget, page, threadId } = args;
-  const noAnchors: ResolvedTimelineSegmentWindow = {
-    beforeSequence: undefined,
-    byteWindowSequenceStart: null,
-    requiresWholeItemClosure: false,
-    effectiveSegmentLimit: page.segmentLimit,
-    hasAnchors: false,
-    sequenceWindowStart: null,
-    knownHasOlderSegments: null,
-    oversizedEventPlaceholder: null,
-    sequenceStart: 0,
-  };
-
-  if (page.kind === "older") {
-    const cursor = page.beforeCursor;
-    const sequenceCursor = readSequenceCursor(cursor, threadId);
-    if (sequenceCursor === null) {
-      const cursorAnchor = getTimelineSegmentAnchorAtSequence(db, {
-        sequence: cursor.anchorSeq,
-        threadId,
-      });
-      if (!cursorAnchor || cursorAnchor.rowId !== cursor.anchorId) {
-        const anyAnchor = listTimelineSegmentAnchorsDescending(db, {
-          limit: 1,
-          threadId,
-        });
-        if (anyAnchor.length === 0) {
-          return noAnchors;
-        }
-        // A cursor whose sequence still exists is one this server issued from a
-        // page it built; only the *anchor* predicate no longer agrees that the
-        // row there starts a segment. That disagreement is possible because the
-        // predicate is SQL and the projection is not — a steer accepted into a
-        // turn other than the one it named is a user message to the projection
-        // and not an anchor here — and refusing the cursor over it strands
-        // every older page behind it. The window is defined by the sequence, so
-        // honour it. A cursor naming no event at all is genuinely stale.
-        if (
-          !isTimelineCursorSequencePresent(db, {
-            sequence: cursor.anchorSeq,
-            threadId,
-          })
-        ) {
-          throw new ApiError(
-            400,
-            "invalid_request",
-            "Timeline pagination cursor is no longer available",
-          );
-        }
-      }
-    } else if (
-      !isTimelineCursorSequencePresent(db, {
-        sequence: sequenceCursor.sequenceStart,
-        threadId,
-      })
-    ) {
-      // A sequence cursor names no stored row, so this is the only check that it
-      // came from a page rather than from a client picking a number.
-      throw new ApiError(
-        400,
-        "invalid_request",
-        "Timeline pagination cursor is no longer available",
-      );
-    }
-    const precedingAnchors = listTimelineSegmentAnchorsDescending(db, {
-      beforeSequence: cursor.anchorSeq,
-      limit: page.segmentLimit + 1,
-      threadId,
-    });
-    const bounds = resolveTimelineWindowBounds(db, {
-      anchors: precedingAnchors,
-      budgetFloorSequence: findTimelineWindowBudgetFloorSequence(db, {
-        beforeSequence: cursor.anchorSeq,
-        eventBudget,
-        excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
-        threadId,
-      }),
-      segmentLimit: page.segmentLimit,
-      threadId,
-    });
-    return {
-      // Every cursor names the first sequence the page that issued it covered,
-      // so this page ends exactly there. Reading up to the *next anchor* past
-      // the cursor instead — and trimming that segment off after projecting it
-      // — meant an older page read one whole extra segment beyond its budget:
-      // on a thread with a 3,900-event turn, 5,513 events against a budget of
-      // 1,500, all to discard the surplus.
-      beforeSequence: cursor.anchorSeq,
-      byteWindowSequenceStart:
-        sequenceCursor?.kind === "byte" ? bounds.sequenceStart : null,
-      requiresWholeItemClosure:
-        sequenceCursor !== null || bounds.sequenceWindowStart !== null,
-      effectiveSegmentLimit: bounds.effectiveSegmentLimit,
-      hasAnchors: true,
-      sequenceWindowStart: bounds.sequenceWindowStart,
-      knownHasOlderSegments:
-        precedingAnchors.length > bounds.affordableAnchorCount,
-      oversizedEventPlaceholder: null,
-      sequenceStart: bounds.sequenceStart,
-    };
-  }
-
-  const newestAnchors = listTimelineSegmentAnchorsDescending(db, {
-    limit: page.segmentLimit + 1,
-    threadId,
-  });
-  if (newestAnchors.length === 0) {
-    return noAnchors;
-  }
-  const bounds = resolveTimelineWindowBounds(db, {
-    anchors: newestAnchors,
-    budgetFloorSequence: findTimelineWindowBudgetFloorSequence(db, {
-      eventBudget,
-      excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
-      threadId,
-    }),
-    segmentLimit: page.segmentLimit,
-    threadId,
-  });
-  return {
-    beforeSequence: undefined,
-    byteWindowSequenceStart: null,
-    requiresWholeItemClosure: bounds.sequenceWindowStart !== null,
-    effectiveSegmentLimit: bounds.effectiveSegmentLimit,
-    hasAnchors: true,
-    sequenceWindowStart: bounds.sequenceWindowStart,
-    // Budgeted windows read exactly the segments they return, so "is there
-    // more" comes from the anchor list rather than an over-read segment.
-    knownHasOlderSegments: newestAnchors.length > bounds.affordableAnchorCount,
-    oversizedEventPlaceholder: null,
-    sequenceStart: bounds.sequenceStart,
-  };
-}
-
 function selectStandardTimelineEventRows(
   db: DbConnection,
   thread: Thread,
   page: ThreadTimelinePageRequest,
   eventBudget: number,
   maxInlineOutputChars: InlineOutputCharLimit,
-): TimelineEventRowSelection {
-  const window = applyTimelineWindowByteBudget(db, {
-    maxInlineOutputChars,
+  epochSequenceStart: number,
+  excludeDiagnosticEvents: boolean,
+  maxSeq: number,
+  contentCursor: TimelineContentCursor | undefined,
+  knownBudgetFloor: TimelineBudgetFloor | null,
+  profile: ThreadTimelineBuildProfileAccumulator,
+  source: TimelineSelectionRowSource,
+): StandardTimelineEventRowSelection {
+  const decode: StoredEventDecoder = (row) =>
+    decodeStoredEventRowCached(db, row);
+  const beforeSequence =
+    contentCursor?.beforeSequence ??
+    (page.kind === "older" ? page.beforeCursor.anchorSeq : maxSeq + 1);
+  const hints = listTimelineWindowHintsDescending(db, {
     threadId: thread.id,
-    window: resolveTimelineSegmentWindow(db, {
-      eventBudget,
-      page,
-      threadId: thread.id,
-    }),
+    sequenceStart: epochSequenceStart,
+    beforeSequence,
+    limit: page.segmentLimit + 1,
   });
   if (
-    !window.hasAnchors &&
-    window.sequenceWindowStart === null &&
-    window.byteWindowSequenceStart === null
+    page.kind === "older" &&
+    page.beforeCursor.anchorSeq !== epochSequenceStart &&
+    !isTimelineCursorSequencePresent(db, {
+      threadId: thread.id,
+      sequence: page.beforeCursor.anchorSeq,
+    })
   ) {
-    return selectFullTimelineEventRows(db, thread, page, maxInlineOutputChars);
+    throw new ApiError(
+      400,
+      "invalid_request",
+      TIMELINE_CURSOR_UNAVAILABLE_MESSAGE,
+    );
   }
-
-  const beforeSequence = window.beforeSequence;
-  const sequenceStart = window.sequenceStart;
-
+  const budgetFloor =
+    knownBudgetFloor === null
+      ? findTimelineWindowBudgetFloorSequence(db, {
+          threadId: thread.id,
+          sequenceStart: epochSequenceStart,
+          beforeSequence,
+          eventBudget,
+          excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
+          excludeDiagnosticEvents,
+        })
+      : knownBudgetFloor.sequence;
+  const groupingContext = measureThreadTimelineStage(
+    profile,
+    "ordering-context-query",
+    () =>
+      getTimelineGroupingContext(db, {
+        threadId: thread.id,
+        sequenceStart: epochSequenceStart,
+        maxSeq,
+      }),
+  );
+  const sequenceStart =
+    contentCursor !== undefined && page.kind === "older"
+      ? page.beforeCursor.anchorSeq
+      : selectTimelineWindowStart(db, {
+          beforeSequence,
+          budgetFloorSequence: budgetFloor,
+          epochSequenceStart,
+          hints,
+          segmentLimit: page.segmentLimit,
+          threadId: thread.id,
+        });
+  const hasOlder =
+    sequenceStart > epochSequenceStart &&
+    findTimelineWindowBudgetFloorSequence(db, {
+      threadId: thread.id,
+      sequenceStart: epochSequenceStart,
+      beforeSequence: sequenceStart,
+      eventBudget: 0,
+      excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
+      excludeDiagnosticEvents,
+    }) !== undefined;
   const windowArgs = {
+    threadId: thread.id,
+    sequenceStart,
     beforeSequence,
+    excludeDiagnosticEvents,
     excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
     maxInlineOutputChars,
-    sequenceStart,
-    threadId: thread.id,
   };
-  const windowRows = listStoredTimelineWindowEventRows(db, windowArgs);
-  const wholeItemWindowRows = window.requiresWholeItemClosure
-    ? ensureSequenceWindowWholeItemRows(db, {
-        beforeSequence,
-        maxInlineOutputChars,
-        rows: windowRows,
-        sequenceStart,
-        threadId: thread.id,
-      })
-    : windowRows;
-  const selectedRowsWithTurnStarts = ensureTimelineWindowTurnStartedRows(db, {
-    threadId: thread.id,
-    rows: wholeItemWindowRows,
-  });
-  const selectedRowsWithTurnLifecycle =
-    window.byteWindowSequenceStart === null
-      ? selectedRowsWithTurnStarts
-      : ensureSequenceWindowTurnCompletedRows(db, {
-          threadId: thread.id,
-          rows: selectedRowsWithTurnStarts,
-        });
-  const selectedRowsWithInWindowTaskState =
-    ensureTimelineWindowBackgroundTaskStateRows(db, {
-      threadId: thread.id,
-      rows: selectedRowsWithTurnLifecycle,
+  let rows = source.listThreadWindowRows(windowArgs);
+  const initialTurnIds = [
+    ...source.listRootWindowTurnIds(windowArgs),
+    ...rows.flatMap((row) => {
+      if (row.type !== "client/turn/requested") return [];
+      const requestId = tryReadClientTurnRequestedRequestId(row, decode);
+      const turnId =
+        requestId === null
+          ? undefined
+          : groupingContext.acceptedTurnIds.get(requestId);
+      return turnId === undefined ? [] : [turnId];
+    }),
+  ];
+  const fetchedTurns = new Set<string>();
+  const parentedRowLookups =
+    createTimelineWindowParentedRowLookups(fetchedTurns);
+  const turnBlocksById = new Map(
+    groupingContext.turnBlocks.map((block) => [block.turnId, block]),
+  );
+  const runningTurnJoinedByThreadRow = (
+    row: StoredEventRow,
+  ): TimelineTurnBlock | null =>
+    rootTurnJoinedByThreadRow(db, row, groupingContext.turnBlocks);
+  const listThreadRowsJoiningTurns = (
+    turnIds: readonly string[],
+  ): StoredEventRow[] => {
+    const blocks = turnIds.flatMap((turnId) => {
+      const block = turnBlocksById.get(turnId);
+      return block === undefined ? [] : [block];
     });
-  const selectedRows =
-    page.kind === "latest"
-      ? ensureLatestTimelineHeadStateRows(db, {
-          threadId: thread.id,
-          rows: ensureLatestTimelineOpenBackgroundTaskStateRows(db, {
-            threadId: thread.id,
-            rows: selectedRowsWithInWindowTaskState,
+    if (blocks.length === 0) return [];
+    const candidates = source.listThreadNoticeAndInteractionRows({
+      ...windowArgs,
+      sequenceStart: Math.max(
+        epochSequenceStart,
+        Math.min(...blocks.map((block) => block.startedSequence + 1)),
+      ),
+      beforeSequence:
+        Math.max(...blocks.map((block) => block.completionSequence ?? maxSeq)) +
+        1,
+    });
+    const joined = new Set(turnIds);
+    return candidates.filter((row) => {
+      const turn = runningTurnJoinedByThreadRow(row);
+      return turn !== null && joined.has(turn.turnId);
+    });
+  };
+  rows = measureThreadTimelineStage(profile, "group-context-query", () => {
+    let selectedRows = rows;
+    const fetchedInteractionIds = new Set<string>();
+    for (;;) {
+      const interactionIds = [
+        ...new Set(
+          selectedRows.flatMap((row) => {
+            if (
+              row.turnId !== null ||
+              row.type !== "system/interaction/lifecycle"
+            ) {
+              return [];
+            }
+            const event = decode(row);
+            return event.type === "system/interaction/lifecycle" &&
+              !fetchedInteractionIds.has(event.interaction.id)
+              ? [event.interaction.id]
+              : [];
           }),
-        })
-      : selectedRowsWithInWindowTaskState;
-  const selectedRowsWithParentedContext = ensureTimelineWindowParentedRows(db, {
-    maxInlineOutputChars,
-    sequenceBounds:
-      window.byteWindowSequenceStart === null
-        ? null
-        : { beforeSequence, sequenceStart },
-    threadId: thread.id,
-    rows: selectedRows,
-  });
-  const selectedRowsWithParentedTurnStarts =
-    ensureTimelineWindowTurnStartedRows(db, {
+        ),
+      ];
+      if (interactionIds.length > 0) {
+        for (const id of interactionIds) fetchedInteractionIds.add(id);
+        selectedRows = mergeStoredEventRowsById([
+          ...selectedRows,
+          ...source.listThreadInteractionRows({
+            threadId: thread.id,
+            interactionIds,
+            sequenceStart: epochSequenceStart,
+            beforeSequence: maxSeq + 1,
+            maxInlineOutputChars,
+          }),
+        ]);
+      }
+      const turnIds = [
+        ...new Set([
+          ...initialTurnIds,
+          ...selectedRows.flatMap((row) => {
+            if (row.turnId !== null) return [row.turnId];
+            const turn = runningTurnJoinedByThreadRow(row);
+            return turn === null ? [] : [turn.turnId];
+          }),
+        ]),
+      ].filter((turnId) => !fetchedTurns.has(turnId));
+      if (turnIds.length === 0) break;
+      for (const turnId of turnIds) fetchedTurns.add(turnId);
+      selectedRows = mergeStoredEventRowsById([
+        ...selectedRows,
+        ...source.listTurnRows({
+          ...windowArgs,
+          sequenceStart: epochSequenceStart,
+          beforeSequence: maxSeq + 1,
+          turnIds,
+        }),
+        ...listThreadRowsJoiningTurns(turnIds),
+      ]);
+      selectedRows = ensureTimelineWindowParentedRows(db, {
+        threadId: thread.id,
+        rows: selectedRows,
+        source,
+        lookups: parentedRowLookups,
+        maxInlineOutputChars,
+        excludeDiagnosticEvents,
+        sequenceBounds: {
+          sequenceStart: epochSequenceStart,
+          beforeSequence: maxSeq + 1,
+        },
+      }).rows.filter((row) => row.sequence <= maxSeq);
+    }
+    selectedRows = ensureTimelineWindowBackgroundTaskStateRows(db, {
       threadId: thread.id,
-      rows: selectedRowsWithParentedContext.rows,
-    });
-  const selectedRowsWithParentedTurnLifecycle =
-    window.byteWindowSequenceStart === null
-      ? selectedRowsWithParentedTurnStarts
-      : ensureSequenceWindowTurnCompletedRows(db, {
-          threadId: thread.id,
-          rows: selectedRowsWithParentedTurnStarts,
-        });
-
-  return {
-    byteWindowSequenceEnd:
-      window.byteWindowSequenceStart === null
-        ? null
-        : (wholeItemWindowRows.at(-1)?.sequence ??
-          window.byteWindowSequenceStart),
-    byteWindowSequenceStart: window.byteWindowSequenceStart,
-    contextOnlyToolCallIds:
-      window.byteWindowSequenceStart === null
-        ? selectedRowsWithParentedContext.contextOnlyToolCallIds
-        : new Set(),
-    sequenceWindowStart: window.sequenceWindowStart,
-    knownHasOlderSegments: window.knownHasOlderSegments,
-    paginationPage:
-      page.kind === "older"
-        ? { ...page, segmentLimit: window.effectiveSegmentLimit }
-        : {
-            kind: "latest",
-            segmentLimit: window.effectiveSegmentLimit,
-          },
-    responsePageKind: page.kind,
-    oversizedEventPlaceholder: window.oversizedEventPlaceholder,
-    rows: selectedRowsWithParentedTurnLifecycle,
-    strategy:
-      sequenceStart === 0 && beforeSequence === undefined
-        ? "full"
-        : "standard-window",
-  };
-}
-
-function byteLengthOfStoredEventRows(rows: readonly StoredEventRow[]): number {
-  let byteLength = 0;
-  for (const row of rows) {
-    byteLength += Buffer.byteLength(row.data, "utf8");
-  }
-  return byteLength;
-}
-
-function buildSequencePageTimelineRows(
-  rows: readonly TimelineRow[],
-  selection: TimelineEventRowSelection,
-): TimelineRow[] {
-  const rowsWithPlaceholder = selection.oversizedEventPlaceholder
-    ? [...rows, selection.oversizedEventPlaceholder].sort(
-        (left, right) => left.sourceSeqStart - right.sourceSeqStart,
-      )
-    : [...rows];
-  if (selection.byteWindowSequenceStart === null) {
-    return rowsWithPlaceholder;
-  }
-
-  const suffix =
-    selection.responsePageKind === "latest"
-      ? ""
-      : `:sequence-page:${selection.byteWindowSequenceStart}`;
-  return rowsWithPlaceholder.flatMap((row): TimelineRow[] => {
-    if (
-      row.kind !== "turn" ||
-      selection.byteWindowSequenceEnd === null ||
-      selection.byteWindowSequenceStart === null
-    ) {
-      return [{ ...row, id: `${row.id}${suffix}` }];
-    }
-    const sourceSeqStart = Math.max(
-      row.sourceSeqStart,
-      selection.byteWindowSequenceStart,
-    );
-    const sourceSeqEnd = Math.min(
-      row.sourceSeqEnd,
-      selection.byteWindowSequenceEnd,
-    );
-    if (sourceSeqStart > sourceSeqEnd) {
-      // A finished turn with no event inside this byte window is closure
-      // context, not page content: the window's rows carried a
-      // `parentToolCallId` (a workflow's progress snapshots name the Workflow
-      // call in the turn that started it), parent closure pulled that tool
-      // call in, and turn lifecycle closure completed the turn around it. The
-      // page that holds the turn's own events renders its summary; emitting
-      // it here too gives every byte page another "Worked for" row under a
-      // page-unique id.
-      return [];
-    }
-    return [
-      {
-        ...row,
-        id: `${row.id}${suffix}`,
-        sourceSeqEnd,
-        sourceSeqStart,
-      },
-    ];
+      rows: selectedRows,
+      beforeSequence: maxSeq + 1,
+    }).filter((row) => row.sequence <= maxSeq);
+    if (page.kind === "latest")
+      selectedRows = ensureLatestTimelineOpenBackgroundTaskStateRows(db, {
+        threadId: thread.id,
+        rows: selectedRows,
+      }).filter((row) => row.sequence <= maxSeq);
+    return selectedRows;
   });
+  const contextStart = rows.reduce(
+    (start, row) => Math.min(start, row.sequence),
+    sequenceStart,
+  );
+  const contextEnd = rows.reduce(
+    (end, row) => Math.max(end, row.sequence),
+    beforeSequence - 1,
+  );
+  const contextRows = measureThreadTimelineStage(
+    profile,
+    "group-context-query",
+    () =>
+      source.listContextRows({
+        threadId: thread.id,
+        afterSequence: contextStart - 1,
+        beforeSequence: contextEnd + 1,
+        types: [
+          "client/turn/requested",
+          "client/turn/rejected",
+          "turn/input/accepted",
+          "turn/started",
+          "turn/completed",
+          "system/thread/interrupted",
+        ],
+      }),
+  );
+  const existingRequests = new Set(
+    [...contextRows, ...rows].flatMap((row) =>
+      row.type === "client/turn/requested"
+        ? [tryReadClientTurnRequestedRequestId(row, decode)]
+        : [],
+    ),
+  );
+  const requestKeys = rows
+    .filter((row) => row.type === "turn/input/accepted")
+    .filter(
+      (row) =>
+        !existingRequests.has(parseAcceptedInputClientRequestId(row, decode)),
+    )
+    .map((row) => ({
+      acceptedSequence: row.sequence,
+      threadId: thread.id,
+      requestId: parseAcceptedInputClientRequestId(row, decode),
+    }));
+  const requestedRows = listStoredClientTurnRequestRowsByKeys(db, {
+    keys: requestKeys,
+  }).filter((row) => row.sequence <= maxSeq);
+  const requestContext = [...contextRows, ...requestedRows, ...rows];
+  const terminalRequestIds = new Set(
+    requestContext.flatMap((row) =>
+      row.type === "turn/input/accepted"
+        ? [parseAcceptedInputClientRequestId(row, decode)]
+        : row.type === "client/turn/rejected"
+          ? [parseRejectedClientRequestId(row, decode)]
+          : [],
+    ),
+  );
+  const unresolvedRequests = requestContext.flatMap((row) => {
+    if (row.type !== "client/turn/requested") return [];
+    const id = tryReadClientTurnRequestedRequestId(row, decode);
+    return id === null || terminalRequestIds.has(id) ? [] : [id];
+  });
+  const terminalContext =
+    unresolvedRequests.length === 0
+      ? []
+      : [
+          ...listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
+            threadId: thread.id,
+            afterSequence: contextStart - 1,
+            clientRequestIds: unresolvedRequests,
+          }),
+          ...listStoredTurnRejectedRowsByClientRequestIds(db, {
+            threadId: thread.id,
+            afterSequence: contextStart - 1,
+            clientRequestIds: unresolvedRequests,
+          }),
+        ].filter((row) => row.sequence <= maxSeq);
+  const interruptionRows = listTimelineInterruptionRows(db, {
+    threadId: thread.id,
+    sequenceStart: epochSequenceStart,
+    maxSeq,
+  });
+  const visibleSequences = new Set(
+    [...contextRows, ...rows].map((row) => row.sequence),
+  );
+  return {
+    budgetFloorSequence: budgetFloor,
+    hints,
+    fetchedTurnIds: fetchedTurns,
+    selection: {
+      contextOnlyInterruptionSequences: new Set(
+        interruptionRows
+          .filter((row) => !visibleSequences.has(row.sequence))
+          .map((row) => row.sequence),
+      ),
+      groupingContext,
+      ownedSequenceStart: sequenceStart,
+      ownedSequenceEnd: beforeSequence,
+      hasOlderSegments: hasOlder,
+      paginationPage:
+        contentCursor === undefined ? page : { ...page, segmentLimit: 1 },
+      rows: ensureTimelineWindowTurnStartedRows(db, {
+        threadId: thread.id,
+        requestTargetTurnIds: [
+          ...contextRows,
+          ...requestedRows,
+          ...rows,
+        ].flatMap((row) => {
+          if (row.type !== "client/turn/requested") return [];
+          const event = decode(row);
+          if (event.type !== "client/turn/requested") return [];
+          return (event.target.kind === "steer" ||
+            event.target.kind === "auto") &&
+            event.target.expectedTurnId !== null
+            ? [event.target.expectedTurnId]
+            : [];
+        }),
+        rows: mergeStoredEventRowsById([
+          ...interruptionRows,
+          ...terminalContext,
+          ...contextRows,
+          ...requestedRows,
+          ...rows,
+        ]),
+      }),
+      strategy:
+        !hasOlder && page.kind === "latest" ? "full" : "standard-window",
+    },
+  };
 }
 
 function createThreadTimelineBuildProfileAccumulator(): ThreadTimelineBuildProfileAccumulator {
   return {
     compactedEventCount: 0,
-    contextWindowEventDataBytes: 0,
-    contextWindowEventRowCount: 0,
+    foldedEventCount: 0,
     decodedEventCount: 0,
     eventDataBytes: 0,
     eventRowCount: 0,
@@ -1574,18 +1392,18 @@ function createThreadTimelineBuildProfileAccumulator(): ThreadTimelineBuildProfi
 }
 
 function measureThreadTimelineStage<TResult>(
-  profile: ThreadTimelineBuildProfileAccumulator | null,
+  profile: ThreadTimelineBuildProfileAccumulator,
   stage: ThreadTimelineBuildProfileStage,
   fn: () => TResult,
 ): TResult {
-  if (!profile) {
-    return fn();
-  }
-
   const startTime = performance.now();
+  const nestedStart = profile.stageTimings.length;
   const result = fn();
+  const nestedDuration = profile.stageTimings
+    .slice(nestedStart)
+    .reduce((sum, timing) => sum + timing.durationMs, 0);
   profile.stageTimings.push({
-    durationMs: performance.now() - startTime,
+    durationMs: performance.now() - startTime - nestedDuration,
     stage,
   });
   return result;
@@ -1593,12 +1411,11 @@ function measureThreadTimelineStage<TResult>(
 
 function completeThreadTimelineBuildProfile(
   accumulator: ThreadTimelineBuildProfileAccumulator,
-  options: BuildThreadTimelineInternalOptions,
+  options: BuildThreadTimelineOptions,
 ): ThreadTimelineBuildProfile {
   return {
     compactedEventCount: accumulator.compactedEventCount,
-    contextWindowEventDataBytes: accumulator.contextWindowEventDataBytes,
-    contextWindowEventRowCount: accumulator.contextWindowEventRowCount,
+    foldedEventCount: accumulator.foldedEventCount,
     decodedEventCount: accumulator.decodedEventCount,
     eventDataBytes: accumulator.eventDataBytes,
     eventRowCount: accumulator.eventRowCount,
@@ -1618,233 +1435,453 @@ function completeThreadTimelineBuildProfile(
   };
 }
 
+function selectTrimmedOrFreshRows(
+  trimSource: TimelineSelectionRowSource | null,
+  select: (
+    source?: TimelineSelectionRowSource,
+  ) => StandardTimelineEventRowSelection,
+): StandardTimelineEventRowSelection {
+  if (trimSource === null) return select();
+  try {
+    return select(trimSource);
+  } catch (error) {
+    if (!(error instanceof TimelineSelectionTrimFallback)) throw error;
+    return select();
+  }
+}
+
 function buildThreadTimelineInternal(
   db: DbConnection,
   thread: Thread,
-  options: BuildThreadTimelineInternalOptions,
+  options: BuildThreadTimelineOptions,
 ): BuildThreadTimelineInternalResult {
-  const profile = options.includeProfile
-    ? createThreadTimelineBuildProfileAccumulator()
-    : null;
+  const surface = resolveThreadTimelineSurface(db, thread, options);
+  const snapshot = resolveTimelineSnapshot(
+    db,
+    thread,
+    options.page,
+    surface.cursorKey,
+    options.maxSeq === 0 ? undefined : options.maxSeq,
+  );
+  const contentCursor = readTimelineContentCursor(options.page);
+  const profile = createThreadTimelineBuildProfileAccumulator();
   const includeNestedRows = options.includeNestedRows ?? false;
-  const includeProviderUnhandledOperations =
-    options.includeProviderUnhandledOperations;
-  const eventSelection = measureThreadTimelineStage(
-    profile,
-    "event-query",
-    () =>
-      selectStandardTimelineEventRows(
-        db,
-        thread,
-        options.page,
-        options.eventBudget,
-        options.maxInlineOutputChars,
-      ),
-  );
+  const includeDiagnosticOperations = options.includeDiagnosticOperations;
+  const contextBoundarySeq = getLatestCompletedThreadContextClearSequence(db, {
+    atOrBeforeSequence: snapshot.maxSeq,
+    threadId: thread.id,
+  });
+  const historySequenceStart = options.includeClearedContextHistory
+    ? 0
+    : (contextBoundarySeq ?? 0);
+  const selectRows = (
+    knownBudgetFloor: TimelineBudgetFloor | null,
+    source: TimelineSelectionRowSource = databaseTimelineRowSource(db),
+  ) =>
+    selectStandardTimelineEventRows(
+      db,
+      thread,
+      options.page,
+      options.eventBudget,
+      options.maxInlineOutputChars,
+      historySequenceStart,
+      !includeDiagnosticOperations,
+      snapshot.maxSeq,
+      contentCursor,
+      knownBudgetFloor,
+      profile,
+      source,
+    );
+  const maxInlineOutputChars = options.maxInlineOutputChars;
+  const active = thread.status === "active";
+  if (!active) forgetTimelineProjectionFolds(db, thread.id);
+  const memoArgs: LatestTimelineSelectionMemoArgs | null =
+    options.page.kind === "latest" &&
+    contentCursor === undefined &&
+    maxInlineOutputChars !== null
+      ? {
+          active,
+          epochSequenceStart: historySequenceStart,
+          eventBudget: options.eventBudget,
+          excludeDiagnosticEvents: !includeDiagnosticOperations,
+          maxInlineOutputChars,
+          maxSeq: snapshot.maxSeq,
+          page: options.page,
+          threadId: thread.id,
+        }
+      : null;
+  const { decodedPrefix, selection: storedEventSelection } =
+    measureThreadTimelineStage(profile, "event-query", () => {
+      if (memoArgs === null) {
+        return { decodedPrefix: null, selection: selectRows(null).selection };
+      }
+      const lookup = measureThreadTimelineStage(
+        profile,
+        "selection-memo-lookup",
+        () => lookupLatestTimelineSelection(db, memoArgs),
+      );
+      if (lookup.selection !== null) {
+        return {
+          decodedPrefix: lookup.decodedPrefix,
+          selection: lookup.selection,
+        };
+      }
+      const result = selectTrimmedOrFreshRows(lookup.trimSource, (source) =>
+        selectRows(lookup.budgetFloor, source),
+      );
+      rememberLatestTimelineSelection(db, memoArgs, lookup, result);
+      return { decodedPrefix: null, selection: result.selection };
+    });
+  const eventSelection =
+    options.maxInlineOutputChars === null
+      ? {
+          ...storedEventSelection,
+          rows: hydrateRetainedEventOutputRows(db, storedEventSelection.rows),
+        }
+      : storedEventSelection;
   const rawEventRows = eventSelection.rows;
-  if (profile) {
-    profile.eventDataBytes = byteLengthOfStoredEventRows(rawEventRows);
-    profile.eventRowCount = rawEventRows.length;
-    profile.selectionStrategy = eventSelection.strategy;
-  }
-  const acceptedClientRequestContextRows = measureThreadTimelineStage(
-    profile,
-    "accepted-client-request-context-query",
-    () =>
-      selectClientRequestContextRows(db, {
-        rows: rawEventRows,
-        threadId: thread.id,
-      }),
-  );
-  const decodedRawEvents = measureThreadTimelineStage(
+  const decodedSelection = measureThreadTimelineStage(
     profile,
     "event-json-decode",
-    () => rawEventRows.map((row) => toThreadEventWithMeta(row)),
+    () => decodeTimelineSelectionRows(db, rawEventRows, decodedPrefix),
   );
-  if (profile) {
-    profile.decodedEventCount = decodedRawEvents.length;
-  }
-  const decodedEvents = measureThreadTimelineStage(
-    profile,
-    "summary-compaction",
-    () => compactThreadTimelineSummaryEvents(decodedRawEvents),
-  );
-  if (profile) {
-    profile.compactedEventCount = decodedEvents.length;
-  }
-  const contextWindowUsageRows = measureThreadTimelineStage(
-    profile,
-    "context-window-query",
-    () =>
-      listContextWindowUsageRows(db, {
-        threadId: thread.id,
-      }),
-  );
-  if (profile) {
-    profile.contextWindowEventDataBytes = byteLengthOfStoredEventRows(
-      contextWindowUsageRows,
+  if (memoArgs !== null) {
+    rememberDecodedLatestTimelineSelection(
+      db,
+      memoArgs,
+      rawEventRows,
+      decodedSelection,
     );
-    profile.contextWindowEventRowCount = contextWindowUsageRows.length;
   }
-  const commonProjectionOptions = {
-    includeProviderUnhandledOperations,
+  const decodedRawEvents = decodedSelection.events.slice();
+  profile.eventDataBytes = decodedSelection.dataBytes;
+  profile.eventRowCount = rawEventRows.length;
+  profile.selectionStrategy = eventSelection.strategy;
+  profile.decodedEventCount = decodedRawEvents.length;
+  const headState =
+    options.page.kind === "latest"
+      ? measureThreadTimelineStage(profile, "head-state", () => {
+          const headOptions = {
+            compactionOfferEnabled: options.compactionOfferEnabled,
+            extensionStateKinds: options.extensionStateKinds ?? [],
+            planCommand: options.planCommand ?? null,
+          };
+          return keepLatestTimelineHeadState(
+            db,
+            memoArgs,
+            JSON.stringify([thread.providerId, headOptions]),
+            () => readThreadHeadState(db, thread, headOptions, snapshot.maxSeq),
+          );
+        })
+      : null;
+  const projectionOptions = {
+    completedTurnDisplay: options.completedTurnDisplay,
+    includeDiagnosticOperations,
     isLatestPage: options.page.kind === "latest",
     providerDisplayName: options.providerDisplayName,
-    planCommand: options.planCommand,
-    threadStatus: thread.status,
-    threadName: thread.title ?? thread.titleFallback ?? "",
-    workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
+    summarizeShellCommands: options.summarizeShellCommands,
+    threadStatus: snapshot.status,
+    threadName: surface.threadName,
+    workspaceRoot: surface.workspaceRoot,
+    providerId: thread.providerId,
   };
-  const contextWindowEvents = measureThreadTimelineStage(
-    profile,
-    "context-window-json-decode",
-    () => contextWindowUsageRows.map((row) => toThreadEventWithMeta(row)),
-  );
-  const acceptedClientRequestContext: AcceptedClientRequestContext = {
-    acceptedClientRequestEvents:
-      acceptedClientRequestContextRows.acceptedRows.map((row) =>
-        toThreadEventWithMeta(row),
-      ),
-    rejectedClientRequestEvents:
-      acceptedClientRequestContextRows.rejectedRows.map((row) =>
-        toThreadEventWithMeta(row),
-      ),
+  const deferContent = options.deferContent ?? false;
+  const timelineOptions = {
+    ...projectionOptions,
+    includeNestedRows,
+    omitSettledDelegationChildRows: deferContent,
   };
-  const timeline = measureThreadTimelineStage(
-    profile,
-    "thread-view-projection",
-    () =>
-      buildThreadTimelineFromEvents({
-        acceptedClientRequestContext,
-        contextWindowEvents,
-        events: decodedEvents,
-        options: {
-          ...commonProjectionOptions,
-          contextOnlyToolCallIds: eventSelection.contextOnlyToolCallIds,
-          includeNestedRows,
-          providerId: thread.providerId,
-          turnMessageDetail: includeNestedRows ? "full" : "summary",
-        },
-      }),
+  const project = (
+    cachedEventProjection: EventProjection | null,
+  ): BuiltTimelineProjection => {
+    const decodedEvents = measureThreadTimelineStage(
+      profile,
+      "summary-compaction",
+      () => compactThreadTimelineSummaryEvents(decodedRawEvents),
+    );
+    const acceptedClientRequestContext: AcceptedClientRequestContext = {
+      acceptedClientRequestEvents: [],
+      rejectedClientRequestEvents: [],
+    };
+    const eventProjection =
+      cachedEventProjection ??
+      measureThreadTimelineStage(profile, "thread-view-projection", () =>
+        projectThreadTimelineEvents({
+          acceptedClientRequestContext,
+          events: decodedEvents,
+          fold:
+            memoArgs === null || !active
+              ? undefined
+              : keepTimelineProjectionFold(db, profile, {
+                  decodedRows: decodedRawEvents,
+                  key: JSON.stringify([
+                    thread.id,
+                    memoArgs.epochSequenceStart,
+                    memoArgs.eventBudget,
+                    memoArgs.excludeDiagnosticEvents,
+                    memoArgs.maxInlineOutputChars,
+                    memoArgs.page.segmentLimit,
+                    includeDiagnosticOperations,
+                    options.providerDisplayName ?? null,
+                    snapshot.status,
+                    surface.threadName,
+                  ]),
+                  rows: rawEventRows,
+                  start: () =>
+                    startThreadTimelineProjectionFold({
+                      acceptedClientRequestContext,
+                      events: decodedEvents,
+                      options: timelineOptions,
+                    }),
+                  threadId: thread.id,
+                }),
+          options: timelineOptions,
+        }),
+      );
+    const { rows: timelineRows, ...summary } = measureThreadTimelineStage(
+      profile,
+      "thread-view-rows",
+      () =>
+        buildThreadTimelineFromProjection({
+          acceptedClientRequestContext,
+          contextWindowEvents: [],
+          events: decodedEvents,
+          options: timelineOptions,
+          projection: eventProjection,
+        }),
+    );
+    const projection: TimelineProjection = {
+      compactedEventCount: decodedEvents.length,
+      rows: timelineRows.filter(
+        (row) =>
+          !(
+            row.kind === "system" &&
+            row.systemKind === "operation" &&
+            row.operationKind === "thread-interrupted" &&
+            eventSelection.contextOnlyInterruptionSequences.has(
+              row.sourceSeqStart,
+            )
+          ),
+      ),
+      summary,
+    };
+    return { eventProjection, projection };
+  };
+  const projection =
+    memoArgs === null
+      ? project(null).projection
+      : keepTimelineProjection(
+          {
+            includeNestedRows,
+            omitSettledDelegationChildRows: deferContent,
+            projectionKey: JSON.stringify([
+              projectionOptions,
+              [...eventSelection.contextOnlyInterruptionSequences],
+            ]),
+            rows: rawEventRows,
+          },
+          project,
+        );
+  const timeline = projection.summary;
+  const projectedTimelineRows = projection.rows;
+  profile.compactedEventCount = projection.compactedEventCount;
+  profile.projectedRowCount = projectedTimelineRows.length;
+  const retainedOutputPreviews = readRetainedOutputPreviews(
+    decodedRawEvents,
+    "available",
+    Date.now(),
   );
-  const projectedTimelineRows = buildSequencePageTimelineRows(
-    timeline.rows,
-    eventSelection,
+  const inlineOutput =
+    maxInlineOutputChars === null
+      ? null
+      : { maxInlineOutputChars, preview: !includeNestedRows };
+  const mappedTimelineRows = mapTimelineRowTree(
+    projectedTimelineRows,
+    (row) => {
+      const previewed = withRetainedOutputPreview(
+        row,
+        retainedOutputPreviews.byCallId,
+      );
+      const deferred = deferContent
+        ? deferSettledTimelineRow(previewed)
+        : previewed;
+      return inlineOutput === null
+        ? deferred
+        : shortenTimelineRowOutput(deferred, inlineOutput);
+    },
   );
-  if (profile) {
-    profile.projectedRowCount = projectedTimelineRows.length;
-  }
+  const pageableRowsVariant = JSON.stringify([deferContent, includeNestedRows]);
+  const pageableTimelineRows =
+    memoArgs === null
+      ? mappedTimelineRows
+      : reuseKeptLatestTimelinePageableRows(
+          db,
+          memoArgs,
+          pageableRowsVariant,
+          mappedTimelineRows,
+        );
   const paginatedTimeline = measureThreadTimelineStage(
     profile,
     "pagination-segmentation",
     () =>
       paginateTimelineRows({
-        sequenceWindowStart: eventSelection.sequenceWindowStart,
-        knownHasOlderSegments: eventSelection.knownHasOlderSegments,
+        contentCursor,
+        maxLeaves: Math.max(1, options.eventBudget),
+        maxBytes:
+          options.responseByteBudget ?? THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+        ownedSequenceStart: eventSelection.ownedSequenceStart,
+        ownedSequenceEnd: eventSelection.ownedSequenceEnd,
+        hasOlderSegments: eventSelection.hasOlderSegments,
         page: eventSelection.paginationPage,
-        rows: projectedTimelineRows,
+        rows: pageableTimelineRows,
       }),
   );
-  if (profile) {
-    profile.responseRowCount = paginatedTimeline.rows.length;
-    profile.returnedSegmentCount = paginatedTimeline.returnedSegmentCount;
+  if (memoArgs !== null) {
+    keepLatestTimelinePageableRows(
+      db,
+      memoArgs,
+      pageableRowsVariant,
+      pageableTimelineRows,
+    );
   }
+  profile.responseRowCount = paginatedTimeline.rows.length;
+  profile.returnedSegmentCount = paginatedTimeline.returnedSegmentCount;
 
-  const response: ThreadTimelineResponse = {
-    maxSeq: options.maxSeq,
-    rows: options.summaryOnly ? [] : paginatedTimeline.rows,
-    activePromptMode:
-      options.page.kind === "latest" ? timeline.activePromptMode : null,
+  const response: ThreadTimelineWindow = {
+    maxSeq: snapshot.maxSeq,
+    rows: paginatedTimeline.rows,
+    contextBoundarySeq,
+    completedTurnDisplay: options.completedTurnDisplay,
+    activePromptMode: headState?.activePromptMode ?? null,
     activeThinking:
       options.page.kind === "latest" ? timeline.activeThinking : null,
     activeWorkflows:
       options.page.kind === "latest" ? timeline.activeWorkflows : [],
     activeBackgroundCommands:
       options.page.kind === "latest" ? timeline.activeBackgroundCommands : [],
-    // pendingTodos is gated inside the projection via `isLatestPage` so the
-    // extraction work is skipped on older-page requests entirely; no
-    // post-hoc null-out needed here.
-    pendingTodos: timeline.pendingTodos,
-    goal: timeline.goal,
-    modelFallback:
-      options.page.kind === "latest" ? timeline.modelFallback : null,
-    contextWindowUsage:
-      options.page.kind === "latest"
-        ? (timeline.contextWindowUsage ?? undefined)
-        : undefined,
+    pendingSteers: options.page.kind === "latest" ? timeline.pendingSteers : [],
+    pendingTodos: headState?.pendingTodos ?? null,
+    extensionStates: headState?.extensionStates ?? {},
+    providerCommands: headState?.providerCommands ?? null,
+    sessionOptions: headState?.sessionOptions ?? null,
+    modelFallback: headState?.modelFallback ?? null,
+    contextWindowUsage: headState?.contextWindowUsage ?? undefined,
     timelinePage: {
-      kind: eventSelection.responsePageKind,
-      // Echo what the client asked for, not the budget-reduced limit actually
-      // applied. `segmentLimit` is the request's page size; reporting a
-      // shrunken value would make an unchanged request look like it changed
-      // and invites clients to re-request with the reduced number.
-      // `returnedSegmentCount` already reports what came back.
-      segmentLimit: options.page.segmentLimit,
       returnedSegmentCount: paginatedTimeline.returnedSegmentCount,
-      hasOlderRows: paginatedTimeline.hasOlderRows,
-      olderCursor: paginatedTimeline.olderCursor,
+      olderCursor: bindTimelineCursor(
+        paginatedTimeline.olderCursor,
+        snapshot,
+        paginatedTimeline.contentCursor,
+      ),
+      historySnapshot: timelineSnapshotKey(snapshot),
+      olderRowsSourceSeqEnd: paginatedTimeline.olderRowsSourceSeqEnd,
+      olderRowUpdates: paginatedTimeline.olderRowUpdates,
     },
   };
   return {
+    expiresAt: retainedOutputPreviews.expiresAt,
     response,
-    profile:
-      profile === null
-        ? null
-        : completeThreadTimelineBuildProfile(profile, options),
+    profile: completeThreadTimelineBuildProfile(profile, options),
   };
 }
 
-export function buildThreadTimeline(
-  db: DbConnection,
-  thread: Thread,
-  options: BuildThreadTimelineOptions,
-): ThreadTimelineResponse {
-  return runEventLoopWorkSync(
-    `timeline-build ${thread.id}`,
-    () =>
-      buildThreadTimelineInternal(db, thread, {
-        ...options,
-        includeProfile: false,
-      }).response,
-  );
+function earliestExpiry(
+  left: number | null,
+  right: number | null,
+): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.min(left, right);
 }
 
-/**
- * Slower than {@link buildThreadTimeline} only by the cost of ~9
- * `performance.now()` pairs, so callers on the request path can always profile
- * and decide afterwards whether the result is worth logging.
- */
 export function buildThreadTimelineWithProfile(
   db: DbConnection,
   thread: Thread,
   options: BuildThreadTimelineOptions,
-): { profile: ThreadTimelineBuildProfile; response: ThreadTimelineResponse } {
+): {
+  cost: MainThreadCost;
+  expiresAt: number | null;
+  profile: ThreadTimelineBuildProfile;
+  response: ThreadTimelineWindow;
+} {
   return runEventLoopWorkSync(`timeline-build ${thread.id}`, () => {
-    const result = buildThreadTimelineInternal(db, thread, {
-      ...options,
-      includeProfile: true,
+    const started = startMainThreadCost();
+    const built = db.transaction(() => {
+      const result = buildThreadTimelineInternal(db, thread, options);
+      for (
+        let skipped = 0;
+        skipped < MAX_EMPTY_TIMELINE_WINDOWS;
+        skipped += 1
+      ) {
+        const cursor = result.response.timelinePage.olderCursor;
+        if (result.response.rows.length > 0 || cursor === null) break;
+        const older = buildThreadTimelineInternal(db, thread, {
+          ...options,
+          page: {
+            kind: "older",
+            beforeCursor: cursor,
+            segmentLimit: options.page.segmentLimit,
+          },
+        });
+        result.expiresAt = earliestExpiry(result.expiresAt, older.expiresAt);
+        result.response.rows = older.response.rows;
+        result.response.timelinePage = older.response.timelinePage;
+        result.profile.eventRowCount += older.profile.eventRowCount;
+        result.profile.eventDataBytes += older.profile.eventDataBytes;
+        result.profile.decodedEventCount += older.profile.decodedEventCount;
+        result.profile.compactedEventCount += older.profile.compactedEventCount;
+        result.profile.foldedEventCount += older.profile.foldedEventCount;
+        result.profile.projectedRowCount += older.profile.projectedRowCount;
+        result.profile.responseRowCount = older.profile.responseRowCount;
+        result.profile.returnedSegmentCount =
+          older.profile.returnedSegmentCount;
+        result.profile.stageTimings.push(...older.profile.stageTimings);
+        result.profile.totalDurationMs = roundDurationMs(
+          result.profile.totalDurationMs + older.profile.totalDurationMs,
+        );
+      }
+      return result;
     });
-    if (result.profile === null) {
-      throw new Error("Profiled timeline build returned no profile");
-    }
-    return { profile: result.profile, response: result.response };
+    return { ...built, cost: finishMainThreadCost(started) };
   });
 }
 
 interface BuildThreadConversationOutlineOptions {
-  /** Thread high-water event sequence this outline reflects (echoed to clients). */
+  completedTurnDisplay: CompletedTurnDisplay;
+  includeClearedContextHistory: boolean;
   maxSeq: number;
   providerDisplayName?: string;
 }
 
+interface LoadThreadConversationOutlineOptions extends BuildThreadConversationOutlineOptions {
+  outlineSequence: number;
+}
+
 const CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH = 200;
+const CONVERSATION_OUTLINE_PROJECTION_VERSION = 3;
+const conversationOutlineItemsSchema =
+  threadConversationOutlineItemSchema.array();
 
 function toConversationOutlinePreview(text: string): string {
-  const normalized = text.replace(/\s+/g, " ").trim();
-  if (normalized.length <= CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH) {
-    return normalized;
+  let prefixLength = CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH * 2;
+  while (true) {
+    const prefix =
+      prefixLength >= text.length ? text : sliceUtf16Head(text, prefixLength);
+    const normalized = prefix.replace(/\s+/g, " ").trim();
+    if (
+      normalized.length >= CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH ||
+      prefixLength >= text.length
+    ) {
+      if (normalized.length <= CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH) {
+        return normalized;
+      }
+      return sliceUtf16Head(
+        normalized,
+        CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH,
+      ).trimEnd();
+    }
+    prefixLength *= 2;
   }
-  return normalized.slice(0, CONVERSATION_OUTLINE_PREVIEW_MAX_LENGTH).trimEnd();
 }
 
 function toConversationOutlineAttachmentSummary(
@@ -1861,76 +1898,521 @@ function toConversationOutlineAttachmentSummary(
   return { imageCount, fileCount };
 }
 
-/**
- * Projects the entire thread into a lightweight conversation outline for the
- * table-of-contents minimap. Unlike {@link buildThreadTimeline}, this is not
- * paginated: it reads every outline-relevant event across the full history,
- * reusing the same {@link buildThreadTimelineFromEvents} projection so each
- * outline item's `id` is identical to the timeline row it represents. That
- * identity is what lets the minimap scroll-spy the loaded window and jump to a
- * message once it is paginated in. Only conversation rows survive, and each is
- * reduced to the few fields the minimap renders.
- */
-export function buildThreadConversationOutline(
+interface BuildThreadConversationRowsOptions extends BuildThreadConversationOutlineOptions {
+  includeNestedRows: boolean;
+}
+
+function collectConversationRows(
+  rows: readonly TimelineRow[],
+  conversationRows: TimelineConversationRow[],
+): void {
+  for (const row of rows) {
+    if (row.kind === "conversation") {
+      conversationRows.push(row);
+    } else if (row.kind === "turn" && row.children !== null) {
+      collectConversationRows(row.children, conversationRows);
+    }
+  }
+}
+
+function resolveConversationHistorySequenceStart(
   db: DbConnection,
   thread: Thread,
   options: BuildThreadConversationOutlineOptions,
-): ThreadConversationOutlineResponse {
-  return runEventLoopWorkSync(`conversation-outline ${thread.id}`, () => {
+): number {
+  if (options.includeClearedContextHistory) return 0;
+  return (
+    getLatestCompletedThreadContextClearSequence(db, {
+      atOrBeforeSequence: options.maxSeq,
+      threadId: thread.id,
+    }) ?? 0
+  );
+}
+
+function buildThreadConversationRows(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildThreadConversationRowsOptions,
+): TimelineConversationRow[] {
+  return runEventLoopWorkSync(`conversation-rows ${thread.id}`, () => {
     const rawEventRows = listStoredConversationOutlineEventRows(db, {
+      sequenceStart: resolveConversationHistorySequenceStart(
+        db,
+        thread,
+        options,
+      ),
       threadId: thread.id,
     });
     const decodedRawEvents = rawEventRows.map((row) =>
       toThreadEventWithMeta(row),
     );
     const decodedEvents = compactThreadTimelineSummaryEvents(decodedRawEvents);
-    const clientRequestContextRows = selectClientRequestContextRows(db, {
-      rows: rawEventRows,
-      threadId: thread.id,
-    });
-    const acceptedClientRequestContext: AcceptedClientRequestContext = {
-      acceptedClientRequestEvents: clientRequestContextRows.acceptedRows.map(
-        (row) => toThreadEventWithMeta(row),
-      ),
-      rejectedClientRequestEvents: clientRequestContextRows.rejectedRows.map(
-        (row) => toThreadEventWithMeta(row),
-      ),
-    };
+    const acceptedClientRequestContext = selectClientRequestContext(
+      db,
+      thread.id,
+      decodedRawEvents,
+    );
     const timeline = buildThreadTimelineFromEvents({
       acceptedClientRequestContext,
       contextWindowEvents: [],
       events: decodedEvents,
       options: {
-        includeNestedRows: false,
-        includeProviderUnhandledOperations: false,
+        completedTurnDisplay: options.completedTurnDisplay,
+        includeNestedRows: options.includeNestedRows,
+        omitSettledDelegationChildRows: false,
+        includeDiagnosticOperations: false,
         isLatestPage: true,
         providerDisplayName: options.providerDisplayName,
         providerId: thread.providerId,
+        summarizeShellCommands: true,
         threadName: thread.title ?? thread.titleFallback ?? "",
         threadStatus: thread.status,
-        turnMessageDetail: "summary",
         workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
       },
     });
-    const items: ThreadConversationOutlineItem[] = [];
-    for (const row of timeline.rows) {
-      if (row.kind !== "conversation") {
-        continue;
-      }
-      items.push({
-        id: row.id,
-        role: row.role,
-        preview: toConversationOutlinePreview(row.text),
-        attachmentSummary: toConversationOutlineAttachmentSummary(
-          row.attachments,
-        ),
-      });
-    }
-    return { items, maxSeq: options.maxSeq };
+    const conversationRows: TimelineConversationRow[] = [];
+    collectConversationRows(
+      [...timeline.rows, ...timeline.pendingSteers],
+      conversationRows,
+    );
+    return conversationRows;
   });
 }
 
+function selectThreadConversationOutline(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildThreadConversationOutlineOptions,
+  sequenceStart: number,
+  precedingAgentMessageDeltaCount: number,
+  rootProjection: { summaryCompactionEnabled: boolean } | null,
+): ConversationOutlineSelection {
+  const selectRows =
+    rootProjection === null
+      ? listStoredConversationOutlineEventRows
+      : listStoredRootConversationOutlineEventRows;
+  const rawEventRows = selectRows(db, {
+    sequenceStart,
+    threadId: thread.id,
+  });
+  const decodedRawEvents = rawEventRows.map((row) =>
+    toThreadEventWithMeta(row),
+  );
+  const decodedEvents = compactThreadTimelineSummaryEvents(
+    decodedRawEvents,
+    rootProjection === null
+      ? precedingAgentMessageDeltaCount
+      : rootProjection.summaryCompactionEnabled
+        ? MIN_AGENT_MESSAGE_DELTAS_FOR_SUMMARY_COMPACTION
+        : 0,
+  );
+  const acceptedClientRequestContext = selectClientRequestContext(
+    db,
+    thread.id,
+    decodedRawEvents,
+  );
+  return {
+    events: decodedRawEvents,
+    project: () => {
+      const timeline = buildThreadTimelineFromEvents({
+        acceptedClientRequestContext,
+        contextWindowEvents: [],
+        events: decodedEvents,
+        options: {
+          completedTurnDisplay: options.completedTurnDisplay,
+          includeNestedRows: false,
+          omitSettledDelegationChildRows: false,
+          includeDiagnosticOperations: false,
+          isLatestPage: true,
+          providerDisplayName: options.providerDisplayName,
+          providerId: thread.providerId,
+          summarizeShellCommands: true,
+          threadName: thread.title ?? thread.titleFallback ?? "",
+          threadStatus: thread.status,
+          workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
+        },
+      });
+      const items: ReturnType<ConversationOutlineSelection["project"]> = [];
+      for (const row of [...timeline.rows, ...timeline.pendingSteers]) {
+        if (row.kind !== "conversation") {
+          continue;
+        }
+        items.push({
+          sourceSeqStart: row.sourceSeqStart,
+          sourceSeqEnd: row.sourceSeqEnd,
+          item: {
+            id: row.id,
+            messageSeq: row.messageSeq,
+            role: row.role,
+            preview: toConversationOutlinePreview(row.text),
+            attachmentSummary: toConversationOutlineAttachmentSummary(
+              row.attachments,
+            ),
+          },
+        });
+      }
+      return items;
+    },
+  };
+}
+
+export function buildThreadConversationOutline(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildThreadConversationOutlineOptions,
+): ThreadConversationOutlineResponse {
+  return runEventLoopWorkSync(`conversation-outline ${thread.id}`, () => {
+    const sequenceStart = resolveConversationHistorySequenceStart(
+      db,
+      thread,
+      options,
+    );
+    const selection = selectThreadConversationOutline(
+      db,
+      thread,
+      options,
+      sequenceStart,
+      0,
+      null,
+    );
+    return {
+      items: selection.project().map(({ item }) => item),
+      maxSeq: options.maxSeq,
+    };
+  });
+}
+
+interface GetThreadMessageOptions extends BuildThreadConversationOutlineOptions {
+  seq: number;
+  before: number;
+  after: number;
+}
+
+export function getThreadMessage(
+  db: DbConnection,
+  thread: Thread,
+  options: GetThreadMessageOptions,
+): ThreadMessageResponse {
+  const rows = buildThreadConversationRows(db, thread, {
+    ...options,
+    includeNestedRows: true,
+  });
+  const index = rows.findIndex((row) => row.messageSeq === options.seq);
+  const message = rows[index];
+  if (message === undefined) {
+    throw new ApiError(
+      404,
+      "message_not_found",
+      `Thread ${thread.id} has no message ${options.seq}; an edit may have removed it or a context clear hidden it`,
+    );
+  }
+  return {
+    message,
+    before: rows.slice(Math.max(0, index - options.before), index),
+    after: rows.slice(index + 1, index + 1 + options.after),
+  };
+}
+
+export function buildThreadConversationOutlineProjectionKey(
+  thread: Thread,
+  outlineSequence: number,
+  options: BuildThreadConversationOutlineOptions,
+): string {
+  return JSON.stringify([
+    CONVERSATION_OUTLINE_PROJECTION_VERSION,
+    getThreadEventRewriteGeneration(thread.id),
+    outlineSequence,
+    thread.providerId,
+    options.providerDisplayName ?? null,
+    thread.status,
+    thread.title,
+    thread.titleFallback,
+    options.completedTurnDisplay,
+    options.includeClearedContextHistory,
+  ]);
+}
+
+function buildConversationOutlineCheckpointKey(
+  thread: Thread,
+  options: BuildThreadConversationOutlineOptions,
+): string {
+  return JSON.stringify([
+    CONVERSATION_OUTLINE_PROJECTION_VERSION,
+    getThreadEventRewriteGeneration(thread.id),
+    thread.providerId,
+    options.providerDisplayName ?? null,
+    options.completedTurnDisplay,
+    options.includeClearedContextHistory,
+  ]);
+}
+
+function parseThreadConversationOutlineItems(
+  itemsJson: string,
+): ThreadConversationOutlineItem[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(itemsJson);
+  } catch {
+    return null;
+  }
+  const result = conversationOutlineItemsSchema.safeParse(parsed);
+  return result.success ? result.data : null;
+}
+
+function shouldMaterializeThreadConversationOutline(thread: Thread): boolean {
+  return thread.status === "idle" || thread.status === "error";
+}
+
+export function loadThreadConversationOutline(
+  db: DbConnection,
+  thread: Thread,
+  options: LoadThreadConversationOutlineOptions,
+): ThreadConversationOutlineResponse {
+  const projectionKey = buildThreadConversationOutlineProjectionKey(
+    thread,
+    options.outlineSequence,
+    options,
+  );
+  const stored = getThreadConversationOutlineRecord(db, thread.id);
+  if (stored?.projectionKey === projectionKey) {
+    const items = parseThreadConversationOutlineItems(stored.itemsJson);
+    if (items !== null) {
+      return { items, maxSeq: options.maxSeq };
+    }
+  }
+
+  const response = runEventLoopWorkSync(
+    `conversation-outline ${thread.id}`,
+    () => {
+      const historySequenceStart = resolveConversationHistorySequenceStart(
+        db,
+        thread,
+        options,
+      );
+      return {
+        items: projectConversationOutlineIncrementally({
+          db,
+          threadId: thread.id,
+          key: buildConversationOutlineCheckpointKey(thread, options),
+          maxSeq: options.maxSeq,
+          historySequenceStart,
+          resolveProjectionState: (classificationSequenceStart, previous) => {
+            const state = getStoredConversationOutlineProjectionState(db, {
+              threadId: thread.id,
+              sequenceStart: historySequenceStart,
+              classificationSequenceStart,
+              summaryCompactionDeltaThreshold:
+                MIN_AGENT_MESSAGE_DELTAS_FOR_SUMMARY_COMPACTION,
+            });
+            return {
+              includeNestedEvents:
+                previous?.includeNestedEvents === true ||
+                state.includeNestedEvents,
+              summaryCompactionEnabled: state.summaryCompactionEnabled,
+            };
+          },
+          select: (sequenceStart, precedingAgentMessageDeltaCount, state) =>
+            selectThreadConversationOutline(
+              db,
+              thread,
+              options,
+              sequenceStart,
+              precedingAgentMessageDeltaCount,
+              state.includeNestedEvents
+                ? null
+                : { summaryCompactionEnabled: state.summaryCompactionEnabled },
+            ),
+        }),
+        maxSeq: options.maxSeq,
+      };
+    },
+  );
+  if (shouldMaterializeThreadConversationOutline(thread)) {
+    upsertThreadConversationOutlineRecord(db, {
+      itemsJson: JSON.stringify(response.items),
+      projectionKey,
+      threadId: thread.id,
+    });
+  }
+  return response;
+}
+
+function collectTimelineItemRows(
+  rows: readonly TimelineRow[],
+  itemId: string,
+  matches: Map<string, TimelineRow>,
+): void {
+  for (const row of rows) {
+    if (timelineRowItemId(row) === itemId) {
+      if (!matches.has(row.id)) {
+        matches.set(row.id, row);
+      }
+      continue;
+    }
+    const nested = timelineRowChildren(row);
+    if (nested !== null) {
+      collectTimelineItemRows(nested, itemId, matches);
+    }
+  }
+}
+
+function scopeTimelineTurnDetailsRows(
+  rows: TimelineRow[],
+  retainedOutputPreviews: ReadonlyMap<string, TimelineOutputPreview>,
+  options: BuildTimelineTurnSummaryDetailsOptions,
+): TimelineRow[] | null {
+  const withPreview = (row: TimelineRow) =>
+    withRetainedOutputPreview(row, retainedOutputPreviews);
+  const shorten = (nested: TimelineRow[]) =>
+    mapTimelineRowTree(nested, (row) => {
+      const previewed = withPreview(row);
+      return previewTimelineRowOutput(
+        options.deferContent ? deferSettledTimelineRow(previewed) : previewed,
+      );
+    });
+  if (options.itemId === null) {
+    return shorten(rows);
+  }
+  const matches = new Map<string, TimelineRow>();
+  collectTimelineItemRows(rows, options.itemId, matches);
+  const matched = [...matches.values()];
+  const delegation = matched.find(
+    (row) => row.kind === "work" && row.workKind === "delegation",
+  );
+  if (
+    delegation?.kind === "work" &&
+    delegation.workKind === "delegation" &&
+    delegation.childRows !== null
+  ) {
+    return [{ ...delegation, childRows: shorten(delegation.childRows) }];
+  }
+  return matched.length === 0 ? null : mapTimelineRowTree(matched, withPreview);
+}
+
+interface TimelineTurnDetailsReadRange {
+  delegatedTurnIds: readonly string[];
+  sequenceEnd: number;
+  sequenceStart: number;
+}
+
+function listTimelineDelegatedTurnChain(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildTimelineTurnSummaryDetailsOptions,
+  itemTurnId: string,
+): string[] | null {
+  const chain: string[] = [];
+  let turnId = itemTurnId;
+  while (turnId !== options.turnId) {
+    if (chain.includes(turnId)) {
+      return null;
+    }
+    chain.push(turnId);
+    const [started] = listStoredTurnStartedRowsByTurnIdsUpToSequence(db, {
+      sequenceCutoff: options.sourceSeqEnd,
+      threadId: thread.id,
+      turnIds: [turnId],
+    });
+    const parentToolCallId =
+      started === undefined
+        ? undefined
+        : getStoredEventParentToolCallId(started);
+    if (started === undefined || parentToolCallId === undefined) {
+      return null;
+    }
+    const parentTurnId = findStoredItemTurnIdInRange(db, {
+      itemId: parentToolCallId,
+      sequenceEnd: started.sequence,
+      sequenceStart: options.sourceSeqStart,
+      threadId: thread.id,
+    });
+    if (parentTurnId === null) {
+      return null;
+    }
+    turnId = parentTurnId;
+  }
+  return chain;
+}
+
+function findTimelineTurnDetailsItemRange(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildTimelineTurnSummaryDetailsOptions & { itemId: string },
+): TimelineTurnDetailsReadRange | null {
+  const range = getStoredItemTreeSequenceRange(db, {
+    itemId: options.itemId,
+    threadId: thread.id,
+    turnId: options.turnId,
+  });
+  if (range !== null) {
+    return {
+      delegatedTurnIds: [],
+      sequenceEnd: range.last,
+      sequenceStart: range.first,
+    };
+  }
+  const itemTurnId = findStoredItemTurnIdInRange(db, {
+    itemId: options.itemId,
+    sequenceEnd: options.sourceSeqEnd,
+    sequenceStart: options.sourceSeqStart,
+    threadId: thread.id,
+  });
+  if (itemTurnId === null) {
+    return null;
+  }
+  const delegatedTurnIds = listTimelineDelegatedTurnChain(
+    db,
+    thread,
+    options,
+    itemTurnId,
+  );
+  const itemRange =
+    delegatedTurnIds === null
+      ? null
+      : getStoredItemTreeSequenceRange(db, {
+          itemId: options.itemId,
+          threadId: thread.id,
+          turnId: itemTurnId,
+        });
+  return delegatedTurnIds === null || itemRange === null
+    ? null
+    : {
+        delegatedTurnIds,
+        sequenceEnd: itemRange.last,
+        sequenceStart: itemRange.first,
+      };
+}
+
+function resolveTimelineTurnDetailsReadRange(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildTimelineTurnSummaryDetailsOptions,
+): TimelineTurnDetailsReadRange {
+  return (
+    (options.itemId === null
+      ? null
+      : findTimelineTurnDetailsItemRange(db, thread, {
+          ...options,
+          itemId: options.itemId,
+        })) ?? {
+      delegatedTurnIds: [],
+      sequenceEnd: options.sourceSeqEnd,
+      sequenceStart: options.sourceSeqStart,
+    }
+  );
+}
+
 export function buildTimelineTurnSummaryDetails(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildTimelineTurnSummaryDetailsOptions,
+): TimelineTurnSummaryDetailsResponse {
+  return db.transaction(() =>
+    buildTimelineTurnSummaryDetailsPage(db, thread, options),
+  );
+}
+
+function buildTimelineTurnSummaryDetailsPage(
   db: DbConnection,
   thread: Thread,
   options: BuildTimelineTurnSummaryDetailsOptions,
@@ -1942,13 +2424,95 @@ export function buildTimelineTurnSummaryDetails(
       "sourceSeqStart must be less than or equal to sourceSeqEnd",
     );
   }
+  const readRange = resolveTimelineTurnDetailsReadRange(db, thread, options);
 
-  const includeProviderUnhandledOperations =
-    options.includeProviderUnhandledOperations;
+  const detailsPage: ThreadTimelinePageRequest =
+    options.beforeCursor === undefined
+      ? { kind: "latest", segmentLimit: 1 }
+      : {
+          kind: "older",
+          segmentLimit: 1,
+          beforeCursor: {
+            anchorId: options.beforeCursor,
+            anchorSeq: Math.max(1, options.sourceSeqStart),
+          },
+        };
+  const snapshot = resolveTimelineSnapshot(
+    db,
+    thread,
+    detailsPage,
+    JSON.stringify([
+      "turn-details",
+      options.turnId,
+      options.itemId,
+      options.deferContent,
+      options.sourceSeqStart,
+      options.sourceSeqEnd,
+      options.includeDiagnosticOperations,
+      options.providerDisplayName ?? null,
+      options.completedTurnDisplay,
+      options.summarizeShellCommands,
+    ]),
+  );
+  const contentCursor = readTimelineContentCursor(detailsPage);
+  const projection = getOrProjectTimelineTurnDetails(db, {
+    project: () =>
+      projectTimelineTurnSummaryDetails(
+        db,
+        thread,
+        options,
+        readRange,
+        snapshot,
+        Date.now(),
+      ),
+    revision: JSON.stringify([
+      timelineSnapshotKey(snapshot),
+      getThreadEventRewriteGeneration(thread.id),
+      thread.title ?? thread.titleFallback ?? "",
+      resolveThreadWorkspaceRoot(db, thread),
+    ]),
+    slot: JSON.stringify([thread.id, snapshot.surface]),
+    threadId: thread.id,
+  });
+  const contents = paginateTimelineContents(
+    projection.rows,
+    contentCursor?.beforeLeaf,
+    TIMELINE_TURN_DETAILS_PAGE_LEAF_LIMIT,
+    TIMELINE_TURN_DETAILS_PAGE_BYTE_LIMIT,
+    projection.leafBytes,
+  );
+  const cursor =
+    contents.start === 0
+      ? null
+      : bindTimelineCursor(
+          {
+            anchorId: options.turnId,
+            anchorSeq: Math.max(1, options.sourceSeqStart),
+          },
+          snapshot,
+          { beforeLeaf: contents.start, beforeSequence: snapshot.maxSeq + 1 },
+        );
+  return {
+    rows: contents.rows,
+    olderCursor: cursor?.anchorId ?? null,
+    historySnapshot: timelineSnapshotKey(snapshot),
+  };
+}
+
+function projectTimelineTurnSummaryDetails(
+  db: DbConnection,
+  thread: Thread,
+  options: BuildTimelineTurnSummaryDetailsOptions,
+  readRange: TimelineTurnDetailsReadRange,
+  snapshot: TimelineSnapshot,
+  now: number,
+): { expiresAt: number | null; rows: TimelineRow[] } {
+  const includeDiagnosticOperations = options.includeDiagnosticOperations;
   const detailsWindow = {
-    beforeSequence: options.sourceSeqEnd + 1,
+    beforeSequence: Math.min(readRange.sequenceEnd, snapshot.maxSeq) + 1,
+    excludeDiagnosticEvents: !includeDiagnosticOperations,
     excludedTypes: THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
-    sequenceStart: options.sourceSeqStart,
+    sequenceStart: readRange.sequenceStart,
     threadId: thread.id,
   };
   const fullDetailsFloor = findStoredTimelineWindowByteBudgetFloor(db, {
@@ -1958,19 +2522,7 @@ export function buildTimelineTurnSummaryDetails(
   });
   let detailsInlineOutputLimit: InlineOutputCharLimit = null;
   if (fullDetailsFloor.kind !== "fits") {
-    detailsInlineOutputLimit = DEFAULT_MAX_INLINE_OUTPUT_CHARS;
-    const cappedDetailsFloor = findStoredTimelineWindowByteBudgetFloor(db, {
-      ...detailsWindow,
-      maxDataBytes: THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
-      maxInlineOutputChars: detailsInlineOutputLimit,
-    });
-    if (cappedDetailsFloor.kind !== "fits") {
-      throw new ApiError(
-        413,
-        "timeline_window_too_large",
-        "Timeline turn details exceed the safe response limit",
-      );
-    }
+    detailsInlineOutputLimit = MAX_INLINE_OUTPUT_CHARS;
   }
   const exactEventRows = listStoredTimelineWindowEventRows(db, {
     ...detailsWindow,
@@ -1978,8 +2530,8 @@ export function buildTimelineTurnSummaryDetails(
   });
   const clientRequestIds = listStoredClientTurnRequestIdsInRange(db, {
     threadId: thread.id,
-    seqStart: options.sourceSeqStart,
-    seqEnd: options.sourceSeqEnd,
+    seqStart: readRange.sequenceStart,
+    seqEnd: readRange.sequenceEnd,
   });
   const exactAcceptedInputRows = exactEventRows.filter(
     (row) => row.type === "turn/input/accepted",
@@ -1987,9 +2539,9 @@ export function buildTimelineTurnSummaryDetails(
   const futureAcceptedInputRows =
     listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
       threadId: thread.id,
-      afterSequence: options.sourceSeqEnd,
+      afterSequence: readRange.sequenceEnd,
       clientRequestIds,
-    });
+    }).filter((row) => row.sequence <= snapshot.maxSeq);
   const acceptedInputRowsByTurn = partitionAcceptedInputRowsByRequestedTurn({
     acceptedInputRows: [...exactAcceptedInputRows, ...futureAcceptedInputRows],
     turnId: options.turnId,
@@ -1997,36 +2549,22 @@ export function buildTimelineTurnSummaryDetails(
   const exactEventRowsForRequestedTurn = filterExactEventRowsForRequestedTurn({
     acceptedClientRequestIdsForOtherTurns:
       acceptedInputRowsByTurn.acceptedClientRequestIdsForOtherTurns,
+    delegatedTurnIds: readRange.delegatedTurnIds,
     exactEventRows,
     turnId: options.turnId,
   });
   const eventRows = mergeStoredEventRowsById([
-    ...exactEventRowsForRequestedTurn.rows,
+    ...exactEventRowsForRequestedTurn,
     ...acceptedInputRowsByTurn.requestedTurnRows,
   ]);
-
-  const hasTurnScopedRowsForRequestedTurn = eventRows.some(
-    (row) => row.scopeKind === "turn" && row.turnId === options.turnId,
-  );
-  if (!hasTurnScopedRowsForRequestedTurn) {
-    throw new ApiError(
-      400,
-      "invalid_request",
-      `Timeline turn summary details range ${options.sourceSeqStart}-${options.sourceSeqEnd} does not include turn ${options.turnId}`,
-    );
-  }
 
   const hasCurrentStartedRow = eventRows.some(
     (row) => row.type === "turn/started" && row.turnId === options.turnId,
   );
   const contextSequenceCutoff = eventRows.reduce(
     (maxSequence, row) => Math.max(maxSequence, row.sequence),
-    options.sourceSeqEnd,
+    readRange.sequenceEnd,
   );
-  // Summary rows can cover a segment inside a turn. Once the selected rows are
-  // validated against the requested turn, that turn's start must be at or
-  // before the latest selected turn row. Accepted input rows may sit after
-  // sourceSeqEnd, so the lifecycle lookup uses the widened context cutoff.
   const requestedTurnStartedRows = hasCurrentStartedRow
     ? []
     : listStoredTurnStartedRowsByTurnIdsUpToSequence(db, {
@@ -2038,49 +2576,48 @@ export function buildTimelineTurnSummaryDetails(
     throw new ApiError(
       400,
       "invalid_request",
-      `Timeline turn summary details range ${options.sourceSeqStart}-${options.sourceSeqEnd} cannot resolve turn/started for ${options.turnId}`,
+      `Timeline turn summary details range ${readRange.sequenceStart}-${readRange.sequenceEnd} cannot resolve turn/started for ${options.turnId}`,
     );
   }
-  const sourceRange = resolveTurnSummaryDetailsSourceRange({
-    exactEventRows: exactEventRowsForRequestedTurn.rows,
-    fallbackRange: {
-      sourceSeqEnd: options.sourceSeqEnd,
-      sourceSeqStart: options.sourceSeqStart,
-      turnId: options.turnId,
-    },
-    useExactEventRowBounds: exactEventRowsForRequestedTurn.removedRows,
+  const turnContextRows = mergeStoredEventRowsById([
+    ...requestedTurnStartedRows,
+    ...eventRows,
+  ]);
+  const turnLifecycleRows = listStoredEventRows(db, {
+    threadId: thread.id,
+    afterSequence:
+      turnContextRows.reduce(
+        (minSequence, row) => Math.min(minSequence, row.sequence),
+        readRange.sequenceStart,
+      ) - 1,
+    beforeSequence: contextSequenceCutoff + 1,
+    types: ["turn/started", "turn/completed"],
   });
-  // The same whole-item ownership rule the timeline window applies, for the
-  // same reason. A byte cut can fall between an item's `item/started` and its
-  // `item/completed`, and the timeline gives such an item to the newest slice.
-  // Without the rule here, the older slice's details project the item from its
-  // `item/started` row alone and render it "pending" after the turn finished.
   const wholeItemEventRows = ensureSequenceWindowWholeItemRows(db, {
     beforeSequence: detailsWindow.beforeSequence,
     maxInlineOutputChars: detailsInlineOutputLimit,
-    rows: mergeStoredEventRowsById([...requestedTurnStartedRows, ...eventRows]),
+    rows: mergeStoredEventRowsById([...turnContextRows, ...turnLifecycleRows]),
     sequenceStart: detailsWindow.sequenceStart,
     threadId: thread.id,
   });
-  // The floor queries measured the slice before closure, and closure backfills
-  // the earlier lifecycle rows of the items this slice owns. Measure what the
-  // route actually holds, so the parent expansion spends what is left rather
-  // than a pre-closure estimate of it. The subtraction may go negative, which
-  // is the safe direction: the parent fetch then stays inside its bounds.
-  const detailsEventDataBytes =
-    byteLengthOfStoredEventRows(wholeItemEventRows);
-  const eventRowsWithParentedChildren = ensureTimelineWindowParentedRows(db, {
+  const eventRowsWithParentedChildren = ensureTimelineAncestorRows(db, {
     maxInlineOutputChars: detailsInlineOutputLimit,
-    outOfBoundsChildDataByteLimit:
-      THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT - detailsEventDataBytes,
-    sequenceBounds: {
-      beforeSequence: detailsWindow.beforeSequence,
-      sequenceStart: detailsWindow.sequenceStart,
-    },
     threadId: thread.id,
-    rows: wholeItemEventRows,
-  }).rows;
+    rows: ensureTimelineWindowParentedRows(db, {
+      excludeDiagnosticEvents: !includeDiagnosticOperations,
+      lookups: createTimelineWindowParentedRowLookups(new Set()),
+      source: databaseTimelineRowSource(db),
+      maxInlineOutputChars: detailsInlineOutputLimit,
+      sequenceBounds: {
+        beforeSequence: snapshot.maxSeq + 1,
+        sequenceStart: detailsWindow.sequenceStart,
+      },
+      threadId: thread.id,
+      rows: wholeItemEventRows,
+    }).rows,
+  });
   const eventRowsWithTurnStarts = ensureTimelineWindowTurnStartedRows(db, {
+    requestTargetTurnIds: [],
     threadId: thread.id,
     rows: eventRowsWithParentedChildren,
   });
@@ -2088,36 +2625,65 @@ export function buildTimelineTurnSummaryDetails(
     ensureTimelineWindowBackgroundTaskStateRows(db, {
       threadId: thread.id,
       rows: eventRowsWithTurnStarts,
+      beforeSequence: snapshot.maxSeq + 1,
     });
-  const projectionSourceSeqStart = eventRowsWithTurnStarts.reduce(
-    (sourceSeqStart, row) =>
-      row.type === "turn/started" && row.turnId === options.turnId
-        ? Math.min(sourceSeqStart, row.sequence)
-        : sourceSeqStart,
-    sourceRange.sourceSeqStart,
-  );
+  const hydratedEventRows =
+    detailsInlineOutputLimit === null
+      ? hydrateRetainedEventOutputRowsWithinDataByteLimit(
+          db,
+          eventRowsWithBackgroundTaskState,
+          THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
+        )
+      : eventRowsWithBackgroundTaskState;
+  const projectionEventRows =
+    byteLengthOfStoredEventRows(hydratedEventRows) <=
+    THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT
+      ? hydratedEventRows
+      : eventRowsWithBackgroundTaskState;
+  const projectionEvents = projectionEventRows
+    .filter((row) => row.sequence <= snapshot.maxSeq)
+    .map((row) => toThreadEventWithMeta(row));
   const children = buildThreadTimelineTurnDetailsFromEvents({
-    events: eventRowsWithBackgroundTaskState.map((row) =>
-      toThreadEventWithMeta(row),
-    ),
+    events: projectionEvents,
     options: {
-      includeProviderUnhandledOperations,
-      sourceSeqEnd: sourceRange.sourceSeqEnd,
-      sourceSeqStart: projectionSourceSeqStart,
+      completedTurnDisplay: options.completedTurnDisplay,
+      includeDiagnosticOperations,
+      sourceSeqStart: Math.min(options.sourceSeqStart, readRange.sequenceStart),
+      summarizeShellCommands: options.summarizeShellCommands,
+      turnId: options.turnId,
       providerDisplayName: options.providerDisplayName,
-      threadStatus: thread.status,
+      threadStatus: snapshot.status,
       threadName: thread.title ?? thread.titleFallback ?? "",
       workspaceRoot: resolveThreadWorkspaceRoot(db, thread),
     },
   });
 
-  if (children.kind !== "missing-match") {
-    return {
-      rows: children.rows,
-    };
+  if (children.kind === "missing-match") {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      `Timeline turn summary details range ${readRange.sequenceStart}-${readRange.sequenceEnd} does not include turn ${options.turnId}`,
+    );
   }
-
-  throw new Error(
-    `Timeline turn summary details could not match range ${options.sourceSeqStart}-${options.sourceSeqEnd}`,
+  const retainedOutputPreviews = readRetainedOutputPreviews(
+    projectionEvents,
+    "detail-limit",
+    now,
   );
+  const scopedRows = scopeTimelineTurnDetailsRows(
+    children.rows,
+    retainedOutputPreviews.byCallId,
+    options,
+  );
+  if (scopedRows === null) {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      `Timeline turn summary details range ${readRange.sequenceStart}-${readRange.sequenceEnd} does not include item ${options.itemId}`,
+    );
+  }
+  return {
+    expiresAt: retainedOutputPreviews.expiresAt,
+    rows: scopedRows,
+  };
 }

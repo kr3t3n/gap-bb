@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -24,9 +24,11 @@ import {
 } from "@bb/shared-ui/dialog";
 import { Input } from "@bb/shared-ui/input";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { RemotePathBrowser } from "@/components/dialogs/RemotePathBrowser";
+import { LazyRemotePathBrowser } from "@/components/dialogs/LazyRemotePathBrowser";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
+import { selectHosts } from "@/hooks/queries/host-queries";
+import { projectPathDialogTargetHostId } from "./project-path-dialog-target";
 
 export type ProjectPathDialogTarget =
   | {
@@ -37,11 +39,31 @@ export type ProjectPathDialogTarget =
       projectId: string;
       projectName: string;
       currentPath: string;
+      hostId: string;
+      hostName: string;
     }
   | {
       kind: "add-source";
       projectId: string;
       projectName: string;
+    }
+  | {
+      kind: "add-folder";
+      projectId: string;
+      projectName: string;
+      sourceId: string;
+      hostId: string;
+      hostName: string;
+    }
+  | {
+      kind: "change-folder";
+      projectId: string;
+      projectName: string;
+      sourceId: string;
+      folderId: string;
+      currentPath: string;
+      hostId: string;
+      hostName: string;
     };
 
 export type ProjectPathDialogSubmitHandler = (
@@ -50,7 +72,7 @@ export type ProjectPathDialogSubmitHandler = (
   hostId: string | null,
 ) => Promise<void> | void;
 
-interface ProjectPathDialogProps {
+export interface ProjectPathDialogProps {
   target: ProjectPathDialogTarget | null;
   pending?: boolean;
   platform: HostPlatform | null;
@@ -114,6 +136,10 @@ function getDialogTitle(kind: ProjectPathDialogTarget["kind"]): string {
       return "Update project path";
     case "add-source":
       return "Add project source";
+    case "add-folder":
+      return "Add folder";
+    case "change-folder":
+      return "Change folder";
   }
 }
 
@@ -125,6 +151,10 @@ function getDialogSubmitLabel(kind: ProjectPathDialogTarget["kind"]): string {
       return "Save path";
     case "add-source":
       return "Add source";
+    case "add-folder":
+      return "Add folder";
+    case "change-folder":
+      return "Save folder";
   }
 }
 
@@ -133,13 +163,17 @@ function getPlatformCopy(
   hostName: string | null,
 ): PlatformCopy {
   const placeholder = "/path/to/project";
-  // The path is resolved on the host machine, not the device showing this
-  // dialog — name the host so remote users don't type a local path.
   const hostSuffix = hostName ? ` on ${hostName}` : "";
   if (platform === "wsl") {
     return {
       description: `Enter an absolute WSL path${hostSuffix} to the project folder, such as /home/me/repo or /mnt/c/...`,
       placeholder,
+    };
+  }
+  if (platform === "win32") {
+    return {
+      description: `Enter an absolute Windows path${hostSuffix} to the project folder, such as C:\\Users\\me\\repo.`,
+      placeholder: "C:\\path\\to\\project",
     };
   }
   return {
@@ -159,45 +193,52 @@ export function ProjectPathDialogContent({
 }: ProjectPathDialogContentProps) {
   const inputId = useId();
   const isPointerCoarse = usePointerCoarse();
-  const machineOptions = target.kind === "create" ? hosts : undefined;
+  const targetHostId = projectPathDialogTargetHostId(target) ?? hostId;
+  const targetHostName =
+    target.kind === "update" ||
+    target.kind === "add-folder" ||
+    target.kind === "change-folder"
+      ? target.hostName
+      : hostName;
+  const targetCurrentPath =
+    target.kind === "update" || target.kind === "change-folder"
+      ? target.currentPath
+      : null;
+  const isFolderTarget =
+    target.kind === "add-folder" || target.kind === "change-folder";
+  const machineOptions =
+    target.kind === "create" ? selectHosts(hosts, "all") : undefined;
   const firstConnectedHostId = machineOptions?.find(
     (host) => host.status === "connected",
   )?.id;
-  const initialHostId =
-    hostId !== null &&
-    (machineOptions === undefined ||
-      machineOptions.some(
-        (host) => host.id === hostId && host.status === "connected",
-      ))
-      ? hostId
-      : (firstConnectedHostId ?? hostId);
-  const [selectedHostId, setSelectedHostId] = useState(initialHostId);
+  const [selectedHostIdState, setSelectedHostId] = useState(
+    targetHostId ?? firstConnectedHostId ?? null,
+  );
+  const selectedHostId =
+    machineOptions === undefined ||
+    machineOptions.some(
+      (host) => host.id === selectedHostIdState && host.status === "connected",
+    )
+      ? selectedHostIdState
+      : (firstConnectedHostId ?? null);
   const selectedHost = machineOptions?.find(
     (host) => host.id === selectedHostId,
   );
-  const selectedHostName = selectedHost?.name ?? hostName;
+  const selectedHostName = selectedHost?.name ?? targetHostName;
   const selectedHostConnected =
     selectedHost === undefined || selectedHost.status === "connected";
   const showMachinePicker = (machineOptions?.length ?? 0) > 1;
-  // Machines are listed but none can be browsed. The manual-path fallback is
-  // meaningless here — there is no host to resolve the path against, so a
-  // submit would be dropped without feedback.
-  const noMachineAvailable = showMachinePicker && selectedHostId === null;
-  // No-host fallback only: the browser owns the path when a host is present.
-  const [manualPath, setManualPath] = useState(
-    target.kind === "update" ? target.currentPath : "",
-  );
+  const noMachineAvailable =
+    machineOptions !== undefined && selectedHostId === null;
+  const [manualPath, setManualPath] = useState(targetCurrentPath ?? "");
   const [browserDirectory, setBrowserDirectory] = useState<string | null>(
-    target.kind === "update" ? target.currentPath : null,
+    targetCurrentPath,
   );
   const [validationMessage, setValidationMessage] = useState<string | null>(
     null,
   );
   const copy = getPlatformCopy(platform, selectedHostName);
-  const placeholder =
-    target.kind === "update"
-      ? target.currentPath || copy.placeholder
-      : copy.placeholder;
+  const placeholder = targetCurrentPath || copy.placeholder;
 
   const selectedPath = selectedHostId
     ? browserDirectory
@@ -206,16 +247,22 @@ export function ProjectPathDialogContent({
     ? deriveProjectNameFromPath(selectedPath)
     : "";
 
-  useEffect(() => {
+  const [validatedPath, setValidatedPath] = useState(selectedPath);
+  if (validatedPath !== selectedPath) {
+    setValidatedPath(selectedPath);
     setValidationMessage(null);
-  }, [selectedPath]);
+  }
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (pending) return;
 
     if (!selectedPath) {
-      setValidationMessage("Choose a project folder.");
+      setValidationMessage(
+        isFolderTarget
+          ? "Choose a folder."
+          : "Choose a project folder.",
+      );
       return;
     }
 
@@ -243,13 +290,15 @@ export function ProjectPathDialogContent({
       <DialogHeader>
         <DialogTitle>{getDialogTitle(target.kind)}</DialogTitle>
         <DialogDescription>
-          {selectedHostId
-            ? `Browse to the project folder${
-                selectedHostName ? ` on ${selectedHostName}` : ""
-              }, or edit the path directly.`
-            : noMachineAvailable
-              ? "No machine is online. Start one to choose a project folder."
-              : copy.description}
+          {isFolderTarget
+            ? `Every thread in ${target.projectName} on ${target.hostName} can read and write this folder. Pick a folder outside the project's checkout.`
+            : selectedHostId
+              ? `Browse to the project folder${
+                  selectedHostName ? ` on ${selectedHostName}` : ""
+                }, or edit the path directly.`
+              : noMachineAvailable
+                ? "No machine is online. Start one to choose a project folder."
+                : copy.description}
         </DialogDescription>
       </DialogHeader>
       <form className="min-w-0 space-y-4" onSubmit={handleSubmit}>
@@ -318,10 +367,10 @@ export function ProjectPathDialogContent({
           </DropdownMenu>
         ) : null}
         {selectedHostId ? (
-          <RemotePathBrowser
+          <LazyRemotePathBrowser
             key={selectedHostId}
             hostId={selectedHostId}
-            initialPath={target.kind === "update" ? target.currentPath : null}
+            initialPath={targetCurrentPath}
             allowCreateFolder={target.kind === "create"}
             onDirectoryChange={setBrowserDirectory}
             disabled={pending || !selectedHostConnected}

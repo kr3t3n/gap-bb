@@ -1,3 +1,4 @@
+import { isAbsolute, sep } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   collectLogPayloads,
@@ -12,6 +13,8 @@ const acme = {
   displayName: "Acme Plugins",
   description: "Plugins the Acme team maintains.",
   official: false,
+  enabled: true,
+  canDisable: true,
   sourceKind: "https" as const,
   source: "https://acme.test/marketplace.json",
   resolvedCommit: null,
@@ -64,6 +67,44 @@ describe("bb marketplace", () => {
     expect(output).toContain("bb plugin install <id>@acme-plugins");
   });
 
+  it("sends --subdirectory with a git source and prints the stored subdirectory", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      json({
+        ok: true,
+        marketplace: {
+          ...acme,
+          sourceKind: "git",
+          source: "git:https://github.com/acme/agent-plugins.git@main",
+          subdirectory: "bb",
+          resolvedCommit: "0123456789abcdef0123456789abcdef01234567",
+        },
+      }),
+    );
+
+    await runCommand(
+      [
+        "marketplace",
+        "add",
+        "git:https://github.com/acme/agent-plugins.git@main",
+        "--subdirectory",
+        "bb",
+      ],
+      register,
+    );
+
+    expect(
+      JSON.parse(String(vi.mocked(fetch).mock.calls[0]?.[1]?.body)),
+    ).toEqual({
+      source: "git:https://github.com/acme/agent-plugins.git@main",
+      subdirectory: "bb",
+    });
+    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
+    expect(output).toContain(
+      "source: git:https://github.com/acme/agent-plugins.git@main",
+    );
+    expect(output).toContain("subdirectory: bb");
+  });
+
   it("resolves a relative path: source on the invoking machine", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       json({ ok: true, marketplace: { ...acme, sourceKind: "path" } }),
@@ -74,28 +115,21 @@ describe("bb marketplace", () => {
     const body = JSON.parse(
       String(vi.mocked(fetch).mock.calls[0]?.[1]?.body),
     ) as { source: string };
-    expect(body.source.startsWith("path:/")).toBe(true);
-    expect(body.source.endsWith("/catalog")).toBe(true);
-  });
-
-  it("lists marketplaces with their source and entry count", async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(
-      json({ marketplaces: [official, acme] }),
-    );
-
-    await runCommand(["marketplace", "list"], register);
-
-    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("bb-community (official)");
-    expect(output).toContain("acme-plugins");
-    expect(output).toContain("https://acme.test/marketplace.json");
+    expect(body.source.startsWith("path:")).toBe(true);
+    expect(isAbsolute(body.source.slice("path:".length))).toBe(true);
+    expect(body.source.endsWith(`${sep}catalog`)).toBe(true);
   });
 
   it("reports a failed refresh and exits non-zero without hiding the rest", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       json({
         results: [
-          { name: "bb-community", ok: true, error: null, marketplace: official },
+          {
+            name: "bb-community",
+            ok: true,
+            error: null,
+            marketplace: official,
+          },
           {
             name: "acme-plugins",
             ok: false,
@@ -106,14 +140,29 @@ describe("bb marketplace", () => {
       }),
     );
 
-    await expect(runCommand(["marketplace", "refresh"], register)).rejects.toThrow(
-      "process.exit:1",
-    );
+    await expect(
+      runCommand(["marketplace", "refresh"], register),
+    ).rejects.toThrow("process.exit:1");
 
     const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
     expect(output).toContain("bb-community: 5 entries");
     expect(output).toContain("acme-plugins: refresh failed");
     expect(output).toContain("keeping the last catalog");
+  });
+
+  it("exits non-zero for a failed refresh under --json too", async () => {
+    const results = [
+      { name: "acme-plugins", ok: false, error: "HTTP 503", marketplace: acme },
+    ];
+    vi.mocked(fetch).mockResolvedValueOnce(json({ results }));
+
+    await expect(
+      runCommand(["marketplace", "refresh", "--json"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toMatchObject([{ name: "acme-plugins", ok: false, error: "HTTP 503" }]);
   });
 
   it("names the plugins a removal kept as direct installs", async () => {

@@ -5,29 +5,44 @@ import {
   type PermissionMode,
   type ReasoningLevel,
   type ServiceTier,
+  type ThreadParentNotifications,
   type ThreadVisibility,
 } from "@bb/domain";
-import { action } from "../../action.js";
+import { threadEnvironmentUnavailableApiErrorSchema } from "@bb/server-contract";
+import { action, CliExitError } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
+import { outputJson, reportOperation } from "../../command-result.js";
+import { requireTextInput, TEXT_FILE_HELP_SUFFIX } from "../../text-input.js";
+import {
+  BbHttpError,
+  type ThreadRetryResult,
+  type ThreadSendResult,
+} from "@bb/sdk";
+import type { QueuedMessageWaitingOn } from "@bb/domain";
 import {
   confirmDestructiveAction,
-  outputJson,
   parseReasoningLevel,
   prependErrorContext,
   requireThreadIdOrSelf,
 } from "../helpers.js";
 import {
-  resolveContextThreadId,
   resolveExplicitIdFlag,
+  resolveSenderThreadId,
 } from "../../context-env.js";
 import {
+  parseParentNotifications,
   parsePermissionMode,
   parseServiceTier,
+  SERVICE_TIER_HELP,
+  PARENT_NOTIFICATIONS_HELP,
   PERMISSION_MODE_HELP,
   PLAN_HELP,
-  buildPromptInputs,
-  collectOption,
+  addPromptAttachmentOptions,
+  preparePromptInputs,
+  promptTextInput,
+  type PromptAttachmentOptions,
 } from "./helpers.js";
+import { SEND_AT_HELP, parseSendAt } from "./send-time.js";
 
 interface ThreadUpdateCommandOptions {
   self?: boolean;
@@ -40,6 +55,7 @@ interface ThreadUpdateCommandOptions {
   model?: string;
   reasoningLevel?: string;
   visibility?: string;
+  parentNotifications?: string;
 }
 
 interface ThreadArchiveCommandOptions {
@@ -52,7 +68,17 @@ interface ThreadUnarchiveCommandOptions {
   json?: boolean;
 }
 
+interface ThreadRestoreEnvironmentCommandOptions {
+  self?: boolean;
+  json?: boolean;
+}
+
 interface ThreadPinCommandOptions {
+  self?: boolean;
+  json?: boolean;
+}
+
+interface ThreadRegenerateTitleCommandOptions {
   self?: boolean;
   json?: boolean;
 }
@@ -63,16 +89,17 @@ interface ThreadDeleteCommandOptions {
   json?: boolean;
 }
 
-interface ThreadTellCommandOptions {
+interface ThreadTellCommandOptions extends PromptAttachmentOptions {
   json?: boolean;
+  messageFile?: string;
   model?: string;
   permissionMode?: string;
   reasoningLevel?: string;
   serviceTier?: string;
   mode?: string;
   plan?: boolean;
-  file?: string[];
-  image?: string[];
+  sendAt?: string;
+  compactFirst?: boolean;
 }
 
 interface ThreadActionOptions {
@@ -80,14 +107,23 @@ interface ThreadActionOptions {
   json?: boolean;
 }
 
+interface ThreadRetryCommandOptions {
+  self?: boolean;
+  json?: boolean;
+  turn?: string;
+  sendAt?: string;
+  reason?: string;
+}
+
 interface ThreadEditMessageCommandOptions {
   expectedRequestSequence?: string;
   json?: boolean;
-  message: string;
+  message?: string;
+  messageFile?: string;
   self?: boolean;
 }
 
-type ThreadTellDeliveryMode = "auto" | "queue" | "steer";
+type ThreadTellDeliveryMode = "auto" | "queue" | "steer" | "steer-if-supported";
 
 interface PostThreadMessageArgs {
   getUrl: () => string;
@@ -100,14 +136,14 @@ interface PostThreadMessageArgs {
   serviceTier?: ServiceTier;
   senderThreadId?: string;
   plan?: boolean;
-  files?: readonly string[];
-  images?: readonly string[];
+  attachments: PromptAttachmentOptions;
+  sendAt?: number;
+  compactFirst: boolean;
 }
 
-interface PostThreadMessageResult {
-  ok: true;
+type PostThreadMessageResult = ThreadSendResult & {
   mode: ThreadTellDeliveryMode;
-}
+};
 
 interface ThreadUpdateBody {
   title?: string;
@@ -116,6 +152,7 @@ interface ThreadUpdateBody {
   model?: string;
   reasoningLevel?: ReasoningLevel;
   visibility?: ThreadVisibility;
+  parentNotifications?: ThreadParentNotifications;
 }
 
 export function registerActionsCommands(
@@ -141,6 +178,7 @@ export function registerActionsCommands(
       "Set the sticky reasoning level applied on the thread's next turn: low, medium, high, xhigh, max (provider-dependent)",
     )
     .option("--visibility <visibility>", "Thread visibility: visible or hidden")
+    .option("--parent-notifications <value>", PARENT_NOTIFICATIONS_HELP)
     .action(
       action(
         async (id: string | undefined, opts: ThreadUpdateCommandOptions) => {
@@ -157,6 +195,9 @@ export function registerActionsCommands(
             opts.visibility === undefined
               ? undefined
               : threadVisibilitySchema.parse(opts.visibility);
+          const parentNotifications = parseParentNotifications(
+            opts.parentNotifications,
+          );
           if (
             !opts.parentThread &&
             !opts.clearParentThread &&
@@ -165,10 +206,11 @@ export function registerActionsCommands(
             !opts.title &&
             !opts.model &&
             !reasoningLevel &&
-            !visibility
+            !visibility &&
+            !parentNotifications
           ) {
             throw new Error(
-              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, or --visibility.",
+              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, --visibility, or --parent-notifications.",
             );
           }
 
@@ -203,6 +245,9 @@ export function registerActionsCommands(
           if (visibility) {
             body.visibility = visibility;
           }
+          if (parentNotifications) {
+            body.parentNotifications = parentNotifications;
+          }
 
           const sdk = createCliBbSdk(getUrl());
           const thread = await sdk.threads.update({ threadId, ...body });
@@ -232,6 +277,9 @@ export function registerActionsCommands(
           if (visibility) {
             console.log(`Visibility: ${visibility}`);
           }
+          if (parentNotifications) {
+            console.log(`Parent notifications: ${parentNotifications}`);
+          }
         },
       ),
     );
@@ -246,34 +294,43 @@ export function registerActionsCommands(
         async (id: string | undefined, opts: ThreadArchiveCommandOptions) => {
           const threadId = requireThreadIdOrSelf(id, opts);
           const sdk = createCliBbSdk(getUrl());
-          let archivedThreadIds: string[] = [threadId];
+          let archivedThreadIds: string[];
           try {
-            const result = await sdk.threads.archive({ threadId });
-            archivedThreadIds = result.archivedThreadIds;
+            archivedThreadIds = (await sdk.threads.archive({ threadId }))
+              .archivedThreadIds;
           } catch (err: unknown) {
             throw prependErrorContext(
               `Failed to archive thread ${threadId}`,
               err,
             );
           }
+          const alreadyArchived = !archivedThreadIds.includes(threadId);
+          const { archivedAt } = await sdk.threads.get({ threadId });
           if (
             outputJson(opts, {
               ok: true,
               threadId,
+              alreadyArchived,
+              archivedAt,
               archivedThreadIds,
             })
           ) {
             return;
           }
+          const headline = !alreadyArchived
+            ? `Thread ${threadId} archived`
+            : archivedAt === null
+              ? `Thread ${threadId} was already archived`
+              : `Thread ${threadId} was already archived at ${new Date(archivedAt).toLocaleString()}`;
           const cascadedCount = archivedThreadIds.filter(
             (archivedId) => archivedId !== threadId,
           ).length;
           if (cascadedCount === 0) {
-            console.log(`Thread ${threadId} archived`);
+            console.log(headline);
             return;
           }
           console.log(
-            `Thread ${threadId} archived (${cascadedCount} related thread${cascadedCount === 1 ? "" : "s"} also archived)`,
+            `${headline} (${cascadedCount} related thread${cascadedCount === 1 ? "" : "s"} ${alreadyArchived ? "" : "also "}archived)`,
           );
         },
       ),
@@ -297,33 +354,89 @@ export function registerActionsCommands(
     );
 
   parent
-    .command("pin [id]")
-    .description("Pin a thread")
+    .command("restore-environment [id]")
+    .description(
+      "Restore a thread's destroyed environment, when its environment provider supports restoring",
+    )
     .option("--self", "Target the current thread (from BB_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string | undefined, opts: ThreadPinCommandOptions) => {
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliBbSdk(getUrl());
-        const thread = await sdk.threads.pin({ threadId });
-        if (outputJson(opts, thread)) return;
-        console.log(`Thread ${thread.id} pinned`);
-      }),
+      action(
+        async (
+          id: string | undefined,
+          opts: ThreadRestoreEnvironmentCommandOptions,
+        ) => {
+          const threadId = requireThreadIdOrSelf(id, opts);
+          const sdk = createCliBbSdk(getUrl());
+          let thread;
+          try {
+            thread = await sdk.threads.restoreEnvironment({ threadId });
+          } catch (err: unknown) {
+            throw prependErrorContext(
+              `Failed to restore the environment for thread ${threadId}`,
+              err,
+            );
+          }
+          if (outputJson(opts, thread)) return;
+          console.log(
+            `Thread ${threadId} is restoring its environment (status: ${thread.status})`,
+          );
+        },
+      ),
     );
 
+  for (const { name, description, done } of [
+    { name: "pin", description: "Pin a thread", done: "pinned" },
+    { name: "unpin", description: "Unpin a thread", done: "unpinned" },
+  ] as const) {
+    parent
+      .command(`${name} [id]`)
+      .description(description)
+      .option("--self", "Target the current thread (from BB_THREAD_ID)")
+      .option("--json", "Print machine-readable JSON output")
+      .action(
+        action(
+          async (id: string | undefined, opts: ThreadPinCommandOptions) => {
+            const threadId = requireThreadIdOrSelf(id, opts);
+            const sdk = createCliBbSdk(getUrl());
+            const thread = await sdk.threads[name]({ threadId });
+            if (outputJson(opts, thread)) return;
+            console.log(`Thread ${thread.id} ${done}`);
+          },
+        ),
+      );
+  }
+
   parent
-    .command("unpin [id]")
-    .description("Unpin a thread")
+    .command("regenerate-title [id]")
+    .description(
+      "Replace a thread's title with one generated from its task and latest messages",
+    )
     .option("--self", "Target the current thread (from BB_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string | undefined, opts: ThreadPinCommandOptions) => {
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliBbSdk(getUrl());
-        const thread = await sdk.threads.unpin({ threadId });
-        if (outputJson(opts, thread)) return;
-        console.log(`Thread ${thread.id} unpinned`);
-      }),
+      action(
+        async (
+          id: string | undefined,
+          opts: ThreadRegenerateTitleCommandOptions,
+        ) => {
+          const threadId = requireThreadIdOrSelf(id, opts);
+          const sdk = createCliBbSdk(getUrl());
+          let thread;
+          try {
+            thread = await sdk.threads.experimental_regenerateTitle({
+              threadId,
+            });
+          } catch (err: unknown) {
+            throw prependErrorContext(
+              `Failed to regenerate the title of thread ${threadId}`,
+              err,
+            );
+          }
+          if (outputJson(opts, thread)) return;
+          console.log(`Thread ${thread.id} titled "${thread.title}"`);
+        },
+      ),
     );
 
   parent
@@ -366,7 +479,11 @@ export function registerActionsCommands(
   parent
     .command("edit-message [id]")
     .description("Replace an accepted user message and rerun from that point")
-    .requiredOption("--message <text>", "Replacement message text")
+    .option("--message <text>", "Replacement message text")
+    .option(
+      "--message-file <path>",
+      `Read the replacement message from a file; ${TEXT_FILE_HELP_SUFFIX}`,
+    )
     .option("--self", "Target the current thread (from BB_THREAD_ID)")
     .option(
       "--expected-request-sequence <sequence>",
@@ -380,6 +497,12 @@ export function registerActionsCommands(
           opts: ThreadEditMessageCommandOptions,
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
+          const message = await requireTextInput({
+            file: opts.messageFile,
+            fileLabel: "--message-file",
+            inline: opts.message,
+            inlineLabel: "--message <text>",
+          });
           const sdk = createCliBbSdk(getUrl());
           const expectedRequestSequence =
             opts.expectedRequestSequence === undefined
@@ -401,67 +524,117 @@ export function registerActionsCommands(
             ...(expectedRequestSequence !== undefined
               ? { expectedRequestSequence }
               : {}),
-            input: buildPromptInputs({ message: opts.message }),
+            input: [promptTextInput(message)],
             ...(senderThreadId !== undefined ? { senderThreadId } : {}),
           });
           if (outputJson(opts, { threadId, ...result })) {
             return;
           }
           console.log(
-            `Thread ${threadId} message replaced; workspace changes were kept`,
+            `Thread ${threadId} message replaced; file changes were kept`,
           );
         },
       ),
     );
 
-  parent
-    .command("tell <id> <message>")
+  const tell = parent
+    .command("tell <id> [message]")
+    .aliases(["message", "send"])
     .description("Send a follow-up message to a thread")
+    .option(
+      "--message-file <path>",
+      `Read the message from a file instead of [message]; ${TEXT_FILE_HELP_SUFFIX}`,
+    )
     .option("--json", "Print machine-readable JSON output")
     .option("--model <model>", "Model ID for this message")
-    .option("--service-tier <tier>", "Service tier: fast or default")
+    .option("--service-tier <tier>", SERVICE_TIER_HELP)
     .option(
       "--reasoning-level <level>",
-      "Reasoning level: low, medium, high, xhigh, max (provider-dependent)",
+      "Reasoning level id the model lists: low, medium, high, xhigh, max, or a provider-specific id",
     )
     .option("--permission-mode <mode>", PERMISSION_MODE_HELP)
-    .option("--mode <mode>", "Message mode: steer (default), queue, or auto")
-    .option("--plan", PLAN_HELP)
     .option(
-      "--file <path>",
-      "Pass a host-readable absolute or uploaded attachment file path (repeatable)",
-      collectOption,
-      [],
+      "--mode <mode>",
+      "Message mode: steer (default from a person), steer-if-supported (default from an agent thread: joins a live turn without interrupting running work), queue, or auto (steer a live turn, else start one)",
     )
+    .option("--send-at <when>", SEND_AT_HELP)
     .option(
-      "--image <path>",
-      "Pass a host-readable absolute or uploaded attachment image path (repeatable)",
-      collectOption,
-      [],
+      "--compact-first",
+      "Compact the idle thread's context first, then send this message when compaction finishes",
     )
+    .option("--plan", PLAN_HELP);
+  addPromptAttachmentOptions(tell).action(
+    action(
+      async (
+        id: string,
+        inlineMessage: string | undefined,
+        opts: ThreadTellCommandOptions,
+      ) => {
+        const message = await requireTextInput({
+          file: opts.messageFile,
+          fileLabel: "--message-file",
+          inline: inlineMessage,
+          inlineLabel: "<message>",
+        });
+        const senderThreadId = resolveSenderThreadId(id);
+        const response = await postThreadMessage({
+          getUrl,
+          threadId: id,
+          message,
+          mode: resolveThreadMessageMode(opts.mode, senderThreadId),
+          model: opts.model,
+          permissionMode: parsePermissionMode(opts.permissionMode),
+          reasoningLevel: parseReasoningLevel(opts.reasoningLevel),
+          serviceTier: parseServiceTier(opts.serviceTier),
+          senderThreadId,
+          plan: opts.plan,
+          attachments: opts,
+          ...(opts.sendAt === undefined
+            ? {}
+            : { sendAt: parseSendAt(opts.sendAt) }),
+          compactFirst: opts.compactFirst === true,
+        });
+        if (outputJson(opts, { threadId: id, ...response })) return;
+        console.log(
+          opts.compactFirst === true &&
+            response.delivery === "queued" &&
+            response.queuedMessage.waitingOn?.kind === "thread-busy"
+            ? `Thread ${id} compacting; the message sends when compaction finishes`
+            : describeThreadTellOutcome(id, response),
+        );
+      },
+    ),
+  );
+
+  parent
+    .command("retry [id]")
+    .description("Retry the failed turn on a thread")
+    .option("--self", "Target the current thread (from BB_THREAD_ID)")
+    .option(
+      "--turn <requestId>",
+      "Retry this turn request id specifically; fails when it is not the thread's failed turn",
+    )
+    .option("--send-at <when>", SEND_AT_HELP)
+    .option(
+      "--reason <text>",
+      "Why it is being retried, shown on the queued row",
+    )
+    .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        async (id: string, message: string, opts: ThreadTellCommandOptions) => {
-          const response = await postThreadMessage({
-            getUrl,
-            threadId: id,
-            message,
-            mode: resolveThreadMessageMode(opts.mode),
-            model: opts.model,
-            permissionMode: parsePermissionMode(opts.permissionMode),
-            reasoningLevel: parseReasoningLevel(opts.reasoningLevel),
-            serviceTier: parseServiceTier(opts.serviceTier),
-            senderThreadId: resolveSenderThreadId(id),
-            plan: opts.plan,
-            files: opts.file,
-            images: opts.image,
+        async (id: string | undefined, opts: ThreadRetryCommandOptions) => {
+          const threadId = requireThreadIdOrSelf(id, opts);
+          const sdk = createCliBbSdk(getUrl());
+          const response = await sdk.threads.retry({
+            threadId,
+            ...(opts.turn === undefined ? {} : { turnRequestId: opts.turn }),
+            ...(opts.sendAt === undefined
+              ? {}
+              : { sendAt: parseSendAt(opts.sendAt) }),
+            ...(opts.reason === undefined ? {} : { reason: opts.reason }),
           });
-          if (outputJson(opts, { threadId: id, ...response })) return;
-          console.log(
-            response.mode === "steer"
-              ? `Thread ${id} steered`
-              : `Thread ${id} updated`,
-          );
+          if (outputJson(opts, { threadId, ...response })) return;
+          console.log(describeThreadRetryOutcome(threadId, response));
         },
       ),
     );
@@ -474,108 +647,200 @@ export function registerActionsCommands(
     .action(
       action(async (id: string | undefined, opts: ThreadActionOptions) => {
         const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliBbSdk(getUrl());
-        await sdk.threads.stop({ threadId });
-        if (outputJson(opts, { ok: true, threadId })) return;
-        console.log(`Thread ${threadId} stopped`);
+        const result = await createCliBbSdk(getUrl()).threads.stop({
+          threadId,
+        });
+        reportOperation(
+          opts,
+          { ...result, threadId },
+          {
+            complete: `Thread ${threadId} stopped`,
+            inProgress: `Thread ${threadId} is still stopping; check it with bb thread show ${threadId}`,
+          },
+        );
       }),
     );
 
-  parent
-    .command("compact [id]")
-    .description("Request compaction of an idle or errored thread's context")
-    .option("--self", "Target the current thread (from BB_THREAD_ID)")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (id: string | undefined, opts: ThreadActionOptions) => {
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliBbSdk(getUrl());
-        await sdk.threads.compact({ threadId });
-        if (outputJson(opts, { ok: true, threadId })) return;
-        console.log(`Thread ${threadId} context compaction requested`);
-      }),
-    );
-
-  parent
-    .command("cancel-plan [id]")
-    .description("Ask the provider to exit the active Plan mode")
-    .option("--self", "Target the current thread (from BB_THREAD_ID)")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (id: string | undefined, opts: ThreadActionOptions) => {
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliBbSdk(getUrl());
-        await sdk.threads.cancelPlan({ threadId });
-        if (outputJson(opts, { ok: true, threadId })) return;
-        console.log(`Thread ${threadId} exited Plan mode`);
-      }),
-    );
-
-  parent
-    .command("clear-goal [id]")
-    .description("Ask the provider to clear the active Goal")
-    .option("--self", "Target the current thread (from BB_THREAD_ID)")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (id: string | undefined, opts: ThreadActionOptions) => {
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliBbSdk(getUrl());
-        await sdk.threads.clearGoal({ threadId });
-        if (outputJson(opts, { ok: true, threadId })) return;
-        console.log(`Thread ${threadId} cleared its Goal`);
-      }),
-    );
+  for (const { name, description, method, done } of [
+    {
+      name: "compact",
+      description: "Request compaction of an idle or errored thread's context",
+      method: "compact",
+      done: "compacted its context",
+    },
+    {
+      name: "clear",
+      description: "Clear model context for an idle or failed thread",
+      method: "clearContext",
+      done: "context cleared",
+    },
+    {
+      name: "cancel-plan",
+      description: "Ask the provider to exit the active Plan mode",
+      method: "cancelPlan",
+      done: "exited Plan mode",
+    },
+    {
+      name: "clear-goal",
+      description: "Ask the provider to clear the thread's Goal",
+      method: "clearGoal",
+      done: "cleared its Goal",
+    },
+  ] as const) {
+    parent
+      .command(`${name} [id]`)
+      .description(description)
+      .option("--self", "Target the current thread (from BB_THREAD_ID)")
+      .option("--json", "Print machine-readable JSON output")
+      .action(
+        action(async (id: string | undefined, opts: ThreadActionOptions) => {
+          const threadId = requireThreadIdOrSelf(id, opts);
+          const sdk = createCliBbSdk(getUrl());
+          const result = await sdk.threads[method]({ threadId });
+          reportOperation(
+            opts,
+            { ...result, threadId },
+            {
+              complete: `Thread ${threadId} ${done}`,
+              inProgress:
+                method === "compact"
+                  ? `Thread ${threadId} context compaction requested`
+                  : `Thread ${threadId} ${done}; the provider is still finishing`,
+            },
+          );
+        }),
+      );
+  }
 }
 
 async function postThreadMessage(
   args: PostThreadMessageArgs,
 ): Promise<PostThreadMessageResult> {
   const sdk = createCliBbSdk(args.getUrl());
-  await sdk.threads.send({
-    threadId: args.threadId,
-    input: buildPromptInputs({
-      message: args.message,
-      plan: args.plan,
-      files: args.files,
-      images: args.images,
-    }),
-    mode:
-      args.mode === "steer"
-        ? "steer-if-active"
-        : args.mode === "auto"
-          ? "auto"
-          : "queue-if-active",
-    ...(args.model ? { model: args.model } : {}),
-    ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
-    ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
-    ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
-    ...(args.senderThreadId ? { senderThreadId: args.senderThreadId } : {}),
+  const input = await preparePromptInputs({
+    sdk,
+    target: { threadId: args.threadId },
+    message: args.message,
+    plan: args.plan,
+    attachments: args.attachments,
   });
-  return {
-    ok: true,
-    mode: args.mode,
-  };
+  let response: ThreadSendResult;
+  try {
+    response = await sdk.threads.send({
+      threadId: args.threadId,
+      input,
+      mode:
+        args.mode === "steer"
+          ? "steer-if-active"
+          : args.mode === "queue"
+            ? "queue-if-active"
+            : args.mode,
+      ...(args.model ? { model: args.model } : {}),
+      ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+      ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
+      ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
+      ...(args.senderThreadId ? { senderThreadId: args.senderThreadId } : {}),
+      ...(args.sendAt === undefined ? {} : { sendAt: args.sendAt }),
+      ...(args.compactFirst ? { compactFirst: true } : {}),
+    });
+  } catch (error: unknown) {
+    throw await withRestoreEnvironmentHint(sdk, args.threadId, error);
+  }
+  return { ...response, mode: args.mode };
 }
 
-function resolveSenderThreadId(targetThreadId: string): string | undefined {
-  const senderThreadId = resolveContextThreadId();
-  if (!senderThreadId || senderThreadId === targetThreadId) {
-    return undefined;
+async function withRestoreEnvironmentHint(
+  sdk: ReturnType<typeof createCliBbSdk>,
+  threadId: string,
+  error: unknown,
+): Promise<unknown> {
+  if (!(error instanceof BbHttpError)) return error;
+  const parsed = threadEnvironmentUnavailableApiErrorSchema.safeParse(
+    error.body,
+  );
+  if (!parsed.success || parsed.data.details.reason !== "destroyed") {
+    return error;
   }
-  return senderThreadId;
+  const thread = await sdk.threads.get({ threadId }).catch(() => null);
+  if (thread === null) return error;
+  return new CliExitError(error.message, 1, {
+    code: parsed.data.code,
+    hint: thread.canRestoreEnvironment
+      ? `Its environment was removed. Restore it with \`bb thread restore-environment ${threadId}\`, then send again.`
+      : "Its environment was removed and its provider cannot restore it. Start a new thread to continue.",
+  });
+}
+
+function describeThreadTellOutcome(
+  threadId: string,
+  response: PostThreadMessageResult,
+): string {
+  if (response.delivery === "queued") {
+    return `Thread ${threadId} message queued (${describeQueueWait(response.queuedMessage)}); it dispatches when that clears`;
+  }
+  if (response.mode === "steer") return `Thread ${threadId} steered`;
+  if (response.mode === "steer-if-supported") {
+    return `Thread ${threadId} messaged; a running turn takes it without interrupting the agent's work`;
+  }
+  return `Thread ${threadId} updated`;
+}
+
+function describeThreadRetryOutcome(
+  threadId: string,
+  response: ThreadRetryResult,
+): string {
+  const turn = `turn ${response.turnRequestId} (attempt ${response.attempt})`;
+  return response.delivery === "queued"
+    ? `Thread ${threadId} retry of ${turn} queued (${describeQueueWait(response)}); it dispatches when that clears`
+    : `Thread ${threadId} retrying ${turn}`;
+}
+
+export function describeQueueWait(row: {
+  sendAt: number | null;
+  waitingOn: QueuedMessageWaitingOn | null;
+}): string {
+  const waitingOn = row.waitingOn ?? { kind: "thread-busy" as const };
+  switch (waitingOn.kind) {
+    case "time":
+      return row.sendAt === null
+        ? "scheduled"
+        : `scheduled for ${new Date(row.sendAt).toLocaleString()}`;
+    case "thread-busy":
+      return "waiting for the current turn to finish";
+    case "stopping":
+      return "sending once the thread finishes stopping";
+    case "turn-starting":
+      return "waiting for the current turn to start";
+    case "provisioning":
+      return "waiting for the environment";
+    case "host-offline":
+      return `waiting for ${waitingOn.hostName} to reconnect`;
+    case "interaction":
+      return "waiting for a pending interaction";
+    case "app-update":
+      return "sending after bb restarts to update";
+    case "plugin":
+      return `${waitingOn.pluginId}: ${waitingOn.reason}`;
+    case "superseded":
+      return "not sent: a newer message was sent after it";
+  }
 }
 
 function resolveThreadMessageMode(
   value: string | undefined,
+  senderThreadId: string | undefined,
 ): ThreadTellDeliveryMode {
-  if (value === undefined) return "steer";
+  if (value === undefined) {
+    return senderThreadId === undefined ? "steer" : "steer-if-supported";
+  }
   const normalized = value.trim().toLowerCase();
   if (normalized === "steer") return "steer";
   if (normalized === "steer-if-active") return "steer";
   if (normalized === "queue") return "queue";
   if (normalized === "queue-if-active") return "queue";
   if (normalized === "auto") return "auto";
+  if (normalized === "steer-if-supported") return "steer-if-supported";
   throw new Error(
-    `Invalid message mode '${value}'. Expected 'queue', 'steer', or 'auto'.`,
+    `Invalid message mode '${value}'. Expected 'queue', 'steer', 'steer-if-supported', or 'auto'.`,
   );
 }

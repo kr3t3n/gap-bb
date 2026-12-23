@@ -1,57 +1,26 @@
 import { Buffer } from "node:buffer";
-import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { replaceFile } from "@bb/file-transfer";
 import type { HostDaemonOnlineRpcResult } from "@bb/host-daemon-contract";
+import { isPathWithinDirectory } from "@bb/process-utils";
 import { CommandDispatchError } from "../command-dispatch-support.js";
 import type { CommandOf } from "../command-dispatch-support.js";
 import { isFsErrorWithCode } from "../fs-errors.js";
-import { sha256Hex } from "../sha256-hex.js";
 import {
   createMissingTargetError,
-  isPathWithinRoot,
   NON_IMAGE_FILE_SIZE_LIMIT_BYTES,
 } from "./file-read.js";
 import { resolveNonSymlinkDirectoryPath } from "./root-path.js";
+import { runInSerialLane } from "../serial-lane.js";
 
 const guardedWriteTails = new Map<string, Promise<void>>();
 
-async function serializeGuardedWrite<T>(
-  writePath: string,
-  operation: () => Promise<T>,
-): Promise<T> {
-  const previous = guardedWriteTails.get(writePath) ?? Promise.resolve();
-  let release: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.then(() => gate);
-  guardedWriteTails.set(writePath, tail);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (guardedWriteTails.get(writePath) === tail) {
-      guardedWriteTails.delete(writePath);
-    }
-  }
-}
-
 interface ResolvedWriteTarget {
-  /** Real (symlink-resolved) path to write, existing or not. */
   writePath: string;
-  /** True when the write target's direct parent directory is missing. */
   parentMissing: boolean;
 }
 
-/**
- * Resolve the write target through symlinks even though it may not exist yet:
- * realpath the nearest existing ancestor and re-append the missing segments.
- * Containment (when a root is declared) is checked against this resolved
- * path, so a symlinked directory inside the root cannot smuggle a write
- * outside it.
- */
 export async function resolveWriteTarget(
   resolvedPath: string,
   resultPath: string,
@@ -109,7 +78,7 @@ export async function writeHostFile(
   const target = await resolveWriteTarget(resolvedPath, command.path);
 
   const write = () => writeResolvedHostFile(command, contents, target);
-  return serializeGuardedWrite(target.writePath, write);
+  return runInSerialLane(guardedWriteTails, target.writePath, write);
 }
 
 async function writeResolvedHostFile(
@@ -130,7 +99,7 @@ async function writeResolvedHostFile(
       }
       throw error;
     }
-    if (!isPathWithinRoot(target.writePath, realRootPath)) {
+    if (!isPathWithinDirectory(realRootPath, target.writePath)) {
       throw new CommandDispatchError(
         "invalid_path",
         `Path "${command.path}" escapes write root`,
@@ -142,108 +111,34 @@ async function writeResolvedHostFile(
     throw createMissingTargetError(path.dirname(command.path));
   }
 
-  let currentContents: Buffer | null = null;
-  let currentMode: number | undefined;
   try {
-    const stat = await fs.stat(target.writePath);
-    if (stat.isDirectory()) {
+    if (command.createParents) {
+      await fs.mkdir(path.dirname(target.writePath), { recursive: true });
+    }
+    return await replaceFile({
+      contents,
+      ...(command.expectedSha256 !== undefined
+        ? { expectedSha256: command.expectedSha256 }
+        : {}),
+      ...(command.mode !== undefined ? { mode: command.mode } : {}),
+      path: target.writePath,
+    });
+  } catch (error) {
+    if (isFsErrorWithCode(error, "ENOENT")) {
+      throw createMissingTargetError(path.dirname(command.path));
+    }
+    if (isFsErrorWithCode(error, "EISDIR")) {
       throw new CommandDispatchError(
         "invalid_path",
         "Path is a directory, not a file",
       );
     }
-    currentMode = stat.mode & 0o777;
-    currentContents = await fs.readFile(target.writePath);
-  } catch (error) {
-    if (!isFsErrorWithCode(error, "ENOENT")) {
-      throw error;
-    }
-  }
-  const currentSha256 =
-    currentContents === null ? null : sha256Hex(currentContents);
-
-  if (
-    command.expectedSha256 !== undefined &&
-    command.expectedSha256 !== currentSha256
-  ) {
-    return { outcome: "conflict", currentSha256 };
-  }
-
-  if (command.createParents) {
-    await fs.mkdir(path.dirname(target.writePath), { recursive: true });
-  }
-  const writeOptions = {
-    ...(command.mode !== undefined
-      ? { mode: command.mode }
-      : currentMode !== undefined
-        ? { mode: currentMode }
-        : {}),
-  };
-  let temporaryPath: string | null = null;
-  try {
-    if (command.expectedSha256 === undefined) {
-      await fs.writeFile(target.writePath, contents, writeOptions);
-    } else {
-      temporaryPath = `${target.writePath}.bb-write-${randomUUID()}`;
-      const handle = await fs.open(temporaryPath, "wx", writeOptions.mode);
-      try {
-        await handle.writeFile(contents);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-
-      if (command.expectedSha256 === null) {
-        try {
-          // Linking is an atomic no-replace create on every supported host.
-          await fs.link(temporaryPath, target.writePath);
-        } catch (error) {
-          if (isFsErrorWithCode(error, "EEXIST")) {
-            const latest = await fs
-              .readFile(target.writePath)
-              .catch(() => null);
-            return {
-              outcome: "conflict",
-              currentSha256: latest === null ? null : sha256Hex(latest),
-            };
-          }
-          throw error;
-        }
-      } else {
-        // Recheck after preparing the complete replacement, then swap it into
-        // place with one rename so readers never observe partial content.
-        const latest = await fs.readFile(target.writePath).catch(() => null);
-        const latestSha256 = latest === null ? null : sha256Hex(latest);
-        if (latestSha256 !== command.expectedSha256) {
-          return { outcome: "conflict", currentSha256: latestSha256 };
-        }
-        await fs.rename(temporaryPath, target.writePath);
-        temporaryPath = null;
-      }
-    }
-  } catch (error) {
-    if (isFsErrorWithCode(error, "ENOENT")) {
-      throw createMissingTargetError(path.dirname(command.path));
-    }
-    if (
-      isFsErrorWithCode(error, "ENOTDIR") ||
-      isFsErrorWithCode(error, "EISDIR")
-    ) {
+    if (isFsErrorWithCode(error, "ENOTDIR")) {
       throw new CommandDispatchError(
         "invalid_path",
         `Cannot write file at ${command.path}`,
       );
     }
     throw error;
-  } finally {
-    if (temporaryPath !== null) {
-      await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-    }
   }
-
-  return {
-    outcome: "written",
-    sha256: sha256Hex(contents),
-    sizeBytes: contents.length,
-  };
 }

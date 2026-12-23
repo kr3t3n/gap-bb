@@ -1,10 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ClientTurnRequestId, ThreadEvent } from "@bb/domain";
 import { threadScope, turnScope } from "@bb/domain";
 import type { DeltaItemShape, ThreadDelta } from "../thread-delta.js";
 import {
   createDeltaAssembler,
-  diffCumulativeText,
   type DeltaAssembler,
 } from "./delta-assembler.js";
 import { createBridgeDeltaEventCollector } from "../testing/bridge-delta-assembly.js";
@@ -14,8 +13,6 @@ const CREQ = "creq_abcdefghjk" as ClientTurnRequestId;
 const CREQ_2 = "creq_bcdefghjkm" as ClientTurnRequestId;
 
 function createAssembler(): DeltaAssembler {
-  // The base suite pins per-delta assembly; the dedicated batching suite
-  // below exercises textDeltaFlushMs with an injected clock.
   return createDeltaAssembler({
     providerId: "pi",
     entropyPrefix: "as-test",
@@ -39,7 +36,84 @@ function bashOpen(providerItemId: string): ThreadDelta {
 }
 
 describe("delta assembler", () => {
-  // -- accepted input --------------------------------------------------------
+  it("derives item ids from the provider's item ids when the host asks for stable ids", () => {
+    const stable = (): DeltaAssembler =>
+      createDeltaAssembler({
+        providerId: "pi",
+        textDeltaFlushMs: 0,
+        stableItemId: (threadId, providerItemId) =>
+          `stable:${threadId}:${providerItemId}`,
+      });
+    const deltas: ThreadDelta[] = [
+      { kind: "turn.open" },
+      bashOpen("call-1"),
+      {
+        kind: "item.textDelta",
+        key: { providerItemId: "message-1" },
+        channel: "agentMessage",
+        text: "hello",
+      },
+    ];
+    const first = assemble(stable(), ...deltas);
+    const second = assemble(stable(), ...deltas);
+    const itemIds = (events: ThreadEvent[]): string[] =>
+      events.flatMap((event) =>
+        event.type === "item/started" ? [event.item.id] : [],
+      );
+    expect(itemIds(first)).toEqual([
+      "stable:thr_1:call-1",
+      "stable:thr_1:message-1",
+    ]);
+    expect(itemIds(second)).toEqual(itemIds(first));
+  });
+
+  it("adopts a turn that is already open instead of starting another", () => {
+    const assembler = createAssembler();
+    assembler.adoptOpenTurn(THREAD_ID, "turn-before-restart");
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBe("turn-before-restart");
+
+    const events = assemble(
+      assembler,
+      { kind: "input.accepted", clientRequestId: CREQ },
+      { kind: "turn.open" },
+      { kind: "turn.boundary", status: "completed" },
+    );
+    expect(events.map((event) => event.type)).toEqual([
+      "turn/input/accepted",
+      "turn/completed",
+    ]);
+    expect(events.map((event) => event.scope)).toEqual([
+      turnScope("turn-before-restart"),
+      turnScope("turn-before-restart"),
+    ]);
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
+  });
+
+  it("attaches what comes between turns to the last turn, also one adopted from before a restart", () => {
+    const assembler = createAssembler();
+    expect(assembler.getLastTurnId(THREAD_ID)).toBeUndefined();
+    expect(assemble(assembler, { kind: "context.compacted" })).toEqual([]);
+
+    assembler.adoptLastTurn(THREAD_ID, "turn-before-restart");
+    expect(assembler.getLastTurnId(THREAD_ID)).toBe("turn-before-restart");
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
+    const between = assemble(assembler, { kind: "context.compacted" });
+    expect(between.map((event) => [event.type, event.scope])).toEqual([
+      ["thread/compacted", turnScope("turn-before-restart")],
+    ]);
+
+    const next = assemble(
+      assembler,
+      { kind: "turn.open" },
+      { kind: "turn.boundary", status: "completed" },
+    );
+    expect(next.map((event) => event.type)).toEqual([
+      "turn/started",
+      "turn/completed",
+    ]);
+    expect(assembler.getLastTurnId(THREAD_ID)).not.toBe("turn-before-restart");
+    expect(assembler.getLastTurnId(THREAD_ID)).toBeDefined();
+  });
 
   it("queues accepted input and drains it right after turn/started", () => {
     const assembler = createAssembler();
@@ -76,11 +150,8 @@ describe("delta assembler", () => {
     ]);
   });
 
-  // -- turn boundary / claim-if-idle -----------------------------------------
-
   it("claimIfIdle boundary opens and settles a turn only when input is pending", () => {
     const assembler = createAssembler();
-    // Idle, no pending input: the fallback closer owns nothing.
     expect(
       assemble(assembler, {
         kind: "turn.boundary",
@@ -130,6 +201,40 @@ describe("delta assembler", () => {
     expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
   });
 
+  it("records main-run state only on an open turn", () => {
+    const assembler = createAssembler();
+    expect(
+      assemble(assembler, { kind: "turn.mainRun", state: "idle" }),
+    ).toEqual([]);
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
+
+    assemble(assembler, { kind: "turn.open" });
+    const turnId = assembler.getOpenTurnId(THREAD_ID) ?? "";
+    expect(
+      assemble(
+        assembler,
+        { kind: "turn.mainRun", state: "idle" },
+        { kind: "turn.mainRun", state: "running" },
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        type: "turn/mainRun/updated",
+        scope: turnScope(turnId),
+        state: "idle",
+      }),
+      expect.objectContaining({
+        type: "turn/mainRun/updated",
+        scope: turnScope(turnId),
+        state: "running",
+      }),
+    ]);
+
+    assemble(assembler, { kind: "turn.boundary", status: "completed" });
+    expect(
+      assemble(assembler, { kind: "turn.mainRun", state: "running" }),
+    ).toEqual([]);
+  });
+
   it("mints a fresh turn id for every turn (never reuses across boundaries)", () => {
     const assembler = createAssembler();
     const first = assemble(assembler, { kind: "turn.open" });
@@ -143,8 +248,6 @@ describe("delta assembler", () => {
     expect(turnIdOf(second[0])).toMatch(/^as-test-t\d+$/);
     expect(turnIdOf(first[0])).not.toBe(turnIdOf(second[0]));
   });
-
-  // -- items: open/close pairing --------------------------------------------
 
   it("settles a paired close from its terminal shape under the opened id", () => {
     const assembler = createAssembler();
@@ -168,8 +271,6 @@ describe("delta assembler", () => {
       status: "failed",
       exitCode: 1,
       aggregatedOutput: "tests failed",
-      // The uniform close rule: the carried shape is the full terminal shape
-      // and it wins (bridges replay the started fields they cached).
       item: { type: "command", command: "npm test", cwd: "/repo" },
     });
     expect(closed).toEqual([
@@ -218,9 +319,6 @@ describe("delta assembler", () => {
   });
 
   it("settles both shapes when the terminal shape differs from the opened one", () => {
-    // ACP's mid-flight reclassification: a generic toolCall's terminal update
-    // reveals a diff. The opened shape settles first, then the terminal shape
-    // follows, both under the same minted id (today's dual-complete).
     const assembler = createAssembler();
     assemble(assembler, { kind: "turn.open" });
     const started = assemble(assembler, {
@@ -257,8 +355,6 @@ describe("delta assembler", () => {
       expect("status" in item && item.status).toBe("completed");
     }
   });
-
-  // -- grammar v3 presentation ----------------------------------------------
 
   const openPresentation = {
     label: { pending: "Reading file", completed: "Read file" },
@@ -443,6 +539,47 @@ describe("delta assembler", () => {
     });
   });
 
+  it("keeps result text as the error only on failed file changes", () => {
+    const assembler = createAssembler();
+    assemble(assembler, { kind: "turn.open" });
+    const editShape: DeltaItemShape = {
+      type: "fileChange",
+      changes: [{ path: "src/app.ts", kind: "update" }],
+    };
+    const settle = (
+      providerItemId: string,
+      status: "completed" | "failed",
+      resultText: string,
+    ) => {
+      assemble(assembler, {
+        kind: "item.open",
+        key: { providerItemId },
+        item: editShape,
+      });
+      return itemOf(
+        assemble(assembler, {
+          kind: "item.close",
+          key: { providerItemId },
+          status,
+          resultText,
+          item: editShape,
+        })[0],
+      );
+    };
+
+    expect(
+      settle("tc-failed", "failed", "Could not find the exact text"),
+    ).toMatchObject({
+      type: "fileChange",
+      status: "failed",
+      error: "Could not find the exact text",
+    });
+    expect(
+      settle("tc-ok", "completed", "Successfully replaced text"),
+    ).not.toHaveProperty("error");
+    expect(settle("tc-blank", "failed", "  \n")).not.toHaveProperty("error");
+  });
+
   it("maps parentRef through the provider→bb id map for nested items", () => {
     const assembler = createAssembler();
     assemble(assembler, { kind: "turn.open" });
@@ -467,7 +604,6 @@ describe("delta assembler", () => {
   it("a child-first parentRef mints the parent id instead of leaking the raw provider id", () => {
     const assembler = createAssembler();
     assemble(assembler, { kind: "turn.open" });
-    // The child arrives before its parent's own open has been seen.
     const childStarted = assemble(assembler, {
       kind: "item.open",
       key: { providerItemId: "tc-child", parentRef: "agent-parent-1" },
@@ -477,11 +613,8 @@ describe("delta assembler", () => {
       childStarted[0]?.type === "item/started"
         ? childStarted[0].item.parentToolCallId
         : undefined;
-    // The emitted event must never carry the raw provider parent id …
     expect(childParentId).toBeDefined();
     expect(childParentId).not.toBe("agent-parent-1");
-    // … and when the parent finally appears it maps onto that same minted id
-    // (the old bridges' deterministic parent/child id consistency).
     const parentStarted = assemble(assembler, {
       kind: "item.open",
       key: { providerItemId: "agent-parent-1" },
@@ -492,8 +625,6 @@ describe("delta assembler", () => {
       item: { id: childParentId },
     });
   });
-
-  // -- command output snapshots ----------------------------------------------
 
   it("diffs cumulative snapshots into append deltas and resets", () => {
     const assembler = createAssembler();
@@ -509,12 +640,19 @@ describe("delta assembler", () => {
         delta: "FIRST\n",
       }),
     ]);
-    // Identical snapshot: nothing new.
+    expect(first[0]).not.toHaveProperty("reset");
     expect(
       assemble(assembler, {
         kind: "command.outputSnapshot",
         key: { providerItemId: "tc-1" },
         text: "FIRST\n",
+      }),
+    ).toEqual([]);
+    expect(
+      assemble(assembler, {
+        kind: "command.outputSnapshot",
+        key: { providerItemId: "tc-1" },
+        text: "",
       }),
     ).toEqual([]);
     const appended = assemble(assembler, {
@@ -582,8 +720,6 @@ describe("delta assembler", () => {
     ]);
   });
 
-  // -- usage / context window ------------------------------------------------
-
   it("attaches currentOrLast context-window updates to the turn that just closed", () => {
     const assembler = createAssembler();
     assemble(assembler, { kind: "turn.open" });
@@ -633,8 +769,6 @@ describe("delta assembler", () => {
       }),
     ]);
   });
-
-  // -- errors / unhandled ----------------------------------------------------
 
   it("a settling error fails the open turn after the error event", () => {
     const assembler = createAssembler();
@@ -812,8 +946,6 @@ describe("delta assembler", () => {
     ).toEqual([expect.objectContaining({ scope: turnScope(turnId) })]);
   });
 
-  // -- turnless item/stream deltas --------------------------------------------
-
   it("never fabricates a turn for turnless item deltas: fallback surfaces, no fallback drops", () => {
     const assembler = createAssembler();
     const raw = {
@@ -836,7 +968,6 @@ describe("delta assembler", () => {
         scope: threadScope(),
       }),
     ]);
-    // No fallback attached: the turnless delta drops silently.
     expect(
       assemble(assembler, {
         kind: "item.textDelta",
@@ -859,7 +990,6 @@ describe("delta assembler", () => {
         item: { type: "command", command: "", cwd: "" },
       }),
     ).toEqual([]);
-    // The claim still belongs to the lifecycle closer.
     const events = assemble(assembler, {
       kind: "turn.boundary",
       status: "completed",
@@ -871,8 +1001,6 @@ describe("delta assembler", () => {
       "turn/completed",
     ]);
   });
-
-  // -- session settlement ----------------------------------------------------
 
   it("session.ended interrupts the open turn and its open items", () => {
     const assembler = createAssembler();
@@ -913,8 +1041,6 @@ describe("delta assembler", () => {
     ]);
   });
 
-  // -- id discipline ---------------------------------------------------------
-
   it("keeps threads isolated and ids unique across threads", () => {
     const assembler = createAssembler();
     const a = assembler.assemble({
@@ -933,43 +1059,61 @@ describe("delta assembler", () => {
     expect(assembler.getOpenTurnId("thr_a")).toBe(turnIdOf(a[0]));
     expect(assembler.getOpenTurnId("thr_b")).toBe(turnIdOf(b[0]));
   });
-});
 
-describe("diffCumulativeText", () => {
-  it("returns the full text on the first snapshot", () => {
-    expect(diffCumulativeText({ nextText: "A\n" })).toEqual({
-      delta: "A\n",
-      nextText: "A\n",
-      reset: false,
+  it("starts and assembles turns for more concurrent threads than its idle-state cap", () => {
+    const assembler = createAssembler();
+    const threadIds = Array.from({ length: 300 }, (_, index) => `thr_${index}`);
+    const assistantKey = { channel: "assistant" };
+    for (const threadId of threadIds) {
+      const started = assembler.assemble({
+        threadId,
+        deltas: [{ kind: "turn.open" }],
+      });
+      expect(started.map((event) => event.type)).toEqual(["turn/started"]);
+      assembler.assemble({
+        threadId,
+        deltas: [
+          {
+            kind: "item.textDelta",
+            key: assistantKey,
+            channel: "agentMessage",
+            text: `hello ${threadId}`,
+          },
+        ],
+      });
+    }
+    for (const threadId of threadIds) {
+      const settled = assembler.assemble({
+        threadId,
+        deltas: [
+          {
+            kind: "item.textClose",
+            key: assistantKey,
+            channel: "agentMessage",
+          },
+          { kind: "turn.boundary", status: "completed" },
+        ],
+      });
+      expect(settled).toEqual([
+        expect.objectContaining({
+          type: "item/completed",
+          item: expect.objectContaining({ text: `hello ${threadId}` }),
+        }),
+        expect.objectContaining({ type: "turn/completed" }),
+      ]);
+    }
+
+    assembler.assemble({
+      threadId: "thr_new",
+      deltas: [{ kind: "turn.open" }],
     });
-  });
-
-  it("returns only the appended suffix", () => {
-    expect(
-      diffCumulativeText({ previousText: "A\n", nextText: "A\nB\n" }),
-    ).toEqual({ delta: "B\n", nextText: "A\nB\n", reset: false });
-  });
-
-  it("returns null for identical or empty snapshots", () => {
-    expect(diffCumulativeText({ previousText: "A\n", nextText: "A\n" })).toBe(
-      null,
-    );
-    expect(diffCumulativeText({ previousText: "A\n", nextText: "" })).toBe(
-      null,
-    );
-  });
-
-  it("flags a reset when the snapshot restarted", () => {
-    expect(
-      diffCumulativeText({ previousText: "A\nB\n", nextText: "C\n" }),
-    ).toEqual({ delta: "C\n", nextText: "C\n", reset: true });
+    expect(assembler.getLastTurnId("thr_0")).toBeUndefined();
+    expect(assembler.getLastTurnId("thr_44")).toBeUndefined();
+    expect(assembler.getLastTurnId("thr_45")).toBeDefined();
+    expect(assembler.getLastTurnId("thr_299")).toBeDefined();
+    expect(assembler.getOpenTurnId("thr_new")).toBeDefined();
   });
 });
-
-// ---------------------------------------------------------------------------
-// Keyed provider-turn space (codex): vouched turn ids, multiplexed turns,
-// item-keyed text/output deltas, settle/reopen dedup, session resets.
-// ---------------------------------------------------------------------------
 
 describe("delta assembler (keyed provider turns)", () => {
   it("keeps several keyed turns open at once and settles only the named one", () => {
@@ -1000,10 +1144,7 @@ describe("delta assembler (keyed provider turns)", () => {
       "turn/completed",
       "item/completed",
     ]);
-    // The child boundary must not sweep the parent's scope: the late item
-    // still lands in the parent turn.
     expect(events[3]).toMatchObject({ scope: turnScope(parentTurnId) });
-    // Both directions of the turn map serve the command plane.
     expect(assembler.getProviderTurnId(THREAD_ID, parentTurnId)).toBe(
       "parent-turn",
     );
@@ -1100,7 +1241,6 @@ describe("delta assembler (keyed provider turns)", () => {
       "turn/started",
       "item/commandExecution/outputDelta",
     ]);
-    // The id is still mapped so a later open/close correlates.
     const itemId = assembler.getBbItemId(THREAD_ID, "cmd-1") ?? "";
     expect(events[1]).toMatchObject({ itemId, delta: "line\n" });
   });
@@ -1125,8 +1265,8 @@ describe("delta assembler (keyed provider turns)", () => {
       { kind: "turn.open", providerTurnId: "turn-1" },
       open,
       close,
-      close, // provider retry: dropped
-      open, // explicit reopen: same bb id, new lifecycle
+      close,
+      open,
       close,
     );
     const completions = events.filter(
@@ -1181,8 +1321,6 @@ describe("delta assembler (keyed provider turns)", () => {
     );
     const reopenedId =
       events[1]?.type === "item/started" ? events[1].item.id : "";
-    // The new session's reused provider ids mint fresh bb ids: uniqueness
-    // across resumes survives central minting.
     expect(reopenedId).not.toBe("");
     expect(reopenedId).not.toBe(firstItemId);
   });
@@ -1215,11 +1353,6 @@ describe("delta assembler (keyed provider turns)", () => {
     });
   });
 });
-
-// ---------------------------------------------------------------------------
-// One streaming dialect (item.textDelta / item.textClose) and one usage
-// dialect (usage + contextWindow)
-// ---------------------------------------------------------------------------
 
 describe("delta assembler unified streaming dialect", () => {
   const assistantKey = { channel: "assistant" };
@@ -1262,7 +1395,6 @@ describe("delta assembler unified streaming dialect", () => {
         item: { type: "agentMessage", id: itemId, text: "Hello" },
       }),
     ]);
-    // The key is released: later text mints a fresh item.
     const next = assemble(
       assembler,
       textDelta(assistantKey, "agentMessage", "again"),
@@ -1290,7 +1422,6 @@ describe("delta assembler unified streaming dialect", () => {
       id: itemId,
       text: "final text",
     });
-    // Nothing streamed under the key: the provider-final text is enough.
     const bare = assemble(assembler, {
       kind: "item.textClose",
       key: { channel: "thinking-0" },
@@ -1316,8 +1447,6 @@ describe("delta assembler unified streaming dialect", () => {
         channel: "agentMessage",
       }),
     ).toEqual([]);
-    // A close for a key nothing streamed under, with no text, is a no-op
-    // (ACP flushes the thought stream before every message chunk).
     expect(
       assemble(assembler, {
         kind: "item.textClose",
@@ -1355,7 +1484,6 @@ describe("delta assembler unified streaming dialect", () => {
       summary: ["Sum"],
       content: ["Body"],
     });
-    // A repeated close for the settled provider id is a retry.
     expect(
       assemble(assembler, {
         kind: "item.textClose",
@@ -1383,7 +1511,6 @@ describe("delta assembler unified streaming dialect", () => {
     );
     const anonymousId = itemOf(anonymous[0])?.id;
     const namedId = itemOf(named[0])?.id;
-    // A tool in a DIFFERENT scope leaves both alone …
     assemble(assembler, {
       kind: "item.open",
       key: { providerItemId: "tc-root" },
@@ -1401,7 +1528,6 @@ describe("delta assembler unified streaming dialect", () => {
         )[0],
       ),
     ).toBeUndefined();
-    // … a tool in the SAME scope releases the anonymous stream only.
     assemble(assembler, {
       kind: "item.open",
       key: { providerItemId: "tc-child", parentRef: "agent-1" },
@@ -1460,6 +1586,8 @@ describe("delta assembler unified usage dialect", () => {
     totalTokens: 50,
     inputTokens: 30,
     cachedInputTokens: 5,
+    cacheReadInputTokens: 3,
+    cacheWriteInputTokens: 2,
     outputTokens: 15,
     reasoningOutputTokens: 0,
   };
@@ -1486,7 +1614,6 @@ describe("delta assembler unified usage dialect", () => {
         },
       }),
     ]);
-    // Same totals again: emitted as given, not summed.
     const again = assemble(assembler, {
       kind: "usage",
       total: { ...usage, totalTokens: 100 },
@@ -1548,10 +1675,6 @@ describe("delta assembler unified usage dialect", () => {
     ).toEqual([]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Grammar v3 core kinds: fileRead, search, planSteps, delegation
-// ---------------------------------------------------------------------------
 
 describe("delta assembler grammar v3 core kinds", () => {
   function itemOf(event: ThreadEvent | undefined) {
@@ -1793,16 +1916,12 @@ describe("delta assembler grammar v3 core kinds", () => {
     });
     const delegationId = itemOf(started)?.id;
 
-    // The spawning turn settles; the delegation is thread-attached and
-    // survives it.
     const boundary = assemble(assembler, {
       kind: "turn.boundary",
       status: "completed",
     });
     expect(boundary.map((event) => event.type)).toEqual(["turn/completed"]);
 
-    // Progress with no turn open: thread-scoped, pending, keeps the open
-    // item's presentation and id.
     const [progress] = assemble(assembler, {
       kind: "item.progress",
       key: { providerItemId: "d-bg" },
@@ -1819,8 +1938,6 @@ describe("delta assembler grammar v3 core kinds", () => {
       },
     });
 
-    // Terminal state turns later, still with no turn open: the close needs
-    // none. A bare terminal shape keeps the opened item's summary.
     const [completed] = assemble(assembler, {
       kind: "item.close",
       key: { providerItemId: "d-bg" },
@@ -1885,10 +2002,6 @@ describe("delta assembler grammar v3 core kinds", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Grammar v3 extension kinds: extension items and extension.state
-// ---------------------------------------------------------------------------
-
 describe("delta assembler extension kinds", () => {
   const presentation = {
     label: { pending: "Updating goal", completed: "Goal updated" },
@@ -1925,8 +2038,6 @@ describe("delta assembler extension kinds", () => {
     });
     expect(startedItem?.parentToolCallId).toBeDefined();
 
-    // The close carries the full terminal payload and no presentation: the
-    // opened one echoes onto the completed item.
     const [closed] = assemble(assembler, {
       kind: "item.close",
       key: { providerItemId: "x-1", parentRef: "agent-1" },
@@ -1988,7 +2099,6 @@ describe("delta assembler extension kinds", () => {
 
   it("emits plugin thread state as a thread-scoped extensionState event", () => {
     const assembler = createAssembler();
-    // No turn needed: thread state is thread metadata like goals.
     const events = assemble(assembler, {
       kind: "extension.state",
       extensionKind: "provider-codex/goal",
@@ -2006,10 +2116,6 @@ describe("delta assembler extension kinds", () => {
     ]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Background tasks, central progress throttling, model fallback (claude cut)
-// ---------------------------------------------------------------------------
 
 describe("delta assembler background tasks and progress policy", () => {
   function createClockedAssembler(progressThrottleMs?: number) {
@@ -2042,6 +2148,7 @@ describe("delta assembler background tasks and progress policy", () => {
       status: "pending",
       taskStatus: "running",
       skipTranscript: false,
+      foreground: false,
       ...overrides,
     };
   }
@@ -2073,7 +2180,6 @@ describe("delta assembler background tasks and progress policy", () => {
     const itemId = assembler.getBbItemId(THREAD_ID, "task:wf-1") ?? "";
     expect(itemId).not.toBe("");
 
-    // The open seeded the throttle window: progress inside it is suppressed.
     advance(100);
     expect(
       assemble(assembler, {
@@ -2083,7 +2189,6 @@ describe("delta assembler background tasks and progress policy", () => {
       }),
     ).toEqual([]);
 
-    // After the window, progress emits thread-scoped with the full snapshot.
     advance(500);
     const progress = assemble(assembler, {
       kind: "item.progress",
@@ -2102,7 +2207,6 @@ describe("delta assembler background tasks and progress policy", () => {
       }),
     ]);
 
-    // The task survives the turn boundary; its terminal close needs no turn.
     assemble(assembler, { kind: "turn.boundary", status: "completed" });
     const completed = assemble(assembler, {
       kind: "item.close",
@@ -2118,6 +2222,71 @@ describe("delta assembler background tasks and progress policy", () => {
           id: itemId,
           familyId: "wf-1",
           status: "completed",
+          taskStatus: "completed",
+        }),
+      }),
+    ]);
+  });
+
+  it("gives a task that a new assembler first hears of by its progress the id it was opened with, under the call it hangs from, when the host asks for stable ids", () => {
+    const stable = (): DeltaAssembler =>
+      createDeltaAssembler({
+        providerId: "pi",
+        stableItemId: (threadId, providerItemId) =>
+          `stable:${threadId}:${providerItemId}`,
+      });
+    const key = { providerItemId: "job:j_1", parentRef: "tool:call-1" };
+    const script = taskShape({
+      familyId: "j_1",
+      taskType: "local_script",
+      stoppable: true,
+      script: { jobId: "j_1", currentCall: "bash {}", outputBytes: 4 },
+    });
+    const before = stable();
+    const [opened] = assemble(
+      before,
+      { kind: "turn.open" },
+      { kind: "item.open", key, item: script },
+    ).filter((event) => event.type === "item/started");
+
+    const after = stable();
+    const progress = assemble(after, {
+      kind: "item.progress",
+      key,
+      snapshot: script,
+      flush: true,
+    });
+    const closed = assemble(after, {
+      kind: "item.close",
+      key,
+      status: "completed",
+      item: { ...script, status: "completed", taskStatus: "completed" },
+    });
+    expect(opened).toMatchObject({
+      item: {
+        id: "stable:thr_1:job:j_1",
+        parentToolCallId: "stable:thr_1:tool:call-1",
+        script: { jobId: "j_1", currentCall: "bash {}", outputBytes: 4 },
+      },
+    });
+    expect(progress).toEqual([
+      expect.objectContaining({
+        type: "item/backgroundTask/progress",
+        scope: threadScope(),
+        item: expect.objectContaining({
+          id: "stable:thr_1:job:j_1",
+          parentToolCallId: "stable:thr_1:tool:call-1",
+          taskType: "local_script",
+          stoppable: true,
+          script: { jobId: "j_1", currentCall: "bash {}", outputBytes: 4 },
+        }),
+      }),
+    ]);
+    expect(closed).toEqual([
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({
+          id: "stable:thr_1:job:j_1",
           taskStatus: "completed",
         }),
       }),
@@ -2141,7 +2310,6 @@ describe("delta assembler background tasks and progress policy", () => {
     });
     expect(flushed).toHaveLength(1);
 
-    // The flush reset the window: the next unflushed progress is suppressed.
     advance(100);
     expect(
       assemble(assembler, {
@@ -2169,8 +2337,6 @@ describe("delta assembler background tasks and progress policy", () => {
       }),
     ).toEqual([]);
 
-    // Unrelated later traffic after the window elapses carries the pending
-    // snapshot out first.
     advance(600);
     const events = assemble(assembler, {
       kind: "turn.boundary",
@@ -2199,13 +2365,9 @@ describe("delta assembler background tasks and progress policy", () => {
       }),
     ).toEqual([]);
 
-    // The window elapses, but the next traffic is a session replacement: the
-    // suppressed snapshot belongs to the session being replaced and must not
-    // flush across the reset boundary.
     advance(600);
     expect(assemble(assembler, { kind: "session.reset" })).toEqual([]);
 
-    // Nor later — the reset dropped it with the rest of the thread state.
     const afterReset = assemble(assembler, { kind: "turn.open" });
     expect(afterReset.map((event) => event.type)).toEqual(["turn/started"]);
   });
@@ -2230,8 +2392,6 @@ describe("delta assembler background tasks and progress policy", () => {
       status: "completed",
       item: taskShape({ status: "completed", taskStatus: "completed" }),
     });
-    // The pending snapshot flushes with this batch, then the terminal event —
-    // the close always carries the final state, so nothing pends afterwards.
     expect(events.map((event) => event.type)).toEqual([
       "item/backgroundTask/progress",
       "item/backgroundTask/completed",
@@ -2250,7 +2410,6 @@ describe("delta assembler background tasks and progress policy", () => {
       },
     );
     advance(100);
-    // Suppressed turn-scoped message progress.
     expect(
       assemble(assembler, {
         kind: "item.progress",
@@ -2260,7 +2419,6 @@ describe("delta assembler background tasks and progress policy", () => {
     ).toEqual([]);
     assemble(assembler, { kind: "turn.boundary", status: "completed" });
 
-    // The turn is gone; the pending progress must not resurface later.
     advance(600);
     expect(
       assemble(assembler, { kind: "turn.open" }).map((e) => e.type),
@@ -2292,8 +2450,6 @@ describe("delta assembler background tasks and progress policy", () => {
       key: { providerItemId: "tool-1" },
       message: "later",
     });
-    // The newer progress supersedes the suppressed one: exactly one emission,
-    // carrying the latest state.
     expect(events).toEqual([
       expect.objectContaining({
         type: "item/toolCall/progress",
@@ -2325,9 +2481,6 @@ describe("delta assembler background tasks and progress policy", () => {
 
   it("keeps queued accepted input across LRU pressure (pending input pins the thread)", () => {
     const { assembler } = createClockedAssembler();
-    // Accepted input with no turn yet: the acceptance queues, and evicting
-    // the thread now would drop it — the eventual turn.open would emit no
-    // turn/input/accepted, stranding the terminal-turn invariant.
     assemble(assembler, { kind: "input.accepted", clientRequestId: CREQ });
     for (let index = 0; index < 300; index += 1) {
       assembler.assemble({
@@ -2439,31 +2592,20 @@ describe("delta assembler background tasks and progress policy", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The conformance/equivalence assembly helper (test-only surface)
-// ---------------------------------------------------------------------------
-
 describe("bridge delta assembly helper", () => {
   it("throws on an invalid thread/delta notification instead of returning []", () => {
     const collector = createBridgeDeltaEventCollector("pi");
-    // Swallowing the parse failure would let a bridge pass conformance while
-    // emitting garbage; the helper must fail the suite loudly.
     expect(() =>
       collector.assembleMessage({
         method: "thread/delta",
         params: { threadId: THREAD_ID, deltas: [{ kind: "nope" }] },
       }),
     ).toThrowError(/Invalid thread\/delta notification/);
-    // Non-delta traffic still routes through untouched (empty result).
     expect(
       collector.assembleMessage({ method: "thread/identity", params: {} }),
     ).toEqual([]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Text-delta batching (streamed-text coalescing per flush window)
-// ---------------------------------------------------------------------------
 
 describe("delta assembler text-delta batching", () => {
   function createBatchingAssembler(textDeltaFlushMs = 100) {
@@ -2503,54 +2645,88 @@ describe("delta assembler text-delta batching", () => {
     };
   }
 
-  it("emits the first delta of a fresh stream immediately, then coalesces", () => {
+  it("holds the first delta of a fresh stream in the window, then coalesces", () => {
     const { assembler, advance } = createBatchingAssembler();
     assemble(assembler, { kind: "turn.open" });
 
     const first = assemble(assembler, assistantDelta("Hel"));
-    expect(first.map((event) => event.type)).toEqual([
-      "item/started",
-      "item/agentMessage/delta",
-    ]);
-    expect(first[1]).toMatchObject({ delta: "Hel" });
+    expect(first.map((event) => event.type)).toEqual(["item/started"]);
 
-    // Inside the window: buffered, nothing emitted.
     advance(20);
     expect(assemble(assembler, assistantDelta("lo "))).toEqual([]);
     advance(20);
     expect(assemble(assembler, assistantDelta("wor"))).toEqual([]);
 
-    // Window elapsed: the coalesced buffer flushes trailing-edge ahead of
-    // this batch, and the incoming delta starts the next window's buffer.
     advance(100);
     const flushed = assemble(assembler, assistantDelta("ld"));
     expect(flushed).toEqual([
       expect.objectContaining({
         type: "item/agentMessage/delta",
-        delta: "lo wor",
+        delta: "Hello wor",
       }),
     ]);
-    advance(200);
+    advance(20);
+    expect(assemble(assembler, assistantDelta("!"))).toEqual([]);
     expect(
       assemble(assembler, { kind: "turn.boundary", status: "completed" }).map(
         (event) => ("delta" in event ? event.delta : event.type),
       ),
-    ).toEqual(["ld", "turn/completed"]);
+    ).toEqual(["ld!", "turn/completed"]);
   });
 
-  it("a delta arriving after the window with no buffer emits alone at once", () => {
+  it("flushes a window that elapsed while the stream was quiet before the next delta", () => {
     const { assembler, advance } = createBatchingAssembler();
     assemble(assembler, { kind: "turn.open" });
     assemble(assembler, assistantDelta("a"));
-    // Nothing buffered; the stream went quiet past its window. The next
-    // delta must not wait for further traffic.
     advance(150);
     expect(assemble(assembler, assistantDelta("b"))).toEqual([
       expect.objectContaining({
         type: "item/agentMessage/delta",
-        delta: "b",
+        delta: "a",
       }),
     ]);
+  });
+
+  it("flushes the window on a timer when the stream goes quiet", () => {
+    vi.useFakeTimers();
+    try {
+      const deferred: Array<{ threadId: string; deltas: string[] }> = [];
+      const assembler = createDeltaAssembler({
+        providerId: "pi",
+        entropyPrefix: "as-test",
+        textDeltaFlushMs: 50,
+        onDeferredEvents: (threadId, events) => {
+          deferred.push({
+            threadId,
+            deltas: events.map((event) =>
+              "delta" in event ? event.delta : event.type,
+            ),
+          });
+        },
+      });
+      assemble(assembler, { kind: "turn.open" });
+      assemble(assembler, assistantDelta("Hel"));
+      vi.advanceTimersByTime(30);
+      expect(assemble(assembler, assistantDelta("lo"))).toEqual([]);
+      vi.advanceTimersByTime(19);
+      expect(deferred).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(deferred).toEqual([{ threadId: THREAD_ID, deltas: ["Hello"] }]);
+
+      assemble(assembler, assistantDelta(" there"));
+      const closed = assemble(assembler, {
+        kind: "item.textClose",
+        key: { channel: "assistant" },
+        channel: "agentMessage",
+      });
+      expect(
+        closed.map((event) => ("delta" in event ? event.delta : event.type)),
+      ).toEqual([" there", "item/completed"]);
+      vi.advanceTimersByTime(100);
+      expect(deferred).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("flushes an elapsed buffer trailing-edge on the thread's next traffic", () => {
@@ -2560,8 +2736,6 @@ describe("delta assembler text-delta batching", () => {
     advance(20);
     expect(assemble(assembler, assistantDelta("b"))).toEqual([]);
 
-    // Later non-text traffic after the window elapsed carries the buffer out
-    // first.
     advance(200);
     const events = assemble(assembler, {
       kind: "contextWindow",
@@ -2574,7 +2748,7 @@ describe("delta assembler text-delta batching", () => {
       "item/agentMessage/delta",
       "thread/contextWindowUsage/updated",
     ]);
-    expect(events[0]).toMatchObject({ delta: "b" });
+    expect(events[0]).toMatchObject({ delta: "ab" });
   });
 
   it("never reorders text across a non-batchable event (ordering barrier)", () => {
@@ -2582,8 +2756,6 @@ describe("delta assembler text-delta batching", () => {
     assemble(assembler, { kind: "turn.open" });
     assemble(assembler, assistantDelta("first"));
     advance(10);
-    // One batch: buffered text, then an item.open. The buffer must land
-    // before the item/started even though its window has not elapsed.
     const events = assemble(
       assembler,
       assistantDelta(" second"),
@@ -2593,7 +2765,31 @@ describe("delta assembler text-delta batching", () => {
       "item/agentMessage/delta",
       "item/started",
     ]);
-    expect(events[0]).toMatchObject({ delta: " second" });
+    expect(events[0]).toMatchObject({ delta: "first second" });
+  });
+
+  it("a close for a stream that never opened leaves other windows buffered", () => {
+    const { assembler, advance } = createBatchingAssembler();
+    assemble(assembler, { kind: "turn.open" });
+    assemble(assembler, assistantDelta("one"));
+    advance(10);
+    const closeThought: ThreadDelta = {
+      kind: "item.textClose",
+      key: { channel: "reasoning" },
+      channel: "reasoningText",
+    };
+    expect(assemble(assembler, closeThought, assistantDelta(" two"))).toEqual(
+      [],
+    );
+    advance(100);
+    expect(assemble(assembler, closeThought, assistantDelta(" three"))).toEqual(
+      [
+        expect.objectContaining({
+          type: "item/agentMessage/delta",
+          delta: "one two",
+        }),
+      ],
+    );
   });
 
   it("item.textClose flushes the buffer and completes with the full text", () => {
@@ -2612,7 +2808,7 @@ describe("delta assembler text-delta batching", () => {
       "item/agentMessage/delta",
       "item/completed",
     ]);
-    expect(events[0]).toMatchObject({ delta: " world" });
+    expect(events[0]).toMatchObject({ delta: "Hello world" });
     expect(events[1]).toMatchObject({
       item: expect.objectContaining({ text: "Hello world" }),
     });
@@ -2640,7 +2836,6 @@ describe("delta assembler text-delta batching", () => {
   it("keeps concurrent streams independent (no cross-stream merging)", () => {
     const { assembler, advance } = createBatchingAssembler();
     assemble(assembler, { kind: "turn.open" });
-    // Two assistant streams under different parent tool calls.
     assemble(assembler, assistantDelta("A1", "tool-a"));
     assemble(assembler, assistantDelta("B1", "tool-b"));
     advance(10);
@@ -2655,7 +2850,7 @@ describe("delta assembler text-delta batching", () => {
     const deltas = events.filter(
       (event) => event.type === "item/agentMessage/delta",
     );
-    expect(deltas.map((event) => event.delta)).toEqual(["A2", "B2"]);
+    expect(deltas.map((event) => event.delta)).toEqual(["B1B2", "A2"]);
     expect(new Set(deltas.map((event) => event.itemId)).size).toBe(2);
   });
 
@@ -2673,11 +2868,9 @@ describe("delta assembler text-delta batching", () => {
       kind: "turn.boundary",
       status: "completed",
     });
-    expect(events.map((event) => event.type)).toEqual([
-      "item/agentMessage/delta",
-      "item/reasoning/textDelta",
-      "turn/completed",
-    ]);
+    expect(
+      events.map((event) => ("delta" in event ? event.delta : event.type)),
+    ).toEqual(["hmmm", " more text", "turn/completed"]);
   });
 
   it("coalesces command output deltas and flushes before the close", () => {
@@ -2689,12 +2882,7 @@ describe("delta assembler text-delta batching", () => {
       channel: "command",
       text: "line 1\n",
     });
-    expect(first).toEqual([
-      expect.objectContaining({
-        type: "item/commandExecution/outputDelta",
-        delta: "line 1\n",
-      }),
-    ]);
+    expect(first).toEqual([]);
     advance(10);
     expect(
       assemble(assembler, {
@@ -2717,7 +2905,7 @@ describe("delta assembler text-delta batching", () => {
       "item/commandExecution/outputDelta",
       "item/completed",
     ]);
-    expect(events[0]).toMatchObject({ delta: "line 2\n" });
+    expect(events[0]).toMatchObject({ delta: "line 1\nline 2\n" });
     expect(events[1]).toMatchObject({
       item: expect.objectContaining({ aggregatedOutput: "line 1\nline 2\n" }),
     });
@@ -2733,22 +2921,18 @@ describe("delta assembler text-delta batching", () => {
       text,
     });
 
-    expect(assemble(assembler, snapshot("a"))).toEqual([
-      expect.objectContaining({ delta: "a" }),
-    ]);
+    expect(assemble(assembler, snapshot("a"))).toEqual([]);
     advance(10);
     expect(assemble(assembler, snapshot("ab"))).toEqual([]);
     advance(10);
     expect(assemble(assembler, snapshot("abc"))).toEqual([]);
 
-    // The snapshot restarted: the buffered suffix flushes first, then the
-    // reset delta emits unabsorbed — a reset can never ride a concatenation.
     advance(10);
     const events = assemble(assembler, snapshot("x"));
     expect(events).toEqual([
       expect.objectContaining({
         type: "item/commandExecution/outputDelta",
-        delta: "bc",
+        delta: "abc",
       }),
       expect.objectContaining({
         type: "item/commandExecution/outputDelta",
@@ -2765,14 +2949,11 @@ describe("delta assembler text-delta batching", () => {
     advance(10);
     expect(assemble(assembler, assistantDelta(" tail"))).toEqual([]);
 
-    // Unlike suppressed progress (superseded by the terminal snapshot),
-    // dropped text would be lost for good; the buffered event was fully
-    // assembled against the old session's ids and flushes ahead of the reset.
     const events = assemble(assembler, { kind: "session.reset" });
     expect(events).toEqual([
       expect.objectContaining({
         type: "item/agentMessage/delta",
-        delta: " tail",
+        delta: "kept tail",
       }),
     ]);
   });
@@ -2790,46 +2971,9 @@ describe("delta assembler text-delta batching", () => {
       "item/completed",
       "turn/completed",
     ]);
-    expect(events[0]).toMatchObject({ delta: " answer" });
+    expect(events[0]).toMatchObject({ delta: "partial answer" });
     expect(events[1]).toMatchObject({
       item: { type: "agentMessage", text: "partial answer" },
     });
-  });
-
-  it("coalesces item-keyed text deltas (codex family) per channel", () => {
-    const { assembler, advance } = createBatchingAssembler();
-    assemble(assembler, { kind: "turn.open", providerTurnId: "turn-1" });
-    const textDelta = (
-      channel: "agentMessage" | "reasoningText",
-      text: string,
-    ): ThreadDelta => ({
-      kind: "item.textDelta",
-      key: { providerItemId: `item-${channel}` },
-      channel,
-      text,
-      providerTurnId: "turn-1",
-    });
-
-    const first = assemble(assembler, textDelta("agentMessage", "a1"));
-    expect(first.map((event) => event.type)).toEqual([
-      "item/started",
-      "item/agentMessage/delta",
-    ]);
-    assemble(assembler, textDelta("reasoningText", "r1"));
-    advance(10);
-    expect(assemble(assembler, textDelta("agentMessage", "a2"))).toEqual([]);
-    expect(assemble(assembler, textDelta("reasoningText", "r2"))).toEqual([]);
-
-    advance(200);
-    const events = assemble(assembler, {
-      kind: "turn.boundary",
-      status: "completed",
-      providerTurnId: "turn-1",
-    });
-    expect(events.map((event) => event.type)).toEqual([
-      "item/agentMessage/delta",
-      "item/reasoning/textDelta",
-      "turn/completed",
-    ]);
   });
 });

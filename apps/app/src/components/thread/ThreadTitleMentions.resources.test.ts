@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { makeThreadListEntry } from "@/test/fixtures/thread-list-entries";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 import {
   buildThreadTitleMentionResources,
   EMPTY_TITLE_MENTION_RESOURCES,
+  resolveThreadTitleDisplayText,
   type ThreadTitleMentionNavigationSource,
 } from "./ThreadTitleMentions";
 
@@ -46,9 +47,6 @@ describe("buildThreadTitleMentionResources", () => {
     );
     expect(first.threadById.get("thr_app")?.title).toBe("Ship it");
 
-    // A sidebar refetch after a turn boundary: fresh payload, same titles; only
-    // a status/updatedAt field moved. Every ThreadRow reads this context, so
-    // the object (and each map inside it) must keep identity.
     const second = buildThreadTitleMentionResources(
       navigation({ updatedAt: 2 }),
       first,
@@ -76,26 +74,58 @@ describe("buildThreadTitleMentionResources", () => {
     );
     expect(retitled.threadById).not.toBe(renamedProject.threadById);
     expect(retitled.threadById.get("thr_app")?.title).toBe("Shipped");
-    // The untouched personal thread keeps its entry object.
     expect(retitled.threadById.get("thr_me")).toBe(
       renamedProject.threadById.get("thr_me"),
     );
     expect(retitled.projectNamesById).toBe(renamedProject.projectNamesById);
   });
+});
 
-  it("drops to the shared empty resources when the payload disappears", () => {
-    const first = buildThreadTitleMentionResources(
-      navigation(),
-      EMPTY_TITLE_MENTION_RESOURCES,
-    );
-    expect(buildThreadTitleMentionResources(undefined, first)).toBe(
-      EMPTY_TITLE_MENTION_RESOURCES,
-    );
-    expect(
-      buildThreadTitleMentionResources(
-        undefined,
-        EMPTY_TITLE_MENTION_RESOURCES,
-      ),
-    ).toBe(EMPTY_TITLE_MENTION_RESOURCES);
-  });
+describe("resolveThreadTitleDisplayText", () => {
+  const rawId = "thr_dcwivn5n8w";
+
+  function resourcesWithThread(title: string) {
+    return {
+      ...EMPTY_TITLE_MENTION_RESOURCES,
+      threadById: new Map([
+        [
+          rawId,
+          makeThreadListEntry({
+            id: rawId,
+            projectId: "proj_target",
+            title,
+            titleFallback: title,
+          }),
+        ],
+      ]),
+    };
+  }
+
+  it.each([
+    [
+      "mid-title",
+      `Continue from ${rawId} docs/foo.ts`,
+      "Continue from Raw title target docs/foo.ts",
+    ],
+    [
+      "before a straight closing quote",
+      `Review "${rawId}."`,
+      'Review "Raw title target."',
+    ],
+    [
+      "before a curly closing quote",
+      `Review \u201c${rawId}.\u201d`,
+      "Review \u201cRaw title target.\u201d",
+    ],
+  ])(
+    "shows a known raw thread id %s as its title",
+    (_label, title, expected) => {
+      expect(
+        resolveThreadTitleDisplayText(
+          title,
+          resourcesWithThread("Raw title target"),
+        ),
+      ).toBe(expected);
+    },
+  );
 });

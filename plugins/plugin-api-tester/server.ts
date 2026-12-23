@@ -1,6 +1,3 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { definePlugin } from "@get-bb/plugin-sdk/next";
 
-/** Plugin API Tester currently contributes only frontend UI. */
-export default function plugin(bb: BbPluginApi) {
-  void bb;
-}
+export default definePlugin({ apply() {} });

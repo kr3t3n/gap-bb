@@ -1,10 +1,39 @@
 import { z } from "zod";
 import { uiCodeThemeDeclarationSchema } from "./code-theme.js";
-import { isPluginOwnedIconPath } from "./plugin-icon.js";
+import {
+  isNamespacedGlyph,
+  isPluginOwnedIconPath,
+  PLUGIN_ICON_NAME_MAX_LENGTH,
+  PLUGIN_ICON_NAME_PATTERN,
+  PLUGIN_ICONS_MAX_COUNT,
+} from "./plugin-icon.js";
 
 const requiredManifestString = z.string().trim().min(1);
 
-export { isPluginOwnedIconPath } from "./plugin-icon.js";
+const pluginBrandingIconsSchema = z
+  .record(
+    z
+      .string()
+      .max(
+        PLUGIN_ICON_NAME_MAX_LENGTH,
+        `icon names are at most ${PLUGIN_ICON_NAME_MAX_LENGTH} characters`,
+      )
+      .regex(
+        PLUGIN_ICON_NAME_PATTERN,
+        'icon names use lowercase letters, digits and "-", starting with a letter or digit',
+      ),
+    requiredManifestString.refine(
+      (path) =>
+        isPluginOwnedIconPath(path) && path.toLowerCase().endsWith(".svg"),
+      {
+        message:
+          'icon paths are plugin-relative .svg files starting with "./" (for example "./icons/receipt.svg")',
+      },
+    ),
+  )
+  .refine((icons) => Object.keys(icons).length <= PLUGIN_ICONS_MAX_COUNT, {
+    message: `a plugin declares at most ${PLUGIN_ICONS_MAX_COUNT} icons`,
+  });
 
 const pluginBrandingSchema = z
   .object({
@@ -16,6 +45,7 @@ const pluginBrandingSchema = z
       })
       .strict()
       .optional(),
+    experimental_icons: pluginBrandingIconsSchema.optional(),
   })
   .strict()
   .superRefine((branding, context) => {
@@ -31,6 +61,13 @@ const pluginBrandingSchema = z
           'plugin-owned branding.icon paths must point at an .svg file (for example "./assets/icon.svg")',
       });
     }
+    if (branding.icon !== undefined && isNamespacedGlyph(branding.icon)) {
+      context.addIssue({
+        code: "custom",
+        path: ["icon"],
+        message: `"${branding.icon}" is a namespaced glyph ("<pluginId>/<name>"), which names a declared icon from a tool presentation or a provider declaration; branding.icon is the plugin's own mark, so name a host glyph ("Zap") or the SVG file itself ("./icons/logo.svg")`,
+      });
+    }
   })
   .refine(
     (branding) => branding.icon !== undefined || branding.logo !== undefined,
@@ -44,6 +81,17 @@ const pluginBbManifestSchema = z
     name: requiredManifestString,
     description: requiredManifestString,
     branding: pluginBrandingSchema,
+    experimental_providers: z
+      .array(
+        z
+          .object({
+            kind: z.enum(["agent"]),
+            id: requiredManifestString,
+            displayName: requiredManifestString,
+          })
+          .strict(),
+      )
+      .optional(),
     server: requiredManifestString,
     app: requiredManifestString.optional(),
     host: requiredManifestString.optional(),

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createReuseThread,
@@ -31,7 +32,7 @@ import {
   TURN_TIMEOUT_MS,
 } from "./shared.js";
 
-describe.sequential("fake provider smoke lifecycle integration", () => {
+describe("fake provider smoke lifecycle integration", () => {
   it("creates a project and unmanaged thread, then provisions the workspace", () =>
     withHarness(async (harness) => {
       const project = await createProjectFixture(harness, "Unmanaged Smoke");
@@ -48,7 +49,7 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
       expect(environment.status).toBe("ready");
       expect(environment.path).toBe(harness.repoDir);
       expect(environment.isGitRepo).toBe(true);
-      expect(environment.isWorktree).toBe(false);
+      expect(environment.environmentProviderId).toBe("project-checkout");
       expect(host.id).toBe(harness.hostId);
 
       const hosts = await getHosts(harness.api);
@@ -57,39 +58,46 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
     }));
 
   it("creates a managed worktree and registers it as a git worktree", () =>
-    withHarness(async (harness) => {
-      const project = await createProjectFixture(
-        harness,
-        "Managed Worktree Smoke",
-      );
-      const { environment } = await createReadyThread(harness, {
-        projectId: project.id,
-        workspace: { type: "managed-worktree" },
-      });
+    withHarness(
+      { builtinPlugins: ["environment-git-worktree"] },
+      async (harness) => {
+        const project = await createProjectFixture(
+          harness,
+          "Managed Worktree Smoke",
+        );
+        const { environment } = await createReadyThread(harness, {
+          projectId: project.id,
+          workspace: { type: "managed-worktree" },
+        });
 
-      expect(environment.isWorktree).toBe(true);
-      expect(environment.branchName).toBeTruthy();
-      expect(environment.path).toBeTruthy();
+        expect(environment.environmentProviderId).toBe("git-worktree");
+        expect(environment.branchName).toBeTruthy();
+        expect(environment.path).toBeTruthy();
 
-      const workspacePath = environment.path;
-      if (!workspacePath) {
-        throw new Error("Managed worktree path was not assigned");
-      }
+        const workspacePath = environment.path;
+        if (!workspacePath) {
+          throw new Error("Managed worktree path was not assigned");
+        }
 
-      await fs.access(workspacePath);
-      const resolvedWorktreePath = await fs.realpath(workspacePath);
-      const worktreeList = await runGit({
-        args: ["worktree", "list", "--porcelain"],
-        cwd: harness.repoDir,
-      });
+        await fs.access(workspacePath);
+        const resolvedWorktreePath = await fs.realpath(workspacePath);
+        const worktreeList = await runGit({
+          args: ["worktree", "list", "--porcelain"],
+          cwd: harness.repoDir,
+        });
 
-      expect(worktreeList).toContain(`worktree ${resolvedWorktreePath}`);
-    }));
+        const gitWorktreePath =
+          path.sep === "\\"
+            ? resolvedWorktreePath.replaceAll("\\", "/")
+            : resolvedWorktreePath;
+        expect(worktreeList).toContain(`worktree ${gitWorktreePath}`);
+      },
+    ));
 
   it("starts parent and child threads with the shared runtime config", async () => {
     const record = await recordScriptedEchoRequests();
     try {
-      await withHarness(async (harness) => {
+      await withHarness({ builtinPlugins: ["bb-guide"] }, async (harness) => {
         const project = await createProjectFixture(
           harness,
           "Parent Thread Smoke",
@@ -130,8 +138,6 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
           TURN_TIMEOUT_MS,
         );
 
-        // What the provider really received: the bridge records every
-        // request it handles.
         const requests = await record.read();
         const parentRuntimeCommand = findSessionConstruction(
           requests,
@@ -163,13 +169,6 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
         expect(childRuntimeCommand.instructions).toContain("Markdown links");
         expect(parentRuntimeCommand.instructions).not.toContain("manager");
         expect(childRuntimeCommand.instructions).not.toContain("manager");
-
-        // Skill roots are not asserted here: the runtime types them by
-        // first-party provider id (`AgentRuntimeSkillRoot.providerId`), so a
-        // provider outside that set — the scripted echo provider, or any
-        // third-party plugin — is configured with none. The skill-root
-        // contract moves to the provider declaration with the registry
-        // workstream; until then `runtime-skill-roots.test.ts` pins it.
       });
     } finally {
       await record.dispose();

@@ -1,38 +1,5 @@
-/**
- * Claude Code dialect parsing → narrow-grammar deltas.
- *
- * Translates claude-code bridge notifications (the `sdk/message` envelope
- * around raw Claude Agent SDK `SDKMessage`s plus the bridge's own runtime
- * notifications) into `thread/delta` semantic deltas. Everything
- * timeline-shaped — turn/item ids, accepted-input correlation, pairing,
- * settlement, stream accumulation, usage accumulation, progress throttling —
- * is the runtime delta assembler's job. This module owns the claude dialect:
- *
- * - schema narrowing and tool classification (`tool-classification.ts`:
- *   Bash → command, Read → fileRead, Grep/Glob → search, Edit/Write →
- *   fileChange, Agent/Task → delegation, WebSearch/WebFetch → web items,
- *   else tool) with a presentation on every item.open/close
- *   (`presentation.ts`), and the plan-steps snapshots TodoWrite and the
- *   task-list tools produce (`plan-fold.ts`);
- * - the started-tool cache (tool results arrive inside USER messages
- *   without the call's args, and `item.close` must carry the full terminal
- *   shape and re-state the presentation);
- * - the background-task machine (workflow fold, generations, opaque tasks,
- *   the completion-blocking rule that WITHHOLDS `turn.boundary` while
- *   blocking tasks are open, and the interruption drain);
- * - terminal-turn conclusions on `result` (context window, usage, the armed
- *   hard rate-limit rejection, the root-lineage checkpoint latch);
- * - model-fallback cross-message dedup and the compaction stale-turn guard.
- *
- * Because the bridge no longer holds bb turn ids, those per-turn decisions
- * key off a small deterministic MIRROR of the assembler's current-turn
- * machine: the bridge emits every turn-affecting delta itself (`turn.open`,
- * `turn.boundary`, `input.accepted`, settling errors), so it can replay the
- * assembler's open/close/pending-input transitions locally and number the
- * turn segments. `segment` identifies the current-or-last turn exactly where
- * the old translator compared bb turn ids.
- */
-
+import { isAbsolute } from "node:path";
+import type { z } from "zod";
 import {
   type DeltaItemShape,
   type DeltaNoTurnFallback,
@@ -54,32 +21,35 @@ import {
   toOptionalRecord,
   type ClientTurnRequestId,
   type ProviderRawEvent,
+  experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
+  experimental_planStepsPresentation as planStepsPresentation,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import {
   claudeApiRetryMessageSchema,
   claudeAssistantMessageSchema,
+  claudeBlockingInformationalSystemMessageSchema,
   claudeCompactBoundarySystemMessageSchema,
   claudeConversationResetMessageSchema,
   claudeModelFallbackSystemMessageSchema,
   claudeModelRefusalNoFallbackSystemMessageSchema,
   claudePermissionDeniedSystemMessageSchema,
+  claudePromptBlockedByHookOutcomeSchema,
   claudeRateLimitEventSchema,
   claudeResultMessageSchema,
   claudeSdkMessageTypeSchema,
   claudeStatusSystemMessageSchema,
   claudeStreamEventMessageSchema,
   claudeSystemMessageSchema,
+  claudeTaskStartedMessageSchema,
   claudeUserMessageSchema,
+  toolResultContentBlocksSchema,
   type ClaudeApiRetryMessage,
   type ClaudeAssistantMessage,
   type ClaudeRateLimitEvent,
   type ClaudeResultMessage,
 } from "./schemas.js";
 import { buildClaudeProviderErrorInfo } from "./error-info.js";
-import {
-  COMPACTION_PRESENTATION,
-  planStepsPresentation,
-} from "./presentation.js";
+import { forkedSkillPresentation } from "./presentation.js";
 import {
   foldClaudeTaskToolResult,
   type ClaudeTaskPlanState,
@@ -100,6 +70,7 @@ import {
 import {
   extractAssistantText,
   extractClaudeCommandExecutionOutput,
+  extractClaudeCommandExitCode,
   extractClaudeContextWindowUsage,
   extractClaudeRequestContextTokens,
   extractClaudeResultTokenUsage,
@@ -113,35 +84,16 @@ import {
 } from "./sdk-extraction.js";
 import { claudeCodeVisibilityMetadata } from "./visibility.js";
 
-/**
- * The per-event translation scope the bridge passes in (the bb thread id;
- * a parent tool-call id arrives from nested subagent traffic).
- */
 export interface ClaudeDeltaTranslationContext {
   threadId?: string;
   parentToolCallId?: string;
 }
 
 const ASSISTANT_STREAM_KEY = "assistant";
+const THINKING_STREAM_KEY = "thinking";
 
-/**
- * One anonymous stream per thinking block, keyed by its content index so the
- * streamed deltas and the block's final text settle the same reasoning item.
- * Prefixed so a thinking stream can never share a key with the assistant
- * stream or another channel-keyed family.
- */
-function thinkingStreamChannel(contentIndex: number): string {
-  return `thinking-${contentIndex}`;
-}
-
-/** Provider-anonymous key for the plan-steps snapshots of a thread. */
 const PLAN_STEPS_CHANNEL = "planSteps";
 
-/**
- * The full terminal shape for a tool result. A delegation's result is the
- * child's summary (without Claude's internal metadata lines); every other
- * shape closes as it opened and the result rides the generic close fields.
- */
 function terminalToolShape(
   shape: DeltaItemShape,
   outputText: string | undefined,
@@ -153,16 +105,25 @@ function terminalToolShape(
   return shape;
 }
 
-/**
- * The generic close fields per shape: a command's exit code and aggregated
- * output; the result text for tools, file changes and web items. A file
- * read, a search and a delegation carry no output on the canonical item (the
- * file contents, match list and child transcript are not row data).
- */
+const IMAGE_READ_PATH_PATTERN = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+
+function imageReadPath(shape: DeltaItemShape): string | null {
+  return shape.type === "fileRead" &&
+    isAbsolute(shape.path) &&
+    IMAGE_READ_PATH_PATTERN.test(shape.path)
+    ? shape.path
+    : null;
+}
+
+function hasImageContent(content: unknown): boolean {
+  const parsed = toolResultContentBlocksSchema.safeParse(content);
+  return parsed.success && parsed.data.some((block) => block.type === "image");
+}
+
 function terminalCloseFields(
   shape: DeltaItemShape,
   outputText: string | undefined,
-  isError: boolean,
+  exitCode: number,
 ): Pick<
   Extract<ThreadDelta, { kind: "item.close" }>,
   "exitCode" | "aggregatedOutput" | "resultText"
@@ -170,7 +131,7 @@ function terminalCloseFields(
   switch (shape.type) {
     case "command":
       return {
-        exitCode: isError ? 1 : 0,
+        exitCode,
         ...(outputText === undefined ? {} : { aggregatedOutput: outputText }),
       };
     case "fileRead":
@@ -182,11 +143,6 @@ function terminalCloseFields(
   }
 }
 
-/**
- * A settled plan-steps snapshot (TodoWrite's list, or the folded task list):
- * a channel-keyed close mints a fresh item per snapshot and the latest
- * supersedes the rest — the same shape codex's update_plan produces.
- */
 function planStepsSnapshotDelta(
   steps: ThreadEventPlanStep[],
   parentRefField: { parentRef?: string },
@@ -199,10 +155,6 @@ function planStepsSnapshotDelta(
     presentation: planStepsPresentation(steps),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Dialect message helpers (moved verbatim from the event translator)
-// ---------------------------------------------------------------------------
 
 const claudeResultFallbackErrorDetails: Record<string, string> = {
   error_during_execution: "Claude Code failed during execution.",
@@ -417,6 +369,10 @@ function isHardClaudeRateLimitRejection(
   );
 }
 
+function isHumanOriginResult(message: ClaudeResultMessage): boolean {
+  return message.origin === undefined || message.origin.kind === "human";
+}
+
 function isClaudeResultFailure(message: ClaudeResultMessage): boolean {
   return message.is_error === true || message.subtype.startsWith("error");
 }
@@ -439,99 +395,82 @@ function getClaudeResultErrorDetail(message: ClaudeResultMessage): string {
   );
 }
 
-// ---------------------------------------------------------------------------
-// The turn mirror and per-thread dialect state
-// ---------------------------------------------------------------------------
-
-/**
- * A deterministic replay of the assembler's current-turn machine, driven by
- * the deltas this translator emits. `segment` counts opened turns and stands
- * in for the bb turn id in the dialect's per-turn comparisons (armed
- * rejection, fallback dedup, the compaction guard). It also decides the old
- * translator's implicit-turn questions (has an accepted input queued? is a
- * turn open?) without knowing any bb ids.
- */
 interface ClaudeTurnMirror {
   turnOpen: boolean;
-  pendingInputs: number;
+  responseStarted: boolean;
   segment: number;
+}
+
+type ClaudeSdkMessageType = z.infer<typeof claudeSdkMessageTypeSchema>["type"];
+
+interface HeldSkillOpen {
+  toolUseId: string;
+  open: Extract<ThreadDelta, { kind: "item.open" }>;
 }
 
 interface ClaudeThreadDialectState {
   mirror: ClaudeTurnMirror;
-  /**
-   * Running session token total for the `usage` delta: the SDK reports per
-   * result (per turn), and one translator lives per session, so this resets
-   * exactly where the bridge sends `session.reset`.
-   */
   cumulativeTokens: ThreadEventTokenUsageBreakdown;
+  promptCacheTtlMs: number | undefined;
   latestRequestContextTokens: number | undefined;
   latestProviderCheckpointId: string | undefined;
   lastModelFallback:
     | (ClaudeModelFallbackTransition & { segment: number })
     | undefined;
   armedHardRateLimitRejection: { detail: string; segment: number } | undefined;
+  mainRunIdle: boolean;
   selectedModelContextWindow: number | null;
-  /**
-   * Blocks unaccepted provider-only turn starts after a terminal failure.
-   * Late SDK drain output (background tasks, sidechains, bridge errors) after
-   * a failed result must not manufacture a turn nobody asked for; a real
-   * accepted input or an actually opened turn clears the suppression (#1623).
-   */
   suppressUnacceptedTurnStart: boolean;
-  /**
-   * Open context-compaction item for the segment it started in; a
-   * non-compacting status completes it only inside the same open segment (the
-   * stale-turn guard: a stale entry never completes under a later turn).
-   */
+  continuationBlocked: boolean;
   openCompaction: { segment: number } | undefined;
-  /**
-   * Started tools per call id: user-message tool results omit the call's
-   * args, and `item.close` carries the full terminal shape and re-states the
-   * presentation, so the classification made at the tool_use is remembered
-   * until its result (and dropped when the turn settles, like the old
-   * per-turn tool cache).
-   */
   startedTools: Map<string, ClaudeClassifiedTool>;
-  /** Thread-lifetime background-task machine; outlives turns by design. */
+  deferredImageReads: Set<string>;
+  heldSkillOpen: HeldSkillOpen | undefined;
   tasksById: ClaudeTaskMap;
-  /**
-   * Thread-lifetime task list the TaskCreate/TaskUpdate/TaskList/TaskGet
-   * calls fold into; each successful call emits the list as a planSteps
-   * snapshot.
-   */
   taskPlan: ClaudeTaskPlanState;
+  unconsumedPromptIds: Set<string>;
+  promptConsumedSinceResult: boolean;
+  promptConsumptionReported: boolean;
 }
 
 function createThreadState(): ClaudeThreadDialectState {
   return {
-    mirror: { turnOpen: false, pendingInputs: 0, segment: 0 },
+    mirror: { turnOpen: false, responseStarted: false, segment: 0 },
     cumulativeTokens: ZERO_TOKEN_USAGE,
+    promptCacheTtlMs: undefined,
     latestRequestContextTokens: undefined,
     latestProviderCheckpointId: undefined,
     lastModelFallback: undefined,
     armedHardRateLimitRejection: undefined,
+    mainRunIdle: false,
     selectedModelContextWindow: null,
     suppressUnacceptedTurnStart: false,
+    continuationBlocked: false,
     openCompaction: undefined,
     startedTools: new Map(),
+    deferredImageReads: new Set(),
+    heldSkillOpen: undefined,
     tasksById: new Map(),
     taskPlan: new Map(),
+    unconsumedPromptIds: new Set(),
+    promptConsumedSinceResult: false,
+    promptConsumptionReported: false,
   };
 }
 
-// ---------------------------------------------------------------------------
-// Translator factory
-// ---------------------------------------------------------------------------
+export interface ClaudeDeltaTranslatorOptions {
+  cwd?: string | undefined;
+  sandboxEnabled: boolean;
+  commandDescriptionsEnabled: boolean;
+}
 
-export function createClaudeDeltaTranslator() {
+export function createClaudeDeltaTranslator(
+  options: ClaudeDeltaTranslatorOptions,
+) {
+  const sessionCwd = options.cwd;
+  let sandboxEnabled = options.sandboxEnabled;
+  let commandDescriptionsEnabled = options.commandDescriptionsEnabled;
   const statesByThreadId = new Map<string, ClaudeThreadDialectState>();
-  /**
-   * The bb-injected tools of the session, by bare name. A call to
-   * `mcp__bb-bridge__<name>` is a bb tool (`server: "bb"`) and reads the way
-   * its definition says. One translator lives per session, so the set is
-   * session-wide.
-   */
   let injectedToolsByName = new Map<string, ClaudeInjectedTool>();
 
   function configureInjectedTools(tools: readonly ClaudeInjectedTool[]): void {
@@ -549,9 +488,6 @@ export function createClaudeDeltaTranslator() {
     return created;
   }
 
-  // -- mirror transitions ----------------------------------------------------
-
-  /** The old onTurnStart: per-segment latches reset when a turn opens. */
   function mirrorOpenTurn(state: ClaudeThreadDialectState): void {
     if (state.mirror.turnOpen) {
       return;
@@ -559,44 +495,62 @@ export function createClaudeDeltaTranslator() {
     state.suppressUnacceptedTurnStart = false;
     state.mirror.turnOpen = true;
     state.mirror.segment += 1;
-    state.mirror.pendingInputs = 0;
+    state.mirror.responseStarted = false;
+    state.continuationBlocked = false;
     state.latestRequestContextTokens = undefined;
     state.latestProviderCheckpointId = undefined;
     state.armedHardRateLimitRejection = undefined;
     state.startedTools.clear();
+    state.deferredImageReads.clear();
   }
 
-  /** The old finishTurn/onTurnFinish: turn-scoped dialect memory dies here. */
   function mirrorCloseTurn(state: ClaudeThreadDialectState): void {
     state.mirror.turnOpen = false;
     state.armedHardRateLimitRejection = undefined;
+    state.mainRunIdle = false;
     state.startedTools.clear();
+    state.deferredImageReads.clear();
   }
 
-  /**
-   * Replay a batch of emitted deltas onto the mirror. Every turn-affecting
-   * delta the translator produces flows through here exactly once.
-   */
+  function holdTurnForBackgroundWork(
+    state: ClaudeThreadDialectState,
+  ): ThreadDelta[] {
+    if (state.mainRunIdle) {
+      return [];
+    }
+    state.mainRunIdle = true;
+    return [{ kind: "turn.mainRun", state: "idle" }];
+  }
+
+  function resumeMainRun(
+    state: ClaudeThreadDialectState,
+    type: ClaudeSdkMessageType,
+    context: ClaudeDeltaTranslationContext | undefined,
+  ): ThreadDelta[] {
+    if (
+      !state.mainRunIdle ||
+      !state.mirror.turnOpen ||
+      context?.parentToolCallId !== undefined ||
+      (type !== "assistant" && type !== "stream_event")
+    ) {
+      return [];
+    }
+    state.mainRunIdle = false;
+    return [{ kind: "turn.mainRun", state: "running" }];
+  }
+
   function withMirror(
     state: ClaudeThreadDialectState,
     deltas: ThreadDelta[],
   ): ThreadDelta[] {
     for (const delta of deltas) {
       switch (delta.kind) {
-        case "input.accepted":
-          if (!state.mirror.turnOpen) {
-            state.mirror.pendingInputs += 1;
-          }
-          break;
         case "turn.open":
           mirrorOpenTurn(state);
+          state.mirror.responseStarted = true;
           break;
         case "turn.boundary":
-          if (
-            state.mirror.turnOpen ||
-            (delta.claimIfIdle === true && state.mirror.pendingInputs > 0)
-          ) {
-            mirrorOpenTurn(state);
+          if (state.mirror.turnOpen) {
             mirrorCloseTurn(state);
           }
           break;
@@ -604,16 +558,12 @@ export function createClaudeDeltaTranslator() {
           if (delta.threadScoped === true) {
             break;
           }
-          if (!state.mirror.turnOpen && state.mirror.pendingInputs > 0) {
-            mirrorOpenTurn(state);
-          }
           if (delta.settlesTurn === true && state.mirror.turnOpen) {
             mirrorCloseTurn(state);
           }
           break;
         case "session.ended":
-          if (state.mirror.turnOpen || state.mirror.pendingInputs > 0) {
-            mirrorOpenTurn(state);
+          if (state.mirror.turnOpen) {
             mirrorCloseTurn(state);
           }
           break;
@@ -624,20 +574,32 @@ export function createClaudeDeltaTranslator() {
     return deltas;
   }
 
-  /**
-   * The late-drain suppression predicate (#1623): a terminal failure set the
-   * flag, no turn is open, and no accepted input is pending — so nothing may
-   * open a provider-only turn.
-   */
-  function isTurnStartSuppressed(state: ClaudeThreadDialectState): boolean {
-    return (
-      state.suppressUnacceptedTurnStart &&
-      !state.mirror.turnOpen &&
-      state.mirror.pendingInputs === 0
-    );
+  function releaseHeldSkillOpen(
+    state: ClaudeThreadDialectState,
+    nextEvent: unknown,
+  ): ThreadDelta[] {
+    const held = state.heldSkillOpen;
+    if (held === undefined) {
+      return [];
+    }
+    state.heldSkillOpen = undefined;
+    const taskStarted = claudeTaskStartedMessageSchema.safeParse(nextEvent);
+    const started = state.startedTools.get(held.toolUseId);
+    if (
+      !taskStarted.success ||
+      taskStarted.data.tool_use_id !== held.toolUseId ||
+      started === undefined
+    ) {
+      return [held.open];
+    }
+    const presentation = forkedSkillPresentation(started.presentation);
+    state.startedTools.set(held.toolUseId, { ...started, presentation });
+    return [{ ...held.open, presentation }];
   }
 
-  // -- fallback payloads (the old "no active turn" visibility guards) --------
+  function isTurnStartSuppressed(state: ClaudeThreadDialectState): boolean {
+    return state.suppressUnacceptedTurnStart && !state.mirror.turnOpen;
+  }
 
   function toRawEvent(rawEvent: JsonRpcMessage): ProviderRawEvent {
     const parsed = providerRawEventSchema.safeParse(rawEvent);
@@ -680,7 +642,6 @@ export function createClaudeDeltaTranslator() {
     };
   }
 
-  /** A known event whose payload failed its schema: always surfaced. */
   function unexpectedSdkEventDeltas(
     rawMessage: unknown,
     context: ClaudeDeltaTranslationContext | undefined,
@@ -699,7 +660,6 @@ export function createClaudeDeltaTranslator() {
     ];
   }
 
-  /** Visibility classification: only unknown coverage becomes an `unhandled`. */
   function unhandledDeltas(
     rawEvent: JsonRpcMessage,
     parentRef: string | undefined,
@@ -719,13 +679,32 @@ export function createClaudeDeltaTranslator() {
     ];
   }
 
-  // -- SDK message translation ------------------------------------------------
-
   function translateSystemMessage(
     event: unknown,
     state: ClaudeThreadDialectState,
     context: ClaudeDeltaTranslationContext | undefined,
   ): ThreadDelta[] {
+    const blockingInformationalMessage =
+      claudeBlockingInformationalSystemMessageSchema.safeParse(event);
+    if (blockingInformationalMessage.success) {
+      if (isTurnStartSuppressed(state)) {
+        return [];
+      }
+      const deltas = withMirror(state, [{ kind: "turn.open" }]);
+      state.continuationBlocked = true;
+      const hookBlock = claudePromptBlockedByHookOutcomeSchema.safeParse(
+        blockingInformationalMessage.data.prompt_submit_outcome,
+      );
+      deltas.push({
+        kind: "provider.error",
+        message: "Provider error",
+        detail: hookBlock.success
+          ? `Prompt blocked by a UserPromptSubmit hook: ${hookBlock.data.reason}`
+          : blockingInformationalMessage.data.content,
+      });
+      return deltas;
+    }
+
     const apiRetryMessage = claudeApiRetryMessageSchema.safeParse(event);
     if (apiRetryMessage.success) {
       const errorInfo = buildClaudeProviderErrorInfo({
@@ -739,12 +718,9 @@ export function createClaudeDeltaTranslator() {
         willRetry: true,
         ...(errorInfo === null ? {} : { errorInfo }),
       };
-      // A retry notice during a suppressed late drain stays a thread-scoped
-      // diagnostic instead of manufacturing a turn (#1623).
       if (isTurnStartSuppressed(state)) {
         return [{ ...retryError, threadScoped: true }];
       }
-      // Opens a turn when none is open, exactly like the old ensureTurnStarted.
       return withMirror(state, [{ kind: "turn.open" }, retryError]);
     }
 
@@ -766,9 +742,6 @@ export function createClaudeDeltaTranslator() {
       return deltas;
     }
     if (statusMessage.success) {
-      // Any non-compacting status (null = cleared) ends an open compaction;
-      // without this the contextCompaction item dangles as pending forever.
-      // Guarded by segment: a stale entry never completes under a later turn.
       const openCompaction = state.openCompaction;
       state.openCompaction = undefined;
       if (
@@ -792,8 +765,7 @@ export function createClaudeDeltaTranslator() {
     const compactBoundaryMessage =
       claudeCompactBoundarySystemMessageSchema.safeParse(event);
     if (compactBoundaryMessage.success) {
-      // Attaches to the current-or-last turn; with no turn ever opened the
-      // assembler surfaces the fallback exactly as the old unexpected path.
+      state.latestRequestContextTokens = undefined;
       return [
         {
           kind: "context.compacted",
@@ -866,6 +838,7 @@ export function createClaudeDeltaTranslator() {
       event,
       tasks: state.tasksById,
       turnStartSuppressed: isTurnStartSuppressed(state),
+      hasForwardedToolUse: (toolUseId) => state.startedTools.has(toolUseId),
     });
     if (taskDeltas !== null) {
       return withMirror(state, taskDeltas);
@@ -874,11 +847,6 @@ export function createClaudeDeltaTranslator() {
     return [];
   }
 
-  /**
-   * Dedup scope mirrors the old getCurrentOrLastTurnId comparison: the
-   * fallback recorded in a segment suppresses duplicates until a NEW turn
-   * opens, even after the segment's turn closed.
-   */
   function isDuplicateClaudeModelFallback(
     state: ClaudeThreadDialectState,
     transition: ClaudeModelFallbackTransition,
@@ -895,7 +863,6 @@ export function createClaudeDeltaTranslator() {
     state: ClaudeThreadDialectState,
     transition: ClaudeModelFallbackTransition,
   ): void {
-    // The old translator recorded the dedup key only when some turn existed.
     if (state.mirror.segment === 0) {
       return;
     }
@@ -912,8 +879,6 @@ export function createClaudeDeltaTranslator() {
       return unexpectedSdkEventDeltas(event, context);
     }
     const message = parsedMessage.data;
-    // Late assistant drain (sidechain or root) after a terminal failure must
-    // not manufacture an unaccepted provider-only turn (#1623).
     if (isTurnStartSuppressed(state)) {
       return [];
     }
@@ -921,14 +886,9 @@ export function createClaudeDeltaTranslator() {
     const parentRefField = parentToolCallId
       ? { parentRef: parentToolCallId }
       : {};
-    // Sidechain assistant messages belong to subagents/tools, not the root
-    // conversation lineage that thread/fork can retain through.
     const providerCheckpointId =
       parentToolCallId === undefined ? message.uuid : undefined;
 
-    // Claude sends this model transition before it begins streaming from the
-    // fallback model. Its richer system/model_* duplicate arrives only after
-    // the response, so emit now and deduplicate that later event.
     const fallbackTransition =
       extractClaudeFallbackOnlyAssistantMessage(message);
     if (fallbackTransition !== null) {
@@ -950,7 +910,7 @@ export function createClaudeDeltaTranslator() {
     }
 
     if (isClaudeNoResponseRequestedSyntheticMessage(message)) {
-      if (!state.mirror.turnOpen && state.mirror.pendingInputs === 0) {
+      if (!state.mirror.turnOpen) {
         return [];
       }
       const deltas = withMirror(state, [{ kind: "turn.open" }]);
@@ -958,7 +918,7 @@ export function createClaudeDeltaTranslator() {
         state.latestProviderCheckpointId = providerCheckpointId;
       }
       if (hasCompletionBlockingClaudeTasks(state.tasksById)) {
-        return deltas;
+        return [...deltas, ...holdTurnForBackgroundWork(state)];
       }
       deltas.push(
         ...withMirror(state, [
@@ -978,22 +938,26 @@ export function createClaudeDeltaTranslator() {
     if (providerCheckpointId !== undefined) {
       state.latestProviderCheckpointId = providerCheckpointId;
     }
-    const requestContextTokens = extractClaudeRequestContextTokens(message);
-    if (requestContextTokens !== null) {
-      state.latestRequestContextTokens = requestContextTokens;
+    if (parentToolCallId === undefined) {
+      const requestContextTokens = extractClaudeRequestContextTokens(message);
+      if (requestContextTokens !== null) {
+        state.latestRequestContextTokens = requestContextTokens;
+        deltas.push({
+          kind: "contextWindow",
+          used: requestContextTokens,
+          size: state.selectedModelContextWindow,
+          estimated: true,
+          attach: "open",
+        });
+      }
     }
 
-    for (const thinkingBlock of extractThinkingBlocks(message)) {
-      // Provider-final reasoning text: settles the streamed reasoning item
-      // under the (parentRef, contentIndex) stream key, or mints one fresh.
+    for (const thinking of extractThinkingBlocks(message)) {
       deltas.push({
         kind: "item.textClose",
-        key: {
-          channel: thinkingStreamChannel(thinkingBlock.contentIndex),
-          ...parentRefField,
-        },
+        key: { channel: THINKING_STREAM_KEY, ...parentRefField },
         channel: "reasoningText",
-        text: thinkingBlock.text,
+        text: thinking,
       });
     }
 
@@ -1013,17 +977,30 @@ export function createClaudeDeltaTranslator() {
         toolUseId: toolUse.id,
         input: toolUse.input,
         injectedTools: injectedToolsByName,
+        sandboxEnabled,
+        commandDescriptionsEnabled,
       });
       state.startedTools.set(toolUse.id, classified);
-      deltas.push({
+      deltas.push(...releaseHeldSkillOpen(state, undefined));
+      if (imageReadPath(classified.shape) !== null) {
+        state.deferredImageReads.add(toolUse.id);
+        continue;
+      }
+      const open: Extract<ThreadDelta, { kind: "item.open" }> = {
         kind: "item.open",
         key: { providerItemId: toolUse.id, ...parentRefField },
         item: classified.shape,
         presentation: classified.presentation,
-      });
+      };
+      if (
+        classified.shape.type === "tool" &&
+        classified.shape.tool === "Skill"
+      ) {
+        state.heldSkillOpen = { toolUseId: toolUse.id, open };
+      } else {
+        deltas.push(open);
+      }
       if (classified.planSteps !== undefined) {
-        // TodoWrite carries the whole plan in its arguments: the snapshot
-        // settles beside the (collapsed) call row as soon as the call opens.
         deltas.push(
           planStepsSnapshotDelta(classified.planSteps, parentRefField),
         );
@@ -1056,12 +1033,9 @@ export function createClaudeDeltaTranslator() {
       deltas.push({ kind: "turn.open" });
       deltas.push({
         kind: "item.textDelta",
-        key: {
-          channel: thinkingStreamChannel(reasoningDelta.contentIndex),
-          ...parentRefField,
-        },
+        key: { channel: THINKING_STREAM_KEY, ...parentRefField },
         channel: "reasoningText",
-        text: reasoningDelta.delta,
+        text: reasoningDelta,
       });
     }
 
@@ -1072,7 +1046,7 @@ export function createClaudeDeltaTranslator() {
         kind: "item.textDelta",
         key: { channel: ASSISTANT_STREAM_KEY, ...parentRefField },
         channel: "agentMessage",
-        text: textDelta.delta,
+        text: textDelta,
       });
     }
 
@@ -1090,22 +1064,29 @@ export function createClaudeDeltaTranslator() {
     }
     const toolResults = extractToolResults(parsedMessage.data);
     if (toolResults.length === 0) {
+      const message = parsedMessage.data;
+      if (message.uuid !== undefined) {
+        consumePrompt(state, message.uuid);
+      }
+      if (
+        message.uuid === undefined ||
+        message.isSynthetic === true ||
+        message.parent_tool_use_id != null ||
+        context?.parentToolCallId !== undefined ||
+        !state.mirror.turnOpen
+      ) {
+        return [];
+      }
+      state.latestProviderCheckpointId ??= message.uuid;
       return [];
     }
     if (!state.mirror.turnOpen) {
-      // The turnless-result downgrade: a late tool result after the turn
-      // settled surfaces as one thread-scoped provider/unhandled.
       return unexpectedSdkEventDeltas(event, context);
     }
     const parentToolCallId = context?.parentToolCallId;
     const parentRefField = parentToolCallId
       ? { parentRef: parentToolCallId }
       : {};
-    // The SDK puts the tool's structured result on the user-message envelope
-    // (`tool_use_result`), one message per result. The task-list tools are
-    // the only ones whose structured form the bridge reads — for the plan
-    // fold: the created task's id, a patch's success flag, a listing's
-    // tasks. The item itself carries the text result like any tool.
     const envelopeToolUseResult =
       toolResults.length === 1
         ? (toOptionalRecord(parsedMessage.data)?.tool_use_result ?? undefined)
@@ -1125,17 +1106,45 @@ export function createClaudeDeltaTranslator() {
         : extractResultText(result.content);
       const resultToolName =
         startedShape?.type === "tool" ? startedShape.tool : result.toolName;
-      const base = started ?? classifyClaudeToolResultFallback(result.toolName);
+      const fallback =
+        started ??
+        classifyClaudeToolResultFallback(result.toolName, sessionCwd);
+      const deferredImageRead = state.deferredImageReads.delete(
+        result.toolUseId,
+      );
+      const viewedImagePath =
+        deferredImageRead && !result.isError && hasImageContent(result.content)
+          ? imageReadPath(fallback.shape)
+          : null;
+      const base =
+        viewedImagePath === null
+          ? fallback
+          : {
+              shape: { type: "imageView" as const, path: viewedImagePath },
+              presentation: undefined,
+            };
+      const key = { providerItemId: result.toolUseId, ...parentRefField };
+      if (deferredImageRead) {
+        deltas.push({
+          kind: "item.open",
+          key,
+          item: base.shape,
+          presentation: base.presentation,
+        });
+      }
       const status = result.isError ? "failed" : "completed";
       deltas.push({
         kind: "item.close",
-        key: { providerItemId: result.toolUseId, ...parentRefField },
+        key,
         status,
-        ...terminalCloseFields(base.shape, outputText, result.isError),
+        ...terminalCloseFields(
+          base.shape,
+          outputText,
+          extractClaudeCommandExitCode(result),
+        ),
         item: terminalToolShape(base.shape, outputText),
         presentation: base.presentation,
       });
-      // A settled task-list call re-emits the folded list as a plan snapshot.
       if (resultToolName !== undefined) {
         const planSteps = foldClaudeTaskToolResult({
           state: state.taskPlan,
@@ -1152,6 +1161,44 @@ export function createClaudeDeltaTranslator() {
     return deltas;
   }
 
+  function consumePrompt(
+    state: ClaudeThreadDialectState,
+    promptId: string,
+  ): void {
+    if (state.unconsumedPromptIds.delete(promptId)) {
+      state.promptConsumedSinceResult = true;
+    }
+  }
+
+  function hasQueuedPromptAfterResult(
+    state: ClaudeThreadDialectState,
+    message: ClaudeResultMessage,
+  ): boolean {
+    if (!isHumanOriginResult(message)) {
+      return (
+        state.promptConsumptionReported && state.unconsumedPromptIds.size > 0
+      );
+    }
+    const consumedPromptIds = message.user_message_uuids;
+    if (consumedPromptIds === undefined) {
+      state.unconsumedPromptIds.clear();
+      state.promptConsumedSinceResult = false;
+      return false;
+    }
+    state.promptConsumptionReported = true;
+    for (const promptId of consumedPromptIds) {
+      consumePrompt(state, promptId);
+    }
+    if (!state.promptConsumedSinceResult) {
+      const oldest = state.unconsumedPromptIds.values().next();
+      if (!oldest.done) {
+        state.unconsumedPromptIds.delete(oldest.value);
+      }
+    }
+    state.promptConsumedSinceResult = false;
+    return state.unconsumedPromptIds.size > 0;
+  }
+
   function translateResultMessage(
     event: unknown,
     state: ClaudeThreadDialectState,
@@ -1162,22 +1209,13 @@ export function createClaudeDeltaTranslator() {
       return unexpectedSdkEventDeltas(event, context);
     }
     const message = parsedMessage.data;
-    // The terminal-turn rule: the result owns the open turn, or a human result
-    // claims one proven by pending accepted input. On resume, Claude can drain
-    // a recovered task notification immediately before the queued human
-    // prompt. Its result belongs to a provider-owned root segment and must not
-    // steal that prompt's pending input. The SDK defines absent origin as
-    // human, preserving local zero-work commands such as /clear.
-    const resultCanClaimPendingInput =
-      message.origin === undefined || message.origin.kind === "human";
+    const promptQueued = hasQueuedPromptAfterResult(state, message);
     if (
-      !state.mirror.turnOpen &&
-      (state.mirror.pendingInputs === 0 || !resultCanClaimPendingInput)
+      !state.mirror.turnOpen ||
+      (!state.mirror.responseStarted && !isHumanOriginResult(message))
     ) {
       return [];
     }
-    // Claiming through pending input opens the turn first (clearing the
-    // per-segment latches), exactly like resolveProviderTerminalTurn did.
     const deltas = withMirror(state, [{ kind: "turn.open" }]);
 
     const contextWindowUsage = extractClaudeContextWindowUsage({
@@ -1206,11 +1244,16 @@ export function createClaudeDeltaTranslator() {
         state.cumulativeTokens,
         tokenUsage.last,
       );
+      state.promptCacheTtlMs =
+        tokenUsage.promptCacheTtlMs ?? state.promptCacheTtlMs;
       deltas.push({
         kind: "usage",
         total: state.cumulativeTokens,
         last: tokenUsage.last,
         modelContextWindow: tokenUsage.modelContextWindow,
+        ...(state.promptCacheTtlMs === undefined
+          ? {}
+          : { promptCacheTtlMs: state.promptCacheTtlMs }),
       });
     }
 
@@ -1220,8 +1263,11 @@ export function createClaudeDeltaTranslator() {
         ? state.armedHardRateLimitRejection
         : undefined;
     const resultFailed = isClaudeResultFailure(message);
-    const failed = resultFailed || pendingHardRateLimitRejection !== undefined;
-    if (failed) {
+    const failed =
+      resultFailed ||
+      pendingHardRateLimitRejection !== undefined ||
+      state.continuationBlocked;
+    if (resultFailed || pendingHardRateLimitRejection !== undefined) {
       const resultErrorInfo = buildClaudeProviderErrorInfo({
         httpStatusCode: message.api_error_status,
         resultSubtype: message.subtype,
@@ -1245,16 +1291,12 @@ export function createClaudeDeltaTranslator() {
       });
     }
     state.armedHardRateLimitRejection = undefined;
-    // Claude emits a successful result at the end of each SDK loop segment.
-    // Background agents notify the CLI when they settle, which reinvokes the
-    // parent model. WITHHOLD the boundary so the logical bb turn stays open
-    // across those segments; failures still close immediately.
-    if (!failed && hasCompletionBlockingClaudeTasks(state.tasksById)) {
+    if (promptQueued) {
       return deltas;
     }
-    // Arm the late-drain suppression on terminal failure; a completed turn
-    // clears it (#1623). The flag is read only after the boundary closes the
-    // mirror's turn.
+    if (!failed && hasCompletionBlockingClaudeTasks(state.tasksById)) {
+      return [...deltas, ...holdTurnForBackgroundWork(state)];
+    }
     state.suppressUnacceptedTurnStart = failed;
     deltas.push(
       ...withMirror(state, [
@@ -1287,19 +1329,13 @@ export function createClaudeDeltaTranslator() {
         state.mirror.turnOpen &&
         state.armedHardRateLimitRejection?.segment === state.mirror.segment
       ) {
-        // The provider reversed the rejection: the eventual result must not
-        // be reclassified as rate-limited.
         state.armedHardRateLimitRejection = undefined;
       }
       return [{ kind: "provider.rateLimits", rateLimits }];
     }
-    // During a suppressed late drain the rate-limit snapshot still surfaces,
-    // but no turn opens and no rejection is armed (#1623).
     if (isTurnStartSuppressed(state)) {
       return [{ kind: "provider.rateLimits", rateLimits }];
     }
-    // Armed hard rejection: the terminal error is deferred onto the result so
-    // exactly one error lands inside the failed turn (#1408).
     const deltas = withMirror(state, [{ kind: "turn.open" }]);
     deltas.push({ kind: "provider.rateLimits", rateLimits });
     state.armedHardRateLimitRejection = {
@@ -1318,8 +1354,32 @@ export function createClaudeDeltaTranslator() {
       return [];
     }
     const state = stateFor(context);
+    const resumed = resumeMainRun(state, messageType.data.type, context);
+    if (messageType.data.type === "stream_event") {
+      const deltas = translateStreamEvent(event, state, context);
+      return deltas.length === 0
+        ? resumed
+        : [...resumed, ...releaseHeldSkillOpen(state, event), ...deltas];
+    }
+    return [
+      ...resumed,
+      ...releaseHeldSkillOpen(state, event),
+      ...translateSdkMessageOfType(
+        event,
+        messageType.data.type,
+        state,
+        context,
+      ),
+    ];
+  }
 
-    switch (messageType.data.type) {
+  function translateSdkMessageOfType(
+    event: unknown,
+    type: Exclude<ClaudeSdkMessageType, "stream_event">,
+    state: ClaudeThreadDialectState,
+    context: ClaudeDeltaTranslationContext | undefined,
+  ): ThreadDelta[] {
+    switch (type) {
       case "conversation_reset": {
         const parsedMessage =
           claudeConversationResetMessageSchema.safeParse(event);
@@ -1343,8 +1403,6 @@ export function createClaudeDeltaTranslator() {
       }
       case "assistant":
         return translateAssistantMessage(event, state, context);
-      case "stream_event":
-        return translateStreamEvent(event, state, context);
       case "user":
         return translateUserMessage(event, state, context);
       case "result":
@@ -1353,8 +1411,6 @@ export function createClaudeDeltaTranslator() {
         return translateRateLimitEvent(event, state, context);
     }
   }
-
-  // -- envelope dispatch ------------------------------------------------------
 
   function translate(
     event: ProviderRuntimeEvent | unknown,
@@ -1396,8 +1452,6 @@ export function createClaudeDeltaTranslator() {
     if (errorEnvelope.success) {
       const detail = errorEnvelope.data.params?.message ?? "unknown error";
       if (!context?.threadId) {
-        // No thread to settle: a thread-scoped diagnostic, exactly like the
-        // old registry-less buildErrorEvents path.
         return [
           {
             kind: "provider.error",
@@ -1408,23 +1462,28 @@ export function createClaudeDeltaTranslator() {
         ];
       }
       const state = stateFor(context);
-      // A bridge error draining after a terminal failure settles nothing new;
-      // it must not fail a turn nobody opened (#1623).
       if (isTurnStartSuppressed(state)) {
         return [];
       }
-      // The old buildErrorEvents opened a turn unconditionally and failed it;
-      // the bridge gates this on an open translator turn, so in practice the
-      // fabrication only reproduces the old translator-level behavior.
-      return withMirror(state, [
-        { kind: "turn.open" },
-        {
-          kind: "provider.error",
-          message: "Provider error",
-          detail,
-          settlesTurn: true,
-        },
-      ]);
+      const deltas = withMirror(state, [{ kind: "turn.open" }]);
+      return [
+        ...deltas,
+        ...releaseHeldSkillOpen(state, undefined),
+        ...withMirror(state, [
+          {
+            kind: "provider.error",
+            message: "Provider error",
+            detail,
+          },
+          {
+            kind: "turn.boundary",
+            status: "failed",
+            ...(state.latestProviderCheckpointId !== undefined
+              ? { providerCheckpointId: state.latestProviderCheckpointId }
+              : {}),
+          },
+        ]),
+      ];
     }
 
     const envelope = jsonRpcEnvelopeSchema.safeParse(event);
@@ -1442,32 +1501,23 @@ export function createClaudeDeltaTranslator() {
     return translateSdkMessage(event, context);
   }
 
-  // -- bridge-facing command-plane hooks --------------------------------------
-
-  /**
-   * The bridge confirmed the provider consumed a turn input. Returns the
-   * `input.accepted` delta and keeps the mirror's pending-input count in step
-   * with the assembler's queue.
-   */
   function acceptInput(
     threadId: string,
     clientRequestId: ClientTurnRequestId,
   ): ThreadDelta[] {
     const state = stateFor({ threadId });
-    // A real accepted input ends the post-failure drain window (#1623).
     state.suppressUnacceptedTurnStart = false;
-    return withMirror(state, [{ kind: "input.accepted", clientRequestId }]);
+    mirrorOpenTurn(state);
+    return [{ kind: "turn.open" }, { kind: "input.accepted", clientRequestId }];
   }
 
-  /**
-   * Session-death settlement (interrupt, replacement, stream end): the open
-   * turn settles as interrupted FIRST, then the background-task map drains
-   * into explicit closes with last-known-finished-else-stopped statuses —
-   * today's exact event order. Opaque tasks die silently with the session.
-   */
+  function trackPushedPrompt(threadId: string, promptId: string): void {
+    stateFor({ threadId }).unconsumedPromptIds.add(promptId);
+  }
+
   function buildSessionSettlementDeltas(threadId: string): ThreadDelta[] {
     const state = stateFor({ threadId });
-    const deltas: ThreadDelta[] = [];
+    const deltas = releaseHeldSkillOpen(state, undefined);
     if (state.mirror.turnOpen) {
       deltas.push(...withMirror(state, [{ kind: "session.ended" }]));
     }
@@ -1477,17 +1527,19 @@ export function createClaudeDeltaTranslator() {
     return deltas;
   }
 
-  /** Whether the mirror believes a bb turn is open for the thread. */
+  function buildBackgroundTaskSettlementDeltas(
+    threadId: string,
+  ): ThreadDelta[] {
+    const state = statesByThreadId.get(threadId);
+    return state === undefined
+      ? []
+      : buildInterruptedClaudeTaskDeltas({ tasks: state.tasksById });
+  }
+
   function hasOpenTurn(threadId: string): boolean {
     return statesByThreadId.get(threadId)?.mirror.turnOpen === true;
   }
 
-  /**
-   * Seed the context-window fallback from the selected model. Claude reports
-   * `modelUsage.contextWindow` on some results and omits it on others; when
-   * missing, capacity falls back to what the model id implies (notably the 1M
-   * `[1m]` aliases). Called at session construction and live model changes.
-   */
   function setClaudeModelContextWindowHint(
     threadId: string,
     model: string,
@@ -1496,12 +1548,39 @@ export function createClaudeDeltaTranslator() {
       resolveClaudeModelContextWindowHint(model);
   }
 
+  function setClaudeReportedContextWindow(
+    threadId: string,
+    size: number,
+  ): ThreadDelta[] {
+    const state = stateFor({ threadId });
+    state.selectedModelContextWindow = size;
+    if (state.latestRequestContextTokens === undefined) return [];
+    return [
+      {
+        kind: "contextWindow",
+        used: state.latestRequestContextTokens,
+        size,
+        estimated: true,
+        attach: "currentOrLast",
+      },
+    ];
+  }
+
   return {
     acceptInput,
+    trackPushedPrompt,
+    buildBackgroundTaskSettlementDeltas,
     buildSessionSettlementDeltas,
     configureInjectedTools,
+    configureSandbox: (enabled: boolean) => {
+      sandboxEnabled = enabled;
+    },
+    configureCommandDescriptions: (enabled: boolean) => {
+      commandDescriptionsEnabled = enabled;
+    },
     hasOpenTurn,
     setClaudeModelContextWindowHint,
+    setClaudeReportedContextWindow,
     translate,
   };
 }

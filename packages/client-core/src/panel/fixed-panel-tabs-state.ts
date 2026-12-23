@@ -1,7 +1,10 @@
+import { CORE_PLUGIN_ID, GIT_PLUGIN_ID } from "@bb/domain";
 import { z } from "zod";
 import {
   BB_DESKTOP_BROWSER_MAX_TITLE_LENGTH,
   BB_DESKTOP_BROWSER_MAX_URL_LENGTH,
+  bbDesktopBrowserTargetSchema,
+  type BbDesktopBrowserTarget,
 } from "@bb/desktop-contract";
 import {
   terminalCreateTargetSchema,
@@ -27,6 +30,9 @@ export const FIXED_PANEL_TABS_IDLE_EXPIRY_MS = 14 * 24 * 60 * 60 * 1000;
 const SECONDARY_PANEL_TAB_ID_ENVIRONMENT_NONE = "none";
 const THREAD_INFO_TAB_ID = "thread-info:thread-info:none";
 const GIT_DIFF_TAB_ID = "git-diff:git-diff:none";
+const LEGACY_CORE_PLUGIN_ID = "core";
+const CORE_GIT_DIFF_TAB_ID = "plugin-fixed:core:diff";
+const LEGACY_CORE_THREAD_INFO_TAB_ID = "plugin-fixed:core:info";
 const NEW_TAB_TAB_ID = "new-tab:new-tab:none";
 
 const environmentFilePreviewSourceSchema: z.ZodType<EnvironmentFilePreviewSource> =
@@ -67,6 +73,14 @@ const gitDiffFixedPanelTabSchema = z
   .object({
     id: z.string().min(1),
     kind: z.literal("git-diff"),
+  })
+  .strict();
+const pluginFixedPanelTabSchema = z
+  .object({
+    id: z.string().min(1),
+    kind: z.literal("plugin-fixed"),
+    pluginId: z.string().min(1),
+    tabId: z.string().min(1),
   })
   .strict();
 const pluginPageFixedPanelTabSchema = z
@@ -112,11 +126,21 @@ const threadStorageFilePreviewFixedPanelTabSchema = z
     threadId: z.string().min(1).nullable().default(null),
   })
   .strict();
+const attachmentFilePreviewFixedPanelTabSchema = z
+  .object({
+    id: z.string().min(1),
+    kind: z.literal("attachment-file-preview"),
+    name: z.string().min(1),
+    path: z.string().min(1),
+    projectId: z.string().min(1),
+  })
+  .strict();
 const browserFixedPanelTabSchema = z
   .object({
     environmentId: z.string().min(1).nullable().default(null),
     id: z.string().min(1),
     kind: z.literal("browser"),
+    desktopTarget: bbDesktopBrowserTargetSchema.optional(),
     title: z
       .string()
       .min(1)
@@ -136,8 +160,6 @@ const terminalFixedPanelTabSchema = z
     id: z.string().min(1),
     kind: z.literal("terminal"),
     terminalId: z.string().min(1),
-    // Nav-panel right panels can host terminals from an explicit target. The
-    // field is absent on thread/root-compose tabs, whose surface owns it.
     target: terminalCreateTargetSchema.optional(),
   })
   .strict();
@@ -152,23 +174,29 @@ const pluginPanelFixedPanelTabSchema = z
     title: z.string().min(1),
   })
   .strict();
+const pluginDetailFixedPanelTabSchema = z
+  .object({
+    detailKey: z.string().min(1),
+    id: z.string().min(1),
+    kind: z.literal("plugin-detail"),
+    title: z.string().min(1),
+  })
+  .strict();
 const secondaryFixedPanelTabSchema = z.union([
   threadInfoFixedPanelTabSchema,
   gitDiffFixedPanelTabSchema,
+  pluginFixedPanelTabSchema,
   pluginPageFixedPanelTabSchema,
   pluginPanelFixedPanelTabSchema,
+  pluginDetailFixedPanelTabSchema,
   workspaceFilePreviewFixedPanelTabSchema,
   hostFilePreviewFixedPanelTabSchema,
   threadStorageFilePreviewFixedPanelTabSchema,
+  attachmentFilePreviewFixedPanelTabSchema,
   browserFixedPanelTabSchema,
   newTabFixedPanelTabSchema,
   terminalFixedPanelTabSchema,
 ]);
-/**
- * The native side chat is gone, but persisted panel state can still hold its
- * tabs. Drop them at the parse boundary so old state loads and the removed
- * tabs simply disappear from the strip.
- */
 const secondaryFixedPanelTabsSchema = z.preprocess(
   (value) =>
     Array.isArray(value)
@@ -208,6 +236,13 @@ interface GitDiffFixedPanelTab {
   kind: "git-diff";
 }
 
+export interface PluginFixedPanelTab {
+  id: string;
+  kind: "plugin-fixed";
+  pluginId: string;
+  tabId: string;
+}
+
 export interface PluginPageFixedPanelTab {
   fixedTabId: string;
   id: string;
@@ -219,20 +254,18 @@ export interface PluginPageFixedPanelTab {
 export type FixedPanelViewTab =
   | ThreadInfoFixedPanelTab
   | GitDiffFixedPanelTab
-  | PluginPageFixedPanelTab;
+  | PluginPageFixedPanelTab
+  | PluginFixedPanelTab;
 
-/**
- * A panel tab opened by a plugin `threadPanelAction` (plugin design §5.2) —
- * a closable file-strip tab like a terminal, not a fixed view.
- * `paramsJson` is the JSON-serialized `openPanel` params (null = none); it
- * is part of the tab identity, so the same action can hold several tabs
- * with different params while identical re-opens focus the existing one.
- * If the plugin/action is gone on restore the content degrades to a
- * placeholder.
- */
+export interface PluginDetailFixedPanelTab {
+  detailKey: string;
+  id: string;
+  kind: "plugin-detail";
+  title: string;
+}
+
 export interface PluginPanelFixedPanelTab {
   actionId: string;
-  /** Present only when this plugin panel diverted a native file preview. */
   fileOpenerOwner?: ThreadTabFileOpenerOwner;
   id: string;
   kind: "plugin-panel";
@@ -272,15 +305,16 @@ export interface ThreadStorageFilePreviewFixedPanelTab {
   threadId: string | null;
 }
 
-/**
- * A web browser tab hosted by a native Electron `WebContentsView` (desktop
- * only). `url` is the last-loaded page (empty string = the new-tab screen) and
- * `title` is the last title pushed from the view, so the tab pill keeps its
- * label while inactive and across reloads. Favicons are intentionally not
- * persisted/rendered (untrusted remote URL); the pill shows a generic globe.
- * Live loading state is not persisted — it is held by the active tab's chrome.
- */
+export interface AttachmentFilePreviewFixedPanelTab {
+  id: string;
+  kind: "attachment-file-preview";
+  name: string;
+  path: string;
+  projectId: string;
+}
+
 export interface BrowserFixedPanelTab {
+  desktopTarget?: BbDesktopBrowserTarget;
   environmentId: string | null;
   id: string;
   kind: "browser";
@@ -304,27 +338,27 @@ export type SecondaryFixedPanelTab =
   | ThreadInfoFixedPanelTab
   | GitDiffFixedPanelTab
   | PluginPageFixedPanelTab
+  | PluginFixedPanelTab
   | PluginPanelFixedPanelTab
+  | PluginDetailFixedPanelTab
   | WorkspaceFilePreviewFixedPanelTab
   | HostFilePreviewFixedPanelTab
   | ThreadStorageFilePreviewFixedPanelTab
+  | AttachmentFilePreviewFixedPanelTab
   | BrowserFixedPanelTab
   | NewTabFixedPanelTab
   | TerminalFixedPanelTab;
 
-/**
- * The subset of secondary-panel tabs rendered as closable file tabs in the tab
- * strip. Excludes thread-info and git-diff, which are fixed views toggled
- * separately rather than ordered alongside opened files.
- */
 export type SecondaryFileFixedPanelTab =
   | WorkspaceFilePreviewFixedPanelTab
   | HostFilePreviewFixedPanelTab
   | ThreadStorageFilePreviewFixedPanelTab
+  | AttachmentFilePreviewFixedPanelTab
   | BrowserFixedPanelTab
   | NewTabFixedPanelTab
   | TerminalFixedPanelTab
-  | PluginPanelFixedPanelTab;
+  | PluginPanelFixedPanelTab
+  | PluginDetailFixedPanelTab;
 
 export type FixedPanelTab = SecondaryFixedPanelTab;
 
@@ -335,6 +369,7 @@ interface FixedPanelTabGroupState {
 
 interface FixedSecondaryPanelTabGroupState extends FixedPanelTabGroupState {
   isOpen: boolean;
+  previousActiveTabId?: string;
 }
 
 export interface FixedPanelTabsState {
@@ -391,6 +426,12 @@ interface CreateThreadStorageFilePreviewFixedPanelTabArgs {
   threadId: string;
 }
 
+interface CreateAttachmentFilePreviewFixedPanelTabArgs {
+  name: string;
+  path: string;
+  projectId: string;
+}
+
 interface CreateHostFilePreviewFixedPanelTabArgs {
   environmentId: string | null;
   hostId?: string | null;
@@ -407,6 +448,11 @@ interface CreateWorkspaceFilePreviewFixedPanelTabArgs {
 interface CreateTerminalFixedPanelTabArgs {
   terminalId: string;
   target?: TerminalCreateTarget;
+}
+
+interface CreatePluginDetailFixedPanelTabArgs {
+  detailKey: string;
+  title: string;
 }
 
 interface CreatePluginPanelFixedPanelTabArgs {
@@ -527,17 +573,72 @@ function buildThreadStorageFilePreviewTabId({
   });
 }
 
-export function createThreadInfoFixedPanelTab(): ThreadInfoFixedPanelTab {
-  return {
-    id: THREAD_INFO_TAB_ID,
-    kind: "thread-info",
-  };
+function buildAttachmentFilePreviewTabId({
+  path,
+  projectId,
+}: Omit<CreateAttachmentFilePreviewFixedPanelTabArgs, "name">): string {
+  return buildFixedPanelTabId({
+    environmentId: `project:${projectId}`,
+    kind: "attachment-file-preview",
+    path,
+  });
 }
 
-export function createGitDiffFixedPanelTab(): GitDiffFixedPanelTab {
+export function createThreadInfoFixedPanelTab(): PluginFixedPanelTab {
+  return createPluginFixedPanelTab({ pluginId: CORE_PLUGIN_ID, tabId: "info" });
+}
+
+export function createGitDiffFixedPanelTab(): PluginFixedPanelTab {
+  return createPluginFixedPanelTab({
+    pluginId: GIT_PLUGIN_ID,
+    tabId: "diff",
+  });
+}
+
+export function migrateLegacyFixedPanelTabId(id: string): string {
+  if (id === THREAD_INFO_TAB_ID || id === LEGACY_CORE_THREAD_INFO_TAB_ID) {
+    return createThreadInfoFixedPanelTab().id;
+  }
+  if (id === GIT_DIFF_TAB_ID || id === CORE_GIT_DIFF_TAB_ID) {
+    return createGitDiffFixedPanelTab().id;
+  }
+  return id;
+}
+
+export function migrateLegacyFixedPanelTab<Tab extends FixedPanelTab>(
+  tab: Tab,
+): Tab | PluginFixedPanelTab {
+  if (
+    tab.kind === "thread-info" ||
+    (tab.kind === "plugin-fixed" &&
+      tab.pluginId === LEGACY_CORE_PLUGIN_ID &&
+      tab.tabId === "info")
+  ) {
+    return createThreadInfoFixedPanelTab();
+  }
+  if (
+    tab.kind === "git-diff" ||
+    (tab.kind === "plugin-fixed" &&
+      tab.pluginId === LEGACY_CORE_PLUGIN_ID &&
+      tab.tabId === "diff")
+  ) {
+    return createGitDiffFixedPanelTab();
+  }
+  return tab;
+}
+
+export function createPluginFixedPanelTab({
+  pluginId,
+  tabId,
+}: {
+  pluginId: string;
+  tabId: string;
+}): PluginFixedPanelTab {
   return {
-    id: GIT_DIFF_TAB_ID,
-    kind: "git-diff",
+    id: `plugin-fixed:${encodeURIComponent(pluginId)}:${encodeURIComponent(tabId)}`,
+    kind: "plugin-fixed",
+    pluginId,
+    tabId,
   };
 }
 
@@ -559,6 +660,22 @@ export function createPluginPageFixedPanelTab({
   };
 }
 
+export function createPluginDetailFixedPanelTab({
+  detailKey,
+  title,
+}: CreatePluginDetailFixedPanelTabArgs): PluginDetailFixedPanelTab {
+  return {
+    detailKey,
+    id: buildFixedPanelTabId({
+      environmentId: null,
+      kind: "plugin-detail",
+      path: detailKey,
+    }),
+    kind: "plugin-detail",
+    title,
+  };
+}
+
 export function createPluginPanelFixedPanelTab({
   actionId,
   paramsJson,
@@ -567,9 +684,6 @@ export function createPluginPanelFixedPanelTab({
 }: CreatePluginPanelFixedPanelTabArgs): PluginPanelFixedPanelTab {
   return {
     actionId,
-    // Params are part of the identity (title is not): re-opening the same
-    // action with the same params focuses the existing tab, different
-    // params open a sibling tab.
     id: buildFixedPanelTabId({
       environmentId: null,
       kind: "plugin-panel",
@@ -645,6 +759,20 @@ export function createThreadStorageFilePreviewFixedPanelTab({
   };
 }
 
+export function createAttachmentFilePreviewFixedPanelTab({
+  name,
+  path,
+  projectId,
+}: CreateAttachmentFilePreviewFixedPanelTabArgs): AttachmentFilePreviewFixedPanelTab {
+  return {
+    id: buildAttachmentFilePreviewTabId({ path, projectId }),
+    kind: "attachment-file-preview",
+    name,
+    path,
+    projectId,
+  };
+}
+
 export function createNewTabFixedPanelTab(): NewTabFixedPanelTab {
   return {
     id: NEW_TAB_TAB_ID,
@@ -652,12 +780,6 @@ export function createNewTabFixedPanelTab(): NewTabFixedPanelTab {
   };
 }
 
-/**
- * Runtime invariant shared by every fixed secondary-panel host: an open panel
- * always has an active tab. Keep a persisted active tab when it still exists,
- * fall back to the first surviving tab when it does not, and close the panel
- * when hydration leaves no tabs to show.
- */
 export function ensureOpenFixedPanelHasActiveTab(
   state: FixedPanelTabsState,
 ): FixedPanelTabsState {
@@ -709,22 +831,16 @@ export function createTerminalFixedPanelTab({
   };
 }
 
-function normalizeFixedPanelTabId(tab: FixedPanelTab): FixedPanelTab {
+function normalizeFixedPanelTab(legacyTab: FixedPanelTab): FixedPanelTab {
+  const tab = migrateLegacyFixedPanelTab(legacyTab);
   switch (tab.kind) {
     case "thread-info":
-      return tab.id === THREAD_INFO_TAB_ID
-        ? tab
-        : {
-            ...tab,
-            id: THREAD_INFO_TAB_ID,
-          };
     case "git-diff":
-      return tab.id === GIT_DIFF_TAB_ID
-        ? tab
-        : {
-            ...tab,
-            id: GIT_DIFF_TAB_ID,
-          };
+      return tab;
+    case "plugin-fixed": {
+      const id = createPluginFixedPanelTab(tab).id;
+      return tab.id === id ? tab : { ...tab, id };
+    }
     case "plugin-page-fixed": {
       const id = createPluginPageFixedPanelTab({
         fixedTabId: tab.fixedTabId,
@@ -757,7 +873,15 @@ function normalizeFixedPanelTabId(tab: FixedPanelTab): FixedPanelTab {
       });
       return tab.id === id ? tab : { ...tab, id };
     }
+    case "attachment-file-preview": {
+      const id = buildAttachmentFilePreviewTabId({
+        path: tab.path,
+        projectId: tab.projectId,
+      });
+      return tab.id === id ? tab : { ...tab, id };
+    }
     case "browser": {
+      if (tab.desktopTarget !== undefined) return tab;
       const idSegments = tab.id.split(":");
       const browserPath =
         idSegments.length === 3 && idSegments[0] === "browser"
@@ -794,6 +918,10 @@ function normalizeFixedPanelTabId(tab: FixedPanelTab): FixedPanelTab {
       });
       return tab.id === id ? tab : { ...tab, id };
     }
+    case "plugin-detail": {
+      const id = createPluginDetailFixedPanelTab(tab).id;
+      return tab.id === id ? tab : { ...tab, id };
+    }
   }
 }
 
@@ -808,7 +936,7 @@ function normalizeFixedPanelTabGroupState({
   const tabs: FixedPanelTab[] = [];
   let activeTabId: string | null = null;
   for (const tab of group.tabs) {
-    const normalizedTab = normalizeFixedPanelTabId(tab);
+    const normalizedTab = normalizeFixedPanelTab(tab);
     if (
       isTransientFixedPanelTab(normalizedTab) ||
       seenTabIds.has(normalizedTab.id)
@@ -855,10 +983,13 @@ function stripTransientFixedPanelTabForStorage(
       };
     case "thread-info":
     case "git-diff":
+    case "plugin-fixed":
     case "plugin-page-fixed":
+    case "attachment-file-preview":
     case "browser":
     case "new-tab":
     case "terminal":
+    case "plugin-detail":
       return tab;
     case "plugin-panel":
       return tab.fileOpenerOwner === undefined
@@ -960,11 +1091,6 @@ export function parseFixedPanelTabsState({
   }).state;
 }
 
-/**
- * Parses persisted panel state and says whether the stored entry is worth
- * keeping. Storage owners (web localStorage pruning) call this directly;
- * everything else goes through {@link parseFixedPanelTabsState}.
- */
 function parseFixedPanelTabsStateForStorage({
   initialValue,
   now,
@@ -1013,13 +1139,6 @@ function parseFixedPanelTabsStateForStorage({
   };
 }
 
-/**
- * Prune decision for one stored blob. The idle-expiry check reads only
- * `lastUsedAt` from the parsed JSON, so an expired blob (the common case in a
- * long-lived browser profile) is dropped without a full schema parse; only
- * blobs that are still fresh, or that carry no usable timestamp, go through
- * the schema.
- */
 export function shouldPruneStoredFixedPanelTabsState(
   storedValue: string | null,
   now: number,
@@ -1076,12 +1195,24 @@ export function areFixedPanelTabsEquivalent(
     case "git-diff":
     case "new-tab":
       return true;
+    case "plugin-fixed":
+      return (
+        b.kind === "plugin-fixed" &&
+        a.pluginId === b.pluginId &&
+        a.tabId === b.tabId
+      );
     case "plugin-page-fixed":
       return (
         b.kind === "plugin-page-fixed" &&
         a.pluginId === b.pluginId &&
         a.pageId === b.pageId &&
         a.fixedTabId === b.fixedTabId
+      );
+    case "plugin-detail":
+      return (
+        b.kind === "plugin-detail" &&
+        a.detailKey === b.detailKey &&
+        a.title === b.title
       );
     case "plugin-panel":
       return (
@@ -1120,6 +1251,9 @@ export function areFixedPanelTabsEquivalent(
     case "browser":
       return (
         b.kind === "browser" &&
+        a.desktopTarget?.hostId === b.desktopTarget?.hostId &&
+        a.desktopTarget?.instanceId === b.desktopTarget?.instanceId &&
+        a.desktopTarget?.generation === b.desktopTarget?.generation &&
         a.environmentId === b.environmentId &&
         a.url === b.url &&
         a.title === b.title
@@ -1135,6 +1269,13 @@ export function areFixedPanelTabsEquivalent(
         }) &&
         a.path === b.path &&
         a.threadId === b.threadId
+      );
+    case "attachment-file-preview":
+      return (
+        b.kind === "attachment-file-preview" &&
+        a.name === b.name &&
+        a.path === b.path &&
+        a.projectId === b.projectId
       );
     case "terminal":
       return (

@@ -4,8 +4,9 @@ import {
   eq,
   gt,
   inArray,
+  isNotNull,
+  lt,
   lte,
-  notExists,
   notInArray,
   or,
 } from "drizzle-orm";
@@ -30,7 +31,6 @@ export interface PluginStateSnapshotRow {
   databasePath: string | null;
   statePath: string;
   secretsPath: string | null;
-  /** Null only for snapshots created before restart-safe rollback journals. */
   registrationPath: string | null;
   status:
     | "pending"
@@ -40,6 +40,7 @@ export interface PluginStateSnapshotRow {
     | "restored"
     | "failed";
   rollbackCandidateVersion: string | null;
+  rollbackCandidateLabel: string | null;
   rollbackSourceFingerprint: string | null;
   rollbackBbVersion: string | null;
   rollbackSdkVersion: string | null;
@@ -98,6 +99,7 @@ export function setPluginStateSnapshotRollbackPending(
   id: string,
   rollback: {
     candidateVersion: string;
+    candidateLabel: string;
     sourceFingerprint: string;
     bbVersion: string;
     sdkVersion: string;
@@ -111,6 +113,7 @@ export function setPluginStateSnapshotRollbackPending(
       .set({
         status: "rollback-pending",
         rollbackCandidateVersion: rollback.candidateVersion,
+        rollbackCandidateLabel: rollback.candidateLabel,
         rollbackSourceFingerprint: rollback.sourceFingerprint,
         rollbackBbVersion: rollback.bbVersion,
         rollbackSdkVersion: rollback.sdkVersion,
@@ -142,16 +145,24 @@ export function setPluginStateSnapshotStatus(
   );
 }
 
-export function listExpiredPluginStateSnapshots(
+export interface ListDiscardablePluginStateSnapshotsArgs {
+  createdBefore: number;
+  now: number;
+}
+
+export function listDiscardablePluginStateSnapshots(
   db: DbConnection,
-  now: number,
+  args: ListDiscardablePluginStateSnapshotsArgs,
 ): PluginStateSnapshotRow[] {
   return db
     .select()
     .from(pluginStateSnapshots)
     .where(
       and(
-        lte(pluginStateSnapshots.retainedUntil, now),
+        or(
+          lte(pluginStateSnapshots.retainedUntil, args.now),
+          lt(pluginStateSnapshots.createdAt, args.createdBefore),
+        ),
         notInArray(pluginStateSnapshots.status, [
           "rollback-pending",
           "restoring",
@@ -201,38 +212,48 @@ export function replacePluginSnapshotState(
 
 export function listGarbageCollectablePluginArtifacts(
   db: DbConnection,
-  args: { now: number; cutoff: number },
+  args: {
+    retention: { now: number; cutoff: number } | null;
+    pluginId: string | null;
+  },
 ): Array<typeof pluginArtifacts.$inferSelect> {
-  const activeArtifact = db
-    .select({ id: installedPlugins.id })
+  const activeArtifactIds = db
+    .select({ id: installedPlugins.activeArtifactId })
     .from(installedPlugins)
-    .where(eq(installedPlugins.activeArtifactId, pluginArtifacts.id));
-  const retainingSnapshot = db
-    .select({ id: pluginStateSnapshots.id })
+    .where(isNotNull(installedPlugins.activeArtifactId));
+  const pendingRollback = inArray(pluginStateSnapshots.status, [
+    "rollback-pending",
+    "restoring",
+  ]);
+  const retaining =
+    args.retention === null
+      ? pendingRollback
+      : or(
+          gt(pluginStateSnapshots.retainedUntil, args.retention.now),
+          pendingRollback,
+        );
+  const retainedFromArtifactIds = db
+    .select({ id: pluginStateSnapshots.fromArtifactId })
     .from(pluginStateSnapshots)
-    .where(
-      and(
-        or(
-          gt(pluginStateSnapshots.retainedUntil, args.now),
-          inArray(pluginStateSnapshots.status, [
-            "rollback-pending",
-            "restoring",
-          ]),
-        ),
-        or(
-          eq(pluginStateSnapshots.fromArtifactId, pluginArtifacts.id),
-          eq(pluginStateSnapshots.toArtifactId, pluginArtifacts.id),
-        ),
-      ),
-    );
+    .where(and(retaining, isNotNull(pluginStateSnapshots.fromArtifactId)));
+  const retainedToArtifactIds = db
+    .select({ id: pluginStateSnapshots.toArtifactId })
+    .from(pluginStateSnapshots)
+    .where(retaining);
   return db
     .select()
     .from(pluginArtifacts)
     .where(
       and(
-        lte(pluginArtifacts.updatedAt, args.cutoff),
-        notExists(activeArtifact),
-        notExists(retainingSnapshot),
+        args.retention === null
+          ? undefined
+          : lte(pluginArtifacts.updatedAt, args.retention.cutoff),
+        args.pluginId === null
+          ? undefined
+          : eq(pluginArtifacts.pluginId, args.pluginId),
+        notInArray(pluginArtifacts.id, activeArtifactIds),
+        notInArray(pluginArtifacts.id, retainedFromArtifactIds),
+        notInArray(pluginArtifacts.id, retainedToArtifactIds),
       ),
     )
     .all();

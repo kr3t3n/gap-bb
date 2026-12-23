@@ -1,25 +1,22 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerComposerPlugin } from "@/test/fixtures/composer-plugin";
+import { ComposerTestProviders } from "@/test/fixtures/composer-test-providers";
 import { defaultAppSettings, type AppShortcut } from "@bb/domain";
 import {
   AppCommandProvider,
   useAppCommandHandler,
   useIsAppCommandModifierHeld,
 } from "@/components/commands/AppCommandProvider";
-import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  PromptBoxInternal,
-} from "./PromptBoxInternal";
+import { ControlledComposerBox } from "@/test/fixtures/controlled-composer-box";
+import { testTypeaheadConfig } from "@/test/fixtures/composer-search";
 
 const testState = vi.hoisted(() => ({
   calls: [] as string[],
   composerInputLocked: false,
   sidebarHandlerResult: true,
-  // The sidebar chord under test. Overridden per test to cover both a chord the
-  // editor ignores and a chord the editor's own keymap claims.
   sidebarShortcut: {
     key: "\\",
     mod: true,
@@ -33,34 +30,9 @@ const testState = vi.hoisted(() => ({
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: () => ({
     data: {
+      experiments: {},
       generalSettings: { ...defaultAppSettings },
       keybindings: [
-        {
-          command: "thread.previous" as const,
-          desktopOnly: false,
-          shortcut: {
-            key: "ArrowUp",
-            mod: true,
-            meta: false,
-            control: false,
-            alt: false,
-            shift: true,
-          },
-          when: { all: ["mainSurface" as const], none: [] },
-        },
-        {
-          command: "thread.next" as const,
-          desktopOnly: false,
-          shortcut: {
-            key: "ArrowDown",
-            mod: true,
-            meta: false,
-            control: false,
-            alt: false,
-            shift: true,
-          },
-          when: { all: ["mainSurface" as const], none: [] },
-        },
         {
           command: "sidebar.toggle" as const,
           desktopOnly: false,
@@ -89,18 +61,6 @@ function SidebarToggleHandler() {
   return null;
 }
 
-function ThreadNavigationHandlers() {
-  useAppCommandHandler("thread.previous", () => {
-    testState.calls.push("thread.previous");
-    return true;
-  });
-  useAppCommandHandler("thread.next", () => {
-    testState.calls.push("thread.next");
-    return true;
-  });
-  return null;
-}
-
 function ShortcutHintState() {
   return (
     <span>{useIsAppCommandModifierHeld() ? "hint-held" : "hint-released"}</span>
@@ -109,28 +69,21 @@ function ShortcutHintState() {
 
 function renderComposer(extra: React.ReactNode = null) {
   render(
-    <MemoryRouter>
+    <ComposerTestProviders>
       <AppCommandProvider>
         <SidebarToggleHandler />
         {extra}
-        <PromptBoxInternal
+        <ControlledComposerBox
+          surface="thread"
           value=""
           mentionRanges={[]}
           onChange={vi.fn()}
           onSubmit={vi.fn()}
           mentionMenuPlacement="bottom"
-          typeahead={{
-            mention: {
-              suggestions: [],
-              isLoading: false,
-              isError: false,
-              onQueryChange: vi.fn(),
-            },
-            command: INERT_TYPEAHEAD_COMMAND_CONFIG,
-          }}
+          typeahead={testTypeaheadConfig()}
         />
       </AppCommandProvider>
-    </MemoryRouter>,
+    </ComposerTestProviders>,
   );
   const editor = document.querySelector<HTMLElement>(
     "[data-promptbox-editor-content] [contenteditable]",
@@ -169,25 +122,11 @@ afterEach(() => {
   };
 });
 
+beforeEach(async () => {
+  await registerComposerPlugin();
+});
+
 describe("prompt editor app shortcuts", () => {
-  it.each([
-    ["ArrowUp", "thread.previous"],
-    ["ArrowDown", "thread.next"],
-  ])("runs the configured Meta+Shift+%s app shortcut", (key, command) => {
-    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    const editor = renderComposer(<ThreadNavigationHandlers />);
-
-    const event = pressInEditor(editor, {
-      key,
-      metaKey: true,
-      shiftKey: true,
-    });
-
-    expect(event.defaultPrevented).toBe(true);
-    expect(testState.calls).toEqual([command]);
-    expect(document.activeElement).toBe(editor);
-  });
-
   it("runs the sidebar shortcut while the composer has focus", () => {
     const editor = renderComposer();
 
@@ -198,8 +137,6 @@ describe("prompt editor app shortcuts", () => {
   });
 
   it("runs a sidebar shortcut whose chord the editor keymap also claims", () => {
-    // Mod+Shift+B toggles a blockquote in the editor. The editor cancels the
-    // event, which used to leave the app command unreachable from the composer.
     testState.sidebarShortcut = {
       key: "b",
       mod: true,
@@ -214,24 +151,14 @@ describe("prompt editor app shortcuts", () => {
       code: "KeyB",
       ctrlKey: true,
       key: "B",
+      keyCode: 66,
       shiftKey: true,
     });
 
     expect(testState.calls).toEqual(["sidebar.toggle"]);
   });
 
-  it("releases composer focus on Escape", () => {
-    const editor = renderComposer();
-    expect(document.activeElement).toBe(editor);
-
-    pressInEditor(editor, { key: "Escape" });
-
-    expect(document.activeElement).not.toBe(editor);
-  });
-
   it("offers a declined chord to the handlers only once", () => {
-    // The editor dispatches first and leaves a declined event alone, so the
-    // window listener receives the same event. The handlers must not run twice.
     testState.sidebarHandlerResult = false;
     const editor = renderComposer();
 
@@ -241,14 +168,16 @@ describe("prompt editor app shortcuts", () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
-  it("clears the keyboard hint when the composer runs a shortcut", () => {
+  it("keeps the keyboard hint until modifier release when the composer runs a shortcut", () => {
     vi.useFakeTimers();
     try {
       const editor = renderComposer(<ShortcutHintState />);
       window.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Control", ctrlKey: true }),
       );
-      act(() => vi.advanceTimersByTime(700));
+      act(() => {
+        vi.advanceTimersByTime(700);
+      });
       expect(screen.getByText("hint-held")).toBeDefined();
 
       act(() => {
@@ -256,6 +185,10 @@ describe("prompt editor app shortcuts", () => {
       });
 
       expect(testState.calls).toEqual(["sidebar.toggle"]);
+      expect(screen.getByText("hint-held")).toBeDefined();
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keyup", { key: "Control" }));
+      });
       expect(screen.getByText("hint-released")).toBeDefined();
     } finally {
       vi.useRealTimers();
@@ -281,5 +214,28 @@ describe("prompt editor app shortcuts", () => {
 
     expect(testState.calls).toEqual([]);
     expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("matches macOS Russian - PC Cmd+Option+S in the composer instead of letting Undo run", () => {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    testState.sidebarShortcut = {
+      key: "s",
+      mod: true,
+      meta: false,
+      control: false,
+      alt: true,
+      shift: false,
+    };
+    const editor = renderComposer();
+
+    const event = pressInEditor(editor, {
+      code: "KeyS",
+      key: "z",
+      metaKey: true,
+      altKey: true,
+    });
+
+    expect(testState.calls).toEqual(["sidebar.toggle"]);
+    expect(event.defaultPrevented).toBe(true);
   });
 });

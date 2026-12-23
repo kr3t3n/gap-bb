@@ -3,10 +3,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadHostDaemonStartConfig } from "@bb/config/host-daemon";
 import { loadHostDaemonEntrypointConfig } from "@bb/config/host-daemon-entrypoint";
+import { HOST_DAEMON_AUTH_REJECTED_EXIT_CODE } from "@bb/config/machine-service";
 import {
   installSafeProcessDiagnostics,
+  installSocketTypeOfServiceGuard,
   writeSafeProcessDiagnosticReport,
 } from "@bb/process-utils";
+import { PersistedHostAuthRejectedError } from "./persisted-auth-rejection.js";
+import { hasMachineSuspensionMarker } from "./suspension-marker.js";
 
 interface ReportStartupFailureArgs {
   diagnosticsLogsDir: string;
@@ -17,18 +21,8 @@ type MainFailureHandler = (error: unknown) => void;
 
 const entrypointDir = dirname(fileURLToPath(import.meta.url));
 
-/**
- * In a packaged build the daemon bundle sits beside the bundled bridge files,
- * so their directory is the entrypoint directory; running from source it is
- * not, and the bundled bridges resolve from their TypeScript sources instead.
- *
- * The sentinel is the Pi bridge because Pi's bridge is the one that stays
- * daemon-bundled: its agent tree cannot be inlined into a relocatable
- * artifact (empirically verified — see the graduation plan), while every other
- * first-party bridge ships as a plugin artifact.
- */
 function resolveEntrypointBridgeBundleDir(): string | undefined {
-  return existsSync(join(entrypointDir, "bb-pi-bridge.mjs"))
+  return existsSync(join(entrypointDir, "bb-provider-bridge-worker.mjs"))
     ? entrypointDir
     : undefined;
 }
@@ -47,34 +41,36 @@ function reportStartupFailure(args: ReportStartupFailureArgs): void {
       processName: "host-daemon",
       error: args.error,
     });
-  } catch {
-    // Keep the original startup failure visible even if diagnostic logging fails.
-  }
+  } catch {}
 
   const message =
     args.error instanceof Error
       ? (args.error.stack ?? args.error.message)
       : String(args.error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
+  const exitCode =
+    args.error instanceof PersistedHostAuthRejectedError
+      ? HOST_DAEMON_AUTH_REJECTED_EXIT_CODE
+      : 1;
+  process.stderr.write(`${message}\n`, () => process.exit(exitCode));
 }
 
 async function runHostDaemonEntrypoint(): Promise<void> {
   const hostDaemonEntrypointConfig = loadHostDaemonEntrypointConfig();
-  // Keep this import after diagnostics so ESM evaluation failures are reported.
+  const hostDaemonStartConfig = loadHostDaemonStartConfig({});
+  if (await hasMachineSuspensionMarker(hostDaemonStartConfig.dataDir)) {
+    return;
+  }
   const hostDaemonModule = await import("./start-host-daemon.js");
   const daemon = await hostDaemonModule.startHostDaemon({
     bbExecutableDirectory: hostDaemonEntrypointConfig.BB_CLI_DIR,
     bridgeBundleDir:
       hostDaemonEntrypointConfig.BB_BRIDGE_DIR ??
       resolveEntrypointBridgeBundleDir(),
-    machineCredential: hostDaemonEntrypointConfig.BB_CONNECT_MACHINE_CREDENTIAL,
-    connectMachineId: hostDaemonEntrypointConfig.BB_CONNECT_MACHINE_ID,
+    serverHeaders: hostDaemonEntrypointConfig.BB_SERVER_HEADERS,
     autoUpdate: hostDaemonEntrypointConfig.BB_HOST_DAEMON_AUTO_UPDATE,
+    supervised: hostDaemonEntrypointConfig.BB_HOST_DAEMON_SUPERVISED,
     enrollKey: hostDaemonEntrypointConfig.BB_HOST_ENROLL_KEY,
     hostId: hostDaemonEntrypointConfig.BB_HOST_ID,
-    hostName: hostDaemonEntrypointConfig.BB_HOST_NAME,
-    hostType: hostDaemonEntrypointConfig.BB_HOST_TYPE,
   });
   await daemon.waitUntilStopped();
 }
@@ -90,6 +86,7 @@ if (isMainModule) {
     logsDir: diagnosticsLogsDir,
     processName: "host-daemon",
   });
+  installSocketTypeOfServiceGuard();
   const handleMainFailure: MainFailureHandler = (error) => {
     reportStartupFailure({ diagnosticsLogsDir, error });
   };

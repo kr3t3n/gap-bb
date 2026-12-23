@@ -1,14 +1,14 @@
+import { experimental_hostToolchain as hostToolchain } from "@get-bb/plugin-sdk/process";
 import {
   type InstructionMode,
-  type PermissionEscalation,
   type ReasoningLevel,
+  type ServiceTier,
   type RuntimePermissionScope,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
-import { buildReadonlyBashUpdatedInput } from "./readonly-bash-policy.js";
 import type {
   ClaudeMutableFlagSettings,
   ClaudeSdkReasoningEffort,
@@ -19,24 +19,28 @@ export interface BuildSessionOptionsArgs {
   additionalWorkspaceWriteRoots?: readonly string[];
   baseInstructions?: string;
   cwd: string;
-  disallowedTools?: readonly string[];
   instructionMode: InstructionMode;
   model?: string;
-  /**
-   * Escalation changes per turn without replacing the session. Hook closures
-   * resolve the originating prompt or subagent at call time, falling back to
-   * the current turn when Claude provides no correlation metadata.
-   */
-  getPermissionEscalation: (
-    context: PermissionEscalationWorkContext,
-  ) => PermissionEscalation | null;
   permissionMode: ClaudePermissionMode;
   permissionScope: RuntimePermissionScope;
   plugins?: Options["plugins"];
   reasoningLevel?: ReasoningLevel;
+  serviceTier: ServiceTier;
   workflowsEnabled: boolean;
+  chromeEnabled: boolean;
+  disable1MContext: boolean;
+  artifactsEnabled: boolean;
+  sandboxEnabled: boolean;
   memoryEnabled?: boolean;
 }
+
+type WorkspaceWriteSandboxArgs = Pick<
+  BuildSessionOptionsArgs,
+  | "additionalWorkspaceWriteRoots"
+  | "permissionMode"
+  | "permissionScope"
+  | "sandboxEnabled"
+>;
 
 export interface PermissionEscalationWorkContext {
   agentId?: string;
@@ -44,51 +48,35 @@ export interface PermissionEscalationWorkContext {
   toolUseId?: string;
 }
 
-interface ResolveExecutableOnPathArgs {
-  executableName: string;
-  pathEnv: string | undefined;
-}
-
 interface ResolveClaudeCodeExecutableArgs {
   env: NodeJS.ProcessEnv;
 }
 
-const READONLY_ALLOWED_TOOLS = new Set([
-  // Agent is a read/delegation tool here; child Bash calls still flow through
-  // this same readonly session hook policy before execution.
-  "Agent",
-  "Glob",
-  "Grep",
-  "LS",
-  "Read",
-  "TodoRead",
-]);
-const READONLY_BASH_TOOL_NAME = "Bash";
-const READONLY_ASK_REASON =
-  "bb readonly mode requires approval before using tools that can modify state, run commands, access network, or perform non-read actions.";
 const SUMMARIZED_ADAPTIVE_THINKING = {
   type: "adaptive",
   display: "summarized",
 } satisfies Exclude<Options["thinking"], undefined>;
 const CLAUDE_CODE_EXECUTABLE_ENV = "BB_CLAUDE_CODE_EXECUTABLE";
 
-/**
- * BB's "ultracode" reasoning level is not an SDK effort: it decomposes into
- * effort "xhigh" plus the session-scoped `ultracode` settings flag (standing
- * dynamic-workflow orchestration). The SDK Settings flag tier is otherwise
- * unused by BB, so it is owned entirely here.
- */
 export function toSdkEffort(
   reasoningLevel: ReasoningLevel,
-): ClaudeSdkReasoningEffort {
-  if (reasoningLevel === "ultracode") return "xhigh";
-  // "none" (thinking-off) is a level Cursor and some Pi models expose;
-  // Claude Code models never expose it, so this is a defensive floor that
-  // reconciliation never reaches.
-  if (reasoningLevel === "none") return "low";
-  // "ultra" is a Codex-only top tier; if it ever reaches Claude, floor to max.
-  if (reasoningLevel === "ultra") return "max";
-  return reasoningLevel;
+): ClaudeSdkReasoningEffort | undefined {
+  switch (reasoningLevel) {
+    case "ultracode":
+      return "xhigh";
+    case "none":
+      return "low";
+    case "ultra":
+      return "max";
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+    case "max":
+      return reasoningLevel;
+    default:
+      return undefined;
+  }
 }
 
 function buildFlagSettings(params: BuildSessionOptionsArgs): Settings {
@@ -96,21 +84,44 @@ function buildFlagSettings(params: BuildSessionOptionsArgs): Settings {
     autoMemoryEnabled: params.memoryEnabled ?? true,
     enableWorkflows: params.workflowsEnabled,
     ultracode: params.reasoningLevel === "ultracode",
+    fastMode: params.serviceTier === "fast",
   };
+}
+
+export function buildClaudeFeatureEnv(
+  params: Pick<
+    BuildSessionOptionsArgs,
+    "artifactsEnabled" | "disable1MContext"
+  >,
+): Record<string, string> {
+  return {
+    CLAUDE_CODE_DISABLE_1M_CONTEXT: params.disable1MContext ? "1" : "0",
+    ...(params.artifactsEnabled ? { CLAUDE_CODE_ARTIFACT: "1" } : {}),
+  };
+}
+
+export function buildChromeExtraArgs(
+  chromeEnabled: boolean,
+): Options["extraArgs"] | undefined {
+  return chromeEnabled ? { chrome: null } : undefined;
 }
 
 export function buildMutableFlagSettings(args: {
   memoryEnabled: boolean;
   reasoningLevel: ReasoningLevel | undefined;
   workflowsEnabled: boolean;
+  serviceTier: ServiceTier;
 }): ClaudeMutableFlagSettings {
+  const effortLevel =
+    args.reasoningLevel === undefined
+      ? undefined
+      : toSdkEffort(args.reasoningLevel);
   return {
     autoMemoryEnabled: args.memoryEnabled,
     enableWorkflows: args.workflowsEnabled,
-    ...(args.reasoningLevel !== undefined
-      ? { effortLevel: toSdkEffort(args.reasoningLevel) }
-      : {}),
+    ...(effortLevel !== undefined ? { effortLevel } : {}),
     ultracode: args.reasoningLevel === "ultracode",
+    fastMode: args.serviceTier === "fast",
   };
 }
 
@@ -119,82 +130,10 @@ export function buildReadonlyDenialMessage(): string {
 }
 
 export function buildWorkspaceWriteDenialMessage(): string {
-  return "bb's workspace sandbox allows work inside the current workspace only. Stay inside the workspace or explain why extra access is needed.";
+  return "bb's folder sandbox allows work inside the thread's folders only. Stay inside them or explain why extra access is needed.";
 }
 
-function buildReadonlyHooks(
-  params: BuildSessionOptionsArgs,
-): Options["hooks"] | undefined {
-  if (
-    params.permissionMode !== "default" &&
-    params.permissionMode !== "dontAsk"
-  ) {
-    return undefined;
-  }
-
-  const getPermissionEscalation = params.getPermissionEscalation;
-
-  return {
-    PreToolUse: [
-      {
-        hooks: [
-          async (input) => {
-            if (
-              input.hook_event_name !== "PreToolUse" ||
-              READONLY_ALLOWED_TOOLS.has(input.tool_name)
-            ) {
-              return { continue: true };
-            }
-            if (input.tool_name === READONLY_BASH_TOOL_NAME) {
-              const updatedInput = buildReadonlyBashUpdatedInput(
-                input.tool_input,
-              );
-              if (updatedInput) {
-                return {
-                  continue: true,
-                  hookSpecificOutput: {
-                    hookEventName: "PreToolUse",
-                    permissionDecision: "allow",
-                    updatedInput,
-                  },
-                };
-              }
-            }
-
-            const permissionDecision =
-              getPermissionEscalation({
-                ...(input.agent_id !== undefined
-                  ? { agentId: input.agent_id }
-                  : {}),
-                ...(input.prompt_id !== undefined
-                  ? { promptId: input.prompt_id }
-                  : {}),
-                toolUseId: input.tool_use_id,
-              }) === "deny"
-                ? "deny"
-                : "ask";
-            return {
-              continue: true,
-              hookSpecificOutput: {
-                hookEventName: "PreToolUse",
-                permissionDecision,
-                permissionDecisionReason:
-                  permissionDecision === "deny"
-                    ? buildReadonlyDenialMessage()
-                    : READONLY_ASK_REASON,
-              },
-            };
-          },
-        ],
-      },
-    ],
-  };
-}
-
-// The bb workspace sandbox applies only to the accept-edits/auto session
-// modes. Plan keeps the Claude SDK's native tool gating without a sandbox,
-// matching pre-preset behavior.
-function usesWorkspaceSandbox(params: BuildSessionOptionsArgs): boolean {
+function isWorkspaceWriteSession(params: WorkspaceWriteSandboxArgs): boolean {
   return (
     params.permissionScope === "workspace" &&
     (params.permissionMode === "acceptEdits" ||
@@ -202,32 +141,19 @@ function usesWorkspaceSandbox(params: BuildSessionOptionsArgs): boolean {
   );
 }
 
-function buildWorkspaceWriteSandbox(
-  params: BuildSessionOptionsArgs,
-): Options["sandbox"] | undefined {
-  if (!usesWorkspaceSandbox(params)) {
+export function buildWorkspaceWriteSandbox(
+  params: WorkspaceWriteSandboxArgs,
+): SdkSessionOptions["sandbox"] {
+  if (!params.sandboxEnabled || !isWorkspaceWriteSession(params)) {
     return undefined;
   }
 
   const allowWrite = params.additionalWorkspaceWriteRoots ?? [];
   return {
     enabled: true,
-    // The SDK defaults this to true, which aborts the whole session when the
-    // host lacks sandbox dependencies (bubblewrap on Linux). Headless servers
-    // routinely lack them, and a missing sandbox should cost the session its
-    // auto-allow, not its ability to run: `autoAllowBashIfSandboxed` only
-    // auto-approves while the sandbox is actually active, so degrading falls
-    // back to bb's own `canUseTool` gating instead of running wide open.
     failIfUnavailable: false,
     autoAllowBashIfSandboxed: true,
-    // Sandbox settings are session-fixed while escalation changes per turn;
-    // the unsandboxed retry stays enabled and `canUseTool` auto-denies it on
-    // escalation-denied turns.
     allowUnsandboxedCommands: true,
-    // The bb CLI needs loopback to reach the local server, and
-    // escalation-denied turns have no unsandboxed-retry path around a block.
-    // macOS-only and coarse (all localhost ports, binding on all interfaces);
-    // the Linux sandbox ignores the flag.
     network: { allowLocalBinding: true },
     ...(allowWrite.length > 0
       ? { filesystem: { allowWrite: [...allowWrite] } }
@@ -235,8 +161,16 @@ function buildWorkspaceWriteSandbox(
   };
 }
 
-// X_OK alone also passes for searchable directories, so require a regular
-// file (following symlinks) before treating a candidate as the Claude CLI.
+const CLAUDE_WINDOWS_EXECUTABLE_NAME = "claude.exe";
+
+function isExistingDirectory(candidatePath: string): boolean {
+  try {
+    return statSync(candidatePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function isExecutableFile(candidatePath: string): boolean {
   try {
     accessSync(candidatePath, constants.X_OK);
@@ -246,35 +180,15 @@ function isExecutableFile(candidatePath: string): boolean {
   }
 }
 
-function resolveExecutableOnPath(
-  args: ResolveExecutableOnPathArgs,
-): string | null {
-  if (!args.pathEnv) {
-    return null;
-  }
-
-  for (const searchDir of args.pathEnv.split(delimiter)) {
-    if (!searchDir) {
-      continue;
-    }
-    const candidate = join(searchDir, args.executableName);
-    if (isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
-}
-
-// The login-shell PATH probe can miss user-level install directories (slow
-// shell startup, PATH exports the probe does not source), so common Claude
-// install locations are checked before falling back to the SDK's bundled
-// binary, which packaged bb builds do not ship.
 function wellKnownClaudeExecutablePaths(env: NodeJS.ProcessEnv): string[] {
-  // Under elevated privileges a user-writable binary must never be picked up
-  // implicitly; root operators can still set BB_CLAUDE_CODE_EXECUTABLE.
   if (process.getuid?.() === 0) {
     return [];
+  }
+  if (process.platform === "win32") {
+    const userProfile = env.USERPROFILE?.trim();
+    return userProfile
+      ? [join(userProfile, ".local", "bin", CLAUDE_WINDOWS_EXECUTABLE_NAME)]
+      : [];
   }
   const candidatePaths: string[] = [];
   const home = env.HOME?.trim();
@@ -304,23 +218,14 @@ export function resolveClaudeCodeExecutable(
     }
   }
 
-  // Bundled bridge files cannot rely on the SDK's package-relative CLI
-  // resolution, so pass the host's Claude CLI path explicitly when available.
-  const executableOnPath = resolveExecutableOnPath({
-    executableName: "claude",
-    pathEnv: args.env.PATH,
-  });
-  if (executableOnPath) {
-    return executableOnPath;
-  }
-
-  for (const candidate of wellKnownClaudeExecutablePaths(args.env)) {
-    if (isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
+  return (
+    hostToolchain.resolve(
+      process.platform === "win32" ? CLAUDE_WINDOWS_EXECUTABLE_NAME : "claude",
+      { env: args.env },
+    ) ??
+    wellKnownClaudeExecutablePaths(args.env).find(isExecutableFile) ??
+    null
+  );
 }
 
 export function buildSessionOptions(
@@ -339,35 +244,36 @@ export function buildSessionOptions(
         };
   const model = params.model;
   const sandbox = buildWorkspaceWriteSandbox(params);
-  const hooks = buildReadonlyHooks(params);
-  const additionalDirectories = usesWorkspaceSandbox(params)
-    ? (params.additionalWorkspaceWriteRoots ?? [])
+  const additionalDirectories = isWorkspaceWriteSession(params)
+    ? (params.additionalWorkspaceWriteRoots ?? []).filter(isExistingDirectory)
     : [];
   const pathToClaudeCodeExecutable = resolveClaudeCodeExecutable({ env });
   const flagSettings = buildFlagSettings(params);
+  const effort =
+    params.reasoningLevel === undefined
+      ? undefined
+      : toSdkEffort(params.reasoningLevel);
+  const extraArgs = buildChromeExtraArgs(params.chromeEnabled);
 
   return {
     cwd: params.cwd,
     systemPrompt,
     model,
-    env,
+    env: {
+      ...env,
+      ...buildClaudeFeatureEnv(params),
+    },
     permissionMode: params.permissionMode,
-    ...(params.reasoningLevel
-      ? { effort: toSdkEffort(params.reasoningLevel) }
-      : {}),
-    ...(params.reasoningLevel
-      ? { thinking: SUMMARIZED_ADAPTIVE_THINKING }
-      : {}),
+    allowBypassPermissions: params.permissionScope === "full",
+    ...(effort !== undefined ? { effort } : {}),
+    ...(effort !== undefined ? { thinking: SUMMARIZED_ADAPTIVE_THINKING } : {}),
     settings: flagSettings,
+    ...(extraArgs ? { extraArgs } : {}),
     ...(pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable } : {}),
     ...(params.plugins ? { plugins: params.plugins } : {}),
     ...(sandbox ? { sandbox } : {}),
-    ...(hooks ? { hooks } : {}),
     ...(additionalDirectories.length > 0
       ? { additionalDirectories: [...additionalDirectories] }
-      : {}),
-    ...(params.disallowedTools && params.disallowedTools.length > 0
-      ? { disallowedTools: [...params.disallowedTools] }
       : {}),
   };
 }

@@ -1,28 +1,74 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { appToast } from "@/components/ui/app-toast";
+import { createMicrophoneRecordingStream } from "@/lib/microphone-recording-stream";
 import {
-  buildAudioInputConstraints,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { getNativeShell } from "@/lib/native-shell/native-shell";
+import {
+  startMediaRecorderCapture,
+  startNativeVoiceCapture,
+  type VoiceCapture,
+} from "@/lib/voice-capture";
+import type { VoiceLevels } from "@/lib/voice-levels";
+import { useMicrophoneSignal } from "./useMicrophoneSignal";
+import { useAudioInputDevices } from "./useAudioInputDevices";
+import { appToast } from "@/components/ui/app-toast";
+import { saveFile } from "@/lib/save-file";
+import {
+  deleteVoiceRecording,
+  deleteVoiceRecordingsForKey,
+  failVoiceRecording,
+  saveVoiceRecording,
+  startVoiceRecordingRetry,
+  finishVoiceRecordingRetry,
+  useFailedVoiceRecordings,
+  type FailedVoiceRecording,
+  type VoiceDelivery,
+  type VoiceRecording,
+} from "@/lib/voice-recording-store";
+import {
+  requestAudioInputStream,
   useAudioInputDevicePreferenceValue,
 } from "@/lib/audio-input-device-preference";
 import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
 } from "@/lib/document-visibility";
+import {
+  readVoiceSupportEnvironment,
+  resolveVoiceSupport,
+  voiceUnsupportedMessage,
+} from "./voice-input-support";
 
 type VoiceInputState = "idle" | "recording" | "transcribing" | "error";
 
 interface UseVoiceInputOptions {
-  onTranscript: (transcript: string) => void;
+  recordingKey: string | null;
+  onTranscript: (
+    transcript: string,
+    delivery: VoiceDelivery,
+  ) => void | Promise<void>;
   onTranscribe: (args: {
     file: File;
     promptContext?: string;
     signal?: AbortSignal;
   }) => Promise<string>;
   getPromptContext?: () => string | undefined;
+  playCompletionTransition?: () => Promise<void> | undefined;
 }
+
+type TranscriptionResult =
+  | { kind: "transcript"; text: string }
+  | { kind: "empty" }
+  | { kind: "cancelled" }
+  | { kind: "failed"; message: string };
 
 const MIN_RECORDING_DURATION_MS = 1_000;
 const CHUNK_TIMESLICE_MS = 250;
+let nextEphemeralRecordingKey = 0;
 
 const HTML_DOCUMENT_PATTERN = /<!doctype html|<html[\s>]/i;
 
@@ -68,7 +114,7 @@ function resolveRecordingErrorMessage(
           : "No microphone was found";
       case "NotReadableError":
       case "TrackStartError":
-        return "Microphone is already in use";
+        return "Microphone is unavailable or already in use";
       case "AbortError":
         return "Voice capture was aborted";
       default:
@@ -95,33 +141,169 @@ function resolvePreferredAudioMimeType(): string | null {
   return null;
 }
 
-function createRecordingFile(audioBlob: Blob, mimeType: string): File {
-  const extension = mimeType.includes("ogg")
-    ? "ogg"
-    : mimeType.includes("mp4")
-      ? "mp4"
-      : "webm";
-  return new File([audioBlob], `recording.${extension}`, {
-    type: mimeType,
-  });
+function createEphemeralRecordingKey(): string {
+  nextEphemeralRecordingKey += 1;
+  return `ephemeral/${nextEphemeralRecordingKey}`;
+}
+
+async function switchRecordingMicrophone({
+  deviceId,
+  recordingStreamRef,
+  deviceRequestRef,
+  streamRef,
+  setStream,
+  setCaptureError,
+  refreshDevices,
+}: {
+  deviceId: string | null;
+  recordingStreamRef: RefObject<ReturnType<
+    typeof createMicrophoneRecordingStream
+  > | null>;
+  deviceRequestRef: RefObject<number>;
+  streamRef: RefObject<MediaStream | null>;
+  setStream: (stream: MediaStream) => void;
+  setCaptureError: (error: string | null) => void;
+  refreshDevices: () => Promise<void>;
+}): Promise<void> {
+  const recordingStream = recordingStreamRef.current;
+  if (!recordingStream) return;
+  const request = ++deviceRequestRef.current;
+  try {
+    const next = await requestAudioInputStream(
+      navigator.mediaDevices,
+      deviceId,
+    );
+    if (
+      deviceRequestRef.current !== request ||
+      recordingStreamRef.current !== recordingStream
+    ) {
+      next.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    try {
+      recordingStream.replace(next);
+    } catch (error) {
+      next.getTracks().forEach((track) => track.stop());
+      throw error;
+    }
+    const previous = streamRef.current;
+    streamRef.current = next;
+    setStream(next);
+    previous?.getTracks().forEach((track) => track.stop());
+    setCaptureError(null);
+    void refreshDevices();
+  } catch (error) {
+    if (
+      deviceRequestRef.current === request &&
+      recordingStreamRef.current === recordingStream
+    ) {
+      setCaptureError(resolveRecordingErrorMessage(error));
+    }
+  }
+}
+
+async function runVoiceTranscription(
+  options: Pick<UseVoiceInputOptions, "onTranscribe">,
+  recording: VoiceRecording,
+  signal: AbortSignal,
+  beforeDelivery: (() => Promise<void> | undefined) | undefined,
+): Promise<TranscriptionResult> {
+  try {
+    const transcript = await options.onTranscribe({
+      file: recording.file,
+      promptContext: recording.promptContext,
+      signal,
+    });
+    const text = normalizeTranscript(transcript);
+    if (!signal.aborted && text.length === 0) return { kind: "empty" };
+    await beforeDelivery?.();
+    return signal.aborted
+      ? { kind: "cancelled" }
+      : { kind: "transcript", text };
+  } catch (error) {
+    return signal.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+      ? { kind: "cancelled" }
+      : { kind: "failed", message: resolveRecordingErrorMessage(error) };
+  }
 }
 
 export function useVoiceInput(options: UseVoiceInputOptions) {
   const preferredAudioInputDeviceId = useAudioInputDevicePreferenceValue();
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const {
+    devices,
+    hasDeviceAccess,
+    refresh: refreshDevices,
+  } = useAudioInputDevices();
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const recordingStreamRef = useRef<ReturnType<
+    typeof createMicrophoneRecordingStream
+  > | null>(null);
+  const deviceRequestRef = useRef(0);
+  const startingRef = useRef(false);
+  const recordingPreferenceRef = useRef(preferredAudioInputDeviceId);
+  const activeRecordingRef = useRef<{ end(save: boolean): void } | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
   const startedAtMsRef = useRef<number | null>(null);
   const promptContextRef = useRef<string | undefined>(undefined);
   const shouldTranscribeRef = useRef(true);
+  const deliveryRef = useRef<VoiceDelivery>("insert");
+  const mountedRef = useRef(true);
+  const acceptedRecordingPendingRef = useRef(false);
+  const acceptOnUnmountRef = useRef(false);
   const transcriptionAbortRef = useRef<AbortController | null>(null);
   const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
   const wakeLockRequestRef = useRef<Promise<void> | null>(null);
   const shouldHoldWakeLockRef = useRef(false);
 
   const [state, setState] = useState<VoiceInputState>("idle");
-  const [isSupported, setIsSupported] = useState(false);
+  const [delivery, setDelivery] = useState<VoiceDelivery>("insert");
+  const [ephemeralRecordingKey] = useState(createEphemeralRecordingKey);
+  const recordingKey = options.recordingKey ?? ephemeralRecordingKey;
+  const persistRecordings = options.recordingKey !== null;
+  const failedRecordings = useFailedVoiceRecordings(recordingKey);
+  const [{ isSupported, reason: unsupportedReason }] = useState(() =>
+    resolveVoiceSupport(readVoiceSupportEnvironment()),
+  );
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [levels, setLevels] = useState<VoiceLevels | null>(null);
+
+  const { silent } = useMicrophoneSignal(levels);
+
+  const [captureErrorDeviceId, setCaptureErrorDeviceId] = useState(
+    preferredAudioInputDeviceId,
+  );
+  if (captureErrorDeviceId !== preferredAudioInputDeviceId) {
+    setCaptureErrorDeviceId(preferredAudioInputDeviceId);
+    setCaptureError(null);
+  }
+
+  useEffect(() => {
+    if (!stream) return;
+    const tracks = stream.getAudioTracks();
+    const update = () => {
+      setCaptureError(
+        tracks.some((track) => track.readyState === "ended")
+          ? "Microphone disconnected during recording. Choose another microphone."
+          : tracks.some((track) => track.muted)
+            ? "Microphone is not providing audio. Check your microphone or choose another."
+            : null,
+      );
+    };
+    update();
+    for (const track of tracks) {
+      track.addEventListener("mute", update);
+      track.addEventListener("unmute", update);
+      track.addEventListener("ended", update);
+    }
+    return () => {
+      for (const track of tracks) {
+        track.removeEventListener("mute", update);
+        track.removeEventListener("unmute", update);
+        track.removeEventListener("ended", update);
+      }
+    };
+  }, [stream]);
 
   const showError = useCallback((message: string) => {
     setState("error");
@@ -129,12 +311,56 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   }, []);
 
   const stopMediaStream = useCallback(() => {
+    deviceRequestRef.current += 1;
+    recordingStreamRef.current?.close();
+    recordingStreamRef.current = null;
+    setLevels(null);
     const stream = streamRef.current;
     if (!stream) return;
     stream.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     setStream(null);
   }, []);
+
+  const switchMicrophone = useCallback(
+    (deviceId: string | null) =>
+      switchRecordingMicrophone({
+        deviceId,
+        recordingStreamRef,
+        deviceRequestRef,
+        streamRef,
+        setStream,
+        setCaptureError,
+        refreshDevices,
+      }),
+    [refreshDevices],
+  );
+
+  useEffect(() => {
+    if (state !== "recording" || !stream) return;
+    const recover = () => {
+      if (!recordingStreamRef.current) return;
+      setCaptureError(
+        "Microphone disconnected. Switching to an available microphone…",
+      );
+      void switchMicrophone(null);
+    };
+    const tracks = stream.getAudioTracks();
+    for (const track of tracks) track.addEventListener("ended", recover);
+    return () => {
+      for (const track of tracks) track.removeEventListener("ended", recover);
+    };
+  }, [state, stream, switchMicrophone]);
+
+  useEffect(() => {
+    if (
+      state === "recording" &&
+      recordingPreferenceRef.current !== preferredAudioInputDeviceId
+    ) {
+      recordingPreferenceRef.current = preferredAudioInputDeviceId;
+      void switchMicrophone(preferredAudioInputDeviceId);
+    }
+  }, [state, preferredAudioInputDeviceId, switchMicrophone]);
 
   const requestRecordingWakeLock = useCallback(() => {
     if (
@@ -197,40 +423,39 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
-      setIsSupported(false);
-      return;
-    }
-    const hasMediaDevices =
-      typeof navigator !== "undefined" &&
-      Boolean(navigator.mediaDevices?.getUserMedia);
-    const hasMediaRecorder = typeof window.MediaRecorder !== "undefined";
-    setIsSupported(hasMediaDevices && hasMediaRecorder);
+    return () => {
+      const active = activeRecordingRef.current;
+      if (active) {
+        if (acceptOnUnmountRef.current) {
+          deliveryRef.current = "insert";
+          shouldTranscribeRef.current = true;
+          acceptedRecordingPendingRef.current = true;
+        } else {
+          shouldTranscribeRef.current = false;
+        }
+        active.end(acceptOnUnmountRef.current);
+      }
+      const acceptedRecordingPending = acceptedRecordingPendingRef.current;
+      if (!acceptedRecordingPending) {
+        startedAtMsRef.current = null;
+        promptContextRef.current = undefined;
+      }
+      releaseRecordingWakeLock();
+      if (!acceptedRecordingPending) stopMediaStream();
+    };
+  }, [releaseRecordingWakeLock, stopMediaStream]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
-    return () => {
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state === "recording") {
-        try {
-          recorder.stop();
-        } catch {
-          // noop
-        }
-      }
-      mediaRecorderRef.current = null;
-      chunksRef.current = [];
-      startedAtMsRef.current = null;
-      promptContextRef.current = undefined;
-      shouldTranscribeRef.current = true;
-      releaseRecordingWakeLock();
-      if (transcriptionAbortRef.current) {
-        transcriptionAbortRef.current.abort();
-        transcriptionAbortRef.current = null;
-      }
-      stopMediaStream();
-    };
-  }, [releaseRecordingWakeLock, stopMediaStream]);
+    if (persistRecordings) return;
+    return () => deleteVoiceRecordingsForKey(recordingKey);
+  }, [persistRecordings, recordingKey]);
 
   useEffect(() => {
     return subscribeToDocumentVisibility(() => {
@@ -240,122 +465,215 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     });
   }, [requestRecordingWakeLock]);
 
+  const runTranscription = useCallback(
+    (
+      recording: VoiceRecording,
+      signal: AbortSignal,
+      beforeDelivery: (() => Promise<void> | undefined) | undefined,
+    ): Promise<TranscriptionResult> =>
+      runVoiceTranscription(options, recording, signal, beforeDelivery),
+    [options],
+  );
+
+  const settleTranscription = useCallback(
+    async (
+      recording: VoiceRecording,
+      result: TranscriptionResult,
+      onCancel: "discard" | "keep",
+    ) => {
+      if (result.kind === "cancelled") {
+        if (onCancel === "discard") {
+          void deleteVoiceRecording(recording.id);
+        }
+        return;
+      }
+      if (result.kind === "empty") {
+        void deleteVoiceRecording(recording.id);
+        return;
+      }
+      if (result.kind === "failed") {
+        if (mountedRef.current) {
+          failVoiceRecording(recording.id, result.message);
+        } else if (persistRecordings) {
+          failVoiceRecording(recording.id, result.message);
+          appToast.error("Couldn't transcribe your recording", {
+            description: "It's saved in its composer so you can retry.",
+          });
+        } else {
+          void deleteVoiceRecording(recording.id);
+        }
+        return;
+      }
+      void deleteVoiceRecording(recording.id);
+      try {
+        await options.onTranscript(result.text, recording.delivery);
+      } catch (error) {
+        appToast.error("Voice input failed", {
+          description: resolveRecordingErrorMessage(error),
+        });
+      }
+    },
+    [options, persistRecordings],
+  );
+
+  const transcribeRecording = useCallback(
+    async (recording: VoiceRecording) => {
+      setState("transcribing");
+      setDelivery(recording.delivery);
+      const abortController = new AbortController();
+      transcriptionAbortRef.current = abortController;
+      const result = await runTranscription(
+        recording,
+        abortController.signal,
+        options.playCompletionTransition,
+      );
+      if (transcriptionAbortRef.current === abortController) {
+        transcriptionAbortRef.current = null;
+      }
+      await settleTranscription(recording, result, "discard");
+      setState("idle");
+    },
+    [options, runTranscription, settleTranscription],
+  );
+
   const start = useCallback(async () => {
     if (!isSupported) {
-      showError("Voice input is not supported in this browser");
+      showError(voiceUnsupportedMessage(unsupportedReason));
       return;
     }
-    if (state === "recording" || state === "transcribing") {
+    if (
+      startingRef.current ||
+      state === "recording" ||
+      state === "transcribing"
+    ) {
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia(
-        buildAudioInputConstraints(preferredAudioInputDeviceId),
+    startingRef.current = true;
+    const request = ++deviceRequestRef.current;
+    const finishRecording = async (audioFile: File | null) => {
+      acceptedRecordingPendingRef.current = false;
+      releaseRecordingWakeLock();
+      stopMediaStream();
+
+      if (!shouldTranscribeRef.current) {
+        shouldTranscribeRef.current = true;
+        promptContextRef.current = undefined;
+        setState("idle");
+        return;
+      }
+
+      const startedAtMs = startedAtMsRef.current ?? Date.now();
+      startedAtMsRef.current = null;
+      const durationMs = Date.now() - startedAtMs;
+
+      if (durationMs < MIN_RECORDING_DURATION_MS) {
+        showError("Recording too short (minimum 1 second)");
+        promptContextRef.current = undefined;
+        return;
+      }
+
+      if (!audioFile) {
+        showError("No audio was captured");
+        promptContextRef.current = undefined;
+        return;
+      }
+
+      const promptContext = promptContextRef.current;
+      promptContextRef.current = undefined;
+
+      const recording = saveVoiceRecording(
+        {
+          key: recordingKey,
+          file: audioFile,
+          promptContext,
+          delivery: deliveryRef.current,
+        },
+        { persist: persistRecordings },
       );
+      await transcribeRecording(recording);
+    };
+
+    const startBrowserCapture = async (): Promise<VoiceCapture | null> => {
+      const stream = await requestAudioInputStream(
+        navigator.mediaDevices,
+        preferredAudioInputDeviceId,
+      ).catch((error: unknown) => {
+        setCaptureError(
+          resolveRecordingErrorMessage(
+            error,
+            preferredAudioInputDeviceId !== null,
+          ),
+        );
+        throw error;
+      });
+      if (request !== deviceRequestRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return null;
+      }
+      void refreshDevices();
       streamRef.current = stream;
       setStream(stream);
-      chunksRef.current = [];
+
+      const recordingStream =
+        typeof AudioContext === "undefined"
+          ? null
+          : createMicrophoneRecordingStream(stream);
+      recordingStreamRef.current = recordingStream;
+      if (recordingStream) await recordingStream.resume();
+      if (request !== deviceRequestRef.current) return null;
+      const recorderInput = recordingStream?.stream ?? stream;
+      const preferredMimeType = resolvePreferredAudioMimeType();
+      return startMediaRecorderCapture({
+        recorder: preferredMimeType
+          ? new MediaRecorder(recorderInput, { mimeType: preferredMimeType })
+          : new MediaRecorder(recorderInput),
+        levels: recordingStream?.levels ?? null,
+        fallbackMimeType: preferredMimeType ?? "audio/webm",
+        timesliceMs: CHUNK_TIMESLICE_MS,
+        onError: () => showError("Voice recording failed"),
+      });
+    };
+
+    const beginRecording = async () => {
+      const shell =
+        preferredAudioInputDeviceId === null ? getNativeShell() : null;
+      const capture = shell?.has("voice-recording")
+        ? await startNativeVoiceCapture(shell)
+        : await startBrowserCapture();
+      if (!capture) return;
+      if (request !== deviceRequestRef.current) {
+        await capture.discard();
+        return;
+      }
+      setCaptureError(null);
+      recordingPreferenceRef.current = preferredAudioInputDeviceId;
       startedAtMsRef.current = Date.now();
       promptContextRef.current = options.getPromptContext?.();
       shouldTranscribeRef.current = true;
+      acceptedRecordingPendingRef.current = false;
+      acceptOnUnmountRef.current = persistRecordings;
       shouldHoldWakeLockRef.current = true;
       requestRecordingWakeLock();
-
-      const preferredMimeType = resolvePreferredAudioMimeType();
-      const recorder = preferredMimeType
-        ? new MediaRecorder(stream, { mimeType: preferredMimeType })
-        : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-
-      recorder.onstart = () => {
-        setState("recording");
+      setLevels(capture.levels);
+      activeRecordingRef.current = {
+        end(save) {
+          activeRecordingRef.current = null;
+          const audioFile = save
+            ? capture.stop()
+            : capture.discard().then(() => null);
+          void audioFile.then(finishRecording, handleRecordingError);
+        },
       };
-
-      recorder.ondataavailable = (event: BlobEvent) => {
-        if (event.data.size > 0) {
-          chunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.onerror = () => {
-        showError("Voice recording failed");
-      };
-
-      recorder.onstop = async () => {
-        releaseRecordingWakeLock();
-        stopMediaStream();
-
-        if (!shouldTranscribeRef.current) {
-          shouldTranscribeRef.current = true;
-          chunksRef.current = [];
-          promptContextRef.current = undefined;
-          setState("idle");
-          return;
-        }
-
-        const startedAtMs = startedAtMsRef.current ?? Date.now();
-        startedAtMsRef.current = null;
-        const durationMs = Date.now() - startedAtMs;
-
-        if (durationMs < MIN_RECORDING_DURATION_MS) {
-          showError("Recording too short (minimum 1 second)");
-          chunksRef.current = [];
-          promptContextRef.current = undefined;
-          return;
-        }
-
-        const chunks = chunksRef.current;
-        chunksRef.current = [];
-        if (chunks.length === 0) {
-          showError("No audio was captured");
-          promptContextRef.current = undefined;
-          return;
-        }
-
-        const recordedMimeType =
-          recorder.mimeType || preferredMimeType || "audio/webm";
-        const audioBlob = new Blob(chunks, { type: recordedMimeType });
-        const audioFile = createRecordingFile(audioBlob, recordedMimeType);
-        const promptContext = promptContextRef.current;
-        promptContextRef.current = undefined;
-
-        setState("transcribing");
-        const abortController = new AbortController();
-        transcriptionAbortRef.current = abortController;
-        try {
-          const transcript = await options.onTranscribe({
-            file: audioFile,
-            promptContext,
-            signal: abortController.signal,
-          });
-          const normalized = normalizeTranscript(transcript);
-          if (normalized.length === 0) {
-            throw new Error("Voice transcription returned an empty result.");
-          }
-          options.onTranscript(normalized);
-          setState("idle");
-        } catch (error) {
-          if (error instanceof DOMException && error.name === "AbortError") {
-            setState("idle");
-            return;
-          }
-          showError(resolveRecordingErrorMessage(error));
-        } finally {
-          if (transcriptionAbortRef.current === abortController) {
-            transcriptionAbortRef.current = null;
-          }
-        }
-      };
-
-      recorder.start(CHUNK_TIMESLICE_MS);
-    } catch (error) {
+      setState("recording");
+    };
+    const handleRecordingError = (error: unknown) => {
       stopMediaStream();
-      mediaRecorderRef.current = null;
-      chunksRef.current = [];
+      activeRecordingRef.current = null;
       startedAtMsRef.current = null;
       promptContextRef.current = undefined;
       shouldTranscribeRef.current = true;
+      acceptedRecordingPendingRef.current = false;
       transcriptionAbortRef.current = null;
       releaseRecordingWakeLock();
       showError(
@@ -364,45 +682,76 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           preferredAudioInputDeviceId !== null,
         ),
       );
-    }
+    };
+    await beginRecording()
+      .then(undefined, handleRecordingError)
+      .finally(() => {
+        startingRef.current = false;
+      });
   }, [
     isSupported,
     options,
+    unsupportedReason,
+    persistRecordings,
     preferredAudioInputDeviceId,
+    recordingKey,
     releaseRecordingWakeLock,
+    refreshDevices,
     requestRecordingWakeLock,
     showError,
     state,
     stopMediaStream,
+    transcribeRecording,
   ]);
 
-  const stop = useCallback(() => {
-    if (state !== "recording") {
-      return;
-    }
+  const stop = useCallback(
+    (nextDelivery: VoiceDelivery) => {
+      if (state !== "recording") {
+        return;
+      }
 
-    const recorder = mediaRecorderRef.current;
-    if (!recorder || recorder.state !== "recording") {
-      return;
-    }
-    shouldTranscribeRef.current = true;
-    try {
-      recorder.stop();
-    } catch (error) {
-      showError(resolveRecordingErrorMessage(error));
-    }
-  }, [showError, state]);
+      const active = activeRecordingRef.current;
+      if (!active) {
+        return;
+      }
+      deliveryRef.current = nextDelivery;
+      setDelivery(nextDelivery);
+      shouldTranscribeRef.current = true;
+      acceptedRecordingPendingRef.current = true;
+      active.end(true);
+    },
+    [state],
+  );
+
+  const retry = useCallback(
+    (recording: FailedVoiceRecording) => {
+      const signal = startVoiceRecordingRetry(recording.id);
+      if (!signal) return;
+      void runTranscription(recording, signal, undefined).then((result) => {
+        if (!finishVoiceRecordingRetry(recording.id, signal)) return;
+        return settleTranscription(recording, result, "keep");
+      });
+    },
+    [runTranscription, settleTranscription],
+  );
+
+  const discard = useCallback((recording: FailedVoiceRecording) => {
+    void deleteVoiceRecording(recording.id);
+  }, []);
+
+  const download = useCallback((recording: FailedVoiceRecording) => {
+    void saveFile({ blob: recording.file, fileName: recording.file.name });
+  }, []);
 
   const cancel = useCallback(() => {
     if (state === "recording") {
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state === "recording") {
-        shouldTranscribeRef.current = false;
-        try {
-          recorder.stop();
-        } catch (error) {
-          showError(resolveRecordingErrorMessage(error));
-        }
+      const active = activeRecordingRef.current;
+      shouldTranscribeRef.current = false;
+      acceptedRecordingPendingRef.current = false;
+      if (active) {
+        active.end(false);
+      } else {
+        transcriptionAbortRef.current?.abort();
       }
       return;
     }
@@ -415,17 +764,32 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       }
       setState("idle");
     }
-  }, [showError, state]);
+  }, [state]);
 
   return {
     state,
+    microphoneWarning:
+      captureError ??
+      (state === "recording" && silent
+        ? "No audio detected. Check your microphone or choose another."
+        : null) ??
+      (hasDeviceAccess && devices.length === 0
+        ? "No microphones are available. Connect a microphone or check microphone access."
+        : null),
     isSupported,
+    unsupportedReason,
     stream,
+    levels,
     isRecording: state === "recording",
     isProcessing: state === "transcribing",
     isListening: state === "recording" || state === "transcribing",
+    delivery,
+    failedRecordings,
     start,
     stop,
+    retry,
+    discard,
+    download,
     cancel,
   };
 }

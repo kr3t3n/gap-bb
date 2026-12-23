@@ -1,13 +1,14 @@
+import { contextSnapshotSchema } from "./context-snapshot.js";
 import { z } from "zod";
 import {
   systemErrorEventDataSchema,
+  systemInteractionLifecycleEventDataSchema,
   systemPermissionGrantLifecycleEventDataSchema,
   systemLegacyUserMessageEventDataSchema,
   systemOperationEventDataSchema,
   systemProviderTurnWatchdogEventDataSchema,
   systemThreadProvisioningEventDataSchema,
   systemUserQuestionLifecycleEventDataSchema,
-  systemEventTypeValues,
   systemThreadInterruptedEventDataSchema,
   clientTurnLifecycleEventDataSchema,
   turnRequestEventDataSchema,
@@ -20,6 +21,7 @@ import {
 } from "./thread-event-scope.js";
 import { clientTurnRequestIdSchema } from "./protocol-ids.js";
 import {
+  backgroundScriptSnapshotSchema,
   backgroundTaskStatusSchema,
   backgroundTaskUsageSchema,
   workflowProgressSnapshotSchema,
@@ -27,7 +29,8 @@ import {
 import { threadTimelineGoalStatusSchema } from "./thread-timeline-goal.js";
 import { threadEventItemPresentationSchema } from "./item-presentation.js";
 import { extensionKindSchema } from "./provider-extension-kind.js";
-
+import { threadUsageCostSchema } from "./thread-usage-cost.js";
+export { threadUsageCostSchema } from "./thread-usage-cost.js";
 export const threadEventItemStatusSchema = z.enum([
   "pending",
   "completed",
@@ -92,7 +95,6 @@ export type ProviderRateLimitStatus = z.infer<
 >;
 
 const providerRateLimitWindowSchema = z.object({
-  /** Opaque provider-issued key. New provider windows must not break parsing. */
   providerKey: z.string().min(1).nullable(),
   label: z.string().min(1).nullable(),
   status: providerRateLimitStatusSchema,
@@ -119,11 +121,23 @@ export type ProviderRateLimitState = z.infer<
 
 const threadEventFileChangeKindSchema = z.enum(["add", "delete", "update"]);
 
+const threadEventFileChangeTruncationSchema = z.object({
+  originalLength: z.number().int().nonnegative(),
+  diffStats: z.object({
+    added: z.number().int().nonnegative(),
+    removed: z.number().int().nonnegative(),
+  }),
+});
+export type ThreadEventFileChangeTruncation = z.infer<
+  typeof threadEventFileChangeTruncationSchema
+>;
+
 const threadEventFileChangeSchema = z.object({
   path: z.string(),
   kind: threadEventFileChangeKindSchema,
   movePath: z.string().optional(),
   diff: z.string().optional(),
+  truncation: threadEventFileChangeTruncationSchema.optional(),
 });
 export type ThreadEventFileChange = z.infer<typeof threadEventFileChangeSchema>;
 
@@ -140,11 +154,6 @@ export const threadEventPlanStepSchema = z.object({
 });
 export type ThreadEventPlanStep = z.infer<typeof threadEventPlanStepSchema>;
 
-/**
- * Declarative presentation persisted with a provider-produced item (see
- * item-presentation.ts). Optional on every item while v2 deltas are accepted
- * beside v3; absent on every row persisted before the field existed.
- */
 const itemPresentationField = {
   presentation: threadEventItemPresentationSchema.optional(),
 };
@@ -183,15 +192,6 @@ const threadEventImageViewItemSchema = z.object({
   parentToolCallId: z.string().optional(),
 });
 
-/**
- * A file the agent read. The single most common generic tool in the
- * production corpus (Claude `Read`: 7,568 calls across 141 threads rendered
- * as an opaque `toolCall`), so it earns a core kind: clients show the path,
- * the permission matrix treats it as a read, and no tool-name table is
- * needed to recognise it. `cmd` carries the native shell form when the
- * provider read through a command (`cat`, `sed -n`) rather than a structured
- * tool, so the row can still show what actually ran.
- */
 export const threadEventFileReadItemSchema = z.object({
   type: z.literal("fileRead"),
   id: z.string(),
@@ -205,24 +205,9 @@ export type ThreadEventFileReadItem = z.infer<
   typeof threadEventFileReadItemSchema
 >;
 
-/**
- * How a `search` item looked for things: `content` searches inside files
- * (grep, Claude `Grep`), `path` matches file names (Claude `Glob`, `fd`),
- * `list` enumerates a directory (`ls`, codex `list_dir`).
- */
 export const threadEventSearchModeSchema = z.enum(["content", "path", "list"]);
 export type ThreadEventSearchMode = z.infer<typeof threadEventSearchModeSchema>;
 
-/**
- * One kind for every exploration tool that is not a file read: grep, glob,
- * and directory listing, discriminated by `mode`. Claude `Grep` + `Glob` and
- * the shell `rg`/`ls`/`find` commands bridges already classify into
- * `command` activity intents all fold into it. `query` is the pattern: text
- * or a regex for `content`, a glob for `path`, and an optional filter for
- * `list` (empty when the whole directory is listed). `path` is the root the
- * search ran under when the provider named one. `cmd` carries the native
- * shell form when the provider searched through a command.
- */
 export const threadEventSearchItemSchema = z.object({
   type: z.literal("search"),
   id: z.string(),
@@ -236,31 +221,13 @@ export const threadEventSearchItemSchema = z.object({
 });
 export type ThreadEventSearchItem = z.infer<typeof threadEventSearchItemSchema>;
 
-/**
- * The agent delegated work to a child agent. One kind replaces the three
- * encodings in the production data — codex `spawnAgent`/`wait` tool calls,
- * the Claude `Agent` tool call with nested child turns, and backgrounded
- * `local_agent` background tasks — and the `thread/openWork` notification:
- * an open delegation IS open work.
- *
- * `childRef` is the provider-native id of the child (a codex agent id, a
- * Claude subagent id, a bb child thread id when the delegation became a bb
- * thread); child turns link back through their `parentToolCallId`.
- * `background: true` marks a delegation that outlives its spawning turn, in
- * which case its progress and terminal state ride the thread-scoped
- * `item/delegation/progress` and `item/delegation/completed` events exactly
- * as `backgroundTask` does; a foreground delegation settles through the
- * ordinary turn-scoped `item/completed`.
- */
 export const threadEventDelegationItemSchema = z.object({
   type: z.literal("delegation"),
   id: z.string(),
   childRef: z.string().min(1),
-  /** Human label for the delegated work (the child's description). */
   label: z.string(),
   status: threadEventItemStatusSchema,
   background: z.boolean(),
-  /** Terminal summary from the child; absent while it runs. */
   summary: z.string().optional(),
   ...itemPresentationField,
   parentToolCallId: z.string().optional(),
@@ -269,14 +236,6 @@ export type ThreadEventDelegationItem = z.infer<
   typeof threadEventDelegationItemSchema
 >;
 
-/**
- * A structured plan snapshot the agent maintains as an item: codex
- * `update_plan` (its `turn/plan/updated` notification reaches 295 threads in
- * the production corpus and the UI discards it today) and the Claude
- * `TaskCreate`/`TaskUpdate`/`TodoWrite` family. Each snapshot carries the
- * full step list; a later snapshot supersedes an earlier one. Distinct from
- * the `plan` item, which is the free-text plan-mode document.
- */
 export const threadEventPlanStepsItemSchema = z.object({
   type: z.literal("planSteps"),
   id: z.string(),
@@ -290,14 +249,6 @@ export type ThreadEventPlanStepsItem = z.infer<
   typeof threadEventPlanStepsItemSchema
 >;
 
-/**
- * A plugin-defined item kind outside the core vocabulary
- * (`"<pluginId>/<name>"`, see provider-extension-kind.ts). The payload is
- * opaque JSON here; the server validates it against the owning plugin's
- * declared schema at ingest. `presentation` is REQUIRED — an
- * extension item has no core renderer to fall back on, so the declarative
- * base is the only thing every client can show.
- */
 export const threadEventExtensionItemSchema = z.object({
   type: z.literal("extension"),
   id: z.string(),
@@ -324,6 +275,20 @@ const threadEventItemTruncationSchema = z.object({
   resultText: threadEventTextTruncationSchema.optional(),
 });
 
+export const threadEventImageGenerationItemSchema = z.object({
+  type: z.literal("imageGeneration"),
+  id: z.string(),
+  status: threadEventItemStatusSchema,
+  prompt: z.string().nullable(),
+  path: z.string().nullable(),
+  result: z.string().optional(),
+  error: z.string().nullable(),
+  transparentBackground: z.boolean(),
+  truncation: threadEventItemTruncationSchema.optional(),
+  ...itemPresentationField,
+  parentToolCallId: z.string().optional(),
+});
+
 const threadEventUserContentSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), text: z.string() }),
   z.object({ type: z.literal("image"), url: z.string() }),
@@ -338,6 +303,8 @@ export const threadEventTokenUsageBreakdownSchema = z.object({
   totalTokens: z.number(),
   inputTokens: z.number(),
   cachedInputTokens: z.number(),
+  cacheReadInputTokens: z.number().nonnegative().optional(),
+  cacheWriteInputTokens: z.number().nonnegative().optional(),
   outputTokens: z.number(),
   reasoningOutputTokens: z.number(),
 });
@@ -345,34 +312,44 @@ export type ThreadEventTokenUsageBreakdown = z.infer<
   typeof threadEventTokenUsageBreakdownSchema
 >;
 
+export type ThreadUsageCost = z.infer<typeof threadUsageCostSchema>;
+
 const threadEventContextWindowUsageSchema = z.object({
+  snapshot: contextSnapshotSchema.optional(),
   usedTokens: z.number().nullable(),
   modelContextWindow: z.number().nullable(),
   estimated: z.boolean(),
+  cost: threadUsageCostSchema.optional(),
 });
 export type ThreadEventContextWindowUsage = z.infer<
   typeof threadEventContextWindowUsageSchema
 >;
 
+export const promptCacheTtlMsSchema = z.number().int().positive();
+
 const threadEventTokenUsageSchema = z.object({
   total: threadEventTokenUsageBreakdownSchema,
   last: threadEventTokenUsageBreakdownSchema,
   modelContextWindow: z.number().nullable(),
+  promptCacheTtlMs: promptCacheTtlMsSchema.optional(),
 });
 
 export const threadEventWarningCategorySchema = z.enum([
   "deprecation",
   "config",
   "general",
-  /**
-   * The provider declined a compaction that bb asked for because there was
-   * nothing to compact. The warning settles the pending compaction row.
-   */
   "compaction-skipped",
 ]);
 export type ThreadEventWarningCategory = z.infer<
   typeof threadEventWarningCategorySchema
 >;
+
+export const threadEventMcpSignInSchema = z
+  .object({
+    server: z.string().trim().min(1).max(256),
+  })
+  .strict();
+export type ThreadEventMcpSignIn = z.infer<typeof threadEventMcpSignInSchema>;
 
 export const providerRawEventSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -401,41 +378,25 @@ const toolCallProgressEventSchema = z.object({
   parentToolCallId: z.string().optional(),
 });
 
-/**
- * A materialized provider background task. Dynamic workflows (taskType
- * "local_workflow"), backgrounded shell commands (taskType "local_bash"), and
- * backgrounded subagents (taskType "local_agent" / "local_subagent") become
- * items. The item id is derived from the provider task id and stays stable
- * across the started → progress* → completed lifecycle.
- */
 export const threadEventBackgroundTaskItemSchema = z.object({
   type: z.literal("backgroundTask"),
   id: z.string(),
-  /**
-   * The provider's stable task id, shared by every generation (restart) of
-   * the same task; consumers use it to correlate a restarted task with its
-   * earlier generations. Absent only on events persisted before the field
-   * existed — those encoded the family in the item id's legacy `#N`
-   * generation suffix instead.
-   */
   familyId: z.string().optional(),
-  /** Raw SDK task discriminant (e.g. "local_workflow"); "unknown" when the provider omitted it. */
   taskType: z.string(),
   description: z.string(),
   status: threadEventItemStatusSchema,
   taskStatus: backgroundTaskStatusSchema,
-  /** Ambient/housekeeping task; consumers hide it from the inline transcript. */
   skipTranscript: z.boolean(),
-  /** meta.name of the workflow script; only present for workflow tasks. */
+  foreground: z.boolean(),
   workflowName: z.string().optional(),
-  /** Merged workflow tree; absent until the provider reports progress records. */
   workflow: workflowProgressSnapshotSchema.optional(),
-  /** Absent until the provider reports usage. */
   usage: backgroundTaskUsageSchema.optional(),
-  /** Terminal summary from the provider; absent while the task runs. */
   summary: z.string().optional(),
   error: z.string().optional(),
   outputFile: z.string().optional(),
+  script: backgroundScriptSnapshotSchema.optional(),
+  stoppable: z.literal(true).optional(),
+  ownerStopped: z.literal(true).optional(),
   ...itemPresentationField,
   parentToolCallId: z.string().optional(),
 });
@@ -444,7 +405,6 @@ export type ThreadEventBackgroundTaskItem = z.infer<
 >;
 
 export const threadEventItemSchema = z.discriminatedUnion("type", [
-  // bb authors user messages itself, so they carry no bridge presentation.
   z
     .object({
       type: z.literal("userMessage"),
@@ -466,12 +426,9 @@ export const threadEventItemSchema = z.discriminatedUnion("type", [
     id: z.string(),
     command: z.string(),
     cwd: z.string(),
+    description: z.string().optional(),
     status: threadEventItemStatusSchema,
     approvalStatus: threadEventItemApprovalStatusSchema,
-    /**
-     * Omitted when the process produced no stdout/stderr. Adapters should omit
-     * this field instead of emitting an empty string placeholder.
-     */
     aggregatedOutput: z.string().optional(),
     exitCode: z.number().optional(),
     durationMs: z.number().optional(),
@@ -485,12 +442,14 @@ export const threadEventItemSchema = z.discriminatedUnion("type", [
     changes: z.array(threadEventFileChangeSchema),
     status: threadEventItemStatusSchema,
     approvalStatus: threadEventItemApprovalStatusSchema,
+    error: z.string().optional(),
     ...itemPresentationField,
     parentToolCallId: z.string().optional(),
   }),
   threadEventWebSearchItemSchema,
   threadEventWebFetchItemSchema,
   threadEventImageViewItemSchema,
+  threadEventImageGenerationItemSchema,
   threadEventFileReadItemSchema,
   threadEventSearchItemSchema,
   z.object({
@@ -499,20 +458,11 @@ export const threadEventItemSchema = z.discriminatedUnion("type", [
     server: z.string().optional(),
     tool: z.string(),
     arguments: z.record(z.string(), z.unknown()).optional(),
-    /** Server-enriched labels for a native plugin tool's timeline row. */
-    statusLabels: z
-      .object({ pending: z.string(), completed: z.string() })
-      .optional(),
     status: threadEventItemStatusSchema,
     result: z.unknown().optional(),
     error: z.string().optional(),
     durationMs: z.number().optional(),
     truncation: threadEventItemTruncationSchema.optional(),
-    /**
-     * The escape hatch for tools with no core kind: the bridge says how the
-     * row reads. Supersedes the server-enriched `statusLabels` when both are
-     * present (WS3 deletes `statusLabels`).
-     */
     ...itemPresentationField,
     parentToolCallId: z.string().optional(),
   }),
@@ -545,57 +495,18 @@ export const threadEventItemSchema = z.discriminatedUnion("type", [
 export type ThreadEventItem = z.infer<typeof threadEventItemSchema>;
 export type ThreadEventItemType = ThreadEventItem["type"];
 
-/**
- * The core item vocabulary: every persisted item kind core renders, acts on,
- * and applies policy to. Extension kinds (`type: "extension"`, namespaced
- * `"<pluginId>/<name>"`) are deliberately NOT here — they are open, plugin-
- * declared, and render through `presentation` alone.
- *
- * Listed as a value so clients can build exhaustive kind maps over it: the
- * mobile renderer map `satisfies Record<CoreItemKind | "extension", …>`, so
- * adding a kind here without a mobile rendering decision fails to typecheck
- * (guardrail G4). `CoreItemKindsAreExhaustive` below fails to compile when
- * this list and `threadEventItemSchema` drift apart in either direction.
- */
-export const CORE_ITEM_KINDS = [
-  "userMessage",
-  "agentMessage",
-  "commandExecution",
-  "fileChange",
-  "fileRead",
-  "search",
-  "webSearch",
-  "webFetch",
-  "imageView",
-  "toolCall",
-  "reasoning",
-  "plan",
-  "planSteps",
-  "contextCompaction",
-  "backgroundTask",
-  "delegation",
-] as const satisfies readonly Exclude<ThreadEventItemType, "extension">[];
-export type CoreItemKind = (typeof CORE_ITEM_KINDS)[number];
-
-type CoreItemKindsAreExhaustive =
-  Exclude<ThreadEventItemType, "extension"> extends CoreItemKind
-    ? CoreItemKind extends Exclude<ThreadEventItemType, "extension">
-      ? true
-      : never
-    : never;
-// A missing or extra core kind turns this annotation into `never`.
-const coreItemKindsAreExhaustive: CoreItemKindsAreExhaustive = true;
-void coreItemKindsAreExhaustive;
-
-export function isCoreItemKind(value: string): value is CoreItemKind {
-  return (CORE_ITEM_KINDS as readonly string[]).includes(value);
+function itemTextDeltaEventSchema<TType extends string>(type: TType) {
+  return z.object({
+    type: z.literal(type),
+    threadId: z.string(),
+    providerThreadId: z.string(),
+    itemId: z.string(),
+    delta: z.string(),
+    parentToolCallId: z.string().optional(),
+  });
 }
 
-/**
- * Events originating from a provider process via the agent runtime.
- * These carry `providerThreadId` — the provider's internal session/thread ID.
- */
-const unscopedProviderEventSchema = z.discriminatedUnion("type", [
+const providerEventOptions = [
   z.object({
     type: z.literal("thread/started"),
     threadId: z.string(),
@@ -614,12 +525,9 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("turn/completed"),
     threadId: z.string(),
-    // Server reconciliation can synthesize interrupted completions when the
-    // original provider thread id was never persisted.
     providerThreadId: z.string().nullable(),
     status: threadEventTurnStatusSchema,
     error: z.object({ message: z.string() }).optional(),
-    /** Provider-native point through which a replacement branch should retain history. */
     providerCheckpointId: z.string().min(1).optional(),
   }),
   z
@@ -636,6 +544,7 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     threadId: z.string(),
     providerThreadId: z.string(),
     threadName: z.string(),
+    source: z.literal("agent").optional(),
   }),
   z.object({
     type: z.literal("thread/compacted"),
@@ -674,59 +583,20 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     providerThreadId: z.string(),
     item: threadEventItemSchema,
   }),
-  z.object({
-    type: z.literal("item/agentMessage/delta"),
-    threadId: z.string(),
-    providerThreadId: z.string(),
-    itemId: z.string(),
-    delta: z.string(),
-    parentToolCallId: z.string().optional(),
-  }),
+  itemTextDeltaEventSchema("item/agentMessage/delta"),
   z.object({
     type: z.literal("item/commandExecution/outputDelta"),
     threadId: z.string(),
     providerThreadId: z.string(),
     itemId: z.string(),
     delta: z.string(),
-    /**
-     * When true, this delta replaces previously accumulated command output
-     * instead of appending to it. Omission means the delta appends.
-     */
     reset: z.boolean().optional(),
     parentToolCallId: z.string().optional(),
   }),
-  z.object({
-    type: z.literal("item/fileChange/outputDelta"),
-    threadId: z.string(),
-    providerThreadId: z.string(),
-    itemId: z.string(),
-    delta: z.string(),
-    parentToolCallId: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal("item/reasoning/summaryTextDelta"),
-    threadId: z.string(),
-    providerThreadId: z.string(),
-    itemId: z.string(),
-    delta: z.string(),
-    parentToolCallId: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal("item/reasoning/textDelta"),
-    threadId: z.string(),
-    providerThreadId: z.string(),
-    itemId: z.string(),
-    delta: z.string(),
-    parentToolCallId: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal("item/plan/delta"),
-    threadId: z.string(),
-    providerThreadId: z.string(),
-    itemId: z.string(),
-    delta: z.string(),
-    parentToolCallId: z.string().optional(),
-  }),
+  itemTextDeltaEventSchema("item/fileChange/outputDelta"),
+  itemTextDeltaEventSchema("item/reasoning/summaryTextDelta"),
+  itemTextDeltaEventSchema("item/reasoning/textDelta"),
+  itemTextDeltaEventSchema("item/plan/delta"),
   z.object({
     type: z.literal("item/mcpToolCall/progress"),
     threadId: z.string(),
@@ -736,49 +606,24 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     parentToolCallId: z.string().optional(),
   }),
   toolCallProgressEventSchema,
-  /**
-   * Superseding state snapshot for an in-flight background task. Thread-scoped
-   * (not turn-scoped) because tasks outlive their spawning turn: late events
-   * must not interleave into later turns' sequence-contiguous windows. Each
-   * progress event carries the full current item state; consumers replace, not
-   * merge. The item is placed in the timeline by its turn-scoped item/started.
-   */
   z.object({
     type: z.literal("item/backgroundTask/progress"),
     threadId: z.string(),
     providerThreadId: z.string(),
     item: threadEventBackgroundTaskItemSchema,
   }),
-  /**
-   * Terminal state for a background task, carrying the full final item
-   * payload. Dedicated event (instead of the generic turn-scoped
-   * item/completed) because it may arrive turns after the item/started.
-   */
   z.object({
     type: z.literal("item/backgroundTask/completed"),
     threadId: z.string(),
     providerThreadId: z.string(),
     item: threadEventBackgroundTaskItemSchema,
   }),
-  /**
-   * Superseding snapshot for an in-flight background delegation (`background:
-   * true`). Thread-scoped for the same reason as `item/backgroundTask/
-   * progress`: a background child outlives its spawning turn, and late events
-   * must not interleave into later turns' sequence-contiguous windows. The
-   * item is placed in the timeline by its turn-scoped `item/started`.
-   */
   z.object({
     type: z.literal("item/delegation/progress"),
     threadId: z.string(),
     providerThreadId: z.string(),
     item: threadEventDelegationItemSchema,
   }),
-  /**
-   * Terminal state for a background delegation, carrying the full final item.
-   * Dedicated event (instead of the turn-scoped `item/completed`) because it
-   * may arrive turns after the `item/started`. Foreground delegations settle
-   * through `item/completed`.
-   */
   z.object({
     type: z.literal("item/delegation/completed"),
     threadId: z.string(),
@@ -805,6 +650,12 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     explanation: z.string().optional(),
   }),
   z.object({
+    type: z.literal("turn/mainRun/updated"),
+    threadId: z.string(),
+    providerThreadId: z.string(),
+    state: z.enum(["idle", "running"]),
+  }),
+  z.object({
     type: z.literal("turn/diff/updated"),
     threadId: z.string(),
     providerThreadId: z.string(),
@@ -825,16 +676,34 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     providerThreadId: z.string(),
     rateLimits: providerRateLimitStateSchema,
   }),
-  /**
-   * Plugin-declared thread state (grammar v3): a `"<pluginId>/<name>"` kind
-   * beside the core thread-state family (usage, context window, rate limits,
-   * model fallback, context cleared). Latest snapshot wins per `kind`: a
-   * bridge re-sends the whole state, never a diff, and a consumer keeps one
-   * value per kind. The server validated `payload` against the owning
-   * plugin's declared `state` schema at ingest; a payload that failed that
-   * check was persisted as `provider/unhandled` instead, so every stored row
-   * of this type carries a payload its plugin vouched for.
-   */
+  z.object({
+    type: z.literal("provider.env-resolved"),
+    threadId: z.string(),
+    providerThreadId: z.string(),
+    entries: z.array(
+      z
+        .object({
+          name: z.string(),
+          source: z.union([
+            z.literal("shell"),
+            z.object({ plugin: z.string() }).strict(),
+            z
+              .object({
+                core: z.enum([
+                  "machine-git",
+                  "machine-environment",
+                  "project-environment",
+                  "thread-token",
+                ]),
+              })
+              .strict(),
+          ]),
+          value: z.string().optional(),
+          reason: z.string().optional(),
+        })
+        .strict(),
+    ),
+  }),
   z.object({
     type: z.literal("thread/extensionState/updated"),
     threadId: z.string(),
@@ -849,6 +718,7 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     category: threadEventWarningCategorySchema,
     summary: z.string().optional(),
     details: z.string().optional(),
+    mcpSignIn: threadEventMcpSignInSchema.optional(),
   }),
   z.object({
     type: z.literal("provider/modelFallback"),
@@ -860,27 +730,9 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     message: z.string(),
   }),
   providerUnhandledEventSchema,
-]);
-const scopedEventDataSchema = z.object({
-  scope: threadEventScopeSchema,
-});
-const providerEventSchema = unscopedProviderEventSchema.and(
-  scopedEventDataSchema,
-);
-type ProviderEvent = z.infer<typeof providerEventSchema>;
-export type ProviderUnhandledEvent = Extract<
-  ProviderEvent,
-  { type: "provider/unhandled" }
->;
-const providerEventTypeValues = unscopedProviderEventSchema.options.map(
-  (option) => option.shape.type.value,
-);
+] as const;
 
-/**
- * Events originating from the server/system layer (not from a provider process).
- * These do NOT carry `providerThreadId`.
- */
-const unscopedSystemEventSchema = z.discriminatedUnion("type", [
+const systemEventOptions = [
   z
     .object({
       type: z.literal("client/thread/start"),
@@ -931,6 +783,12 @@ const unscopedSystemEventSchema = z.discriminatedUnion("type", [
     .merge(systemOperationEventDataSchema),
   z
     .object({
+      type: z.literal("system/interaction/lifecycle"),
+      threadId: z.string(),
+    })
+    .merge(systemInteractionLifecycleEventDataSchema),
+  z
+    .object({
       type: z.literal("system/permissionGrant/lifecycle"),
       threadId: z.string(),
     })
@@ -953,74 +811,69 @@ const unscopedSystemEventSchema = z.discriminatedUnion("type", [
       threadId: z.string(),
     })
     .merge(systemProviderTurnWatchdogEventDataSchema),
-]);
-const systemEventSchema = unscopedSystemEventSchema.and(scopedEventDataSchema);
+] as const;
+const [firstEventSchema, ...otherEventSchemas] = [
+  ...providerEventOptions,
+  ...systemEventOptions,
+] as const;
+const eventScopeShape = { scope: threadEventScopeSchema };
 
-const legacyClientRequestKey = ["clientRequest", "Sequence"].join("");
-
-function isEventPropertyBag(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const rejectLegacyClientRequestSequenceSchema = z
-  .unknown()
-  .superRefine((value, ctx) => {
-    if (!isEventPropertyBag(value)) {
+export const threadEventSchema = z
+  .discriminatedUnion("type", [
+    firstEventSchema.safeExtend(eventScopeShape),
+    ...otherEventSchemas.map((schema) => schema.safeExtend(eventScopeShape)),
+  ])
+  .superRefine((event, ctx) => {
+    const result = validateThreadEventScope({
+      type: event.type,
+      scope: event.scope,
+    });
+    if (!result.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: result.message ?? "Invalid thread event scope",
+        path: ["scope"],
+      });
       return;
     }
-
-    if (Object.hasOwn(value, legacyClientRequestKey)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "legacy request sequence field is no longer accepted",
-        path: [legacyClientRequestKey],
-      });
-    }
-
-    const item = value.item;
-    if (
-      isEventPropertyBag(item) &&
-      item.type === "userMessage" &&
-      Object.hasOwn(item, legacyClientRequestKey)
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message:
-          "legacy user-message request sequence field is no longer accepted",
-        path: ["item", legacyClientRequestKey],
-      });
-    }
   });
-
-/** All thread events — provider-originated or system-originated. */
-export const threadEventSchema = rejectLegacyClientRequestSequenceSchema.pipe(
-  z
-    .union([providerEventSchema, systemEventSchema])
-    .superRefine((event, ctx) => {
-      const result = validateThreadEventScope({
-        type: event.type,
-        scope: event.scope,
-      });
-      if (!result.valid) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: result.message ?? "Invalid thread event scope",
-          path: ["scope"],
-        });
-        return;
-      }
-    }),
-);
 export type ThreadEvent = z.infer<typeof threadEventSchema>;
+export type ProviderUnhandledEvent = Extract<
+  ThreadEvent,
+  { type: "provider/unhandled" }
+>;
 export type ThreadEventType = ThreadEvent["type"];
-export const threadEventTypeValues = [
-  ...providerEventTypeValues,
-  ...systemEventTypeValues,
-] as const;
-const threadEventTypeSet = new Set<string>(threadEventTypeValues);
-export const threadEventTypeSchema = z
-  .string()
-  .refine(
-    (value): value is ThreadEventType => threadEventTypeSet.has(value),
-    "Invalid thread event type",
-  );
+
+export type ThreadEventWithItem = Extract<
+  ThreadEvent,
+  {
+    type:
+      | "item/started"
+      | "item/completed"
+      | "item/delegation/progress"
+      | "item/delegation/completed"
+      | "item/backgroundTask/progress"
+      | "item/backgroundTask/completed";
+  }
+>;
+
+export function isThreadEventWithItem(
+  event: ThreadEvent,
+): event is ThreadEventWithItem {
+  switch (event.type) {
+    case "item/started":
+    case "item/completed":
+    case "item/delegation/progress":
+    case "item/delegation/completed":
+    case "item/backgroundTask/progress":
+    case "item/backgroundTask/completed":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export {
+  threadEventTypeValues,
+  threadEventTypeSchema,
+} from "./thread-event-types.js";

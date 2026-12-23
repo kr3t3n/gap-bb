@@ -1,12 +1,14 @@
+import "../../../.ladle/composer-plugin";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import type {
   Environment,
+  Host,
   PermissionMode,
   PromptMentionResource,
   PromptTextMention,
   ThreadQueuedMessage,
-  WorkspaceStatus,
 } from "@bb/domain";
+import { makeThreadQueuedMessage } from "@bb/test-helpers/domain-fixtures";
 import {
   formatEnvironmentDisplay,
   type EnvironmentDisplayHostContext,
@@ -23,38 +25,41 @@ import {
   getFollowUpPromptPlaceholder,
   getCompactFollowUpPromptPlaceholder,
 } from "@/components/promptbox/follow-up-placeholder";
-import { getEnvironmentWorkspaceLabelIconName } from "@/lib/environment-workspace-display";
 import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  type AttachmentsConfig,
-  type PromptBoxAction,
-  type TypeaheadConfig,
-} from "@/components/promptbox/PromptBoxInternal";
-import {
-  AUTOMATION_PROMPT_ACTION,
-  CREATE_PLUGIN_PROMPT_ACTION,
-} from "@/components/promptbox/PromptBoxActionsMenu";
+  findEnvironmentDisplayProvider,
+  getEnvironmentSummaryChrome,
+} from "@/lib/environment-workspace-display";
+import type {
+  AttachmentsConfig,
+  PromptBoxAction,
+} from "@/components/promptbox/ComposerBox";
 import { ThreadPromptContextBanner } from "@/components/promptbox/banner/ThreadPromptContextBanner";
-import {
-  QueuedMessagesList,
-  type QueuedMessageEditRequest,
-  type QueuedMessageInlineEditor,
-} from "@/components/promptbox/banner/QueuedMessagesList";
+import type {
+  QueuedMessageEditRequest,
+  QueuedMessageInlineEditor,
+} from "@/components/promptbox/banner/LazyQueuedMessagesList";
+import { QueuedMessagesList } from "@/components/promptbox/banner/QueuedMessagesList";
 import { ThreadEnvironmentSummary } from "@/components/promptbox/ThreadEnvironmentSummary";
+import type { CompactBeforeSendOffer } from "@/components/promptbox/CompactBeforeSendChip";
 import {
   formatWorkspaceCheckoutDisplay,
   type WorkspaceCheckoutDisplay,
-} from "@/lib/workspace-checkout-display";
-import type { PickerOption } from "@/components/pickers/OptionPicker";
-import { selectWorkspaceChangedFilesSection } from "@/components/workspace/workspace-change-summary";
+} from "@bb/shared-ui/lib/workspace-checkout-display";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
+import { selectWorkspaceChangedFilesSection } from "../../../../../plugins/git/ui/workspace-change-summary";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
+import {
+  GitSegmentFixtureProvider,
+  gitSegmentFixtureMergeBase,
+} from "@/test/fixtures/git-segment-plugin";
+import { ModelPickerStoryQueryProvider } from "../../../.ladle/model-picker-query-provider";
 import {
   makeEnvironment,
   makeExecutionControlsProps,
-  STORY_CLAUDE_CODE_MORE_MODELS,
-  STORY_CLAUDE_CODE_MODELS,
-  STORY_CLAUDE_REASONING,
-  STORY_CODEX_MODELS,
+  makeTypeaheadConfig,
+  useInteractiveExecutionControls,
+  STORY_ENVIRONMENT_PROVIDERS,
+  PROJECT_NAMES,
   STORY_PROVIDER_OPTIONS,
 } from "../../../.ladle/story-fixtures";
 import type {
@@ -62,18 +67,22 @@ import type {
   ExecutionPermissionConfig,
 } from "@/components/promptbox/ExecutionControls";
 import { PageShell } from "@/components/ui/page-shell.js";
-import { promptDraftToInput, type PromptDraftState } from "@bb/client-core";
-import { queuedInputToDraft } from "@bb/client-core";
+import { promptDraftToInput, queuedInputToDraft } from "@bb/client-core";
+import {
+  createComposerDraftStore,
+  type ComposerDraftStore,
+} from "@/components/plugin/plugin-composer-host";
+import { useComposerDraftFixture } from "@/test/fixtures/composer-draft";
+import type { WorkspaceStatus } from "bb-plugin-bb--git/contract";
 
 export default {
   title: "promptbox/Follow Up Prompt Box",
 };
 
 const noop = () => {};
+const noopAsync = async () => {};
 const STORY_BRANCH_NAME = "bb/design-system-polish";
 
-// FollowUp commits the provider — omit `onChange` so the picker renders the
-// provider segment as locked.
 const baseExecution = makeExecutionControlsProps({
   provider: {
     options: STORY_PROVIDER_OPTIONS,
@@ -81,35 +90,10 @@ const baseExecution = makeExecutionControlsProps({
     hasMultiple: true,
   },
 });
-const claudePlanExecution = makeExecutionControlsProps({
-  provider: {
-    options: STORY_PROVIDER_OPTIONS,
-    selectedId: "claude-code",
-    hasMultiple: true,
-  },
-  model: {
-    active: { model: "claude-sonnet-5" },
-    selected: "claude-sonnet-5",
-    options: STORY_CLAUDE_CODE_MODELS,
-    moreOptions: STORY_CLAUDE_CODE_MORE_MODELS,
-    isLoading: false,
-    loadFailed: false,
-    onChange: noop,
-  },
-  serviceTier: {
-    value: undefined,
-    onChange: noop,
-    supported: false,
-  },
-  reasoning: {
-    value: "medium",
-    options: STORY_CLAUDE_REASONING,
-    onChange: noop,
-  },
-});
 const codexModelLoadError = {
   providerId: "codex",
   code: "failed",
+  detail: "model list command_failed: codex exited before responding",
 } satisfies SystemExecutionOptionsModelLoadError;
 
 const permissionModeOptions: readonly PickerOption<PermissionMode>[] = [
@@ -137,69 +121,59 @@ const promptActions: readonly PromptBoxAction[] = [
     command: { trigger: "/", name: "goal", trailingText: " " },
     text: "/goal ",
   },
-  AUTOMATION_PROMPT_ACTION,
-  CREATE_PLUGIN_PROMPT_ACTION,
 ];
-
-// Fully read-only footer example: renders the SAME model/reasoning and
-// permission pickers the main thread does, just disabled via the
-// FollowUpPromptBox `readOnly` flag so labels and positions match exactly.
-// The configs carry real onChange handlers (they never fire while disabled).
-const readOnlyExecution = makeExecutionControlsProps({
-  provider: {
-    options: STORY_PROVIDER_OPTIONS,
-    selectedId: "codex",
-    onChange: noop,
-    hasMultiple: false,
-  },
-  model: {
-    active: { model: "gpt-5.5" },
-    selected: "gpt-5.5",
-    options: STORY_CODEX_MODELS,
-    moreOptions: [],
-    isLoading: false,
-    loadFailed: false,
-    onChange: noop,
-  },
-});
-
-const readOnlyPermission: ExecutionPermissionConfig = {
-  value: "accept-edits",
-  options: permissionModeOptions,
-  onChange: noop,
-  supported: true,
-};
-
-// ---------------------------------------------------------------------------
-// Environment summary slot.
-//
-// Derived the SAME way production does it (ThreadDetailView): start from a real
-// `Environment` and run it through `formatEnvironmentDisplay` +
-// `getEnvironmentWorkspaceLabelIconName`. The story must never hand-write label
-// strings like "Working locally" — that decouples it from the real derivation
-// and lets the story render states the code cannot produce (e.g. "Working
-// locally" while provisioning). Feeding the formatter keeps the story honest:
-// changing the label logic changes these rows automatically.
-// ---------------------------------------------------------------------------
 
 interface EnvironmentSummaryArgs {
   environment: Environment;
   host: EnvironmentDisplayHostContext;
+  projectName?: string | null;
+  machineName?: string;
+  hasMultipleMachines?: boolean;
+  hostType?: Host["type"];
   branchName?: string;
   environmentCheckout?: WorkspaceCheckoutDisplay;
-  onCreateNewThreadInWorktree?: () => void;
 }
 
 function makeEnvironmentSummary({
   environment,
   host,
+  projectName = PROJECT_NAMES.bb,
+  machineName,
+  hasMultipleMachines = false,
+  hostType = "persistent",
   branchName,
   environmentCheckout,
-  onCreateNewThreadInWorktree,
 }: EnvironmentSummaryArgs): ReactNode {
+  const providerLookup = findEnvironmentDisplayProvider(
+    STORY_ENVIRONMENT_PROVIDERS,
+    environment.environmentProviderId,
+  );
   const display = formatEnvironmentDisplay({
     environment,
     host,
+    providerLookup,
+  });
+  const chrome = getEnvironmentSummaryChrome({
+    display,
+    providerLookup,
+    hasMultipleMachines,
+    host:
+      machineName === undefined
+        ? null
+        : {
+            name: machineName,
+            type: hostType,
+            machineProviderId: null,
+            kind: "laptop",
+            os: {
+              family: "macos",
+              id: null,
+              idLike: [],
+              name: "macOS",
+              version: "26.6",
+            },
+          },
+    machineProviders: undefined,
   });
   const checkoutDisplay =
     environmentCheckout ??
@@ -214,13 +188,19 @@ function makeEnvironmentSummary({
       : undefined);
   return (
     <ThreadEnvironmentSummary
-      environmentLabel={display.modeLabel}
-      environmentCompactLabel={display.compactModeLabel}
-      environmentIcon={getEnvironmentWorkspaceLabelIconName(
-        display.workspaceDisplayKind,
-      )}
+      projectName={projectName ?? undefined}
+      environmentLabel={chrome.environmentLabel}
+      environmentCompactLabel={chrome.environmentCompactLabel}
+      environmentIcon={chrome.environmentIcon}
+      environmentProviderName={chrome.environmentProviderName}
+      environmentHost={chrome.environmentHost}
+      environmentMachineProvider={chrome.environmentMachineProvider}
       environmentCheckout={checkoutDisplay}
-      onCreateNewThreadInWorktree={onCreateNewThreadInWorktree}
+      onCreateNewThreadInEnvironment={
+        environment.status === "ready" && environment.path !== null
+          ? noop
+          : undefined
+      }
     />
   );
 }
@@ -237,67 +217,81 @@ const remoteEnvironmentDisplayHost: EnvironmentDisplayHostContext = {
 
 const localEnvironmentSummary: ReactNode = makeEnvironmentSummary({
   environment: makeEnvironment({
-    managed: false,
-    isWorktree: false,
-    workspaceProvisionType: "unmanaged",
     status: "ready",
   }),
   host: localEnvironmentDisplayHost,
   branchName: STORY_BRANCH_NAME,
 });
 
-const remoteEnvironmentSummary: ReactNode = makeEnvironmentSummary({
+const multiMachineEnvironmentSummary: ReactNode = makeEnvironmentSummary({
   environment: makeEnvironment({
-    managed: false,
-    isWorktree: false,
-    workspaceProvisionType: "unmanaged",
+    status: "ready",
+  }),
+  host: localEnvironmentDisplayHost,
+  machineName: "Build Mac mini",
+  hasMultipleMachines: true,
+  branchName: STORY_BRANCH_NAME,
+});
+
+const sandboxWorktreeEnvironmentSummary: ReactNode = makeEnvironmentSummary({
+  environment: makeEnvironment({
+    environmentProviderId: "git-worktree",
     status: "ready",
   }),
   host: remoteEnvironmentDisplayHost,
+  machineName: "Modal sandbox",
+  hostType: "ephemeral",
   branchName: STORY_BRANCH_NAME,
 });
 
-const worktreeEnvironmentSummary: ReactNode = makeEnvironmentSummary({
+const namedLocalEnvironmentSummary: ReactNode = makeEnvironmentSummary({
   environment: makeEnvironment({
-    isWorktree: true,
-    workspaceProvisionType: "managed-worktree",
+    name: "Linked review tree",
     status: "ready",
   }),
   host: localEnvironmentDisplayHost,
+  machineName: "Bersabel's MacBook Pro",
+  hasMultipleMachines: true,
   branchName: STORY_BRANCH_NAME,
-  // Worktree threads expose a "new thread in this worktree" affordance —
-  // production wires it to the new-thread route. The story just needs a
-  // non-null handler so the MessageSquarePlus icon renders.
-  onCreateNewThreadInWorktree: noop,
 });
 
 const detachedWorktreeEnvironmentSummary: ReactNode = makeEnvironmentSummary({
   environment: makeEnvironment({
-    isWorktree: true,
-    workspaceProvisionType: "managed-worktree",
+    environmentProviderId: "git-worktree",
     status: "ready",
   }),
   host: localEnvironmentDisplayHost,
+  machineName: "Bersabel's MacBook Pro",
   environmentCheckout: formatWorkspaceCheckoutDisplay({
     checkout: {
       kind: "detached",
       headSha: "abcdef1234567890",
     },
   }),
-  onCreateNewThreadInWorktree: noop,
 });
 
-// A freshly-created worktree can briefly sit in the prepared metadata-inference
-// stage: the environment row is attached and marked ready for lifecycle
-// bookkeeping, but no workspace path or discovered worktree properties exist
-// yet. The formatter should still report the setup lifecycle ("Provisioning")
-// instead of guessing a direct workspace mode, and there is no branch chip.
 const provisioningEnvironmentSummary: ReactNode = makeEnvironmentSummary({
   environment: makeEnvironment({
     path: null,
-    isWorktree: false,
-    workspaceProvisionType: "managed-worktree",
+    status: "provisioning",
+  }),
+  host: localEnvironmentDisplayHost,
+});
+
+const personalEnvironmentSummary: ReactNode = makeEnvironmentSummary({
+  environment: makeEnvironment({
+    environmentProviderId: "personal-workspace",
+    branchName: null,
     status: "ready",
+  }),
+  host: localEnvironmentDisplayHost,
+  projectName: null,
+});
+
+const destroyedEnvironmentSummary: ReactNode = makeEnvironmentSummary({
+  environment: makeEnvironment({
+    path: null,
+    status: "destroyed",
   }),
   host: localEnvironmentDisplayHost,
 });
@@ -308,27 +302,14 @@ const usage: ThreadContextWindowUsage = {
   estimated: false,
 };
 
-// ---------------------------------------------------------------------------
-// Mentions + attachments + history (mostly empty fixtures)
-// ---------------------------------------------------------------------------
-
-const typeaheadBase: TypeaheadConfig = {
-  mention: {
-    suggestions: [],
-    isLoading: false,
-    isError: false,
-    onQueryChange: noop,
-  },
-  command: INERT_TYPEAHEAD_COMMAND_CONFIG,
-};
+const typeaheadBase = makeTypeaheadConfig();
 
 const attachmentsBase: AttachmentsConfig = {
-  items: [],
   projectId: "proj_demo",
   isAttaching: false,
   error: null,
-  onAttachFiles: noop,
-  onRemove: noop,
+  onAttachFiles: async () => [],
+  onUpdate: noop,
 };
 
 const historyEntries = [
@@ -411,11 +392,6 @@ const stackedCardsWithPillsMentions = buildStoryMentions(
   ],
 );
 
-// ---------------------------------------------------------------------------
-// Stack slot fixtures — ThreadPromptContextBanner + QueuedMessagesList stack
-// above the prompt input. The caller composes them as a single ReactNode.
-// ---------------------------------------------------------------------------
-
 const dirtyWorkspaceStatus: WorkspaceStatus = {
   workingTree: {
     state: "dirty_uncommitted",
@@ -443,6 +419,7 @@ const dirtyWorkspaceStatus: WorkspaceStatus = {
     insertions: 128,
     deletions: 24,
     lineStatsComplete: true,
+    fileCount: 3,
   },
   branch: {
     currentBranch: STORY_BRANCH_NAME,
@@ -454,73 +431,72 @@ const dirtyWorkspaceStatus: WorkspaceStatus = {
     headSha: null,
   },
   mergeBase: null,
+  allChanges: {
+    insertions: 128,
+    deletions: 24,
+    lineStatsComplete: true,
+    fileCount: 3,
+  },
 };
 
 const dirtyContextBannerSection =
   selectWorkspaceChangedFilesSection(dirtyWorkspaceStatus);
 
 const contextBannerElement: ReactNode = dirtyContextBannerSection ? (
-  <ThreadPromptContextBanner
-    archivedSection={null}
-    environmentGoneSection={null}
-    gitSection={{
-      changedFiles: dirtyContextBannerSection,
-      mergeBase: {
-        branch: "main",
-        options: ["main", "develop", "release/2026-05"],
-        onChange: noop,
-      },
-      onPromptBannerFileClick: noop,
+  <GitSegmentFixtureProvider
+    value={{
+      section: dirtyContextBannerSection,
+      mergeBase: gitSegmentFixtureMergeBase(),
     }}
-    gitSectionPending={false}
-    parentThreadSection={null}
-    childThreadsSection={null}
-    pullRequestSection={null}
-    expandedSection={null}
-    onToggleSection={noop}
-  />
+  >
+    <ThreadPromptContextBanner
+      input={{
+        threadId: "thr_story",
+        projectId: "proj_story",
+        environment: null,
+      }}
+      archivedSection={null}
+      environmentGoneSection={null}
+      expandedSegment={null}
+      onToggleSegment={noop}
+    />
+  </GitSegmentFixtureProvider>
 ) : null;
 
 const archivedContextBannerElement: ReactNode = (
   <ThreadPromptContextBanner
+    input={{
+      threadId: "thr_story",
+      projectId: "proj_story",
+      environment: null,
+    }}
     archivedSection={{ archivedAt: 1_731_456_000_000 }}
     environmentGoneSection={null}
-    gitSection={null}
-    gitSectionPending={false}
-    parentThreadSection={null}
-    childThreadsSection={null}
-    pullRequestSection={null}
-    expandedSection={null}
-    onToggleSection={noop}
+    expandedSegment={null}
+    onToggleSegment={noop}
   />
 );
 
 const environmentGoneContextBannerElement: ReactNode = (
   <ThreadPromptContextBanner
+    input={{
+      threadId: "thr_story",
+      projectId: "proj_story",
+      environment: null,
+    }}
     archivedSection={null}
     environmentGoneSection={{ status: "destroyed" }}
-    gitSection={null}
-    gitSectionPending={false}
-    parentThreadSection={null}
-    childThreadsSection={null}
-    pullRequestSection={null}
-    expandedSection={null}
-    onToggleSection={noop}
+    expandedSegment={null}
+    onToggleSegment={noop}
   />
 );
 
 function makeStoryQueuedMessage(id: string, text: string): ThreadQueuedMessage {
-  return {
+  return makeThreadQueuedMessage({
     id,
+    threadId: "thr_prompt_pills",
     content: [{ type: "text", text, mentions: [] }],
-    model: "gpt-5.5",
-    reasoningLevel: "medium",
-    permissionMode: "auto",
-    serviceTier: "default",
-    groupWithNext: false,
-    createdAt: 0,
-    updatedAt: 0,
-  };
+  });
 }
 
 const queuedMessages: readonly ThreadQueuedMessage[] = [
@@ -540,9 +516,33 @@ const queuedMessages: readonly ThreadQueuedMessage[] = [
   makeStoryQueuedMessage("q_8", "Capture the final interaction states."),
 ];
 
-// ---------------------------------------------------------------------------
-// Per-row component
-// ---------------------------------------------------------------------------
+const STORY_NOW = Date.UTC(2026, 9, 8, 15, 0);
+
+const queuedMessagesWithReasons: readonly ThreadQueuedMessage[] = [
+  {
+    ...makeStoryQueuedMessage("q_failed", "Summarize the diff for the team."),
+    failureReason: "Folder cleanup is pending. Try again shortly.",
+    createdAt: STORY_NOW - 30 * 60_000,
+  },
+  {
+    ...makeStoryQueuedMessage(
+      "q_plain",
+      "Also run the tests when you're done.",
+    ),
+    createdAt: STORY_NOW - 20 * 60_000,
+  },
+  {
+    ...makeStoryQueuedMessage("q_scheduled", "Post the summary to the team."),
+    waitingOn: { kind: "time" },
+    sendAt: STORY_NOW + 2 * 60 * 60_000,
+    createdAt: STORY_NOW - 10 * 60_000,
+  },
+  {
+    ...makeStoryQueuedMessage("q_draft", "Draft: release notes outline."),
+    waitingOn: { kind: "plugin", pluginId: "drafts", reason: "Draft" },
+    createdAt: STORY_NOW - 5 * 60_000,
+  },
+];
 
 type RowPermission = Parameters<typeof FollowUpPromptBox>[0]["permission"];
 
@@ -555,19 +555,16 @@ interface RowConfig {
   promptPlaceholder?: string;
   environmentSummary?: ReactNode | null;
   contextWindowUsage?: ThreadContextWindowUsage | null;
+  compactBeforeSend?: CompactBeforeSendOffer | null;
   stack?: ReactNode | null;
   queuedMessages?: readonly ThreadQueuedMessage[];
   collapseResetKey?: string;
   hideComposer?: boolean;
-  /** Defaults to the editable execution controls; override to show the read-only model/provider config. */
   execution?: ExecutionControlsProps;
-  /** Defaults to the editable permission picker; override to show the read-only permission config. */
   permission?: RowPermission;
-  /** Active provider prompt mode banner state; used to lock plan-mode controls. */
   activePromptMode?: Parameters<
     typeof FollowUpPromptBox
   >[0]["activePromptMode"];
-  /** Render the footer pickers disabled (side chat). The same controls, non-interactive. */
   readOnly?: boolean;
 }
 
@@ -575,9 +572,6 @@ type FollowUpComposerRuntimeStatus = NonNullable<
   Parameters<typeof FollowUpPromptBox>[0]["composer"]
 >["threadRuntimeDisplayStatus"];
 
-// Match production: ThreadTimelinePane renders FollowUpPromptBox through
-// PageShell's actual footer path. The story hides the timeline scroll area so
-// the row stays compact, but the prompt/below-prompt shell itself is real.
 function PromptStage({ children }: { children: ReactNode }) {
   return (
     <div className="w-full min-w-0 bg-background">
@@ -599,13 +593,10 @@ function Row({
   submitMode,
   isFollowUpSubmitting = false,
   threadRuntimeDisplayStatus = "idle",
-  // Default placeholder derives from threadRuntimeDisplayStatus the same way
-  // production's `getFollowUpPromptPlaceholder` does, so the story tracks
-  // copy changes without per-row updates. Rows that need explicit copy
-  // (e.g. "blocked: pending interaction") still pass it through.
   promptPlaceholder,
   environmentSummary = localEnvironmentSummary,
   contextWindowUsage = null,
+  compactBeforeSend = null,
   stack = null,
   queuedMessages: initialQueuedMessages,
   collapseResetKey = "thr_demo",
@@ -615,14 +606,13 @@ function Row({
   activePromptMode = null,
   readOnly = false,
 }: RowConfig) {
-  const [message, setMessage] = useState(initialMessage);
-  const [mentionRanges, setMentionRanges] =
-    useState<PromptTextMention[]>(initialMentions);
+  const draft = useComposerDraftFixture(initialMessage, initialMentions);
+  const [queueExpanded, setQueueExpanded] = useState(true);
   const [storyQueuedMessages, setStoryQueuedMessages] = useState(
     initialQueuedMessages ?? [],
   );
   const [inlineEditingQueuedMessage, setInlineEditingQueuedMessage] = useState<{
-    draft: PromptDraftState;
+    draft: ComposerDraftStore;
     queuedMessageId: string;
     queuedMessageIndex: number;
   } | null>(null);
@@ -632,30 +622,6 @@ function Row({
   const resolvedCompactPlaceholder =
     promptPlaceholder ??
     getCompactFollowUpPromptPlaceholder(threadRuntimeDisplayStatus);
-  const handleChangeMessage = (
-    nextMessage: string,
-    nextMentions: PromptTextMention[],
-  ) => {
-    setMessage(nextMessage);
-    setMentionRanges(nextMentions);
-  };
-  const handleChangeInlineMessage = useCallback(
-    (nextMessage: string, nextMentions: PromptTextMention[]) => {
-      setInlineEditingQueuedMessage((current) =>
-        current
-          ? {
-              ...current,
-              draft: {
-                ...current.draft,
-                mentions: nextMentions,
-                text: nextMessage,
-              },
-            }
-          : current,
-      );
-    },
-    [],
-  );
   const dismissInlineEditor = useCallback(() => {
     setInlineEditingQueuedMessage(null);
   }, []);
@@ -666,7 +632,9 @@ function Row({
       );
       if (!queuedMessage) return;
       setInlineEditingQueuedMessage({
-        draft: queuedInputToDraft(queuedMessage.content),
+        draft: createComposerDraftStore(
+          queuedInputToDraft(queuedMessage.content),
+        ),
         queuedMessageId,
         queuedMessageIndex,
       });
@@ -675,7 +643,9 @@ function Row({
   );
   const handleSubmit = useCallback(() => {
     if (!inlineEditingQueuedMessage) return;
-    const input = promptDraftToInput(inlineEditingQueuedMessage.draft);
+    const input = promptDraftToInput(
+      inlineEditingQueuedMessage.draft.getCurrent(),
+    );
     if (input.length === 0) return;
     setStoryQueuedMessages((current) =>
       current.map((queuedMessage) =>
@@ -698,14 +668,11 @@ function Row({
                 stack={null}
                 composer={{
                   history: {
-                    currentDraft: inlineEditingQueuedMessage.draft,
                     entries: [],
                     onSelectEntry: noop,
                   },
                   isFollowUpSubmitting: false,
-                  message: inlineEditingQueuedMessage.draft.text,
-                  mentionRanges: inlineEditingQueuedMessage.draft.mentions,
-                  onChangeMessage: handleChangeInlineMessage,
+                  draft: inlineEditingQueuedMessage.draft,
                   onModifierSubmit: handleSubmit,
                   onSubmit: handleSubmit,
                   compactPromptPlaceholder: resolvedCompactPlaceholder,
@@ -734,7 +701,6 @@ function Row({
     [
       dismissInlineEditor,
       execution,
-      handleChangeInlineMessage,
       handleSubmit,
       inlineEditingQueuedMessage,
       permission,
@@ -747,13 +713,16 @@ function Row({
   const queueElement =
     initialQueuedMessages === undefined ? null : (
       <QueuedMessagesList
+        attachedToComposer={true}
         queuedMessages={storyQueuedMessages}
         inlineEditor={inlineEditor}
+        sendAction="send-now"
+        threadStatus="active"
         sendDisabled={false}
         actionDisabled={false}
         processingMessageId={null}
         processingAction={null}
-        onSendImmediately={(id) =>
+        onSend={(id) =>
           setStoryQueuedMessages((current) =>
             current.filter((message) => message.id !== id),
           )
@@ -761,6 +730,9 @@ function Row({
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={handleEditQueuedMessage}
+        onChangeSendTime={noopAsync}
+        expanded={queueExpanded}
+        onExpandedChange={setQueueExpanded}
         onDelete={(id) =>
           setStoryQueuedMessages((current) =>
             current.filter((message) => message.id !== id),
@@ -786,18 +758,11 @@ function Row({
             ? null
             : {
                 history: {
-                  currentDraft: {
-                    text: message,
-                    mentions: mentionRanges,
-                    attachments: [],
-                  },
                   entries: historyEntries,
                   onSelectEntry: noop,
                 },
                 isFollowUpSubmitting,
-                message,
-                mentionRanges,
-                onChangeMessage: handleChangeMessage,
+                draft,
                 onModifierSubmit: noop,
                 onSubmit: noop,
                 compactPromptPlaceholder: resolvedCompactPlaceholder,
@@ -810,11 +775,13 @@ function Row({
         }
         environmentSummary={environmentSummary}
         contextWindowUsage={contextWindowUsage}
+        compactBeforeSend={compactBeforeSend}
         execution={execution}
         permission={permission}
         activePromptMode={activePromptMode}
         promptActions={promptActions}
-        readOnly={readOnly}
+        executionReadOnly={readOnly}
+        permissionReadOnly={readOnly}
         typeahead={typeaheadBase}
         collapseResetKey={collapseResetKey}
       />
@@ -832,61 +799,49 @@ function StackedCardsWithPillsRow() {
       stack={contextBannerElement}
       queuedMessages={queuedMessages}
       contextWindowUsage={usage}
+      environmentSummary={multiMachineEnvironmentSummary}
     />
+  );
+}
+
+const expiredCacheUsage: ThreadContextWindowUsage = {
+  usedTokens: 331_000,
+  modelContextWindow: 1_000_000,
+  estimated: false,
+};
+
+function CompactBeforeSendRow() {
+  const [compactFirst, setCompactFirst] = useState(true);
+  return (
+    <Row
+      submitMode={{ kind: "ready" }}
+      contextWindowUsage={expiredCacheUsage}
+      compactBeforeSend={{
+        compactFirst,
+        tokens: expiredCacheUsage.usedTokens,
+        onCompactFirstChange: setCompactFirst,
+      }}
+    />
+  );
+}
+
+function InteractiveRow() {
+  const execution = useInteractiveExecutionControls(baseExecution);
+  return (
+    <ModelPickerStoryQueryProvider>
+      <Row submitMode={{ kind: "ready" }} execution={execution} />
+    </ModelPickerStoryQueryProvider>
   );
 }
 
 export function Overview() {
   return (
     <StoryCard>
-      <StoryRow label="ready" hint="idle thread — submit normally; no stop">
-        <Row submitMode={{ kind: "ready" }} />
-      </StoryRow>
       <StoryRow
-        label="queue"
-        hint="active runtime — submit queues; stop button visible"
+        label="ready"
+        hint="interactive provider, model, reasoning, and fast mode"
       >
-        <Row
-          submitMode={{ kind: "queue", onStop: noop }}
-          threadRuntimeDisplayStatus="active"
-          contextWindowUsage={usage}
-        />
-      </StoryRow>
-      <StoryRow
-        label="stop-only"
-        hint="host-reconnecting — composer locked; only Stop available"
-      >
-        <Row
-          submitMode={{ kind: "stop-only", onStop: noop }}
-          threadRuntimeDisplayStatus="host-reconnecting"
-        />
-      </StoryRow>
-      <StoryRow
-        label="blocked: pending interaction"
-        hint="agent is waiting on a tool decision — composer locked"
-      >
-        <Row submitMode={{ kind: "blocked", reason: "pending-interaction" }} />
-      </StoryRow>
-      <StoryRow
-        label="stop-only: starting"
-        hint="environment still spinning up — follow-up locked; only Stop available"
-      >
-        <Row
-          submitMode={{ kind: "stop-only", onStop: noop }}
-          threadRuntimeDisplayStatus="starting"
-          environmentSummary={provisioningEnvironmentSummary}
-        />
-      </StoryRow>
-      <StoryRow
-        label="submitting"
-        hint="send mutation in flight; submitMode separately tells stop visibility"
-      >
-        <Row
-          submitMode={{ kind: "queue", onStop: noop }}
-          isFollowUpSubmitting
-          threadRuntimeDisplayStatus="active"
-          initialMessage="And confirm the new env summary renders correctly."
-        />
+        <InteractiveRow />
       </StoryRow>
       <StoryRow
         label="loading models"
@@ -905,6 +860,7 @@ export function Overview() {
               loadFailed: false,
             },
           }}
+          environmentSummary={namedLocalEnvironmentSummary}
         />
       </StoryRow>
       <StoryRow
@@ -925,6 +881,7 @@ export function Overview() {
               loadError: codexModelLoadError,
             },
           }}
+          environmentSummary={multiMachineEnvironmentSummary}
         />
       </StoryRow>
       <StoryRow label="no models" hint="locked provider with empty catalog">
@@ -942,36 +899,20 @@ export function Overview() {
               loadError: null,
             },
           }}
+          environmentSummary={detachedWorktreeEnvironmentSummary}
         />
       </StoryRow>
       <StoryRow
-        label="with queued messages"
-        hint="drag the queue header up; Edit moves this real composer inline"
+        label="prompt cache expired"
+        hint="click the chip to switch between compacting first and keeping the full history"
       >
-        <Row
-          submitMode={{ kind: "queue", onStop: noop }}
-          threadRuntimeDisplayStatus="active"
-          queuedMessages={queuedMessages}
-          contextWindowUsage={usage}
-        />
+        <CompactBeforeSendRow />
       </StoryRow>
       <StoryRow label="with promptbox context banner">
-        <Row submitMode={{ kind: "ready" }} stack={contextBannerElement} />
-      </StoryRow>
-      <StoryRow
-        label="plan mode: permission locked"
-        hint="active Claude Code plan mode shows Plan Mode and disables the dropdown"
-      >
         <Row
-          submitMode={{ kind: "queue", onStop: noop }}
-          threadRuntimeDisplayStatus="active"
-          execution={claudePlanExecution}
-          permission={{ ...basePermission, value: "full" }}
-          activePromptMode={{
-            mode: "plan",
-            providerId: "claude-code",
-            prompt: "inspect the failing command before making changes",
-          }}
+          submitMode={{ kind: "ready" }}
+          stack={contextBannerElement}
+          environmentSummary={localEnvironmentSummary}
         />
       </StoryRow>
       <StoryRow
@@ -986,7 +927,7 @@ export function Overview() {
       </StoryRow>
       <StoryRow
         label="environment gone: composer hidden"
-        hint="same prompt context banner path for destroyed/destroying environments"
+        hint="destroyed environment uses the prompt context banner path"
       >
         <Row
           submitMode={{ kind: "blocked", reason: "pending-interaction" }}
@@ -995,82 +936,89 @@ export function Overview() {
         />
       </StoryRow>
       <StoryRow
-        label="stacked cards"
-        hint="banner + queued messages composed in the same stack slot"
+        label="fitted queue above the composer"
+        hint="toggle the full Queue header in either direction, or collapse below the messages; hover the bottom row to inspect the composer corners"
       >
         <Row
           submitMode={{ kind: "queue", onStop: noop }}
           threadRuntimeDisplayStatus="active"
-          stack={contextBannerElement}
-          queuedMessages={queuedMessages}
-          contextWindowUsage={usage}
+          queuedMessages={queuedMessages.slice(0, 2)}
+        />
+      </StoryRow>
+      <StoryRow
+        label="queue with reasons"
+        hint="collapse the queue: the header names the failed send, which outranks the newer draft; delete it to see the newest reason (the draft). Open it to check the caret row and the gap above it; the count pill sits on the composer caret's axis"
+      >
+        <Row
+          submitMode={{ kind: "queue", onStop: noop }}
+          threadRuntimeDisplayStatus="active"
+          queuedMessages={queuedMessagesWithReasons}
         />
       </StoryRow>
       <StoryRow
         label="stacked cards with Markdown + pills"
-        hint="collapse on mobile to verify the quoted prompt and pills truncate to one line"
+        hint="scroll the overflowing queue and toggle its header; edit a message to open the inline composer, or collapse the main composer on mobile"
       >
         <StackedCardsWithPillsRow />
       </StoryRow>
-      <StoryRow label="env: worktree" hint="managed worktree label + icon">
-        <Row
-          submitMode={{ kind: "ready" }}
-          environmentSummary={worktreeEnvironmentSummary}
-        />
-      </StoryRow>
-      <StoryRow label="env: detached" hint="detached checkout label">
-        <Row
-          submitMode={{ kind: "ready" }}
-          environmentSummary={detachedWorktreeEnvironmentSummary}
-        />
-      </StoryRow>
-      <StoryRow label="env: remote direct" hint="remote label + icon">
-        <Row
-          submitMode={{ kind: "ready" }}
-          environmentSummary={remoteEnvironmentSummary}
-        />
-      </StoryRow>
       <StoryRow
-        label="read-only footer"
-        hint="same model & permission pickers as the main thread, just disabled"
-      >
-        <Row
-          submitMode={{ kind: "ready" }}
-          execution={readOnlyExecution}
-          permission={readOnlyPermission}
-          readOnly
-        />
-      </StoryRow>
-    </StoryCard>
-  );
-}
-
-export function StackedCardsWithPills() {
-  return (
-    <StoryCard>
-      <StoryRow
-        label="stacked cards with pills"
-        hint="banner + queued messages above a composer seeded with mention pills"
-      >
-        <StackedCardsWithPillsRow />
-      </StoryRow>
-    </StoryCard>
-  );
-}
-
-export function QueuedWorkspace() {
-  return (
-    <StoryCard>
-      <StoryRow
-        label="eight queued follow-ups"
-        hint="the centered handle stays quiet; hover the header to reveal the right-aligned caret"
+        label="provisioning"
+        hint="runtime loading icon + lifecycle label"
       >
         <Row
           submitMode={{ kind: "queue", onStop: noop }}
-          threadRuntimeDisplayStatus="active"
-          queuedMessages={queuedMessages}
-          contextWindowUsage={usage}
+          threadRuntimeDisplayStatus="starting"
+          environmentSummary={provisioningEnvironmentSummary}
         />
+      </StoryRow>
+    </StoryCard>
+  );
+}
+
+export function EnvironmentSummary() {
+  return (
+    <StoryCard>
+      <StoryRow
+        label="ready · one machine"
+        hint="provider name; the machine is unambiguous so it stays hidden"
+      >
+        {localEnvironmentSummary}
+      </StoryRow>
+      <StoryRow
+        label="ready · personal workspace"
+        hint="no project chip, no branch; the provider names the environment"
+      >
+        {personalEnvironmentSummary}
+      </StoryRow>
+      <StoryRow
+        label="ready · second machine"
+        hint="machine name once more than one machine exists"
+      >
+        {multiMachineEnvironmentSummary}
+      </StoryRow>
+      <StoryRow
+        label="ready · worktree on a sandbox"
+        hint="an ephemeral host is ambiguous, so it is named"
+      >
+        {sandboxWorktreeEnvironmentSummary}
+      </StoryRow>
+      <StoryRow
+        label="ready · named environment"
+        hint="a custom name wins over both machine and provider"
+      >
+        {namedLocalEnvironmentSummary}
+      </StoryRow>
+      <StoryRow
+        label="ready · detached worktree"
+        hint="provider icon · detached commit checkout"
+      >
+        {detachedWorktreeEnvironmentSummary}
+      </StoryRow>
+      <StoryRow
+        label="destroyed environment"
+        hint="lifecycle label replaces the provider name"
+      >
+        {destroyedEnvironmentSummary}
       </StoryRow>
     </StoryCard>
   );

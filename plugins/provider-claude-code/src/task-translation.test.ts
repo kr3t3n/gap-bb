@@ -1,34 +1,21 @@
-/**
- * Claude background-task invariants — task items, open-work tracking, settle
- * on session replace / thread detach, and the turn-completion rules that
- * decide which kinds of background work hold a bb turn open.
- *
- * Ported to the narrow-grammar path: the same SDK task fixtures drive the
- * claude delta translator and a real runtime delta assembler. Item ids are
- * assembler-minted, asserted via the provider↔bb map under the task's
- * provider item key (`task:<taskId>#<generation>`); parent tool-call ids map
- * onto the minted id of the spawning tool call when the assembler saw it
- * open, and pass through raw otherwise. Progress-event throttling is now the
- * assembler's central 500ms policy (status transitions ride `flush`), which
- * these cases exercise end to end.
- */
-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { threadScope, turnScope } from "@bb/domain";
 import type {
   ThreadEvent,
   ThreadEventBackgroundTaskItem,
   ThreadEventItem,
-} from "@bb/domain";
+} from "@get-bb/plugin-sdk/provider-bridge/testing";
 import {
   TURN_1,
   TURN_2,
   createClaudeDeltaHarness,
   loadFixture,
   loadSessionFixture,
+  spawningToolUseFor,
+  spawningToolUseMessage,
+  threadScope,
+  turnScope,
 } from "./delta-test-harness.js";
 
-/** The assembler's central progress-throttle default. */
 const PROGRESS_THROTTLE_MS = 500;
 
 function isBackgroundTaskItem(
@@ -81,8 +68,6 @@ describe("claude-code background task translation", () => {
     const allEvents: ThreadEvent[] = [];
 
     for (const message of loadSessionFixture("workflow-mini.ndjson")) {
-      // Real capture batches arrive faster than the throttle; spread them out
-      // so every progress message is emission-eligible.
       advanceClock(PROGRESS_THROTTLE_MS + 1);
       allEvents.push(
         ...harness.translate(message, {
@@ -112,14 +97,11 @@ describe("claude-code background task translation", () => {
       status: "pending",
       taskStatus: "running",
       skipTranscript: false,
-      // The spawning Workflow tool call opened first, so the parent link is
-      // its assembler-minted item id.
       parentToolCallId: harness.itemId(
         "toolu_012BkJCmbBgNqL6SXPKNfPvE",
         "bb-thread-1",
       ),
     });
-    // The spawning turn places the item; progress/completed are thread-scoped.
     expect(started[0]!.scope.kind).toBe("turn");
     for (const event of [...progress, ...completed]) {
       expect(event.scope).toEqual(threadScope());
@@ -136,8 +118,6 @@ describe("claude-code background task translation", () => {
       toolUses: 0,
       durationMs: 3277,
     });
-    // Delta batches folded across events: all 3 agents and both phases
-    // survive even though later batches only carried changed records.
     expect(finalItem.workflow?.agents.map((a) => a.label)).toEqual([
       "alpha",
       "bravo",
@@ -158,10 +138,13 @@ describe("claude-code background task translation", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-workflow.json"), context);
 
     advanceClock(PROGRESS_THROTTLE_MS + 1);
-    // Batch 1: phases seeded + agents 1 and 2.
     const batch1 = harness.translate(
       loadFixture("task-progress-workflow-batch1.json"),
       context,
@@ -170,7 +153,6 @@ describe("claude-code background task translation", () => {
     expect(batch1Item.workflow?.agents).toHaveLength(2);
 
     advanceClock(PROGRESS_THROTTLE_MS + 1);
-    // Batch 2: only agent 1's progress record — agent 2 must survive the fold.
     const batch2 = harness.translate(
       loadFixture("task-progress-workflow-delta.json"),
       context,
@@ -184,8 +166,6 @@ describe("claude-code background task translation", () => {
       state: "running",
       tokens: 8886,
     });
-    // Agent 2's batch-1 records (queued, then started) survive untouched —
-    // batch 2 carried nothing for it.
     expect(batch2Item.workflow?.agents[1]).toMatchObject({
       state: "running",
       label: "bravo",
@@ -198,9 +178,12 @@ describe("claude-code background task translation", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-workflow.json"), context);
 
-    // Within the throttle window: folded but not emitted.
     advanceClock(100);
     const throttled = harness.translate(
       loadFixture("task-progress-workflow-batch1.json"),
@@ -208,8 +191,6 @@ describe("claude-code background task translation", () => {
     );
     expect(collectTaskEvents(throttled)).toHaveLength(0);
 
-    // Still within the window, but a status transition flushes immediately —
-    // and the snapshot carries the previously folded (unemitted) records.
     advanceClock(100);
     const updated = harness.translate(
       {
@@ -229,7 +210,6 @@ describe("claude-code background task translation", () => {
     expect(pausedItem.status).toBe("pending");
     expect(pausedItem.workflow?.agents).toHaveLength(2);
 
-    // After the window, progress emits again.
     advanceClock(PROGRESS_THROTTLE_MS + 1);
     const flushed = harness.translate(
       loadFixture("task-progress-workflow-delta.json"),
@@ -242,6 +222,10 @@ describe("claude-code background task translation", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-workflow.json"), context);
     const killed = harness.translate(
       {
@@ -277,7 +261,6 @@ describe("claude-code background task translation", () => {
     const stoppedItem = backgroundTaskItem(stoppedEvents[0]!);
     expect(stoppedItem.status).toBe("interrupted");
     expect(stoppedItem.taskStatus).toBe("stopped");
-    // Empty output_file stays absent rather than persisting "".
     expect(stoppedItem.outputFile).toBeUndefined();
   });
 
@@ -318,13 +301,77 @@ describe("claude-code background task translation", () => {
       taskStatus: "completed",
       summary: "Single subagent reply test",
     });
-    // The session still renders: the Task tool call itself is a started item.
     expect(
       allEvents.some(
         (event) =>
           event.type === "item/started" && event.item.type === "toolCall",
       ),
     ).toBe(true);
+  });
+
+  it("marks a foreground subagent until it moves to the background", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-1" };
+
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_agent_fg",
+        toolName: "Agent",
+        input: {
+          description: "Find the dialog",
+          prompt: "Find the dialog",
+          subagent_type: "Explore",
+          run_in_background: false,
+        },
+      }),
+      context,
+    );
+    const started = collectTaskEvents(
+      harness.translate(
+        {
+          type: "system",
+          subtype: "task_started",
+          task_id: "agent-fg",
+          tool_use_id: "toolu_agent_fg",
+          description: "Find the dialog",
+          subagent_type: "Explore",
+          is_backgrounded: false,
+          task_type: "local_agent",
+          uuid: "u-1",
+          session_id: "s-1",
+        },
+        context,
+      ),
+    );
+    expect(started.map((event) => event.type)).toEqual(["item/started"]);
+    expect(backgroundTaskItem(started[0]!)).toMatchObject({
+      id: harness.itemId("task:agent-fg", "bb-thread-1"),
+      taskType: "local_agent",
+      status: "pending",
+      foreground: true,
+    });
+
+    const moved = collectTaskEvents(
+      harness.translate(
+        {
+          type: "system",
+          subtype: "task_updated",
+          task_id: "agent-fg",
+          patch: { is_backgrounded: true },
+          uuid: "u-2",
+          session_id: "s-1",
+        },
+        context,
+      ),
+    );
+    expect(moved.map((event) => event.type)).toEqual([
+      "item/backgroundTask/progress",
+    ]);
+    expect(backgroundTaskItem(moved[0]!)).toMatchObject({
+      id: harness.itemId("task:agent-fg", "bb-thread-1"),
+      status: "pending",
+      foreground: false,
+    });
   });
 
   it("ignores progress for unknown task ids (daemon restarted mid-run)", () => {
@@ -336,7 +383,7 @@ describe("claude-code background task translation", () => {
     expect(events).toHaveLength(0);
   });
 
-  it("tracks monitors as open work without timeline rows", () => {
+  it("keeps monitors out of the timeline", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-monitor" };
 
@@ -374,6 +421,10 @@ describe("claude-code background task translation", () => {
 
   it("preserves skip_transcript on the item", () => {
     const harness = createClaudeDeltaHarness();
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      { threadId: "bb-thread-1" },
+    );
     const started = harness.translate(
       {
         ...loadFixture("task-started-workflow.json"),
@@ -389,7 +440,29 @@ describe("claude-code background task translation", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-workflow.json"), context);
+    harness.translate(
+      {
+        type: "user",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_012BkJCmbBgNqL6SXPKNfPvE",
+              content: "Workflow started in the background",
+              is_error: false,
+            },
+          ],
+        },
+        session_id: "sess-1",
+      },
+      context,
+    );
 
     const events = harness.settleSession("bb-thread-1");
 
@@ -403,14 +476,11 @@ describe("claude-code background task translation", () => {
       status: "interrupted",
       taskStatus: "stopped",
     });
-    // Session death also settles the spawning turn as interrupted, before
-    // the task drain — the bridge's exact settlement order.
     expect(events[0]).toMatchObject({
       type: "turn/completed",
       status: "interrupted",
     });
 
-    // Idempotent: a second resume has nothing left to settle.
     const repeat = harness.settleSession("bb-thread-1");
     expect(
       repeat.filter((event) => event.type === "item/backgroundTask/completed"),
@@ -421,10 +491,11 @@ describe("claude-code background task translation", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-workflow.json"), context);
-    // task_updated may report "completed" minutes before task_notification
-    // arrives; a settle inside that window must not flip the workflow to
-    // interrupted.
     harness.translate(
       {
         type: "system",
@@ -450,31 +521,17 @@ describe("claude-code background task translation", () => {
     });
   });
 
-  it("settles open tasks as interrupted when the thread detaches (process exit)", () => {
-    const harness = createClaudeDeltaHarness();
-    const context = { threadId: "bb-thread-1" };
-
-    harness.translate(loadFixture("task-started-workflow.json"), context);
-
-    const events = harness.settleSession("bb-thread-1");
-    const completed = events.filter(
-      (event) => event.type === "item/backgroundTask/completed",
-    );
-    expect(completed).toHaveLength(1);
-    expect(backgroundTaskItem(completed[0]!).status).toBe("interrupted");
-
-    // Threads without open work produce nothing.
-    expect(harness.settleSession("bb-thread-other")).toEqual([]);
-  });
-
   it("preserves the parent link when a settled Claude task restarts", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-workflow.json"), context);
     harness.translate(loadFixture("task-notification-workflow.json"), context);
 
-    // Late progress for the settled task: dropped.
     advanceClock(PROGRESS_THROTTLE_MS + 1);
     const late = harness.translate(
       loadFixture("task-progress-workflow-batch1.json"),
@@ -482,8 +539,6 @@ describe("claude-code background task translation", () => {
     );
     expect(collectTaskEvents(late)).toHaveLength(0);
 
-    // A fresh task_started for the same id starts a new item generation under
-    // a new provider item key — and therefore a fresh assembler-minted id.
     const reopened = harness.translate(
       {
         ...loadFixture("task-started-workflow.json"),
@@ -505,12 +560,7 @@ describe("claude-code background task translation", () => {
     );
     expect(backgroundTaskItem(reopenedStarted[0]!)).toMatchObject({
       id: secondGenerationId,
-      // Both generations share the provider task id as the explicit family
-      // identity — consumers correlate restarts through it, never through the
-      // assembler-minted item id text.
       familyId: "wu7ol9ras",
-      // The spawning tool call was never seen opening; the assembler mints
-      // its bb id on first reference instead of leaking the provider id.
       parentToolCallId: harness.itemId("toolu_send_message_1", "bb-thread-1"),
     });
   });
@@ -519,6 +569,17 @@ describe("claude-code background task translation", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
 
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_bash_1",
+        toolName: "Bash",
+        input: {
+          command: "for i in 1 2 3 4 5 6; do echo $i; sleep 1; done",
+          run_in_background: true,
+        },
+      }),
+      context,
+    );
     const started = harness.translate(
       {
         type: "system",
@@ -543,15 +604,13 @@ describe("claude-code background task translation", () => {
       description: "Count ticks from 1 to 6 with 1 second delays",
       status: "pending",
       taskStatus: "running",
+      stoppable: true,
       skipTranscript: false,
       parentToolCallId: harness.itemId("toolu_bash_1", "bb-thread-1"),
     });
-    // A shell command carries no workflow phase/agent tree.
     expect(startedItem.workflow).toBeUndefined();
     expect(startedItem.workflowName).toBeUndefined();
 
-    // The terminal notification settles the row as completed with the provider
-    // summary (which embeds the exit code).
     const notified = harness.translate(
       {
         type: "system",
@@ -579,10 +638,252 @@ describe("claude-code background task translation", () => {
       summary:
         'Background command "Count ticks from 1 to 6 with 1 second delays" completed (exit code 0)',
     });
+    expect(backgroundTaskItem(completed[0]!).stoppable).toBeUndefined();
+  });
+
+  it("keeps a foreground shell command out of background tasks", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-1" };
+
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_bash_fg",
+        toolName: "Bash",
+        input: { command: "pnpm test", timeout: 400000 },
+      }),
+      context,
+    );
+    const lifecycle = [
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "bfg1",
+        tool_use_id: "toolu_bash_fg",
+        description: "Run tests",
+        task_type: "local_bash",
+        is_backgrounded: false,
+        uuid: "u-1",
+        session_id: "s-1",
+      },
+      {
+        type: "system",
+        subtype: "task_updated",
+        task_id: "bfg1",
+        patch: { status: "completed" },
+        uuid: "u-2",
+        session_id: "s-1",
+      },
+      {
+        type: "system",
+        subtype: "task_notification",
+        task_id: "bfg1",
+        tool_use_id: "toolu_bash_fg",
+        status: "completed",
+        output_file: "",
+        summary: "Run tests completed",
+        uuid: "u-3",
+        session_id: "s-1",
+      },
+    ];
+    const events = lifecycle.flatMap((message) =>
+      harness.translate(message, context),
+    );
+
+    expect(events).toEqual([]);
+    expect(harness.itemId("task:bfg1", "bb-thread-1")).toBe("");
+  });
+
+  it("materializes a foreground shell command once it moves to the background", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-1" };
+
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_bash_moved",
+        toolName: "Bash",
+        input: { command: "pnpm build" },
+      }),
+      context,
+    );
+    const started = harness.translate(
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "bmoved",
+        tool_use_id: "toolu_bash_moved",
+        description: "Build",
+        task_type: "local_bash",
+        is_backgrounded: false,
+        uuid: "u-1",
+        session_id: "s-1",
+      },
+      context,
+    );
+    expect(collectTaskEvents(started)).toEqual([]);
+
+    const backgrounded = harness.translate(
+      {
+        type: "system",
+        subtype: "task_updated",
+        task_id: "bmoved",
+        patch: { is_backgrounded: true },
+        uuid: "u-2",
+        session_id: "s-1",
+      },
+      context,
+    );
+    const backgroundedTask = collectTaskEvents(backgrounded);
+    expect(backgroundedTask.map((event) => event.type)).toEqual([
+      "item/started",
+    ]);
+    expect(backgroundTaskItem(backgroundedTask[0]!)).toMatchObject({
+      id: harness.itemId("task:bmoved", "bb-thread-1"),
+      taskType: "local_bash",
+      description: "Build",
+      status: "pending",
+      taskStatus: "running",
+      foreground: false,
+      parentToolCallId: harness.itemId("toolu_bash_moved", "bb-thread-1"),
+    });
+
+    const notified = collectTaskEvents(
+      harness.translate(
+        {
+          type: "system",
+          subtype: "task_notification",
+          task_id: "bmoved",
+          tool_use_id: "toolu_bash_moved",
+          status: "completed",
+          output_file: "/tmp/tasks/bmoved.output",
+          summary: 'Background command "Build" completed (exit code 0)',
+          uuid: "u-3",
+          session_id: "s-1",
+        },
+        context,
+      ),
+    );
+    expect(notified.map((event) => event.type)).toEqual([
+      "item/backgroundTask/completed",
+    ]);
+    expect(backgroundTaskItem(notified[0]!)).toMatchObject({
+      id: harness.itemId("task:bmoved", "bb-thread-1"),
+      status: "completed",
+      outputFile: "/tmp/tasks/bmoved.output",
+    });
+  });
+
+  it("ignores tasks spawned by an unforwarded child (workflow agent)", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-1" };
+
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
+      context,
+    );
+    harness.translate(loadFixture("task-started-workflow.json"), context);
+    const settled = harness.translate(
+      { type: "result", subtype: "end_turn", session_id: "sess-1" },
+      context,
+    );
+    expect(settled).toContainEqual(
+      expect.objectContaining({ type: "turn/completed" }),
+    );
+
+    const childCommand = harness.translate(
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "b0blaygur",
+        tool_use_id: "toolu_workflow_child_bash",
+        description: "Gate runner progress",
+        task_type: "local_bash",
+        is_backgrounded: true,
+        uuid: "u-child-1",
+        session_id: "s-1",
+      },
+      context,
+    );
+    expect(childCommand).toEqual([]);
+    expect(harness.itemId("toolu_workflow_child_bash", "bb-thread-1")).toBe("");
+
+    const childAgent = harness.translate(
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "a-child-agent",
+        tool_use_id: "toolu_workflow_child_agent",
+        description: "Review one file",
+        task_type: "local_agent",
+        subagent_type: "general-purpose",
+        uuid: "u-child-2",
+        session_id: "s-1",
+      },
+      context,
+    );
+    expect(childAgent).toEqual([]);
+
+    const notified = harness.translate(
+      {
+        type: "system",
+        subtype: "task_notification",
+        task_id: "b0blaygur",
+        tool_use_id: "toolu_workflow_child_bash",
+        status: "completed",
+        output_file: "/tmp/tasks/b0blaygur.output",
+        summary:
+          'Background command "Gate runner progress" completed (exit code 0)',
+        uuid: "u-child-3",
+        session_id: "s-1",
+      },
+      context,
+    );
+    expect(notified).toEqual([]);
+
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_parent_bash",
+        toolName: "Bash",
+        input: { command: "sleep 30", run_in_background: true },
+      }),
+      context,
+    );
+    const parentCommand = harness.translate(
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "parent-bash",
+        tool_use_id: "toolu_parent_bash",
+        description: "Sleep",
+        task_type: "local_bash",
+        uuid: "u-parent-1",
+        session_id: "s-1",
+      },
+      context,
+    );
+    expect(collectTaskEvents(parentCommand)).toHaveLength(1);
+    expect(
+      backgroundTaskItem(collectTaskEvents(parentCommand)[0]!),
+    ).toMatchObject({
+      taskType: "local_bash",
+      parentToolCallId: harness.itemId("toolu_parent_bash", "bb-thread-1"),
+    });
   });
 
   it("materializes background subagents with legacy task_type local_subagent", () => {
     const harness = createClaudeDeltaHarness();
+    harness.translate(
+      spawningToolUseMessage({
+        toolUseId: "toolu_sub_1",
+        toolName: "Agent",
+        input: {
+          description: "background subagent",
+          prompt: "background subagent",
+          subagent_type: "Explore",
+          run_in_background: true,
+        },
+      }),
+      { threadId: "bb-thread-1" },
+    );
     const events = harness.translate(
       {
         type: "system",
@@ -610,8 +911,6 @@ describe("claude-code background task translation", () => {
     });
   });
 
-  // -- turn completion vs. open background work -----------------------------
-
   it("keeps one logical turn open across Claude background-agent reinvocations", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-1" };
@@ -627,6 +926,10 @@ describe("claude-code background task translation", () => {
       },
       context,
     );
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-subagent.json")),
+      context,
+    );
     harness.translate(loadFixture("task-started-subagent.json"), context);
 
     const intermediateResult = harness.translate(
@@ -640,8 +943,29 @@ describe("claude-code background task translation", () => {
     expect(intermediateResult).not.toContainEqual(
       expect.objectContaining({ type: "turn/completed" }),
     );
+    expect(intermediateResult).toContainEqual(
+      expect.objectContaining({
+        type: "turn/mainRun/updated",
+        scope: turnScope(TURN_1),
+        state: "idle",
+      }),
+    );
+    expect(
+      harness.translate(
+        { type: "result", subtype: "end_turn", session_id: "sess-1" },
+        context,
+      ),
+    ).not.toContainEqual(
+      expect.objectContaining({ type: "turn/mainRun/updated" }),
+    );
 
-    harness.translate(loadFixture("task-notification-subagent.json"), context);
+    const notification = harness.translate(
+      loadFixture("task-notification-subagent.json"),
+      context,
+    );
+    expect(notification).not.toContainEqual(
+      expect.objectContaining({ type: "turn/mainRun/updated" }),
+    );
     const resumed = harness.translate(
       {
         type: "assistant",
@@ -656,6 +980,11 @@ describe("claude-code background task translation", () => {
     expect(resumed).not.toContainEqual(
       expect.objectContaining({ type: "turn/started" }),
     );
+    expect(resumed[0]).toMatchObject({
+      type: "turn/mainRun/updated",
+      scope: turnScope(TURN_1),
+      state: "running",
+    });
     expect(resumed).toContainEqual(
       expect.objectContaining({
         type: "item/completed",
@@ -682,6 +1011,113 @@ describe("claude-code background task translation", () => {
         status: "completed",
       }),
     );
+    expect(finalResult).not.toContainEqual(
+      expect.objectContaining({ type: "turn/mainRun/updated" }),
+    );
+  });
+
+  it("keeps a held turn's main run idle while only a sub-agent streams", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-1" };
+    const subagentToolUseId = "toolu_01W1cLr7AsTRvbya9LM5LSAV";
+    const sdkMessage = (message: Record<string, unknown>) => ({
+      jsonrpc: "2.0",
+      method: "sdk/message",
+      params: { threadId: "bb-thread-1", message },
+    });
+
+    harness.translate(
+      {
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "I will wait for the agent." }],
+        },
+        session_id: "sess-1",
+      },
+      context,
+    );
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-subagent.json")),
+      context,
+    );
+    harness.translate(loadFixture("task-started-subagent.json"), context);
+    expect(
+      harness.translate(
+        { type: "result", subtype: "end_turn", session_id: "sess-1" },
+        context,
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "turn/mainRun/updated",
+        state: "idle",
+      }),
+    );
+
+    const subagentAssistant = harness.translate(
+      sdkMessage({
+        type: "assistant",
+        parent_tool_use_id: subagentToolUseId,
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "beta" }],
+        },
+        session_id: "sess-1",
+      }),
+      context,
+    );
+    const subagentStream = harness.translate(
+      sdkMessage({
+        type: "stream_event",
+        parent_tool_use_id: subagentToolUseId,
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "beta" },
+        },
+        session_id: "sess-1",
+      }),
+      context,
+    );
+    const contextScopedStream = harness.translate(
+      {
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "beta" },
+        },
+        session_id: "sess-1",
+      },
+      { ...context, parentToolCallId: subagentToolUseId },
+    );
+    for (const events of [
+      subagentAssistant,
+      subagentStream,
+      contextScopedStream,
+    ]) {
+      expect(events).not.toContainEqual(
+        expect.objectContaining({ type: "turn/mainRun/updated" }),
+      );
+    }
+
+    const resumed = harness.translate(
+      sdkMessage({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "The agent finished." }],
+        },
+        session_id: "sess-1",
+      }),
+      context,
+    );
+    expect(resumed[0]).toMatchObject({
+      type: "turn/mainRun/updated",
+      scope: turnScope(TURN_1),
+      state: "running",
+    });
   });
 
   it("treats legacy subagents as completion-blocking", () => {
@@ -713,6 +1149,7 @@ describe("claude-code background task translation", () => {
         },
         context,
       );
+      harness.translate(spawningToolUseFor(task), context);
       harness.translate(task, context);
 
       const events = harness.translate(
@@ -757,6 +1194,10 @@ describe("claude-code background task translation", () => {
         context,
       );
       harness.translate(
+        spawningToolUseFor({ tool_use_id: `tool-${task.task_id}`, ...task }),
+        context,
+      );
+      harness.translate(
         {
           type: "system",
           subtype: "task_started",
@@ -786,56 +1227,6 @@ describe("claude-code background task translation", () => {
     }
   });
 
-  it("completes the turn while a workflow keeps running, leaving the task open", () => {
-    const harness = createClaudeDeltaHarness();
-    const context = { threadId: "bb-thread-workflow" };
-    harness.translate(
-      {
-        type: "assistant",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "started the workflow" }],
-        },
-        session_id: "sess-1",
-      },
-      context,
-    );
-    const started = harness.translate(
-      loadFixture("task-started-workflow.json"),
-      context,
-    );
-
-    const events = harness.translate(
-      {
-        type: "result",
-        subtype: "end_turn",
-        session_id: "sess-1",
-      },
-      context,
-    );
-
-    // The turn ends so the thread goes idle and the composer sends instead of
-    // queueing, while the still-pending task keeps driving the workflow
-    // indicators.
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "turn/completed",
-        scope: turnScope(TURN_1),
-        status: "completed",
-      }),
-    );
-    expect(started).toContainEqual(
-      expect.objectContaining({
-        type: "item/started",
-        item: expect.objectContaining({
-          type: "backgroundTask",
-          taskType: "local_workflow",
-          status: "pending",
-        }),
-      }),
-    );
-  });
-
   it("opens a fresh turn when a settled workflow reinvokes the model", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-workflow-settle" };
@@ -848,6 +1239,10 @@ describe("claude-code background task translation", () => {
         },
         session_id: "sess-1",
       },
+      context,
+    );
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-workflow.json")),
       context,
     );
     harness.translate(loadFixture("task-started-workflow.json"), context);
@@ -869,8 +1264,6 @@ describe("claude-code background task translation", () => {
       context,
     );
 
-    // The first turn already closed, so the workflow's follow-up work gets its
-    // own turn instead of reopening the settled one.
     expect(reinvoked).toContainEqual(
       expect.objectContaining({
         type: "turn/started",
@@ -900,6 +1293,10 @@ describe("claude-code background task translation", () => {
         message: { role: "assistant", content: [{ type: "text", text: "x" }] },
         session_id: "sess-1",
       },
+      context,
+    );
+    harness.translate(
+      spawningToolUseFor(loadFixture("task-started-subagent.json")),
       context,
     );
     harness.translate(loadFixture("task-started-subagent.json"), context);

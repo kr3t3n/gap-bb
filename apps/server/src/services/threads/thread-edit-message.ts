@@ -1,18 +1,32 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
 import {
   deleteThreadEventSuffixInTransaction,
-  events,
+  deleteQueuedRetriesForThreadEventSuffixInTransaction,
+  findLastRootStoredTurnStarted,
+  findLatestEditableUserTurnRequestRow,
+  findStoredEditMessageOperationRow,
+  findStoredEventRow,
   getActivePendingInteractionForThread,
-  getExperiments,
   getHighWaterMarks,
   getThread,
-  hasQueuedThreadMessages,
+  hasClaimedQueuedThreadMessages,
   hasRootStoredTurnStarted,
-  listActiveBackgroundTaskCountsByThreadIds,
+  listStoredTurnCompletedRowsByTurnIds,
+  listStoredTurnInputAcceptedRowsByClientRequestIds,
+  classifyStoredProviderThreadClaim,
+  wouldRemoveSharedProviderSessionClaim,
+  listOpenBackgroundTaskItemRowsForThread,
+  listThreadEventSuffixBackgroundSettlementRows,
+  type AppendStoredThreadEventArgs,
   type DbQueryConnection,
+  type QueuedThreadMessageRow,
 } from "@bb/db";
-import { threadScope, type Thread, type ThreadEvent } from "@bb/domain";
+import {
+  threadScope,
+  type PromptInput,
+  type Thread,
+  type ThreadEvent,
+} from "@bb/domain";
 import type {
   EditMessageRequest,
   EditMessageResponse,
@@ -25,6 +39,7 @@ import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import {
   appendThreadEventInTransaction,
+  appendThreadEventsInTransaction,
   createClientTurnRequestId,
   parseStoredTurnRequestEvent,
 } from "./thread-events.js";
@@ -33,6 +48,7 @@ import {
   buildExecutionOptions,
   buildThreadStartCommand,
 } from "./thread-commands.js";
+import { resolveDispatchAuthor } from "./dispatch-author.js";
 import { resolvePermissionEscalation } from "./thread-runtime-config.js";
 import { requireReadyThreadEnvironment } from "./thread-turn-dispatch.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
@@ -40,11 +56,19 @@ import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   runLiveHostCommand,
 } from "../hosts/live-command.js";
+import { resolveMessageSenderThreadId } from "./thread-send.js";
+import { attemptDispatch } from "./dispatch-attempt.js";
+import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
+import { toThreadQueuedMessage } from "./thread-queued-messages.js";
 import {
-  resolveMessageSenderThreadId,
-  sendThreadMessage,
-} from "./thread-send.js";
-import { requestThreadStopForCurrentState } from "./thread-lifecycle.js";
+  requestThreadStopForCurrentState,
+  stopThreadForCurrentState,
+} from "./thread-lifecycle.js";
+import { getLeadingAgentOnlyInput } from "./deferred-first-turn-context.js";
+import {
+  resolveThreadMessageEditRefusal,
+  type ThreadMessageEditPolicyDeps,
+} from "./thread-message-edit-policy.js";
 
 type ThreadRewindPrepareCommand = Extract<
   HostDaemonCommand,
@@ -52,6 +76,7 @@ type ThreadRewindPrepareCommand = Extract<
 >;
 
 interface EditableTurn {
+  leadingAgentOnlyInput: PromptInput[];
   currentTurnId: string;
   oldMaxSequence: number;
   precedingProviderCheckpoint: string | null;
@@ -84,19 +109,7 @@ function findCommittedOperation(
   db: DbQueryConnection,
   args: { operationId: string; threadId: string },
 ): { fingerprint: string; requestSequence: number } | null {
-  const row = db
-    .select()
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, args.threadId),
-        eq(events.type, "system/operation"),
-        sql`json_extract(${events.data}, '$.operation') = 'edit_message'`,
-        sql`json_extract(${events.data}, '$.operationId') = ${args.operationId}`,
-      ),
-    )
-    .limit(1)
-    .get();
+  const row = findStoredEditMessageOperationRow(db, args);
   if (!row) return null;
   const event = parseStoredEvent(row);
   if (event.type !== "system/operation") return null;
@@ -127,7 +140,7 @@ async function stopThreadBeforeMessageEdit(
   await ensureHostSessionReadyForWork(deps, {
     hostId: args.environment.hostId,
   });
-  requestThreadStopForCurrentState(deps, thread, args.environment);
+  requestThreadStopForCurrentState(deps, thread);
 
   const deadline = Date.now() + EDIT_MESSAGE_STOP_TIMEOUT_MS;
   while (true) {
@@ -145,7 +158,7 @@ async function stopThreadBeforeMessageEdit(
       waiter.cancel();
       return thread;
     }
-    if (!(await waiter.promise)) {
+    if ((await waiter.promise) === null) {
       conflict("The thread did not stop before the message edit timed out");
     }
   }
@@ -156,19 +169,10 @@ function getTurnCompletion(
   threadId: string,
   turnId: string,
 ): Extract<ThreadEvent, { type: "turn/completed" }> | null {
-  const row = db
-    .select()
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, threadId),
-        eq(events.type, "turn/completed"),
-        eq(events.turnId, turnId),
-      ),
-    )
-    .orderBy(desc(events.sequence))
-    .limit(1)
-    .get();
+  const row = listStoredTurnCompletedRowsByTurnIds(db, {
+    threadId,
+    turnIds: [turnId],
+  }).at(-1);
   if (!row) return null;
   const event = parseStoredEvent(row);
   return event.type === "turn/completed" ? event : null;
@@ -177,14 +181,6 @@ function getTurnCompletion(
 const CODEX_NATIVE_TURN_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * The provider checkpoint a completed root turn can be re-created through:
- * what `turn/completed` recorded, which rewinds and point-in-time forks hand
- * back to the bridge. Runtime-assembled Codex timelines have bb-minted turn
- * ids and persist the native Codex turn id as the checkpoint. Older Codex
- * timelines used the native UUID directly and have no checkpoint, so retain
- * that compatibility fallback without ever forwarding a bb-minted id to Codex.
- */
 export function resolveTurnProviderCheckpointId(args: {
   providerCheckpointId: string | null | undefined;
   providerId: string;
@@ -217,19 +213,11 @@ function resolveEditableTurnCandidate(
     conflict("Grouped messages cannot be edited yet");
   }
 
-  const acceptedRows = db
-    .select({ sequence: events.sequence, turnId: events.turnId })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, thread.id),
-        eq(events.type, "turn/input/accepted"),
-        sql`json_extract(${events.data}, '$.clientRequestId') = ${request.requestId}`,
-      ),
-    )
-    .orderBy(events.sequence)
-    .limit(2)
-    .all();
+  const acceptedRows = listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
+    afterSequence: requestRow.sequence,
+    clientRequestIds: [request.requestId],
+    threadId: thread.id,
+  });
   const accepted = acceptedRows.length === 1 ? acceptedRows[0] : undefined;
   if (!accepted?.turnId) {
     conflict("The selected request was not accepted into exactly one turn");
@@ -243,36 +231,10 @@ function resolveEditableTurnCandidate(
   ) {
     conflict("The selected message does not belong to a root turn");
   }
-  const turnAcceptedCount = db
-    .select({ count: sql<number>`COUNT(*)` })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, thread.id),
-        eq(events.type, "turn/input/accepted"),
-        eq(events.turnId, accepted.turnId),
-      ),
-    )
-    .get()?.count;
-  if (turnAcceptedCount !== 1) {
-    conflict(
-      "A turn containing steers or multiple accepted messages cannot be edited",
-    );
-  }
-  const precedingTurn = db
-    .select({ turnId: events.turnId })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, thread.id),
-        eq(events.type, "turn/started"),
-        lt(events.sequence, requestRow.sequence),
-        isNull(events.parentToolCallId),
-      ),
-    )
-    .orderBy(desc(events.sequence))
-    .limit(1)
-    .get();
+  const precedingTurn = findLastRootStoredTurnStarted(db, {
+    atOrBeforeSequence: requestRow.sequence - 1,
+    threadId: thread.id,
+  });
   const precedingTurnId = precedingTurn?.turnId ?? null;
   const precedingCompletion =
     precedingTurnId === null
@@ -285,6 +247,23 @@ function resolveEditableTurnCandidate(
   ) {
     conflict("This earlier turn has no provider history");
   }
+  const precedingSessionClaim =
+    precedingCompletion?.providerThreadId == null
+      ? null
+      : classifyStoredProviderThreadClaim(db, {
+          providerThreadId: precedingCompletion.providerThreadId,
+          threadId: thread.id,
+        });
+  if (precedingSessionClaim === "foreign") {
+    conflict(
+      "This earlier turn is recorded under another thread's provider session",
+    );
+  }
+  if (precedingSessionClaim === "ambiguous") {
+    conflict(
+      "This earlier turn is recorded under a provider session another thread announced at the same moment",
+    );
+  }
   const precedingProviderCheckpoint =
     precedingTurnId === null
       ? null
@@ -296,9 +275,22 @@ function resolveEditableTurnCandidate(
   if (precedingTurnId !== null && precedingProviderCheckpoint === null) {
     conflict("This earlier provider turn has no editable history checkpoint");
   }
+  const oldMaxSequence = getHighWaterMarks(db, [thread.id])[thread.id] ?? 0;
+  if (
+    wouldRemoveSharedProviderSessionClaim(db, {
+      cutoffSequence: requestRow.sequence,
+      oldMaxSequence,
+      threadId: thread.id,
+    })
+  ) {
+    conflict(
+      "Editing this message would erase provider session ownership shared with another thread. Clear context (/clear or bb thread clear) for a new session; history is kept.",
+    );
+  }
   return {
+    leadingAgentOnlyInput: getLeadingAgentOnlyInput(request.input),
     currentTurnId: accepted.turnId,
-    oldMaxSequence: getHighWaterMarks(db, [thread.id])[thread.id] ?? 0,
+    oldMaxSequence,
     precedingProviderCheckpoint,
     requestSequence: requestRow.sequence,
     sourceProviderThreadId:
@@ -310,68 +302,35 @@ function resolveEditableTurnCandidate(
 
 function resolveEditableTurn(
   db: DbQueryConnection,
+  policyDeps: ThreadMessageEditPolicyDeps,
   thread: Thread,
   requestSequence?: number,
 ): EditableTurn {
-  if (thread.archivedAt !== null || thread.deletedAt !== null) {
-    conflict("The thread is not writable");
-  }
-  const backgroundActivity = listActiveBackgroundTaskCountsByThreadIds(db, {
-    threadIds: [thread.id],
-  })[0];
-  if (
-    backgroundActivity &&
-    (backgroundActivity.activeBackgroundAgentCount > 0 ||
-      backgroundActivity.activeBackgroundCommandCount > 0 ||
-      backgroundActivity.activeWorkflowCount > 0)
-  ) {
-    conflict("Wait for background work to finish before editing the message");
+  const refusal = resolveThreadMessageEditRefusal(policyDeps, thread);
+  if (refusal !== null) {
+    conflict(refusal);
   }
 
   if (requestSequence !== undefined) {
-    const requestRow = db
-      .select({
-        data: events.data,
-        sequence: events.sequence,
-        threadId: events.threadId,
-        type: events.type,
-      })
-      .from(events)
-      .where(
-        and(
-          eq(events.threadId, thread.id),
-          eq(events.type, "client/turn/requested"),
-          eq(events.sequence, requestSequence),
-        ),
-      )
-      .limit(1)
-      .get();
-    if (requestRow !== undefined) {
+    const requestRow = findStoredEventRow(db, {
+      afterSequence: requestSequence - 1,
+      threadId: thread.id,
+      type: "client/turn/requested",
+    });
+    if (requestRow?.sequence === requestSequence) {
       return resolveEditableTurnCandidate(db, thread, requestRow);
     }
     conflict("The thread has no editable user message");
   }
 
-  const requestRows = db
-    .select({
-      data: events.data,
-      sequence: events.sequence,
-      threadId: events.threadId,
-      type: events.type,
-    })
-    .from(events)
-    .where(
-      and(
-        eq(events.threadId, thread.id),
-        eq(events.type, "client/turn/requested"),
-        sql`json_extract(${events.data}, '$.initiator') = 'user'`,
-        sql`json_extract(${events.data}, '$.senderThreadId') IS NULL`,
-        sql`json_extract(${events.data}, '$.target.kind') IN ('new-turn', 'thread-start')`,
-      ),
-    )
-    .orderBy(desc(events.sequence))
-    .all();
-  for (const requestRow of requestRows) {
+  let beforeSequence: number | null = null;
+  while (true) {
+    const requestRow = findLatestEditableUserTurnRequestRow(db, {
+      beforeSequence,
+      threadId: thread.id,
+    });
+    if (requestRow === null) break;
+    beforeSequence = requestRow.sequence;
     try {
       return resolveEditableTurnCandidate(db, thread, requestRow);
     } catch (error) {
@@ -387,6 +346,56 @@ function resolveEditableTurn(
   conflict("The thread has no editable user message");
 }
 
+function listCarriedBackgroundSettlements(
+  db: DbQueryConnection,
+  args: {
+    cutoffSequence: number;
+    environmentId: string | null;
+    oldMaxSequence: number;
+    threadId: string;
+  },
+): AppendStoredThreadEventArgs[] {
+  return listThreadEventSuffixBackgroundSettlementRows(
+    db,
+    args,
+  ).flatMap<AppendStoredThreadEventArgs>((row) => {
+    const event = parseStoredEvent(row);
+    const carried = {
+      environmentId: args.environmentId,
+      scope: threadScope(),
+      threadId: args.threadId,
+    };
+    switch (event.type) {
+      case "item/backgroundTask/completed":
+        return [
+          {
+            ...carried,
+            providerThreadId: event.providerThreadId,
+            type: event.type,
+            data: {
+              providerThreadId: event.providerThreadId,
+              item: event.item,
+            },
+          },
+        ];
+      case "item/delegation/completed":
+        return [
+          {
+            ...carried,
+            providerThreadId: event.providerThreadId,
+            type: event.type,
+            data: {
+              providerThreadId: event.providerThreadId,
+              item: event.item,
+            },
+          },
+        ];
+      default:
+        return [];
+    }
+  });
+}
+
 function rewindPrepareCommandFromStart(
   start: Extract<HostDaemonCommand, { type: "thread.start" }>,
   args: {
@@ -395,8 +404,6 @@ function rewindPrepareCommandFromStart(
     sourceProviderThreadId: string;
   },
 ): ThreadRewindPrepareCommand {
-  // The daemon parses commands strictly, so every start-only field must stay
-  // in this destructure — the rest is exactly the shared runtime context.
   const {
     type: _type,
     requestId: _requestId,
@@ -414,18 +421,10 @@ export async function editThreadMessage(
   args: {
     environment: Parameters<typeof requireReadyThreadEnvironment>[0];
     payload: EditMessageRequest;
+    senderUserId: string | null;
     thread: Thread;
   },
 ): Promise<EditMessageResponse> {
-  if (!getExperiments(deps.db).editMessages) {
-    conflict("Enable the Edit messages experiment before editing a message");
-  }
-  // Rewinding to an earlier point in the provider session is what an edit
-  // is, so the provider's declared rewind support gates it. Fork alone is
-  // not enough — ACP clones whole sessions tip-only.
-  if (!deps.providerRegistry.supportsSessionRewind(args.thread.providerId)) {
-    conflict(`Editing messages is not supported for ${args.thread.providerId}`);
-  }
   const fingerprint = requestFingerprint(args.payload);
   const committed = findCommittedOperation(deps.db, {
     operationId: args.payload.operationId,
@@ -441,11 +440,15 @@ export async function editThreadMessage(
       requestSequence: committed.requestSequence,
     };
   }
-  if (deps.pendingInteractions.hasPendingThreadInteraction(args.thread.id)) {
+  if (
+    deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(
+      args.thread.id,
+    )
+  ) {
     conflict("Resolve the pending interaction before editing the message");
   }
-  if (hasQueuedThreadMessages(deps.db, args.thread.id)) {
-    conflict("Send or remove queued messages before editing a message");
+  if (hasClaimedQueuedThreadMessages(deps.db, args.thread.id)) {
+    conflict("Wait for queued messages being sent before editing a message");
   }
   const initialThread = getThread(deps.db, args.thread.id);
   if (!initialThread) conflict("Thread not found");
@@ -453,19 +456,41 @@ export async function editThreadMessage(
     senderThreadId: args.payload.senderThreadId,
     targetThread: initialThread,
   });
-  const initiator = senderThreadId === null ? "user" : "agent";
+  const { initiator } = resolveDispatchAuthor({
+    retrying: false,
+    systemNotice: false,
+    senderThreadId,
+    startedOnBehalfOf: null,
+  });
 
   const initialTarget = resolveEditableTurn(
     deps.db,
+    deps,
     initialThread,
     args.payload.expectedRequestSequence,
   );
-  const editableThread = await stopThreadBeforeMessageEdit(deps, {
+  let editableThread = await stopThreadBeforeMessageEdit(deps, {
     environment: args.environment,
     threadId: initialThread.id,
   });
+  if (
+    listOpenBackgroundTaskItemRowsForThread(deps.db, {
+      threadId: initialThread.id,
+    }).length > 0
+  ) {
+    await ensureHostSessionReadyForWork(deps, {
+      hostId: args.environment.hostId,
+    });
+    await stopThreadForCurrentState(deps, editableThread, args.environment, {
+      requireStopped: true,
+    });
+    const stoppedThread = getThread(deps.db, initialThread.id);
+    if (!stoppedThread) conflict("Thread not found");
+    editableThread = stoppedThread;
+  }
   const target = resolveEditableTurn(
     deps.db,
+    deps,
     editableThread,
     initialTarget.requestSequence,
   );
@@ -511,7 +536,7 @@ export async function editThreadMessage(
     stagedProviderThreadId = prepared.providerThreadId;
   }
 
-  const requestSequence = target.oldMaxSequence + 2;
+  let requestSequence = target.oldMaxSequence + 2;
   const discardStagedRewind =
     stagedProviderThreadId === null || rewindLeaseId === null
       ? undefined
@@ -539,73 +564,113 @@ export async function editThreadMessage(
     expectedRequestSequence: _expectedRequestSequence,
     ...sendPayload
   } = args.payload;
+  let cancelledRetries: QueuedThreadMessageRow[] = [];
   try {
-    await sendThreadMessage(deps, {
-      beforeAppendInTransaction: ({ tx }) => {
-        if (getActivePendingInteractionForThread(tx, editableThread.id)) {
-          conflict(
-            "Resolve the pending interaction before editing the message",
+    await attemptDispatch(deps, {
+      thread: editableThread,
+      payload: {
+        ...sendPayload,
+        input: [...target.leadingAgentOnlyInput, ...sendPayload.input],
+        mode: "start",
+      },
+      source: {
+        kind: "operation",
+        environment: args.environment,
+        beforeAppendInTransaction: ({ tx }) => {
+          if (getActivePendingInteractionForThread(tx, editableThread.id)) {
+            conflict(
+              "Resolve the pending interaction before editing the message",
+            );
+          }
+          if (hasClaimedQueuedThreadMessages(tx, editableThread.id)) {
+            conflict(
+              "Wait for queued messages being sent before editing a message",
+            );
+          }
+          const currentThread = getThread(tx, editableThread.id);
+          if (!currentThread) conflict("Thread not found");
+          if (!isMessageEditThreadQuiescent(currentThread)) {
+            conflict("The thread changed while the edit was being prepared");
+          }
+          const currentTarget = resolveEditableTurn(
+            tx,
+            deps,
+            currentThread,
+            target.requestSequence,
           );
-        }
-        if (hasQueuedThreadMessages(tx, editableThread.id)) {
-          conflict("Send or remove queued messages before editing a message");
-        }
-        const currentThread = getThread(tx, editableThread.id);
-        if (!currentThread) conflict("Thread not found");
-        if (!isMessageEditThreadQuiescent(currentThread)) {
-          conflict("The thread changed while the edit was being prepared");
-        }
-        const currentTarget = resolveEditableTurn(
-          tx,
-          currentThread,
-          target.requestSequence,
-        );
-        if (
-          currentTarget.oldMaxSequence !== target.oldMaxSequence ||
-          currentTarget.currentTurnId !== target.currentTurnId
-        ) {
-          conflict("The thread changed while the edit was being prepared");
-        }
-        appendThreadEventInTransaction(tx, {
-          threadId: editableThread.id,
-          environmentId: editableThread.environmentId,
-          type: "system/operation",
-          scope: threadScope(),
-          data: {
-            operation: "edit_message",
-            status: "completed",
-            message: "Message edited",
-            operationId: args.payload.operationId,
-            metadata: {
+          if (
+            currentTarget.oldMaxSequence !== target.oldMaxSequence ||
+            currentTarget.currentTurnId !== target.currentTurnId
+          ) {
+            conflict("The thread changed while the edit was being prepared");
+          }
+          const carriedSettlements = listCarriedBackgroundSettlements(tx, {
+            cutoffSequence: target.requestSequence,
+            environmentId: editableThread.environmentId,
+            oldMaxSequence: target.oldMaxSequence,
+            threadId: editableThread.id,
+          });
+          requestSequence =
+            target.oldMaxSequence + 2 + carriedSettlements.length;
+          appendThreadEventInTransaction(tx, {
+            threadId: editableThread.id,
+            environmentId: editableThread.environmentId,
+            type: "system/operation",
+            scope: threadScope(),
+            data: {
+              operation: "edit_message",
+              status: "completed",
+              message: "Message edited",
+              operationId: args.payload.operationId,
+              metadata: {
+                cutoffSequence: target.requestSequence,
+                oldMaxSequence: target.oldMaxSequence,
+                removedTurnId: target.currentTurnId,
+                replacementProviderThreadId: stagedProviderThreadId,
+                fingerprint,
+                requestSequence,
+              },
+            },
+          });
+          cancelledRetries =
+            deleteQueuedRetriesForThreadEventSuffixInTransaction(tx, {
               cutoffSequence: target.requestSequence,
               oldMaxSequence: target.oldMaxSequence,
-              removedTurnId: target.currentTurnId,
-              replacementProviderThreadId: stagedProviderThreadId,
-              fingerprint,
-              requestSequence,
-            },
-          },
-        });
-        deleteThreadEventSuffixInTransaction(tx, {
-          cutoffSequence: target.requestSequence,
-          oldMaxSequence: target.oldMaxSequence,
-          threadId: editableThread.id,
-        });
+              threadId: editableThread.id,
+            });
+          deleteThreadEventSuffixInTransaction(tx, {
+            cutoffSequence: target.requestSequence,
+            oldMaxSequence: target.oldMaxSequence,
+            threadId: editableThread.id,
+          });
+          appendThreadEventsInTransaction(tx, carriedSettlements);
+        },
+        historyReplacement: {
+          forkSourceProviderThreadId: stagedProviderThreadId,
+          ...(discardStagedRewind !== undefined
+            ? { onCommandSettled: discardStagedRewind }
+            : {}),
+        },
       },
-      environment: args.environment,
-      historyReplacement: {
-        forkSourceProviderThreadId: stagedProviderThreadId,
-        ...(discardStagedRewind !== undefined
-          ? { onCommandSettled: discardStagedRewind }
-          : {}),
-      },
-      payload: { ...sendPayload, mode: "start" },
-      thread: editableThread,
+      queuePayload: { kind: "inline" },
+      pluginSubmission: null,
+      systemNotice: null,
+      origin: null,
+      originPluginId: null,
+      senderUserId: args.senderUserId,
+      startedOnBehalfOf: null,
       trigger: "user",
     });
-    deps.hub.notifyThread(editableThread.id, ["history-rewritten"], {
-      projectId: editableThread.projectId,
-    });
+    deps.hub.notifyThread(
+      editableThread.id,
+      [
+        "history-rewritten",
+        ...(cancelledRetries.length > 0 ? ["queue-changed" as const] : []),
+      ],
+      {
+        projectId: editableThread.projectId,
+      },
+    );
   } catch (error) {
     await discardStagedRewind?.();
     const concurrentCommit = findCommittedOperation(deps.db, {
@@ -620,6 +685,9 @@ export async function editThreadMessage(
       operationId: args.payload.operationId,
       requestSequence: concurrentCommit.requestSequence,
     };
+  }
+  for (const retry of cancelledRetries) {
+    emitPluginMessageCancelled(toThreadQueuedMessage(retry));
   }
   return {
     ok: true,

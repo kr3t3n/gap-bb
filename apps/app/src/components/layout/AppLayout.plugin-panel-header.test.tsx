@@ -1,12 +1,41 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as renderReact,
+  screen,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppLayout } from "./AppLayout";
+import { APP_OVERLAY_LAYER } from "@/components/ui/app-overlay-layers";
+import {
+  COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS,
+  setCompactSecondaryPanelPresentation,
+} from "@/components/ui/secondary-panel-shelf-visibility";
+import { preloadSidebarMobile } from "@/components/ui/sidebar";
+import { SIDEBAR_MOBILE_DRAG_SETTLE_MS } from "@/components/ui/sidebar-mobile-motion";
+import { settleLazyModules } from "@/test/lazy-modules";
+import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 
-const viewportState = vi.hoisted(() => ({ compact: false }));
+function render(ui: ReactNode) {
+  return renderReact(ui, { wrapper: createQueryClientTestHarness().wrapper });
+}
+
+const viewportState = vi.hoisted(
+  (): {
+    compact: boolean;
+    macosChrome: boolean;
+    navigationPlacement: "rail" | "list";
+  } => ({
+    compact: false,
+    macosChrome: false,
+    navigationPlacement: "rail",
+  }),
+);
 
 vi.mock("@bb/shared-ui/hooks/use-compact-viewport", () => ({
   useIsCompactViewport: () => viewportState.compact,
@@ -20,21 +49,42 @@ vi.mock("@/components/sidebar/AppSidebar", () => ({
 }));
 
 vi.mock("@/hooks/queries/system-queries", () => ({
+  useUiPreferences: () => ({ data: undefined, isError: false }),
   useSystemConfig: () => ({
     data: {
       experiments: {
-        changelogPreview: false,
-        editMessages: false,
-        mobileApp: false,
-        providerSessionReaping: false,
-        timelineWindowing: false,
+        serverMove: false,
+        performanceDiagnostics: false,
       },
     },
   }),
 }));
 
-vi.mock("@/lib/plugin-slots", () => ({
-  usePluginSlots: () => ({
+vi.mock("@/hooks/useHostDaemon", () => ({
+  useHostDaemon: () => ({ hasDaemon: false }),
+  useLocalHostDaemonAccess: () => ({ accessState: "unavailable" }),
+}));
+
+vi.mock("@/hooks/usePluginSafeModeCommands", () => ({
+  usePluginSafeModeCommands: () => undefined,
+}));
+
+function mockPluginSlotSnapshot() {
+  return {
+    appOverlays: [],
+    commandPaletteActions: [],
+    experimentalSidebarNavigations: [
+      {
+        pluginId: "navigation",
+        id: "test-navigation",
+        title: "Navigation",
+        placement: viewportState.navigationPlacement,
+        component: () => null,
+        generation: 1,
+      },
+    ],
+    fileOpeners: [],
+    messageActions: [],
     navPanels: [
       {
         pluginId: "helm-wiki",
@@ -43,7 +93,16 @@ vi.mock("@/lib/plugin-slots", () => ({
         icon: "Book",
       },
     ],
-  }),
+    settingsSections: [],
+  };
+}
+
+vi.mock("@/lib/plugin-slots", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/plugin-slots")>()),
+  useBuiltinPluginIds: () => new Set<string>(),
+  useBbPluginIds: () => new Set<string>(),
+  usePluginSlotKind: (kind: string) =>
+    Reflect.get(mockPluginSlotSnapshot(), kind),
 }));
 
 vi.mock("@/components/plugin/PluginPanelHeader", () => ({
@@ -59,10 +118,20 @@ vi.mock("@/components/project/ProjectActionsProvider", () => ({
   ),
 }));
 
+vi.mock("@/hooks/mutations/thread-state-mutations", () => ({}));
+
 vi.mock("@/components/thread/ThreadActionsProvider", () => ({
   ThreadActionsProvider: ({ children }: { children: ReactNode }) => (
-    <>{children}</>
+    <div data-testid="thread-actions-provider">{children}</div>
   ),
+}));
+
+vi.mock("@/components/plugin/PluginAppOverlays", () => ({
+  PluginAppOverlays: () => <div data-testid="plugin-app-overlays" />,
+}));
+
+vi.mock("@/components/plugin/ThreadRowMetadataCollectors", () => ({
+  ThreadRowMetadataCollectors: () => null,
 }));
 
 vi.mock("@/components/dialogs/ProjectPathDialog", () => ({
@@ -95,13 +164,16 @@ vi.mock("@/lib/bb-desktop", () => ({
   DEFAULT_DESKTOP_WINDOW_STATE: { isFullScreen: false },
   MACOS_CHROME_CONTROL_AXIS_CLASS: "",
   MACOS_CHROME_CONTROL_NO_DRAG_CLASS: "",
-  MACOS_CHROME_TRAFFIC_LIGHT_AXIS_NUDGE_CLASS: "",
+  MACOS_TITLE_BAR_CONTROL_AXIS_CLASS: "",
+  MACOS_TITLE_BAR_CONTROL_SIZE_CLASS: "",
+  MACOS_TITLE_BAR_PINNED_TOGGLE_CLASS: "",
   MACOS_TRAFFIC_LIGHT_RESERVE_OFFSET_CLASS: "",
+  MACOS_TRAFFIC_LIGHT_RESERVE_PADDING_CLASS: "",
   MACOS_WINDOW_DRAG_CLASS: "",
   MACOS_WINDOW_NO_DRAG_CLASS: "",
   getBbDesktopInfo: () => null,
   shouldReserveMacosTrafficLights: () => false,
-  shouldUseMacosDesktopChrome: () => false,
+  shouldUseMacosDesktopChrome: () => viewportState.macosChrome,
 }));
 
 vi.mock("@/lib/favicon-color-preference", () => ({
@@ -144,11 +216,12 @@ vi.mock("@/hooks/queries/sidebar-navigation-query", () => ({
 }));
 
 vi.mock("@/hooks/queries/thread-queries", () => ({
+  useChildThreads: () => ({ data: undefined }),
+  useArchivedThreads: () => ({ data: undefined }),
   didThreadDetailBootstrapRefreshAfterMount: () => true,
   useThread: () => ({ data: undefined }),
   useThreadDetailBootstrap: () => ({ isError: false, isSuccess: true }),
   useThreadPendingInteractions: () => ({ data: undefined }),
-  getLatestPendingInteraction: () => null,
 }));
 
 function renderPluginPanelRoute(): void {
@@ -161,26 +234,76 @@ function renderPluginPanelRoute(): void {
   );
 }
 
+function isHiddenByCompactShelf(element: HTMLElement): boolean {
+  return (
+    COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS.split(" ").every((className) =>
+      element.classList.contains(className),
+    ) && element.dataset.panelShelf === "full"
+  );
+}
+
 describe("AppLayout plugin panel header", () => {
   beforeEach(() => {
     viewportState.compact = false;
+    viewportState.macosChrome = false;
+    viewportState.navigationPlacement = "rail";
+    setCompactSecondaryPanelPresentation("closed");
   });
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    setCompactSecondaryPanelPresentation("closed");
     vi.clearAllMocks();
   });
 
-  it("leaves the compact header to the plugin page panel host", () => {
+  it("hides the fixed left trigger while the compact panel is open", () => {
     viewportState.compact = true;
     renderPluginPanelRoute();
 
-    expect(screen.queryByTestId("app-page-header")).toBeNull();
+    const trigger = screen.getByTestId("app-sidebar-trigger-overlay");
+    expect(trigger.style.zIndex).toBe(
+      String(APP_OVERLAY_LAYER.compactSidebarTrigger),
+    );
+    expect(Number(trigger.style.zIndex)).toBeGreaterThan(
+      APP_OVERLAY_LAYER.secondaryPanelFullPage,
+    );
+    act(() => setCompactSecondaryPanelPresentation("full"));
+    expect(screen.getByTestId("app-sidebar-trigger-overlay")).toBe(trigger);
+    expect(isHiddenByCompactShelf(trigger)).toBe(true);
+
+    act(() => setCompactSecondaryPanelPresentation("closed"));
+    expect(screen.getByTestId("app-sidebar-trigger-overlay")).not.toBeNull();
+    expect(isHiddenByCompactShelf(trigger)).toBe(false);
   });
 
-  it("leaves the regular header to the plugin page panel host", () => {
+  it("keeps the fixed left trigger visible while the compact sidebar drawer is open", async () => {
+    vi.useFakeTimers();
+    viewportState.compact = true;
     renderPluginPanelRoute();
 
-    expect(screen.queryByTestId("app-page-header")).toBeNull();
+    const trigger = screen.getByTestId("app-sidebar-trigger-overlay");
+    act(() => setCompactSecondaryPanelPresentation("full"));
+    expect(trigger.dataset.panelShelf).toBe("full");
+
+    const toggle = screen.getByRole("button", { name: /^Toggle sidebar/ });
+    fireEvent.click(toggle);
+
+    await settleLazyModules(preloadSidebarMobile());
+    act(() => {
+      vi.advanceTimersByTime(SIDEBAR_MOBILE_DRAG_SETTLE_MS);
+    });
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.dataset.panelShelf).toBeUndefined();
+  });
+
+  it("keeps the fixed left trigger visible on wide viewports while a compact panel is showing", () => {
+    renderPluginPanelRoute();
+
+    act(() => setCompactSecondaryPanelPresentation("full"));
+    expect(
+      screen.getByTestId("app-sidebar-trigger-overlay").dataset.panelShelf,
+    ).toBeUndefined();
   });
 });

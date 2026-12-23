@@ -1,11 +1,14 @@
-import type { PluginRuntimeStatus } from "@bb/server-contract";
+import type {
+  PluginRangeUpgrade,
+  PluginRuntimeStatus,
+} from "@bb/server-contract";
 import type { IconName } from "@bb/shared-ui/icon";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 
 export interface PluginRuntimeStatusPresentation {
   icon: IconName;
   label: string;
-  tone: "error" | "warning";
+  tone: "error" | "warning" | "muted";
   condition: string;
   recovery: string;
 }
@@ -15,15 +18,11 @@ type PluginRuntimeStatusDefinition = Omit<
   "condition" | "recovery"
 >;
 
-/**
- * Canonical user-facing projection of plugin runtime health. Enabled/disabled
- * remains lifecycle state, while updates remain release state; neither is
- * folded into this health vocabulary.
- */
 const PLUGIN_RUNTIME_STATUS_DEFINITIONS: Record<
   PluginRuntimeStatus,
   PluginRuntimeStatusDefinition | null
 > = {
+  starting: { icon: "Clock", label: "Starting", tone: "muted" },
   running: null,
   error: { icon: "CircleX", label: "Failed", tone: "error" },
   incompatible: {
@@ -41,30 +40,34 @@ const PLUGIN_RUNTIME_STATUS_DEFINITIONS: Record<
   degraded: { icon: "AlertTriangle", label: "Degraded", tone: "warning" },
 };
 
+function configuredPathUnavailable(plugin: PluginListItem): boolean {
+  return /\bconfigured\b.*\b(directory|folder|path)\b/iu.test(
+    plugin.statusDetail ?? "",
+  );
+}
+
 function pluginRuntimeRecovery(plugin: PluginListItem): string {
   switch (plugin.status) {
     case "error":
-      if (plugin.source.startsWith("path:")) {
-        return "Fix the plugin, then reload it.";
-      }
-      if (plugin.provenance === "builtin") {
-        return "Reload the plugin. If it still fails, restart bb.";
-      }
-      return "Reload the plugin. If it still fails, remove it and install it again.";
+      if (configuredPathUnavailable(plugin))
+        return "Check the path, then reload.";
+      return plugin.source.startsWith("path:")
+        ? "Fix the plugin, then reload."
+        : "Try reloading it.";
     case "incompatible":
       return plugin.provenance === "builtin"
-        ? "Update bb to load a compatible bundled plugin."
-        : "Install a version compatible with this bb.";
+        ? "Update bb."
+        : "Install a compatible version.";
     case "missing":
+      if (plugin.source.startsWith("path:"))
+        return "Restore the folder, then reload.";
       return plugin.provenance === "builtin"
-        ? "Restart bb. If the files are still missing, reinstall bb."
-        : "Remove the plugin, then install it again from its source.";
+        ? "Update or reinstall bb."
+        : "Reinstall from its source.";
     case "needs-configuration":
-      return plugin.hasSettings
-        ? "Complete the Configuration section; bb reloads the plugin after you save."
-        : "Add the required configuration, then reload the plugin.";
+      return plugin.hasSettings ? "" : "Then reload.";
     case "degraded":
-      return "Wait a moment, then reload the plugin.";
+      return "Wait, then reload.";
     default:
       return "";
   }
@@ -72,16 +75,24 @@ function pluginRuntimeRecovery(plugin: PluginListItem): string {
 
 function pluginRuntimeCondition(plugin: PluginListItem): string {
   switch (plugin.status) {
+    case "starting":
+      return "The plugin is starting.";
     case "error":
-      return "The plugin couldn't start.";
+      return configuredPathUnavailable(plugin)
+        ? "Configured folder unavailable."
+        : "The plugin couldn't start.";
     case "incompatible":
-      return "This plugin version isn't compatible with your version of bb.";
+      return "This version is incompatible with bb.";
     case "missing":
-      return "The plugin's files are missing.";
-    case "needs-configuration":
-      return "Required settings are incomplete.";
+      return "Plugin files are missing.";
+    case "needs-configuration": {
+      const detail = plugin.statusDetail?.trim();
+      return detail && detail.length <= 60
+        ? detail
+        : "Complete the required settings.";
+    }
     case "degraded":
-      return "A background service is still stopping.";
+      return "A service is still stopping.";
     default:
       return "";
   }
@@ -99,30 +110,34 @@ export function pluginRuntimeStatusPresentation(
   };
 }
 
-/**
- * A plugin row earns at most one signal. Updates use a pill; abnormal runtime
- * health uses a specific icon action that opens plugin details. A failed update
- * that rolled back outranks an available update — the user should know a
- * rollback happened before applying anything else. Newer-but-incompatible
- * releases and pinned sources never signal the list; they surface on the detail
- * page.
- */
 export type PluginRowSignal =
   | { kind: "update"; version: string }
   | {
       kind: "status";
       icon: IconName;
       label: string;
-      tone: "error" | "warning";
+      tone: PluginRuntimeStatusPresentation["tone"];
       detail: string | null;
     };
 
-export function pluginRowSignal(
+export function reviewableRangeUpgrade(
   plugin: PluginListItem,
-): PluginRowSignal | null {
+): PluginRangeUpgrade | null {
   const state = plugin.updateState;
-  // A rollback wins the row's single signal slot even when the same plugin
-  // still has an available candidate.
+  return state.availableLabel === null &&
+    state.rangeUpgrade !== null &&
+    state.rangeUpgrade.reasons.length === 0
+    ? state.rangeUpgrade
+    : null;
+}
+
+type PluginRowStatusSignal = Extract<PluginRowSignal, { kind: "status" }>;
+type PluginRowUpdateSignal = Extract<PluginRowSignal, { kind: "update" }>;
+
+function pluginRowStatusSignal(
+  plugin: PluginListItem,
+): PluginRowStatusSignal | null {
+  const state = plugin.updateState;
   if (state.lastFailure !== null) {
     return {
       kind: "status",
@@ -132,7 +147,7 @@ export function pluginRowSignal(
       detail:
         state.lastFailure.detail.length > 0
           ? state.lastFailure.detail
-          : `Update to ${state.lastFailure.version} failed and was rolled back.`,
+          : `Update to ${state.lastFailure.label} failed and was rolled back.`,
     };
   }
   const runtimeStatus = pluginRuntimeStatusPresentation(plugin);
@@ -154,8 +169,30 @@ export function pluginRowSignal(
       detail: state.detail,
     };
   }
-  if (state.availableVersion !== null) {
-    return { kind: "update", version: state.availableVersion };
-  }
   return null;
+}
+
+export function pluginRowSignals(plugin: PluginListItem): {
+  status: PluginRowStatusSignal | null;
+  update: PluginRowUpdateSignal | null;
+} {
+  const status = pluginRowStatusSignal(plugin);
+  const state = plugin.updateState;
+  if (status === null && state.availableLabel !== null) {
+    return {
+      status,
+      update: { kind: "update", version: state.availableLabel },
+    };
+  }
+  const rangeUpgrade = reviewableRangeUpgrade(plugin);
+  if (
+    rangeUpgrade !== null &&
+    (status === null || state.lastFailure !== null)
+  ) {
+    return {
+      status,
+      update: { kind: "update", version: rangeUpgrade.candidate.label },
+    };
+  }
+  return { status, update: null };
 }

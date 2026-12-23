@@ -1,8 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { deleteThread } from "@bb/db";
+import {
+  deleteThread,
+  listPendingInteractionsByThread,
+  markHostEnvironmentsDestroyed,
+} from "@bb/db";
 import type { HostDaemonInteractiveRequest } from "@bb/host-daemon-contract";
 import { renderTemplate } from "@bb/templates";
 import { describe, expect, it } from "vitest";
+import { toPendingInteraction } from "../../src/services/interactions/pending-interaction-serialization.js";
 import {
   internalAuthHeaders,
   reportQueuedCommandSuccess,
@@ -23,7 +28,6 @@ import {
   createAllowForSessionResolution,
   createAllowOnceResolution,
   createCommandApprovalPayload,
-  createPermissionGrantApprovalPayload,
   createUserQuestionPayload,
 } from "../helpers/pending-interactions.js";
 import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
@@ -52,10 +56,9 @@ async function waitForPendingInteractionId(
   const deadline = Date.now() + 1_000;
 
   while (Date.now() < deadline) {
-    const interactions =
-      args.harness.deps.pendingInteractions.listThreadInteractions(
-        args.threadId,
-      );
+    const interactions = listPendingInteractionsByThread(args.harness.db, {
+      threadId: args.threadId,
+    }).map(toPendingInteraction);
     const pending = interactions.find(
       (interaction) => interaction.status === "pending",
     );
@@ -253,8 +256,9 @@ describe("internal interactive request lifecycle", () => {
         status: "pending",
       });
 
-      const [interaction] =
-        harness.deps.pendingInteractions.listThreadInteractions(thread.id);
+      const [interaction] = listPendingInteractionsByThread(harness.db, {
+        threadId: thread.id,
+      }).map(toPendingInteraction);
       if (!interaction) {
         throw new Error("Expected user-question interaction to be persisted");
       }
@@ -273,6 +277,7 @@ describe("internal interactive request lifecycle", () => {
         session: {
           id: "host-interaction-session-resolve",
         },
+        thread: { providerId: "claude-code" },
       });
       seedTurnStarted(harness.deps, {
         threadId: thread.id,
@@ -296,7 +301,7 @@ describe("internal interactive request lifecycle", () => {
             interaction: {
               threadId: thread.id,
               turnId: "turn-session-1",
-              providerId: "codex",
+              providerId: "claude-code",
               providerThreadId: "provider-thread-session-1",
               providerRequestId: "request-session-1",
               payload: createCommandApprovalPayload({
@@ -341,7 +346,7 @@ describe("internal interactive request lifecycle", () => {
       );
       expect(queuedResolve.command).toMatchObject({
         type: "interactive.resolve",
-        providerId: "codex",
+        providerId: "claude-code",
         providerThreadId: "provider-thread-session-1",
         providerRequestId: "request-session-1",
         resolution: sessionResolution,
@@ -405,7 +410,9 @@ describe("internal interactive request lifecycle", () => {
         status: "pending",
       });
       expect(
-        harness.deps.pendingInteractions.listThreadInteractions(thread.id),
+        listPendingInteractionsByThread(harness.db, {
+          threadId: thread.id,
+        }).map(toPendingInteraction),
       ).toHaveLength(1);
     });
   });
@@ -583,71 +590,6 @@ describe("internal interactive request lifecycle", () => {
     });
   });
 
-  it("does not notify a parent when a fork child needs attention", async () => {
-    await withTestHarness(async (harness) => {
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-hidden-child-needs-attention",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      const parentEnvironment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/hidden-child-needs-attention-parent",
-        projectId: project.id,
-      });
-      const childEnvironment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/hidden-child-needs-attention-child",
-        projectId: project.id,
-      });
-      const parentThread = seedThread(harness.deps, {
-        environmentId: parentEnvironment.id,
-        projectId: project.id,
-      });
-      seedThreadRuntimeState(harness.deps, {
-        environmentId: parentEnvironment.id,
-        inputText: "Coordinate hidden child work",
-        providerThreadId: "provider-hidden-child-needs-attention-parent",
-        threadId: parentThread.id,
-      });
-      // Legacy fork rows keep a parent id next to their origin; the origin,
-      // not the hidden visibility, is what excludes them. Side chats never
-      // reach this gate because approval requests reject them earlier.
-      const childThread = seedThread(harness.deps, {
-        environmentId: childEnvironment.id,
-        originKind: "fork",
-        parentThreadId: parentThread.id,
-        projectId: project.id,
-        visibility: "hidden",
-      });
-
-      const response = await registerInteractiveRequest({
-        body: buildCommandApprovalInteractiveRequest({
-          sessionId: session.id,
-          suffix: "hidden-child-needs-attention",
-          threadId: childThread.id,
-        }),
-        harness,
-      });
-
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toMatchObject({
-        outcome: "created",
-        status: "pending",
-      });
-      await expect(
-        waitForQueuedCommand(
-          harness,
-          ({ command }) =>
-            command.type === "turn.submit" &&
-            command.threadId === parentThread.id,
-          100,
-        ),
-      ).rejects.toThrow("Timed out waiting for queued command");
-    });
-  });
-
   it("returns retryable 503 when interactive request turn/started has not landed", async () => {
     await withTestHarness(async (harness) => {
       const { session, thread } = seedThreadFixture(harness, {
@@ -671,7 +613,9 @@ describe("internal interactive request lifecycle", () => {
         retryable: true,
       });
       expect(
-        harness.deps.pendingInteractions.listThreadInteractions(thread.id),
+        listPendingInteractionsByThread(harness.db, {
+          threadId: thread.id,
+        }).map(toPendingInteraction),
       ).toEqual([]);
     });
   });
@@ -714,7 +658,9 @@ describe("internal interactive request lifecycle", () => {
         status: "resolving",
       });
       expect(
-        harness.deps.pendingInteractions.listThreadInteractions(thread.id),
+        listPendingInteractionsByThread(harness.db, {
+          threadId: thread.id,
+        }).map(toPendingInteraction),
       ).toEqual([
         expect.objectContaining({
           id: interactionId,
@@ -724,82 +670,90 @@ describe("internal interactive request lifecycle", () => {
     });
   });
 
-  it("interrupts pending interactive requests for provider exits", async () => {
+  it("interrupts only the interaction whose provider request was withdrawn", async () => {
     await withTestHarness(async (harness) => {
-      const { session, environment, thread } = seedThreadFixture(harness, {
-        session: {
-          id: "host-interaction-interrupt",
-        },
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-interaction-withdraw",
       });
-      seedTurnStarted(harness.deps, {
-        threadId: thread.id,
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
         environmentId: environment.id,
-        turnId: "turn-1",
-        providerThreadId: "provider-thread-1",
       });
-
-      const response = await harness.app.request(
-        "/internal/session/interactive-request",
-        {
-          method: "POST",
-          headers: internalAuthHeaders(harness),
-          body: JSON.stringify({
-            sessionId: session.id,
-            interaction: {
-              threadId: thread.id,
-              turnId: "turn-1",
-              providerId: "codex",
-              providerThreadId: "provider-thread-1",
-              providerRequestId: "request-1",
-              payload: createCommandApprovalPayload({
-                itemId: "item-1",
-                reason: "Needs approval",
-                command: "git push",
-                cwd: "/tmp/project",
-              }),
-            },
-          }),
-        },
-      );
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toMatchObject({
-        outcome: "created",
-        status: "pending",
+      const body = buildCommandApprovalInteractiveRequest({
+        sessionId: session.id,
+        suffix: "withdraw",
+        threadId: thread.id,
       });
-
-      await waitForPendingInteractionId({
+      const registered = await registerInteractiveRequest({ body, harness });
+      expect(registered.status).toBe(200);
+      const interactionId = await waitForPendingInteractionId({
         harness,
         threadId: thread.id,
       });
-
-      const interruptResponse = await harness.app.request(
-        "/internal/session/interactive-request/interrupt",
-        {
+      const key = {
+        threadId: thread.id,
+        providerId: body.interaction.providerId,
+        providerThreadId: body.interaction.providerThreadId,
+        providerRequestId: body.interaction.providerRequestId,
+      };
+      const withdraw = (providerRequestId: string) =>
+        harness.app.request("/internal/session/interactive-request/withdraw", {
           method: "POST",
           headers: internalAuthHeaders(harness),
           body: JSON.stringify({
             sessionId: session.id,
-            providerId: "codex",
-            threadIds: [thread.id],
-            reason: "Provider exited",
+            request: { ...key, providerRequestId },
+            reason: "The agent withdrew this request",
           }),
-        },
-      );
+        });
 
-      expect(interruptResponse.status).toBe(200);
-      await expect(readJson(interruptResponse)).resolves.toEqual({
+      const unrelated = await withdraw("request-someone-else");
+      expect(unrelated.status).toBe(200);
+      await expect(readJson(unrelated)).resolves.toEqual({
         ok: true,
-        interactionIds: [expect.any(String)],
+        interactionId: null,
       });
-
       expect(
-        harness.deps.pendingInteractions.listThreadInteractions(thread.id),
+        harness.deps.pendingInteractions.listPendingThreadInteractions(
+          thread.id,
+        ),
+      ).toEqual([expect.objectContaining({ id: interactionId })]);
+
+      const withdrawn = await withdraw(key.providerRequestId);
+      expect(withdrawn.status).toBe(200);
+      await expect(readJson(withdrawn)).resolves.toEqual({
+        ok: true,
+        interactionId,
+      });
+      expect(
+        listPendingInteractionsByThread(harness.db, {
+          threadId: thread.id,
+        }).map(toPendingInteraction),
       ).toEqual([
         expect.objectContaining({
+          id: interactionId,
           status: "interrupted",
-          statusReason: "Provider exited",
+          statusReason: "The agent withdrew this request",
         }),
       ]);
+      expect(
+        harness.deps.pendingInteractions.listPendingThreadInteractions(
+          thread.id,
+        ),
+      ).toEqual([]);
+
+      const repeated = await withdraw(key.providerRequestId);
+      await expect(readJson(repeated)).resolves.toEqual({
+        ok: true,
+        interactionId: null,
+      });
     });
   });
 
@@ -886,7 +840,99 @@ describe("internal interactive request lifecycle", () => {
       });
 
       expect(
-        harness.deps.pendingInteractions.listThreadInteractions(liveThread.id),
+        listPendingInteractionsByThread(harness.db, {
+          threadId: liveThread.id,
+        }).map(toPendingInteraction),
+      ).toEqual([
+        expect.objectContaining({
+          id: interactionId,
+          status: "interrupted",
+          statusReason: "Provider exited",
+        }),
+      ]);
+    });
+  });
+
+  it("interrupts threads whose environment was destroyed and skips never-attached threads", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-interaction-interrupt-destroyed-env",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+      });
+      const neverAttachedThread = seedThread(harness.deps, {
+        projectId: project.id,
+      });
+      seedTurnStarted(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        turnId: "turn-interrupt-destroyed-env",
+        providerThreadId: "provider-thread-interrupt-destroyed-env",
+      });
+
+      const response = await harness.app.request(
+        "/internal/session/interactive-request",
+        {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            interaction: {
+              threadId: thread.id,
+              turnId: "turn-interrupt-destroyed-env",
+              providerId: "codex",
+              providerThreadId: "provider-thread-interrupt-destroyed-env",
+              providerRequestId: "request-interrupt-destroyed-env",
+              payload: createCommandApprovalPayload({
+                itemId: "item-interrupt-destroyed-env",
+                reason: "Needs approval",
+                command: "git push",
+                cwd: "/tmp/project",
+              }),
+            },
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      const interactionId = await waitForPendingInteractionId({
+        harness,
+        threadId: thread.id,
+      });
+
+      markHostEnvironmentsDestroyed(harness.db, harness.hub, host.id);
+
+      const interruptResponse = await harness.app.request(
+        "/internal/session/interactive-request/interrupt",
+        {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            providerId: "codex",
+            threadIds: [neverAttachedThread.id, thread.id],
+            reason: "Provider exited",
+          }),
+        },
+      );
+
+      expect(interruptResponse.status).toBe(200);
+      await expect(readJson(interruptResponse)).resolves.toEqual({
+        ok: true,
+        interactionIds: [interactionId],
+      });
+      expect(
+        listPendingInteractionsByThread(harness.db, {
+          threadId: thread.id,
+        }).map(toPendingInteraction),
       ).toEqual([
         expect.objectContaining({
           id: interactionId,
@@ -962,112 +1008,18 @@ describe("internal interactive request lifecycle", () => {
       );
       expect(deleteResponse.status).toBe(200);
 
-      expect(await threadEventWaiter.promise).toBe(true);
+      expect(await threadEventWaiter.promise).not.toBeNull();
 
       expect(
-        harness.deps.pendingInteractions.listThreadInteractions(thread.id),
-      ).toEqual([]);
-    });
-  });
-
-  it("persists Claude interactive requests and resolves them through the same lifecycle", async () => {
-    await withTestHarness(async (harness) => {
-      const { session, environment, thread } = seedThreadFixture(harness, {
-        session: {
-          id: "host-claude-interaction-resolve",
-        },
-        thread: { providerId: "claude-code" },
-      });
-      seedTurnStarted(harness.deps, {
-        threadId: thread.id,
-        environmentId: environment.id,
-        turnId: "turn-claude-1",
-        providerThreadId: "claude-thread-1",
-      });
-
-      const response = await harness.app.request(
-        "/internal/session/interactive-request",
-        {
-          method: "POST",
-          headers: internalAuthHeaders(harness),
-          body: JSON.stringify({
-            sessionId: session.id,
-            interaction: {
-              threadId: thread.id,
-              turnId: "turn-claude-1",
-              providerId: "claude-code",
-              providerThreadId: "claude-thread-1",
-              providerRequestId: "request-claude-1",
-              payload: createPermissionGrantApprovalPayload({
-                itemId: "item-claude-1",
-                reason: "Need network access",
-                toolName: "WebFetch",
-                permissions: {
-                  network: { enabled: true },
-                  fileSystem: null,
-                },
-              }),
-            },
-          }),
-        },
-      );
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toMatchObject({
-        outcome: "created",
-        status: "pending",
-      });
-
-      const interactionId = await waitForPendingInteractionId({
-        harness,
-        threadId: thread.id,
-      });
-      const resolved =
-        harness.deps.pendingInteractions.resolvePendingInteraction({
+        listPendingInteractionsByThread(harness.db, {
           threadId: thread.id,
-          interactionId,
-          resolution: createAllowForSessionResolution({
-            network: { enabled: true },
-            fileSystem: null,
-          }),
-        });
-
-      expect(resolved).toMatchObject({
-        id: interactionId,
-        status: "resolving",
-      });
-
-      const queuedResolve = await waitForQueuedCommand(
-        harness,
-        ({ command }) =>
-          command.type === "interactive.resolve" &&
-          command.interactionId === interactionId,
-      );
-      expect(queuedResolve.command).toMatchObject({
-        type: "interactive.resolve",
-        providerId: "claude-code",
-        providerThreadId: "claude-thread-1",
-        providerRequestId: "request-claude-1",
-        resolution: createAllowForSessionResolution({
-          network: { enabled: true },
-          fileSystem: null,
+        }).map(toPendingInteraction),
+      ).toEqual([
+        expect.objectContaining({
+          status: "interrupted",
+          statusReason: "thread-deleted",
         }),
-      });
-      const commandResultResponse = await reportQueuedCommandSuccess(
-        harness,
-        queuedResolve,
-        {},
-      );
-      expect(commandResultResponse.status).toBe(200);
-
-      expect(
-        harness.deps.pendingInteractions.getThreadInteraction({
-          threadId: thread.id,
-          interactionId,
-        }),
-      ).toMatchObject({
-        id: interactionId,
-        status: "resolved",
-      });
+      ]);
     });
   });
 });

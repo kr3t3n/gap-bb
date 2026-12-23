@@ -15,16 +15,16 @@ describe("resetAppState", () => {
       mode: "direct",
       serverUrl: "http://127.0.0.1:1",
       label: "a",
+      access: null,
     });
     const b = await seed.addProfile({
       mode: "direct",
       serverUrl: "http://127.0.0.1:2",
       label: "b",
+      access: null,
     });
     await seed.setActiveProfile(b.id);
 
-    // A fresh store instance proves the wipe goes through persistence, not
-    // just in-memory state.
     const profileStore = createProfileStore({ storage });
     const preferences = { clearAll: vi.fn() };
     const disposeClients = vi.fn();

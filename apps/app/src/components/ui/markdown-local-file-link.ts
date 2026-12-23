@@ -1,25 +1,32 @@
+import { isWindowsHostPath, isWindowsUncHostPath } from "@bb/domain";
 import {
   isAbsoluteFilePathWithinRoot,
   normalizeAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@bb/shared-ui/lib/absolute-file-path";
 import {
   createFilePreviewLineRange,
   type FilePreviewLineRange,
 } from "@bb/client-core";
+import type { WorkspaceOpenTargetId } from "@bb/host-daemon-contract";
 
 export interface MarkdownPreviewLocalFileLink {
   lineRange: FilePreviewLineRange | null;
-  /**
-   * Absolute local path. Callers own workspace containment checks so
-   * MarkdownPreview can stay reusable.
-   */
+  openTargetId: WorkspaceOpenTargetId | null;
   path: string;
 }
 
-/**
- * Return `true` when the link was handled and anchor navigation should be
- * prevented. Return `false` to leave the link as a normal anchor.
- */
+const EDITOR_FILE_URL_OPEN_TARGET_IDS = new Map<string, WorkspaceOpenTargetId>([
+  ["cursor", "cursor"],
+  ["devin", "devin-desktop"],
+  ["vscode", "vscode"],
+  ["vscode-insiders", "vscode-insiders"],
+  ["windsurf", "devin-desktop"],
+]);
+
+export const EDITOR_FILE_URL_SCHEMES = [
+  ...EDITOR_FILE_URL_OPEN_TARGET_IDS.keys(),
+];
+
 export type MarkdownPreviewLocalFileLinkHandler = (
   link: MarkdownPreviewLocalFileLink,
 ) => boolean;
@@ -38,20 +45,17 @@ export type MarkdownAbsoluteLocalFileLinkRouting =
   | MarkdownContainedAbsoluteLocalFileLinkRouting;
 
 export interface MarkdownRelativeLocalFileLinkRouting {
-  /**
-   * Absolute directory of the previewed markdown file. Relative links resolve
-   * against this directory before root containment is checked.
-   */
   baseDir: string;
-  /**
-   * Absolute containing root for preview-relative links. Targets outside this
-   * root are left as ordinary markdown links.
-   */
   rootPath: string;
 }
 
 interface LocalFileHrefParts {
   lineRange: FilePreviewLineRange | null;
+  path: string;
+}
+
+interface LocalFileUrlParts {
+  openTargetId: WorkspaceOpenTargetId | null;
   path: string;
 }
 
@@ -206,8 +210,29 @@ function parseLineSuffix(value: string): LocalFileHrefParts | null {
   };
 }
 
+export function isWindowsDriveLocalFilePath(path: string): boolean {
+  return (
+    path.length > 2 && isWindowsHostPath(path) && !isWindowsUncHostPath(path)
+  );
+}
+
+function isAbsoluteLocalFilePathStart(path: string): boolean {
+  return (
+    (path.startsWith("/") && !path.startsWith("//")) ||
+    isWindowsDriveLocalFilePath(path)
+  );
+}
+
+function removeSlashBeforeWindowsDrive(path: string): string {
+  return path.startsWith("/") && isWindowsDriveLocalFilePath(path.slice(1))
+    ? path.slice(1)
+    : path;
+}
+
 function hasLikelyFileBasename(path: string): boolean {
-  const segments = path.split("/");
+  const segments = isWindowsDriveLocalFilePath(path)
+    ? path.split(/[\\/]/u)
+    : path.split("/");
   const basename = segments[segments.length - 1] ?? "";
   return basename.startsWith(".") || basename.includes(".");
 }
@@ -228,10 +253,10 @@ function isValidAbsoluteLocalFilePath({
   requireLikelyFileBasename,
 }: LocalFilePathValidationArgs): boolean {
   return (
-    path.startsWith("/") &&
-    !path.startsWith("//") &&
+    isAbsoluteLocalFilePathStart(path) &&
     path !== "/" &&
     !path.endsWith("/") &&
+    !(isWindowsDriveLocalFilePath(path) && path.endsWith("\\")) &&
     !path.includes("\n") &&
     !path.includes("\r") &&
     !path.includes("?") &&
@@ -244,50 +269,29 @@ function isValidAbsoluteLocalFilePath({
 function parseAbsoluteLocalFileHref(
   href: string,
   requireLikelyFileBasename: boolean,
-): MarkdownPreviewLocalFileLink | null {
+): LocalFileHrefParts | null {
   if (
     href.length === 0 ||
     href.trim() !== href ||
-    !href.startsWith("/") ||
-    href.startsWith("//")
+    !isAbsoluteLocalFilePathStart(href)
   ) {
     return null;
   }
 
   const parsed = parseLineSuffix(safeDecodeURIComponent(href));
-  if (
-    !parsed ||
-    !isValidAbsoluteLocalFilePath({
-      path: parsed.path,
-      requireLikelyFileBasename,
-    })
-  ) {
+  if (parsed === null) {
     return null;
   }
-
-  return parsed;
+  const path = removeSlashBeforeWindowsDrive(parsed.path);
+  return isValidAbsoluteLocalFilePath({ path, requireLikelyFileBasename })
+    ? { ...parsed, path }
+    : null;
 }
 
-// Apply scheme detection after file line suffix parsing so references such as
-// `Cargo.lock:14:33` and `foo.md:5` remain relative file links.
 const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 
-// Shell-style home paths (`~`, `~/…`, `~user/…`) are neither absolute nor
-// workspace-relative; the renderer has no home directory to expand them
-// against. Names that merely start with `~` (`~notes.md`) stay relative.
 const HOME_RELATIVE_PATH_PATTERN = /^~(?:[^/]*\/|$)/u;
 
-function isHomeRelativePath(path: string): boolean {
-  return HOME_RELATIVE_PATH_PATTERN.test(path);
-}
-
-/**
- * Resolves a relative markdown link against the previewed file's directory so
- * links authored relative to a file on disk become absolute paths the local
- * file link machinery understands. Returns `null` for links that are not
- * relative file references (absolute paths, schemes, in-document fragments,
- * queries), leaving them to default anchor handling.
- */
 export function resolveRelativeLocalFileHref({
   baseDir,
   href,
@@ -305,7 +309,7 @@ export function resolveRelativeLocalFileHref({
     parsedHref === null ||
     parsedHref.path.length === 0 ||
     parsedHref.path.startsWith("/") ||
-    isHomeRelativePath(parsedHref.path) ||
+    HOME_RELATIVE_PATH_PATTERN.test(parsedHref.path) ||
     parsedHref.path.startsWith("#") ||
     parsedHref.path.startsWith("?") ||
     URI_SCHEME_PATTERN.test(parsedHref.path)
@@ -368,6 +372,36 @@ function isLinkContainedInRoot({
   };
 }
 
+function parseLocalFileUrl(href: string): LocalFileUrlParts | null {
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  if (url.search.length > 0) {
+    return null;
+  }
+  if (url.protocol === "file:") {
+    return url.host.length > 0
+      ? null
+      : { openTargetId: null, path: url.pathname + url.hash };
+  }
+  const openTargetId = EDITOR_FILE_URL_OPEN_TARGET_IDS.get(
+    url.protocol.slice(0, -1),
+  );
+  if (
+    openTargetId === undefined ||
+    url.host !== "file" ||
+    url.username.length > 0 ||
+    url.password.length > 0 ||
+    url.hash.length > 0
+  ) {
+    return null;
+  }
+  return { openTargetId, path: url.pathname };
+}
+
 export function parseLocalFileHref({
   absoluteLinks,
   href,
@@ -376,28 +410,20 @@ export function parseLocalFileHref({
     return null;
   }
 
-  const requireLikelyFileBasename =
-    absoluteLinks.kind === "trusted-host" && !href.startsWith("file://");
-  let link: MarkdownPreviewLocalFileLink | null;
-  if (href.startsWith("file://")) {
-    try {
-      const url = new URL(href);
-      if (url.host.length > 0) {
-        return null;
-      }
-      if (url.search.length > 0) {
-        return null;
-      }
-      link = parseAbsoluteLocalFileHref(
-        url.pathname + url.hash,
-        requireLikelyFileBasename,
-      );
-    } catch {
-      return null;
-    }
-  } else {
-    link = parseAbsoluteLocalFileHref(href, requireLikelyFileBasename);
+  const isUrl =
+    URI_SCHEME_PATTERN.test(href) && !isWindowsDriveLocalFilePath(href);
+  const urlParts = isUrl ? parseLocalFileUrl(href) : null;
+  if (isUrl && urlParts === null) {
+    return null;
   }
+  const parts = parseAbsoluteLocalFileHref(
+    urlParts?.path ?? href,
+    absoluteLinks.kind === "trusted-host" && !isUrl,
+  );
+  const link =
+    parts === null
+      ? null
+      : { ...parts, openTargetId: urlParts?.openTargetId ?? null };
 
   if (link === null || absoluteLinks.kind === "trusted-host") {
     return link;
@@ -429,6 +455,12 @@ export function buildLocalFileAnchorHref(
   link: MarkdownPreviewLocalFileLink | null,
   originalHref: string | undefined,
 ): string | undefined {
+  if (link && isWindowsDriveLocalFilePath(link.path)) {
+    const [drive = "", ...segments] = link.path.split(/[\\/]+/u);
+    return `file:///${drive}/${segments
+      .map(encodeURIComponent)
+      .join("/")}${buildLineRangeAnchorFragment(link.lineRange)}`;
+  }
   if (!link || !link.path.startsWith("/")) {
     return originalHref;
   }

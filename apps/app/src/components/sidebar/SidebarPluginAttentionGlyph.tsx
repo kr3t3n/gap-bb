@@ -4,20 +4,15 @@ import { atomWithStorage } from "jotai/utils";
 import { Link } from "react-router-dom";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { getToolsOwnedCollectionRoutePath } from "@/components/tools/tools-navigation";
+import { SETTINGS_PLUGINS_ROUTE_PATH } from "@/lib/route-paths";
 import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import { usePluginShellSummary } from "@/hooks/queries/plugin-shell-summary-queries";
 import {
   pluginAttentionLabel,
   pluginsNeedingAttention,
 } from "@/hooks/usePluginAttention";
 import { createJsonLocalStorage } from "@/lib/browser-storage";
 
-/**
- * Snapshot key of the attention set the user acknowledged by clicking the
- * glyph: sorted `[id, status, statusDetail]` tuples, so the glyph stays hidden
- * only while that exact set persists and returns on any change (#1915).
- */
 const acknowledgedAttentionKeyAtom = atomWithStorage<string | null>(
   "bb.sidebar.pluginAttentionAcknowledged",
   null,
@@ -25,11 +20,6 @@ const acknowledgedAttentionKeyAtom = atomWithStorage<string | null>(
   { getOnInit: true },
 );
 
-/**
- * One muted warning triangle in the sidebar footer tray while an enabled
- * plugin is not running. Derived from the plugin list, never stored, so it
- * disappears once every enabled plugin runs again.
- */
 export function SidebarPluginAttentionGlyph({
   className,
   onNavigate,
@@ -37,9 +27,13 @@ export function SidebarPluginAttentionGlyph({
   className: string;
   onNavigate?: () => void;
 }) {
-  const plugins = pluginsNeedingAttention(
-    usePluginList({ enabled: true }).data?.plugins ?? [],
-  );
+  const pluginList = usePluginShellSummary().data;
+  const settled =
+    pluginList !== undefined &&
+    !pluginList.some(
+      (plugin) => plugin.enabled && plugin.status === "starting",
+    );
+  const plugins = pluginsNeedingAttention(pluginList ?? []);
   const [acknowledgedKey, setAcknowledgedKey] = useAtom(
     acknowledgedAttentionKeyAtom,
   );
@@ -53,13 +47,15 @@ export function SidebarPluginAttentionGlyph({
         );
 
   useEffect(() => {
-    if (key === null && acknowledgedKey !== null) setAcknowledgedKey(null);
-  }, [key, acknowledgedKey, setAcknowledgedKey]);
+    if (settled && key === null && acknowledgedKey !== null) {
+      setAcknowledgedKey(null);
+    }
+  }, [settled, key, acknowledgedKey, setAcknowledgedKey]);
 
   if (key === null || key === acknowledgedKey) return null;
   const label = pluginAttentionLabel(plugins);
   return (
-    <SidebarMenuItem className="min-w-0">
+    <SidebarMenuItem className="shrink-0">
       <SidebarMenuButton
         asChild
         aria-label={label}
@@ -67,7 +63,7 @@ export function SidebarPluginAttentionGlyph({
         className={cn(className, "text-warning-text hover:text-warning-text")}
       >
         <Link
-          to={getToolsOwnedCollectionRoutePath("plugins")}
+          to={SETTINGS_PLUGINS_ROUTE_PATH}
           onClick={() => {
             setAcknowledgedKey(key);
             onNavigate?.();

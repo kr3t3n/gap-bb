@@ -1,46 +1,24 @@
-/**
- * Ingest validation for provider extension payloads.
- *
- * Extension kinds (`"<pluginId>/<name>"`) are opaque JSON on the wire: the
- * daemon's assembler copies the bridge's payload onto the canonical
- * `extension` item or `thread/extensionState/updated` event without reading
- * it. The plugin that owns the kind declared a Standard Schema for it
- * (`experimental_extensionKinds` on its provider declaration), and this is
- * the one place that schema is enforced — before the event is persisted, so
- * nothing a client renders or a plugin reads back came from a payload its
- * plugin did not vouch for.
- *
- * A payload that fails — undeclared kind, schema miss, validator error, or
- * oversized — is not dropped silently: the event is replaced by a
- * `provider/unhandled` carrying the original kind and payload, the same
- * visible fate as any provider traffic core cannot classify (guardrail G11
- * counts it). The batch keeps its shape, so sequencing and the accepted-event
- * response are unaffected.
- */
 import { getThread } from "@bb/db";
 import type { ExtensionKind, JsonValue, ThreadEvent } from "@bb/domain";
-import { parseExtensionKind } from "@bb/domain";
+import { coreThreadStateSchema, parseExtensionKind } from "@bb/domain";
 import type { HostDaemonEventEnvelope } from "@bb/host-daemon-contract";
 import type {
   StandardSchemaV1,
   StandardSchemaV1Issue,
   StandardSchemaV1Result,
 } from "@get-bb/plugin-sdk";
+import { sliceUtf16Head } from "@bb/text-utils";
 import type { AppDeps } from "../types.js";
 
-/**
- * Extension payloads are timeline rows, not transcripts. The cap is generous
- * for structured state (a goal, a permission profile, a widget model) and far
- * below anything that would bloat the events table or the boot payload.
- */
 export const EXTENSION_PAYLOAD_MAX_BYTES = 64 * 1024;
+export const EXTENSION_REJECTION_REASON_MAX_CHARS = 4 * 1024;
+const REASON_TRUNCATION_MARKER = " ... [truncated]";
 
 export type ExtensionPayloadValidationDeps = Pick<
   AppDeps,
   "db" | "logger" | "providerRegistry"
 >;
 
-/** One extension payload in an event, plus what its replacement row needs. */
 interface ExtensionPayloadSite {
   surface: "item" | "state";
   kind: ExtensionKind;
@@ -86,7 +64,6 @@ function extensionSiteOf(event: ThreadEvent): ExtensionPayloadSite | null {
 
 type ValidationOutcome = { ok: true } | { ok: false; reason: string };
 
-/** A Standard Schema issue path is a bare key or a list of keys/`{ key }`s. */
 function issuePathSegments(path: StandardSchemaV1Issue["path"]): string[] {
   if (path === undefined) {
     return [];
@@ -128,10 +105,48 @@ async function validateAgainstSchema(
   return { ok: true };
 }
 
+function extensionOwnershipProblem(
+  deps: ExtensionPayloadValidationDeps,
+  site: ExtensionPayloadSite,
+  providerId: string | null,
+): string | null {
+  const { pluginId } = parseExtensionKind(site.kind);
+  const registration =
+    providerId === null ? null : deps.providerRegistry.get(providerId);
+  if (registration === null) {
+    const provider =
+      providerId === null
+        ? "the thread's provider"
+        : `the thread's provider "${providerId}"`;
+    return `extension kind "${site.kind}" names plugin "${pluginId}", but ${provider} has no live registration to check it against`;
+  }
+  if (registration.pluginId !== pluginId) {
+    return `extension kind "${site.kind}" is owned by plugin "${pluginId}", but the thread's provider "${providerId}" is registered by plugin "${registration.pluginId}"`;
+  }
+  return null;
+}
+
 async function validateSite(
   deps: ExtensionPayloadValidationDeps,
   site: ExtensionPayloadSite,
+  providerId: string | null,
 ): Promise<ValidationOutcome> {
+  const coreSchema =
+    site.surface === "state" ? coreThreadStateSchema(site.kind) : null;
+  if (coreSchema !== null) {
+    const bytes = Buffer.byteLength(JSON.stringify(site.payload));
+    if (bytes > EXTENSION_PAYLOAD_MAX_BYTES) {
+      return {
+        ok: false,
+        reason: `payload is ${bytes} bytes; the limit is ${EXTENSION_PAYLOAD_MAX_BYTES}`,
+      };
+    }
+    return validateAgainstSchema(coreSchema, site.payload);
+  }
+  const ownership = extensionOwnershipProblem(deps, site, providerId);
+  if (ownership !== null) {
+    return { ok: false, reason: ownership };
+  }
   const declared = deps.providerRegistry.getExtensionKindSchemas(site.kind);
   const schema = declared?.[site.surface];
   if (schema === undefined) {
@@ -154,30 +169,35 @@ async function validateSite(
   return validateAgainstSchema(schema, site.payload);
 }
 
-/**
- * The rejected event's visible replacement. The thread's provider id is what
- * `provider/unhandled` is counted under; the kind and payload ride the raw
- * event so the row is diagnosable. Scope and parent are kept so the row sits
- * where the original would have.
- */
+function boundedReason(reason: string): string {
+  if (reason.length <= EXTENSION_REJECTION_REASON_MAX_CHARS) {
+    return reason;
+  }
+  return `${sliceUtf16Head(reason, EXTENSION_REJECTION_REASON_MAX_CHARS - REASON_TRUNCATION_MARKER.length)}${REASON_TRUNCATION_MARKER}`;
+}
+
 function toUnhandledEvent(
-  deps: ExtensionPayloadValidationDeps,
   site: ExtensionPayloadSite,
+  providerId: string | null,
   reason: string,
 ): ThreadEvent {
-  const providerId =
-    getThread(deps.db, site.threadId)?.providerId ??
-    parseExtensionKind(site.kind).pluginId;
+  const payloadBytes = Buffer.byteLength(JSON.stringify(site.payload));
   return {
     type: "provider/unhandled",
     threadId: site.threadId,
     providerThreadId: site.providerThreadId,
-    providerId,
+    providerId: providerId ?? parseExtensionKind(site.kind).pluginId,
     rawType: `extension/${site.surface}:${site.kind}`,
     rawEvent: {
       jsonrpc: "2.0",
       method: site.eventType,
-      params: { kind: site.kind, payload: site.payload, reason },
+      params: {
+        kind: site.kind,
+        ...(payloadBytes > EXTENSION_PAYLOAD_MAX_BYTES
+          ? { payloadOmitted: true, payloadBytes }
+          : { payload: site.payload }),
+        reason: boundedReason(reason),
+      },
     },
     scope: site.scope,
     ...(site.parentToolCallId === undefined
@@ -186,10 +206,6 @@ function toUnhandledEvent(
   };
 }
 
-/**
- * Validate every extension payload in a batch. Returns envelopes in the same
- * order and count; a rejected event is replaced by its `provider/unhandled`.
- */
 export async function validateExtensionPayloads(
   deps: ExtensionPayloadValidationDeps,
   envelopes: readonly HostDaemonEventEnvelope[],
@@ -200,7 +216,8 @@ export async function validateExtensionPayloads(
       if (site === null) {
         return envelope;
       }
-      const outcome = await validateSite(deps, site);
+      const providerId = getThread(deps.db, site.threadId)?.providerId ?? null;
+      const outcome = await validateSite(deps, site, providerId);
       if (outcome.ok) {
         return envelope;
       }
@@ -216,7 +233,7 @@ export async function validateExtensionPayloads(
       );
       return {
         ...envelope,
-        event: toUnhandledEvent(deps, site, outcome.reason),
+        event: toUnhandledEvent(site, providerId, outcome.reason),
       };
     }),
   );

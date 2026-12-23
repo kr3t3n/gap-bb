@@ -6,29 +6,65 @@ import {
   fireEvent,
   render,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  resetPluginLogoStoreForTest,
+  setPluginLogoUrls,
+} from "@/lib/plugin-logos";
 import { COMPACT_VIEWPORT_QUERY } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { POINTER_COARSE_QUERY } from "@bb/shared-ui/hooks/use-pointer-coarse";
-import {
-  computeMessageActionRowLayout,
-  findMessageActionTooltipCollisionBoundary,
-  MessageActionBar,
-} from "./MessageActionBar";
+import { MessageActionBar } from "./MessageActionBar";
+import type { ThreadTimelineMessageAction } from "./types";
+
+const TIMESTAMP = Date.UTC(2026, 8, 30, 16, 5);
+
+type BarActionOptions = { run?: () => void; pluginId?: string };
+
+function barAction(
+  label: string,
+  icon: string,
+  placement: "inline" | "menu",
+  { run = () => {}, pluginId = "bb--core" }: BarActionOptions = {},
+): ThreadTimelineMessageAction {
+  return {
+    key: `${pluginId}/${label}`,
+    pluginId,
+    icon,
+    label,
+    placement,
+    disabled: false,
+    run: async () => {
+      run();
+    },
+  };
+}
+
+const copyLinkAction = (options?: BarActionOptions) =>
+  barAction("Copy link", "Link", "menu", options);
+const copyAction = (options?: BarActionOptions) =>
+  barAction("Copy message", "Copy", "inline", options);
+const editAction = (options?: BarActionOptions) =>
+  barAction("Edit message", "Edit", "inline", options);
+const pluginAction = (
+  label: string,
+  icon: string,
+  options?: BarActionOptions,
+) => barAction(label, icon, "inline", options);
+const addToChatAction = (options?: BarActionOptions) =>
+  barAction("Add to chat", "MessageSquarePlus", "menu", options);
+const forkAction = (options?: BarActionOptions) =>
+  barAction("Fork into new thread", "Fork", "menu", options);
 
 afterEach(() => {
   cleanup();
+  resetPluginLogoStoreForTest();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-/**
- * Replaces the setup polyfill's inert ResizeObserver with one whose
- * observations the test can drive. Entries carry only `contentRect`, matching
- * the fallback path the component reads when box sizes are absent.
- */
 function installControlledResizeObserver() {
   const observations: { callback: ResizeObserverCallback; node: Element }[] =
     [];
@@ -44,29 +80,22 @@ function installControlledResizeObserver() {
     disconnect() {}
   }
   vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
-  const report = (widths: { slot: number; column: number }) => {
-    act(() => {
-      for (const { callback, node } of observations) {
-        const width = node.hasAttribute("data-message-column")
-          ? widths.column
-          : widths.slot;
-        callback(
-          [
-            {
-              target: node,
-              contentRect: { width, height: 20 },
-            } as unknown as ResizeObserverEntry,
-          ],
-          undefined as unknown as ResizeObserver,
-        );
-      }
-    });
-  };
   return {
     reportWidth(width: number) {
-      report({ slot: width, column: width });
+      act(() => {
+        for (const { callback, node } of observations) {
+          callback(
+            [
+              {
+                target: node,
+                contentRect: { width, height: 20 },
+              } as unknown as ResizeObserverEntry,
+            ],
+            undefined as unknown as ResizeObserver,
+          );
+        }
+      });
     },
-    reportWidths: report,
   };
 }
 
@@ -83,622 +112,341 @@ function mockMobileCoarsePointer() {
   }));
 }
 
+function openDesktopMenu() {
+  fireEvent.pointerDown(
+    screen.getByRole("button", { name: "Message actions" }),
+  );
+  return screen.getByRole("menu");
+}
+
 describe("MessageActionBar", () => {
-  it("uses the nearest thread window as the tooltip collision boundary", () => {
-    const threadWindow = document.createElement("div");
-    threadWindow.setAttribute("data-thread-window", "");
-    const sidePanel = document.createElement("aside");
-    const actionBar = document.createElement("div");
-    threadWindow.append(actionBar);
-    document.body.append(threadWindow, sidePanel);
-
-    expect(findMessageActionTooltipCollisionBoundary(actionBar)).toBe(
-      threadWindow,
-    );
-    expect(
-      findMessageActionTooltipCollisionBoundary(sidePanel),
-    ).toBeUndefined();
-  });
-
-  it("renders the send-to-main action and fires its handler when supplied", () => {
-    const onSendToMain = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="An answer worth keeping."
-        alignment="start"
-        mobileActionDisplay="overflow"
-        onSendToMain={onSendToMain}
-      />,
-    );
-
-    const button = screen.getByRole("button", {
-      name: "Send to main thread",
-    });
-    fireEvent.click(button);
-    expect(onSendToMain).toHaveBeenCalledTimes(1);
-  });
-
-  it("orders agent actions as copy, add, then fork", () => {
-    const { container } = render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="inline"
-        onAddToChat={vi.fn()}
-        onFork={vi.fn()}
-      />,
-    );
-
-    expect(
-      [...container.querySelectorAll<HTMLButtonElement>("button[aria-label]")]
-        .map((button) => button.getAttribute("aria-label"))
-        .filter((label) => label !== "Message actions"),
-    ).toEqual(["Copy message", "Add to chat", "Fork into new thread"]);
-  });
-
-  it("keeps the same agent action order in the mobile overflow", () => {
-    mockMobileCoarsePointer();
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="overflow"
-        onAddToChat={vi.fn()}
-        onFork={vi.fn()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
-    const content =
-      document.body.querySelector<HTMLElement>('[data-side="top"]');
-    if (!content) throw new Error("Missing mobile message action menu");
-    expect(
-      within(content)
-        .getAllByRole("button")
-        .map((button) => button.textContent),
-    ).toEqual(["Copy message", "Add to chat", "Fork into new thread"]);
-  });
-
-  it("renders plugin actions after the native ones and fires their handlers", () => {
-    const onSelect = vi.fn();
-    const { container } = render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="inline"
-        onAddToChat={vi.fn()}
-        onFork={vi.fn()}
-        pluginActions={[
+  it("keeps candidates inline in priority order and reserves the menu for trailing actions", () => {
+    const resizeObserver = installControlledResizeObserver();
+    setPluginLogoUrls(
+      new Map([
+        [
+          "demo",
           {
-            key: "demo/summarize/1",
-            pluginId: "demo",
-            icon: "Zap",
-            label: "Summarize",
-            onSelect,
+            displayName: "Demo",
+            icon: "Check",
+            compactIconUrl: "/demo.svg",
+            logoUrl: null,
+            logoDarkUrl: null,
+            icons: new Map(),
           },
+        ],
+      ]),
+    );
+    const onPluginSelect = vi.fn();
+    const onCopyLink = vi.fn();
+    const { container } = render(
+      <MessageActionBar
+        timestamp={TIMESTAMP}
+        alignment="start"
+        mobileActionDisplay="inline"
+        actions={[
+          copyLinkAction({ run: onCopyLink }),
+          copyAction(),
+          editAction(),
+          addToChatAction(),
+          forkAction(),
+          pluginAction("Summarize", "Zap", {
+            run: onPluginSelect,
+            pluginId: "demo",
+          }),
         ]}
       />,
     );
+    resizeObserver.reportWidth(100);
 
     expect(
       [...container.querySelectorAll<HTMLButtonElement>("button[aria-label]")]
         .map((button) => button.getAttribute("aria-label"))
         .filter((label) => label !== "Message actions"),
+    ).toEqual(["Copy message", "Edit message", "Summarize"]);
+    expect(
+      screen
+        .getByRole("button", { name: "Summarize" })
+        .querySelector('[data-icon="Zap"]'),
+    ).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Summarize" }));
+    expect(onPluginSelect).toHaveBeenCalledTimes(1);
+
+    const menu = openDesktopMenu();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Copy link", "Add to chat", "Fork into new thread"]);
+    expect(menu.getAttribute("data-side")).toBe("bottom");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy link" }));
+    expect(onCopyLink).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves candidates that do not fit into the menu from the end", () => {
+    const resizeObserver = installControlledResizeObserver();
+    render(
+      <MessageActionBar
+        timestamp={TIMESTAMP}
+        alignment="end"
+        mobileActionDisplay="inline"
+        actions={[
+          copyLinkAction(),
+          copyAction(),
+          editAction(),
+          addToChatAction(),
+          forkAction(),
+          pluginAction("Summarize", "Zap"),
+          pluginAction("Translate", "Languages"),
+        ]}
+      />,
+    );
+    resizeObserver.reportWidth(72);
+
+    expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit message" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Summarize" })).toBeNull();
+
+    expect(
+      within(openDesktopMenu())
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
     ).toEqual([
-      "Copy message",
+      "Copy link",
+      "Summarize",
+      "Translate",
       "Add to chat",
       "Fork into new thread",
-      "Summarize",
-    ]);
-    fireEvent.click(screen.getByRole("button", { name: "Summarize" }));
-    expect(onSelect).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders an action bar for a plugin-action-only message", () => {
-    render(
-      <MessageActionBar
-        messageText=""
-        alignment="start"
-        mobileActionDisplay="inline"
-        pluginActions={[
-          {
-            key: "demo/summarize/1",
-            pluginId: "demo",
-            icon: null,
-            label: "Summarize",
-            onSelect: vi.fn(),
-          },
-        ]}
-      />,
-    );
-    expect(screen.getByRole("button", { name: "Summarize" })).toBeTruthy();
-  });
-
-  it("includes plugin actions in the mobile overflow menu", () => {
-    mockMobileCoarsePointer();
-    const onSelect = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="overflow"
-        onAddToChat={vi.fn()}
-        pluginActions={[
-          {
-            key: "demo/summarize/1",
-            pluginId: "demo",
-            icon: "Zap",
-            label: "Summarize",
-            onSelect,
-          },
-        ]}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
-    const content =
-      document.body.querySelector<HTMLElement>('[data-side="top"]');
-    if (!content) throw new Error("Missing mobile message action menu");
-    fireEvent.click(within(content).getByRole("button", { name: "Summarize" }));
-    expect(onSelect).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders add-to-chat as an icon action and passes the message text", () => {
-    const onAddToChat = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="Quote this message."
-        alignment="end"
-        mobileActionDisplay="overflow"
-        onAddToChat={onAddToChat}
-      />,
-    );
-
-    const button = screen.getByRole("button", { name: "Add to chat" });
-    fireEvent.click(button);
-    expect(onAddToChat).toHaveBeenCalledWith("Quote this message.");
-  });
-
-  it("passes add-to-chat attachments with the message text", () => {
-    const onAddToChat = vi.fn();
-    const attachment = {
-      type: "localFile" as const,
-      path: "uploads/spec.md",
-      name: "spec.md",
-      sizeBytes: 0,
-    };
-    render(
-      <MessageActionBar
-        messageText="Quote this message."
-        alignment="end"
-        mobileActionDisplay="overflow"
-        addToChatAttachments={[attachment]}
-        onAddToChat={onAddToChat}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));
-    expect(onAddToChat).toHaveBeenCalledWith("Quote this message.", [
-      attachment,
     ]);
   });
 
-  it("renders add-to-chat for attachment-only messages", () => {
-    const onAddToChat = vi.fn();
-    const attachment = {
-      type: "localImage" as const,
-      path: "uploads/screenshot.png",
-      name: "screenshot.png",
-      sizeBytes: 0,
-    };
-    render(
+  it("runs the latest actions while streaming, including in an open menu", () => {
+    const onRun = vi.fn();
+    const bar = (text: string, disabled = false) => (
       <MessageActionBar
-        messageText=""
-        alignment="end"
-        mobileActionDisplay="overflow"
-        addToChatAttachments={[attachment]}
-        onAddToChat={onAddToChat}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));
-    expect(onAddToChat).toHaveBeenCalledWith("", [attachment]);
-  });
-
-  it("omits the send-to-main action when no handler is supplied", () => {
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="overflow"
-      />,
-    );
-
-    expect(
-      screen.queryByRole("button", { name: "Send to main thread" }),
-    ).toBeNull();
-  });
-
-  it("send-to-main is not gated by the fork/side-chat depth `disabled` flag", () => {
-    const onSendToMain = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="overflow"
-        onSendToMain={onSendToMain}
-        disabled
-      />,
-    );
-
-    const button = screen.getByRole("button", { name: "Send to main thread" });
-    expect(button.hasAttribute("disabled")).toBe(false);
-    fireEvent.click(button);
-    expect(onSendToMain).toHaveBeenCalledTimes(1);
-  });
-
-  it("uses an anchored popover instead of a bottom drawer on mobile", () => {
-    mockMobileCoarsePointer();
-    const onAddToChat = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="Quote this message."
-        alignment="end"
-        mobileActionDisplay="overflow"
-        onAddToChat={onAddToChat}
-      />,
-    );
-
-    const trigger = screen.getByRole("button", { name: "Message actions" });
-    expect(trigger.hasAttribute("data-no-sidebar-swipe")).toBe(true);
-    fireEvent.click(trigger);
-
-    const content =
-      document.body.querySelector<HTMLElement>('[data-side="top"]');
-    expect(content).not.toBeNull();
-    expect(content!.getAttribute("data-bb-portaled-overlay")).toBe("");
-    expect(document.body.querySelector("[data-vaul-drawer]")).toBeNull();
-
-    fireEvent.click(
-      within(content!).getByRole("button", { name: "Add to chat" }),
-    );
-
-    expect(onAddToChat).toHaveBeenCalledWith("Quote this message.");
-    expect(document.body.querySelector('[data-side="top"]')).toBeNull();
-  });
-
-  it("confirms a mobile overflow copy on the trigger instead of toasting", async () => {
-    mockMobileCoarsePointer();
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.assign(navigator, { clipboard: { writeText } });
-    render(
-      <MessageActionBar
-        messageText="Copy this answer."
-        alignment="start"
-        mobileActionDisplay="overflow"
-      />,
-    );
-
-    const trigger = screen.getByRole("button", { name: "Message actions" });
-    fireEvent.click(trigger);
-    const content =
-      document.body.querySelector<HTMLElement>('[data-side="top"]');
-    if (!content) throw new Error("Missing mobile message action menu");
-    fireEvent.click(
-      within(content).getByRole("button", { name: "Copy message" }),
-    );
-
-    await waitFor(() =>
-      expect(writeText).toHaveBeenCalledWith("Copy this answer."),
-    );
-    expect(trigger.querySelector('[data-icon="Check"]')).not.toBeNull();
-  });
-
-  it("forks from the inline mobile action", () => {
-    const onFork = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="The latest answer."
+        timestamp={TIMESTAMP}
         alignment="start"
         mobileActionDisplay="inline"
-        onFork={onFork}
-      />,
+        actions={[
+          { ...copyAction({ run: () => onRun("copy", text) }), disabled },
+          addToChatAction({ run: () => onRun("quote", text) }),
+        ]}
+      />
     );
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Fork into new thread" }),
-    );
-
-    expect(onFork).toHaveBeenCalledTimes(1);
-  });
-  it("skips the desktop tooltip trees on touch phones", () => {
-    mockMobileCoarsePointer();
-    render(
-      <MessageActionBar
-        messageText="The latest answer."
-        alignment="start"
-        mobileActionDisplay="inline"
-        onAddToChat={vi.fn()}
-        onFork={vi.fn()}
-      />,
-    );
-
-    // Radix TooltipTrigger stamps `data-state` on its child; the mobile branch
-    // must render plain buttons (no tooltip tree per action).
-    const fork = screen.getByRole("button", { name: "Fork into new thread" });
-    expect(fork.hasAttribute("data-state")).toBe(false);
-    expect(
-      screen
-        .getAllByRole("button")
-        .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Copy message", "Add to chat", "Fork into new thread"]);
-    expect(
-      screen.queryByRole("button", { name: "Message actions" }),
-    ).toBeNull();
-  });
-
-  it("collapses desktop actions that do not fit into a trailing overflow menu", () => {
-    const resizeObserver = installControlledResizeObserver();
-    const onAddToChat = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="end"
-        mobileActionDisplay="overflow"
-        onAddToChat={onAddToChat}
-        onFork={vi.fn()}
-      />,
-    );
-    // Three 20px actions with 8px gaps need 76px; a 44px slot fits one action
-    // plus the 20px "⋯" trigger at its tighter 4px gap (20 + 4 + 20).
-    resizeObserver.reportWidth(44);
-
-    expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Add to chat" })).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Fork into new thread" }),
-    ).toBeNull();
-
-    fireEvent.pointerDown(screen.getByRole("button", { name: "More actions" }));
-    expect(
-      screen.getByRole("menuitem", { name: "Fork into new thread" }),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Add to chat" }));
-    expect(onAddToChat).toHaveBeenCalledWith("An answer.");
-  });
-
-  it("keeps every desktop action in the overflow menu when nothing fits inline", () => {
-    const resizeObserver = installControlledResizeObserver();
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="end"
-        mobileActionDisplay="overflow"
-        onAddToChat={vi.fn()}
-        onFork={vi.fn()}
-      />,
-    );
-    resizeObserver.reportWidth(24);
-
-    expect(screen.queryByRole("button", { name: "Copy message" })).toBeNull();
-    fireEvent.pointerDown(screen.getByRole("button", { name: "More actions" }));
-    expect(
-      screen.getAllByRole("menuitem").map((item) => item.textContent),
-    ).toEqual(["Copy message", "Add to chat", "Fork into new thread"]);
-  });
-
-  it("collapses touch inline actions that do not fit into the mobile popover", () => {
-    mockMobileCoarsePointer();
-    const resizeObserver = installControlledResizeObserver();
-    const onFork = vi.fn();
-    render(
-      <MessageActionBar
-        messageText="An answer."
-        alignment="start"
-        mobileActionDisplay="inline"
-        onAddToChat={vi.fn()}
-        onFork={onFork}
-      />,
-    );
-    // Three 28px touch actions with 8px gaps need 100px; a 60px slot fits one
-    // action plus the 28px popover trigger at its 4px gap (28 + 4 + 28).
-    resizeObserver.reportWidth(60);
-
-    expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Fork into new thread" }),
-    ).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
-    const content =
-      document.body.querySelector<HTMLElement>('[data-side="top"]');
-    if (!content) throw new Error("Missing mobile message action menu");
-    expect(
-      within(content)
-        .getAllByRole("button")
-        .map((button) => button.textContent),
-    ).toEqual(["Add to chat", "Fork into new thread"]);
-    fireEvent.click(
-      within(content).getByRole("button", { name: "Fork into new thread" }),
-    );
-    expect(onFork).toHaveBeenCalledTimes(1);
-  });
-
-  it("expands the hidden touch actions inline when the column has room", () => {
-    mockMobileCoarsePointer();
-    const resizeObserver = installControlledResizeObserver();
-    const onAddToChat = vi.fn();
-    render(
-      <div data-message-column="">
-        <MessageActionBar
-          messageText="An answer."
-          alignment="end"
-          mobileActionDisplay="overflow"
-          onAddToChat={onAddToChat}
-          onFork={vi.fn()}
-        />
-      </div>,
-    );
-    // Bubble fits nothing; the 358px column fits all three 28px actions.
-    resizeObserver.reportWidths({ slot: 54, column: 358 });
-
-    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
-
-    expect(
-      screen
-        .getAllByRole("button")
-        .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Copy message", "Add to chat", "Fork into new thread"]);
-    expect(document.body.querySelector('[data-side="top"]')).toBeNull();
-
-    // Choosing an action runs it and collapses the row again.
-    fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));
-    expect(onAddToChat).toHaveBeenCalledWith("An answer.");
-    expect(
-      screen.getByRole("button", { name: "Message actions" }),
-    ).toBeTruthy();
-  });
-
-  it("confirms a copy made from the revealed touch row on the trigger", async () => {
-    mockMobileCoarsePointer();
-    const resizeObserver = installControlledResizeObserver();
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.assign(navigator, { clipboard: { writeText } });
-    render(
-      <div data-message-column="">
-        <MessageActionBar
-          messageText="Copy this answer."
-          alignment="end"
-          mobileActionDisplay="overflow"
-          onAddToChat={vi.fn()}
-          onFork={vi.fn()}
-        />
-      </div>,
-    );
-    // Nothing fits the bubble, so the row is just the trigger; the column has
-    // room, so tapping it reveals the actions in place.
-    resizeObserver.reportWidths({ slot: 54, column: 358 });
-
-    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+    const view = render(bar("first"));
+    view.rerender(bar("first second"));
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    expect(onRun).toHaveBeenCalledWith("copy", "first second");
 
-    await waitFor(() =>
-      expect(writeText).toHaveBeenCalledWith("Copy this answer."),
+    const menu = openDesktopMenu();
+    view.rerender(bar("first second third"));
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: "Add to chat" }),
     );
-    // The row collapsed on the tap, so the check has to land on the trigger
-    // that replaced it — otherwise the copy is silent.
-    const trigger = await screen.findByRole("button", {
+    expect(onRun).toHaveBeenCalledWith("quote", "first second third");
+
+    view.rerender(bar("first second third", true));
+    expect(
+      screen
+        .getByRole("button", { name: "Copy message" })
+        .hasAttribute("disabled"),
+    ).toBe(true);
+  });
+
+  it("re-renders only when a resize changes which actions fit", () => {
+    const resizeObserver = installControlledResizeObserver();
+    let commits = 0;
+    render(
+      <Profiler id="action-bar" onRender={() => (commits += 1)}>
+        <MessageActionBar
+          timestamp={TIMESTAMP}
+          alignment="end"
+          mobileActionDisplay="inline"
+          actions={[copyAction(), editAction()]}
+        />
+      </Profiler>,
+    );
+    resizeObserver.reportWidth(400);
+    const commitsAtRest = commits;
+    const actionRow = screen
+      .getByRole("button", { name: "Edit message" })
+      .closest<HTMLElement>("div");
+
+    for (let width = 399; width >= 300; width -= 1) {
+      resizeObserver.reportWidth(width);
+    }
+
+    expect(commits).toBe(commitsAtRest);
+    expect(actionRow?.style.maxWidth).toBe("300px");
+
+    resizeObserver.reportWidth(30);
+
+    expect(commits).toBeGreaterThan(commitsAtRest);
+    expect(screen.queryByRole("button", { name: "Edit message" })).toBeNull();
+  });
+
+  it("lists every action in the latest touch message drawer even when actions fit inline", async () => {
+    mockMobileCoarsePointer();
+    const resizeObserver = installControlledResizeObserver();
+    const onFork = vi.fn();
+    const onPluginSelect = vi.fn();
+    render(
+      <main data-testid="app-root">
+        <MessageActionBar
+          timestamp={TIMESTAMP}
+          alignment="start"
+          mobileActionDisplay="inline"
+          actions={[
+            copyAction(),
+            editAction(),
+            addToChatAction(),
+            forkAction({ run: onFork }),
+            pluginAction("Summarize", "Zap", { run: onPluginSelect }),
+          ]}
+        />
+      </main>,
+    );
+    resizeObserver.reportWidth(200);
+
+    expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Summarize" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+
+    const drawer = await screen.findByRole("dialog", {
       name: "Message actions",
     });
-    await waitFor(() =>
-      expect(trigger.querySelector('[data-icon="Check"]')).not.toBeNull(),
-    );
-  });
-
-  it("keeps the popover when the column cannot fit the actions comfortably", () => {
-    mockMobileCoarsePointer();
-    const resizeObserver = installControlledResizeObserver();
-    render(
-      <div data-message-column="">
-        <MessageActionBar
-          messageText="An answer."
-          alignment="end"
-          mobileActionDisplay="overflow"
-          onAddToChat={vi.fn()}
-          onFork={vi.fn()}
-        />
-      </div>,
-    );
-    // Three actions need 100px; 110px leaves less than the comfort margin.
-    resizeObserver.reportWidths({ slot: 54, column: 110 });
-
-    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
-
-    const content =
-      document.body.querySelector<HTMLElement>('[data-side="top"]');
-    if (!content) throw new Error("Missing mobile message action menu");
+    const menuItems = await within(drawer).findAllByRole("menuitem");
+    expect(menuItems.map((item) => item.textContent)).toEqual([
+      "Copy message",
+      "Edit message",
+      "Summarize",
+      "Add to chat",
+      "Fork into new thread",
+    ]);
+    resizeObserver.reportWidth(60);
+    expect(screen.queryByRole("button", { name: "Summarize" })).toBeNull();
     expect(
-      within(content)
-        .getAllByRole("button")
-        .map((button) => button.textContent),
-    ).toEqual(["Copy message", "Add to chat", "Fork into new thread"]);
+      within(drawer)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "Copy message",
+      "Edit message",
+      "Summarize",
+      "Add to chat",
+      "Fork into new thread",
+    ]);
+    expect(document.body.querySelector('[data-side="top"]')).toBeNull();
+    expect(screen.getByTestId("app-root").hasAttribute("inert")).toBe(false);
+    expect(screen.getByTestId("app-root").hasAttribute("aria-hidden")).toBe(
+      false,
+    );
+    fireEvent.click(
+      within(drawer).getByRole("menuitem", { name: "Fork into new thread" }),
+    );
+    expect(onFork).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+    fireEvent.click(
+      await within(drawer).findByRole("menuitem", { name: "Summarize" }),
+    );
+    expect(onPluginSelect).toHaveBeenCalledTimes(1);
   });
 
-  it("mounts the tooltip bar on fine-pointer viewports", () => {
+  it("shows only the menu trigger on older touch messages", async () => {
+    mockMobileCoarsePointer();
+    const onCopyLink = vi.fn();
     render(
       <MessageActionBar
-        messageText="The latest answer."
+        timestamp={TIMESTAMP}
         alignment="start"
-        mobileActionDisplay="inline"
-        onFork={vi.fn()}
+        mobileActionDisplay="overflow"
+        actions={[
+          copyLinkAction({ run: onCopyLink }),
+          copyAction(),
+          editAction(),
+          addToChatAction(),
+          forkAction(),
+        ]}
       />,
     );
-    const fork = screen.getByRole("button", { name: "Fork into new thread" });
-    expect(fork.getAttribute("data-state")).toBe("closed");
-  });
-});
 
-describe("computeMessageActionRowLayout", () => {
-  const metrics = { actionWidth: 20, overflowTriggerWidth: 20 };
+    expect(screen.queryByRole("button", { name: "Copy message" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit message" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
 
-  it("renders everything inline before the slot is measured", () => {
-    expect(
-      computeMessageActionRowLayout({
-        actionCount: 5,
-        availableWidth: undefined,
-        ...metrics,
-      }),
-    ).toEqual({ inlineCount: 5, overflowCount: 0 });
-  });
-
-  it("keeps all actions inline when they exactly fit", () => {
-    // 3 × 20px + 2 × 8px gaps = 76px.
-    expect(
-      computeMessageActionRowLayout({
-        actionCount: 3,
-        availableWidth: 76,
-        ...metrics,
-      }),
-    ).toEqual({ inlineCount: 3, overflowCount: 0 });
+    const drawer = await screen.findByRole("dialog", {
+      name: "Message actions",
+    });
+    const menuItems = await within(drawer).findAllByRole("menuitem");
+    expect(menuItems.map((item) => item.textContent)).toEqual([
+      "Copy link",
+      "Copy message",
+      "Edit message",
+      "Add to chat",
+      "Fork into new thread",
+    ]);
+    fireEvent.click(
+      within(drawer).getByRole("menuitem", { name: "Copy link" }),
+    );
+    expect(onCopyLink).toHaveBeenCalledTimes(1);
   });
 
-  it("collapses the tail once the full row would overflow", () => {
-    // One pixel short of fitting all three (76px): two actions plus the
-    // trigger at its 4px gap need 20 + 8 + 20 + 4 + 20 = 72px and fit.
-    expect(
-      computeMessageActionRowLayout({
-        actionCount: 3,
-        availableWidth: 75,
-        ...metrics,
-      }),
-    ).toEqual({ inlineCount: 2, overflowCount: 1 });
-    // Below 72px the second action also collapses.
-    expect(
-      computeMessageActionRowLayout({
-        actionCount: 3,
-        availableWidth: 71,
-        ...metrics,
-      }),
-    ).toEqual({ inlineCount: 1, overflowCount: 2 });
+  it("shows a check mark when an inline run confirms and ignores clicks meanwhile", async () => {
+    vi.useFakeTimers();
+    const run = vi.fn(async (_from: string, confirm?: () => void) => {
+      confirm?.();
+    });
+    render(
+      <MessageActionBar
+        timestamp={TIMESTAMP}
+        alignment="start"
+        mobileActionDisplay="inline"
+        actions={[{ ...copyAction(), run }]}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Copy message" });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(run).toHaveBeenCalledWith("button", expect.any(Function));
+    expect(button.querySelector('[data-icon="Check"]')).not.toBeNull();
+    fireEvent.click(button);
+    expect(run).toHaveBeenCalledTimes(1);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(button.querySelector('[data-icon="Check"]')).toBeNull();
+    expect(button.querySelector('[data-icon="Copy"]')).not.toBeNull();
+    vi.useRealTimers();
   });
 
-  it("puts every action in the menu when not even one fits beside the trigger", () => {
-    expect(
-      computeMessageActionRowLayout({
-        actionCount: 3,
-        availableWidth: 30,
-        ...metrics,
-      }),
-    ).toEqual({ inlineCount: 0, overflowCount: 3 });
-  });
-
-  it("returns an empty layout for zero actions", () => {
-    expect(
-      computeMessageActionRowLayout({
-        actionCount: 0,
-        availableWidth: 400,
-        ...metrics,
-      }),
-    ).toEqual({ inlineCount: 0, overflowCount: 0 });
+  it("keeps focus where a menu row's run moved it", () => {
+    render(
+      <>
+        <textarea aria-label="Composer" />
+        <MessageActionBar
+          timestamp={TIMESTAMP}
+          alignment="start"
+          mobileActionDisplay="inline"
+          actions={[
+            addToChatAction({
+              run: () =>
+                screen.getByRole("textbox", { name: "Composer" }).focus(),
+            }),
+          ]}
+        />
+      </>,
+    );
+    const menu = openDesktopMenu();
+    act(() => {
+      fireEvent.click(
+        within(menu).getByRole("menuitem", { name: "Add to chat" }),
+      );
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(
+      screen.getByRole("textbox", { name: "Composer" }),
+    );
   });
 });

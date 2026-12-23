@@ -1,15 +1,71 @@
 // @vitest-environment jsdom
 
-import { cleanup, renderHook } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  renderHook as renderHookBase,
+} from "@testing-library/react";
+import { getDefaultStore } from "jotai";
 import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@bb/domain";
+import { getThreadConversationCollapsedAtom } from "@/components/secondary-panel/threadSecondaryPanelAtoms";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeThreadListEntry } from "@/test/fixtures/thread-list-entries";
-import { useSidebarThreads } from "./plugin-sidebar-hooks";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
+import {
+  useSidebarThreadActions,
+  useSidebarThreadDraft,
+  useSidebarThreadDraftIds,
+  useSidebarThreadRowStatus,
+  useSidebarThreadRowStatuses,
+  useSidebarThreads,
+} from "./plugin-sidebar-hooks";
+import {
+  clearPluginThreadRowStatuses,
+  setPluginThreadRowStatus,
+} from "./plugin-thread-row-status";
+import { useEnvironmentProviders } from "./plugin-sdk-hooks";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
+import { useRootComposeProjectId } from "./root-compose-selection";
+
+const renderHook: typeof renderHookBase = (callback, options) => {
+  const queryClient = new QueryClient();
+  if (state.data !== undefined) {
+    queryClient.setQueryData(sidebarNavigationQueryKey(), state.data);
+  }
+  return renderHookBase(callback, {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    ),
+    ...options,
+  });
+};
+
+const actions = vi.hoisted(() => ({
+  navigate: vi.fn(),
+}));
+
+function composeProjectId(): string {
+  return renderHook(() => useRootComposeProjectId()).result.current[0];
+}
+
+const mutations = vi.hoisted(() => ({
+  pinThreadAsync: vi.fn(),
+  unpinThreadAsync: vi.fn(),
+  updateThreadAsync: vi.fn(),
+}));
+
+type SidebarSection = {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+};
 
 const state = vi.hoisted(() => ({
   data: undefined as
     | {
-        sections: never[];
+        sections: SidebarSection[];
         projects: { id: string; name: string; threads: ThreadListEntry[] }[];
         personalProject: {
           id: string;
@@ -20,20 +76,100 @@ const state = vi.hoisted(() => ({
     | undefined,
 }));
 
+const archiveQuery = vi.hoisted(() => ({
+  data: undefined as { pages: ThreadListEntry[][] } | undefined,
+  isLoadingError: false,
+  hasNextPage: false,
+  isFetchingNextPage: false,
+  isFetchNextPageError: false,
+  fetchNextPage: vi.fn(async () => undefined),
+}));
+const archiveEnabled = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/queries/thread-queries", () => ({
+  useThreads: () => ({ data: undefined }),
+  useArchivedThreads: (_filters: object, options: { enabled: boolean }) => {
+    archiveEnabled(options.enabled);
+    return archiveQuery;
+  },
+}));
+
 vi.mock("@/hooks/queries/sidebar-navigation-query", () => ({
   useSidebarNavigation: () => ({ data: state.data, isError: false }),
 }));
 
 vi.mock("@/hooks/queries/host-queries", () => {
-  // Stable like the real query result; a fresh array per render would rebuild
-  // the host-name map and (correctly) invalidate every cached DTO.
   const hosts: never[] = [];
   return { useHosts: () => ({ data: hosts }) };
 });
 
-function payload(threads: ThreadListEntry[]) {
+vi.mock("@/components/thread/ThreadActionsProvider", () => ({
+  useThreadActions: () => ({
+    requestArchive: vi.fn(),
+    requestDelete: vi.fn(),
+    togglePin: vi.fn(),
+    toggleRead: vi.fn(),
+  }),
+}));
+
+vi.mock("@/hooks/mutations/thread-state-mutations", () => ({
+  usePinThread: () => ({ mutateAsync: mutations.pinThreadAsync }),
+  useUnpinThread: () => ({ mutateAsync: mutations.unpinThreadAsync }),
+  useUpdateThread: () => ({ mutateAsync: mutations.updateThreadAsync }),
+}));
+
+vi.mock("@/components/ui/app-route-anchor", () => ({
+  useRouteNavigate: () => actions.navigate,
+}));
+
+vi.mock("@bb/shared-ui/hooks/use-compact-viewport", () => ({
+  useIsCompactViewport: () => false,
+}));
+
+const environmentProviders = vi.hoisted(() => ({
+  providers: undefined as readonly Record<string, unknown>[] | undefined,
+}));
+
+vi.mock("@/hooks/queries/environment-provider-queries", () => ({
+  useSystemEnvironmentProviders: () => ({
+    providers: environmentProviders.providers,
+  }),
+}));
+
+const drafts = vi.hoisted(() => ({
+  threadIds: new Set<string>(),
+  listeners: new Set<() => void>(),
+  notify() {
+    for (const listener of drafts.listeners) listener();
+  },
+}));
+
+vi.mock("@/hooks/usePromptDraftStorage", async () => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (listener: () => void) => {
+    drafts.listeners.add(listener);
+    return () => drafts.listeners.delete(listener);
+  };
   return {
-    sections: [],
+    usePromptDraftHasInput: (scope: { threadId: string }) =>
+      useSyncExternalStore(subscribe, () =>
+        drafts.threadIds.has(scope.threadId),
+      ),
+    usePromptDraftInputThreadIds: (threads: readonly { id: string }[]) => {
+      const snapshot = useSyncExternalStore(subscribe, () =>
+        threads
+          .map((thread) => (drafts.threadIds.has(thread.id) ? "1" : "0"))
+          .join(""),
+      );
+      return new Set(
+        threads.filter((_, index) => snapshot[index] === "1").map((t) => t.id),
+      );
+    },
+  };
+});
+
+function payload(threads: ThreadListEntry[], sections: SidebarSection[] = []) {
+  return {
+    sections,
     projects: [{ id: "proj_app", name: "App", threads }],
     personalProject: { id: PERSONAL_PROJECT_ID, name: "Personal", threads: [] },
   };
@@ -41,7 +177,14 @@ function payload(threads: ThreadListEntry[]) {
 
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
   state.data = undefined;
+  archiveQuery.data = undefined;
+  archiveQuery.isLoadingError = false;
+  archiveQuery.hasNextPage = false;
+  drafts.threadIds.clear();
+  clearPluginThreadRowStatuses("plugin-a");
+  environmentProviders.providers = undefined;
 });
 
 describe("useSidebarThreads", () => {
@@ -56,9 +199,6 @@ describe("useSidebarThreads", () => {
       "thr_changing",
     ]);
 
-    // React Query structurally shares the payload: a refetch that touched
-    // one thread keeps the other entry objects. Plugin rows memoized on their
-    // thread DTO must get the same object back for the untouched thread.
     state.data = payload([
       stable,
       makeThreadListEntry({ id: "thr_changing", title: "Two" }),
@@ -70,22 +210,306 @@ describe("useSidebarThreads", () => {
     expect(after[1]).not.toBe(before[1]);
     expect(after[1]?.title).toBe("Two");
   });
+});
 
-  it("shares DTO identity between two consumers of the same payload", () => {
-    const stable = makeThreadListEntry({ id: "thr_stable", title: "Stable" });
-    state.data = payload([stable]);
-    const first = renderHook(() => useSidebarThreads());
-    const second = renderHook(() => useSidebarThreads());
-    // Two plugin lists mounted at once (or one list plus the built-in
-    // sidebar's plugin surfaces): each derives the host-name map from the
-    // same hosts payload, so they must not evict each other's cached DTOs.
-    expect(second.result.current.threads[0]).toBe(
-      first.result.current.threads[0],
+describe("sidebar lifecycle selection", () => {
+  it("keeps active reads archive-free and selects archived, both, and active again", async () => {
+    const active = makeThreadListEntry({ id: "thr_active", archivedAt: null });
+    const archived = makeThreadListEntry({
+      id: "thr_archived",
+      archivedAt: 42,
+    });
+    state.data = payload([active, archived]);
+    archiveQuery.data = { pages: [[archived, active], [archived]] };
+    archiveQuery.hasNextPage = true;
+    const { result, rerender } = renderHook(
+      ({ lifecycles }: { lifecycles: ("active" | "archived")[] }) =>
+        useSidebarThreads({ experimental_lifecycles: lifecycles }),
+      { initialProps: { lifecycles: ["active"] } },
     );
-    const before = first.result.current.threads[0];
-    first.rerender();
-    second.rerender();
-    expect(first.result.current.threads[0]).toBe(before);
-    expect(second.result.current.threads[0]).toBe(before);
+    expect(archiveEnabled).toHaveBeenLastCalledWith(false);
+    expect(result.current.threads.map((thread) => thread.id)).toEqual([
+      active.id,
+    ]);
+    expect(result.current.experimental_archived).toBeNull();
+    rerender({ lifecycles: ["archived"] });
+    expect(archiveEnabled).toHaveBeenLastCalledWith(true);
+    expect(result.current.threads.map((thread) => thread.id)).toEqual([
+      archived.id,
+    ]);
+    expect(result.current.experimental_archived?.hasNextPage).toBe(true);
+    await result.current.experimental_archived?.fetchNextPage();
+    expect(archiveQuery.fetchNextPage).toHaveBeenCalledOnce();
+    rerender({ lifecycles: ["active", "archived"] });
+    expect(result.current.threads.map((thread) => thread.id)).toEqual([
+      archived.id,
+      active.id,
+    ]);
+    rerender({ lifecycles: ["active"] });
+    expect(result.current.threads.map((thread) => thread.id)).toEqual([
+      active.id,
+    ]);
+  });
+
+  it("reports archive loading and errors without hiding active rows in a combined view", () => {
+    state.data = payload([makeThreadListEntry({ archivedAt: null })]);
+    const { result, rerender } = renderHook(
+      ({ lifecycles }: { lifecycles: ("active" | "archived")[] }) =>
+        useSidebarThreads({ experimental_lifecycles: lifecycles }),
+      { initialProps: { lifecycles: ["archived"] } },
+    );
+    expect(result.current.status).toBe("loading");
+    archiveQuery.isLoadingError = true;
+    rerender({ lifecycles: ["archived"] });
+    expect(result.current.status).toBe("error");
+    rerender({ lifecycles: ["active", "archived"] });
+    expect(result.current.status).toBe("ready");
+    expect(result.current.threads).toHaveLength(1);
+    expect(result.current.experimental_archived?.status).toBe("error");
+  });
+});
+
+describe("useSidebarThreadActions", () => {
+  it.each([
+    { pinned: true, pinnedAt: null, mutate: mutations.pinThreadAsync },
+    { pinned: false, pinnedAt: 42, mutate: mutations.unpinThreadAsync },
+  ])(
+    "waits for the optimistic host mutation when setPinned is $pinned",
+    async ({ pinned, pinnedAt, mutate }) => {
+      const thread = makeThreadListEntry({ id: "thr_1", pinnedAt });
+      state.data = payload([thread]);
+      let resolveMutation: (() => void) | undefined;
+      mutate.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          resolveMutation = resolve;
+        }),
+      );
+      const { result } = renderHook(() => useSidebarThreadActions());
+
+      let settled = false;
+      const request = result.current.setPinned(thread.id, pinned).then(() => {
+        settled = true;
+      });
+      await act(async () => Promise.resolve());
+
+      expect(mutate).toHaveBeenCalledWith({ id: thread.id });
+      expect(settled).toBe(false);
+
+      await act(async () => {
+        resolveMutation?.();
+        await request;
+      });
+      expect(settled).toBe(true);
+    },
+  );
+
+  it("opens a project composer without a legacy route transition", () => {
+    state.data = payload([]);
+    const { result } = renderHook(() => useSidebarThreadActions());
+
+    act(() => {
+      result.current.openNewThread({
+        projectId: "proj_target",
+        focusPrompt: true,
+      });
+    });
+
+    expect(composeProjectId()).toBe("proj_target");
+    expect(actions.navigate).toHaveBeenCalledWith("/", {
+      state: {
+        focusPrompt: true,
+        placement: { sectionId: null, pinned: false },
+      },
+    });
+  });
+
+  it("opens a section without changing the selected project", () => {
+    state.data = payload([]);
+    const { result } = renderHook(() => useSidebarThreadActions());
+    const before = composeProjectId();
+
+    act(() => {
+      result.current.openNewThread({
+        sectionId: "sec_later",
+        focusPrompt: true,
+      });
+    });
+
+    expect(composeProjectId()).toBe(before);
+    expect(actions.navigate).toHaveBeenCalledWith("/", {
+      state: {
+        focusPrompt: true,
+        placement: { sectionId: "sec_later", pinned: false },
+      },
+    });
+  });
+
+  it("preserves explicit pinned placement over the legacy section", () => {
+    state.data = payload([]);
+    const { result } = renderHook(() => useSidebarThreadActions());
+    act(() =>
+      result.current.openNewThread({
+        sectionId: "sec_old",
+        experimental_placement: { sectionId: "sec_managers", pinned: true },
+      }),
+    );
+    expect(actions.navigate).toHaveBeenCalledWith("/", {
+      state: {
+        placement: { sectionId: "sec_managers", pinned: true },
+      },
+    });
+  });
+
+  it("re-expands a collapsed conversation when opening its thread", () => {
+    const thread = makeThreadListEntry({ id: "thr_1", projectId: "proj_app" });
+    state.data = payload([thread]);
+    const store = getDefaultStore();
+    const collapsedAtom = getThreadConversationCollapsedAtom("thr_1");
+    store.set(collapsedAtom, true);
+    const { result } = renderHook(() => useSidebarThreadActions());
+
+    act(() => {
+      result.current.open("thr_1");
+    });
+
+    expect(store.get(collapsedAtom)).toBe(false);
+    expect(actions.navigate).toHaveBeenCalledWith(
+      "/projects/proj_app/threads/thr_1",
+    );
+  });
+
+  it("ignores open for an unknown thread", () => {
+    state.data = payload([]);
+    const { result } = renderHook(() => useSidebarThreadActions());
+    act(() => {
+      result.current.open("thr_missing");
+    });
+    expect(actions.navigate).not.toHaveBeenCalled();
+  });
+});
+
+describe("per-row client state hooks", () => {
+  it("reports an unsent draft for a known thread and false otherwise", () => {
+    const thread = makeThreadListEntry({ id: "thr_1", projectId: "proj_app" });
+    state.data = payload([thread]);
+    drafts.threadIds.add("thr_1");
+    drafts.threadIds.add("thr_unknown");
+
+    const known = renderHook(() => useSidebarThreadDraft("thr_1"));
+    const unknown = renderHook(() => useSidebarThreadDraft("thr_unknown"));
+    expect(known.result.current.hasUnsubmittedDraft).toBe(true);
+    expect(unknown.result.current.hasUnsubmittedDraft).toBe(false);
+
+    act(() => {
+      drafts.threadIds.delete("thr_1");
+      drafts.notify();
+    });
+    expect(known.result.current.hasUnsubmittedDraft).toBe(false);
+  });
+
+  it("collects every sidebar thread holding a draft", () => {
+    state.data = payload([
+      makeThreadListEntry({ id: "thr_1", projectId: "proj_app" }),
+      makeThreadListEntry({ id: "thr_2", projectId: "proj_app" }),
+    ]);
+    drafts.threadIds.add("thr_2");
+    const { result } = renderHook(() => useSidebarThreadDraftIds());
+    expect([...result.current]).toEqual(["thr_2"]);
+
+    act(() => {
+      drafts.threadIds.add("thr_1");
+      drafts.notify();
+    });
+    expect([...result.current].sort()).toEqual(["thr_1", "thr_2"]);
+  });
+
+  it("reads and tracks a row status set by another plugin", () => {
+    const { result } = renderHook(() => useSidebarThreadRowStatus("thr_1"));
+    expect(result.current).toBeNull();
+
+    act(() => {
+      setPluginThreadRowStatus("thr_1", "plugin-a", {
+        icon: "Loading",
+        label: "Drafting",
+        tone: "running",
+      });
+    });
+    expect(result.current).toEqual({
+      icon: "Loading",
+      label: "Drafting",
+      tone: "running",
+    });
+
+    act(() => {
+      setPluginThreadRowStatus("thr_1", "plugin-a", null);
+    });
+    expect(result.current).toBeNull();
+  });
+
+  it("collects every row status for group rollups and keeps identity while unchanged", () => {
+    const { result } = renderHook(() => useSidebarThreadRowStatuses());
+    expect(result.current.size).toBe(0);
+    const initial = result.current;
+    act(() => {
+      setPluginThreadRowStatus("thr_1", "plugin-a", {
+        icon: "Loading",
+        label: "Drafting",
+      });
+      setPluginThreadRowStatus("thr_2", "plugin-a", {
+        icon: "Check",
+        label: "Done",
+        tone: "success",
+      });
+    });
+    expect([...result.current.keys()].sort()).toEqual(["thr_1", "thr_2"]);
+    expect(result.current.get("thr_2")?.tone).toBe("success");
+    const settled = result.current;
+    act(() => {});
+    expect(result.current).toBe(settled);
+    act(() => {
+      setPluginThreadRowStatus("thr_1", "plugin-a", null);
+      setPluginThreadRowStatus("thr_2", "plugin-a", null);
+    });
+    expect(result.current.size).toBe(0);
+    expect(result.current).toBe(initial);
+  });
+});
+
+describe("useEnvironmentProviders", () => {
+  it("reports loading until the catalog resolves, then a narrowed row per provider", () => {
+    const { result, rerender } = renderHook(() => useEnvironmentProviders());
+    expect(result.current).toEqual({ status: "loading", providers: [] });
+
+    environmentProviders.providers = [
+      {
+        id: "git-worktree",
+        displayName: "Git worktree",
+        description: "A worktree per thread",
+        icon: "GitBranch",
+        logoUrl: null,
+        pluginId: "environment-git-worktree",
+        machineProviderId: null,
+        requires: {},
+        inputs: null,
+        acceptsEmptyInputs: true,
+        availability: null,
+        machineAvailability: {},
+      },
+    ];
+    rerender();
+    expect(result.current).toEqual({
+      status: "ready",
+      providers: [
+        {
+          id: "git-worktree",
+          displayName: "Git worktree",
+          description: "A worktree per thread",
+          icon: "GitBranch",
+          logoUrl: null,
+          pluginId: "environment-git-worktree",
+          machineProviderId: null,
+        },
+      ],
+    });
   });
 });

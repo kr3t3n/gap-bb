@@ -1,15 +1,15 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
-import type {
-  ThreadTimelineLinkHandler,
-  ThreadTimelineLocalFileLinkHandler,
-} from "./types.js";
+import type { PromptMentionLinkResolver } from "@bb/client-core";
+import type { ThreadTimelineLocalFileLinkHandler } from "./types.js";
+import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
+import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
 
 interface ThreadTimelineNavigation {
   environmentId: string | null;
-  onOpenLink: ThreadTimelineLinkHandler;
+  hostId: string | null;
   onOpenLocalFileLink: ThreadTimelineLocalFileLinkHandler;
   resolveMentionLink: PromptMentionLinkResolver;
+  threadId?: string;
   workspaceRootPath: string | undefined;
 }
 
@@ -19,24 +19,27 @@ const ThreadTimelineNavigationContext =
 export function ThreadTimelineNavigationProvider({
   children,
   environmentId,
-  onOpenLink,
+  hostId,
   onOpenLocalFileLink,
   resolveMentionLink,
+  threadId,
   workspaceRootPath,
 }: ThreadTimelineNavigation & { children: ReactNode }) {
   const navigation = useMemo<ThreadTimelineNavigation>(
     () => ({
       environmentId,
-      onOpenLink,
+      hostId,
       onOpenLocalFileLink,
       resolveMentionLink,
+      threadId,
       workspaceRootPath,
     }),
     [
       environmentId,
-      onOpenLink,
+      hostId,
       onOpenLocalFileLink,
       resolveMentionLink,
+      threadId,
       workspaceRootPath,
     ],
   );
@@ -48,12 +51,43 @@ export function ThreadTimelineNavigationProvider({
   );
 }
 
-/**
- * Navigation owned by the surrounding thread detail surface. Hosted plugin
- * panels consume it without adding file-viewer controls to the public plugin
- * SDK contract. Null means the plugin component is mounted outside a thread
- * detail surface and must leave host-local links inert.
- */
 export function useThreadTimelineNavigation(): ThreadTimelineNavigation | null {
   return useContext(ThreadTimelineNavigationContext);
+}
+
+export function useMessageLinkRouting(
+  threadId: string | undefined,
+): MarkdownLinkRouting | undefined {
+  const navigation = useThreadTimelineNavigation();
+  const hostId = navigation?.hostId ?? null;
+  const onOpenLocalFileLink = navigation?.onOpenLocalFileLink;
+  const workspaceRootPath = navigation?.workspaceRootPath;
+  return useMemo(() => {
+    if (onOpenLocalFileLink === undefined && threadId === undefined) {
+      return undefined;
+    }
+    const relativePaths =
+      workspaceRootPath === undefined
+        ? undefined
+        : { baseDir: workspaceRootPath, rootPath: workspaceRootPath };
+    const routing: MarkdownLinkRouting = {};
+    if (threadId !== undefined) {
+      routing.localImage = {
+        absolutePaths: { kind: "trusted-host" },
+        resolveSrc: ({ path }) => buildThreadHostFileContentUrl(threadId, path),
+        ...(relativePaths === undefined ? {} : { relativePaths }),
+      };
+    }
+    if (onOpenLocalFileLink !== undefined) {
+      routing.localFile = {
+        absoluteLinks: { kind: "trusted-host" },
+        hostId,
+        onOpenLink: onOpenLocalFileLink,
+        ...(relativePaths === undefined
+          ? {}
+          : { relativeLinks: relativePaths }),
+      };
+    }
+    return routing;
+  }, [hostId, onOpenLocalFileLink, threadId, workspaceRootPath]);
 }

@@ -1,5 +1,3 @@
-/** Provider integration tests using createAgentRuntime. */
-
 import { rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -57,6 +55,8 @@ for (const providerId of providers) {
         });
 
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222222a",
           threadId,
           options,

@@ -10,20 +10,12 @@ import {
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { ServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 
-type CodexServerNotificationMethod =
-  | ServerNotification["method"]
-  // Visibility can lead the independently refreshed generated schema when a
-  // newer installed Codex starts emitting a notification.
-  | "rawResponse/completed";
+type CodexServerNotificationMethod = ServerNotification["method"];
 
 interface CodexNotificationRawEvent {
   kind: "notification";
   method: CodexServerNotificationMethod;
   params: JsonRpcMessage["params"];
-}
-
-interface CodexMcpStartupStatusRawEvent {
-  kind: "mcp-startup-status";
 }
 
 interface CodexRemoteControlStatusRawEvent {
@@ -34,6 +26,10 @@ interface CodexThreadSettingsUpdatedRawEvent {
   kind: "thread-settings-updated";
 }
 
+interface CodexThreadReadStateChangedRawEvent {
+  kind: "thread-read-state-changed";
+}
+
 interface CodexUnknownRawEvent {
   kind: "unknown";
   method: string;
@@ -41,9 +37,9 @@ interface CodexUnknownRawEvent {
 
 type CodexRawEvent =
   | CodexNotificationRawEvent
-  | CodexMcpStartupStatusRawEvent
   | CodexRemoteControlStatusRawEvent
   | CodexThreadSettingsUpdatedRawEvent
+  | CodexThreadReadStateChangedRawEvent
   | CodexUnknownRawEvent;
 
 const CODEX_SERVER_NOTIFICATION_METHODS = {
@@ -51,11 +47,13 @@ const CODEX_SERVER_NOTIFICATION_METHODS = {
   "account/rateLimits/updated": true,
   "account/updated": true,
   "app/list/updated": true,
+  "autoApprovalReview/strictReviewRequired": true,
   "command/exec/outputDelta": true,
   configWarning: true,
   deprecationNotice: true,
   error: true,
   "externalAgentConfig/import/completed": true,
+  "externalAgentConfig/import/progress": true,
   "fs/changed": true,
   "fuzzyFileSearch/sessionCompleted": true,
   "fuzzyFileSearch/sessionUpdated": true,
@@ -80,8 +78,10 @@ const CODEX_SERVER_NOTIFICATION_METHODS = {
   "mcpServer/startupStatus/updated": true,
   "model/verification": true,
   "model/rerouted": true,
+  "model/safetyBuffering/updated": true,
   "process/exited": true,
   "process/outputDelta": true,
+  "project/changed": true,
   "rawResponse/completed": true,
   "rawResponseItem/completed": true,
   "remoteControl/status/changed": true,
@@ -90,9 +90,14 @@ const CODEX_SERVER_NOTIFICATION_METHODS = {
   "thread/archived": true,
   "thread/closed": true,
   "thread/compacted": true,
+  "thread/deleted": true,
+  "thread/environment/connected": true,
+  "thread/environment/disconnected": true,
   "thread/goal/cleared": true,
   "thread/goal/updated": true,
   "thread/name/updated": true,
+  "thread/project/updated": true,
+  "thread/queue/changed": true,
   "thread/settings/updated": true,
   "thread/realtime/closed": true,
   "thread/realtime/error": true,
@@ -102,6 +107,7 @@ const CODEX_SERVER_NOTIFICATION_METHODS = {
   "thread/realtime/started": true,
   "thread/realtime/transcript/delta": true,
   "thread/realtime/transcript/done": true,
+  "thread/reverted": true,
   "thread/started": true,
   "thread/status/changed": true,
   "thread/tokenUsage/updated": true,
@@ -121,11 +127,13 @@ const CODEX_NOTIFICATION_COVERAGE = {
   "account/rateLimits/updated": "normalized",
   "account/updated": "unknown",
   "app/list/updated": "unknown",
+  "autoApprovalReview/strictReviewRequired": "unknown",
   "command/exec/outputDelta": "unknown",
   configWarning: "normalized",
   deprecationNotice: "normalized",
   error: "normalized",
   "externalAgentConfig/import/completed": "unknown",
+  "externalAgentConfig/import/progress": "unknown",
   "fs/changed": "unknown",
   "fuzzyFileSearch/sessionCompleted": "unknown",
   "fuzzyFileSearch/sessionUpdated": "unknown",
@@ -133,8 +141,6 @@ const CODEX_NOTIFICATION_COVERAGE = {
   "hook/completed": "unknown",
   "hook/started": "unknown",
   "item/agentMessage/delta": "normalized",
-  // Codex's automatic reviewer lifecycle is internal policy progress. The
-  // resulting tool/item lifecycle already carries the actionable outcome.
   "item/autoApprovalReview/completed": "noise",
   "item/autoApprovalReview/started": "noise",
   "item/commandExecution/outputDelta": "normalized",
@@ -149,20 +155,13 @@ const CODEX_NOTIFICATION_COVERAGE = {
   "item/reasoning/textDelta": "normalized",
   "item/started": "normalized",
   "mcpServer/oauthLogin/completed": "unknown",
-  "mcpServer/startupStatus/updated": "noise",
+  "mcpServer/startupStatus/updated": "normalized",
   "model/verification": "unknown",
   "model/rerouted": "unknown",
-  // Background-process gap: unlike Claude Code (which emits a task lifecycle for
-  // Bash run_in_background, materialized as a background-command timeline row),
-  // Codex has no model-facing "run in background" affordance. A model that
-  // backgrounds a command with a trailing `&` produces an ordinary, immediately
-  // completed commandExecution with no lifecycle. These process/* notifications
-  // belong to the client-initiated `process/spawn` API, which bb never calls, so
-  // there is nothing to surface — left "unknown" intentionally.
+  "model/safetyBuffering/updated": "unknown",
   "process/exited": "unknown",
   "process/outputDelta": "unknown",
-  // Internal per-response accounting; thread/tokenUsage/updated carries the
-  // user-facing token state.
+  "project/changed": "unknown",
   "rawResponse/completed": "noise",
   "rawResponseItem/completed": "noise",
   "remoteControl/status/changed": "noise",
@@ -171,9 +170,14 @@ const CODEX_NOTIFICATION_COVERAGE = {
   "thread/archived": "noise",
   "thread/closed": "unknown",
   "thread/compacted": "normalized",
+  "thread/deleted": "unknown",
+  "thread/environment/connected": "unknown",
+  "thread/environment/disconnected": "unknown",
   "thread/goal/cleared": "normalized",
   "thread/goal/updated": "normalized",
   "thread/name/updated": "normalized",
+  "thread/project/updated": "unknown",
+  "thread/queue/changed": "unknown",
   "thread/settings/updated": "noise",
   "thread/realtime/closed": "unknown",
   "thread/realtime/error": "unknown",
@@ -183,17 +187,17 @@ const CODEX_NOTIFICATION_COVERAGE = {
   "thread/realtime/started": "unknown",
   "thread/realtime/transcript/delta": "unknown",
   "thread/realtime/transcript/done": "unknown",
+  "thread/reverted": "unknown",
   "thread/started": "normalized",
   "thread/status/changed": "noise",
   "thread/tokenUsage/updated": "normalized",
   "thread/unarchived": "noise",
   "turn/completed": "normalized",
   "turn/diff/updated": "normalized",
-  // Internal moderation accounting is not actionable thread output.
   "turn/moderationMetadata": "noise",
   "turn/plan/updated": "normalized",
   "turn/started": "normalized",
-  warning: "unknown",
+  warning: "normalized",
   "windows/worldWritableWarning": "unknown",
   "windowsSandbox/setupCompleted": "unknown",
 } satisfies Record<CodexServerNotificationMethod, ProviderRawEventCoverage>;
@@ -209,12 +213,6 @@ function isCodexServerNotificationMethod(
 }
 
 function parseCodexRawEvent(event: JsonRpcMessage): CodexRawEvent {
-  if (event.method === "mcpServer/startupStatus/updated") {
-    return {
-      kind: "mcp-startup-status",
-    };
-  }
-
   if (event.method === "remoteControl/status/changed") {
     return {
       kind: "remote-control-status",
@@ -224,6 +222,12 @@ function parseCodexRawEvent(event: JsonRpcMessage): CodexRawEvent {
   if (event.method === "thread/settings/updated") {
     return {
       kind: "thread-settings-updated",
+    };
+  }
+
+  if (event.method === "thread/readState/changed") {
+    return {
+      kind: "thread-read-state-changed",
     };
   }
 
@@ -245,22 +249,37 @@ function describeParsedCodexRawEvent(
   event: CodexRawEvent,
 ): ProviderRawEventDescription {
   switch (event.kind) {
-    case "mcp-startup-status":
-      return { kind: "mcpServer/startupStatus/updated", coverage: "noise" };
-
     case "remote-control-status":
       return { kind: "remoteControl/status/changed", coverage: "noise" };
 
     case "thread-settings-updated":
       return { kind: "thread/settings/updated", coverage: "noise" };
 
+    case "thread-read-state-changed":
+      return { kind: "thread/readState/changed", coverage: "noise" };
+
     case "notification":
+      if (
+        event.method === "hook/started" ||
+        event.method === "hook/completed"
+      ) {
+        const run = isRecord(event.params)
+          ? getRecordProperty(event.params, "run")
+          : undefined;
+        const status = run ? getStringProperty(run, "status") : undefined;
+        return {
+          kind: event.method,
+          coverage:
+            status === "running" || status === "completed"
+              ? "noise"
+              : "unknown",
+        };
+      }
       if (
         (event.method === "item/started" ||
           event.method === "item/completed") &&
         isCodexUserMessageItemEvent(event)
       ) {
-        // User prompts render from client/turn/requested; Codex echoes are intentionally suppressed.
         return { kind: event.method, coverage: "noise" };
       }
       if (event.method === "item/commandExecution/terminalInteraction") {

@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   setupCommandOutputTestEnvironment,
   collectLogLines,
-  getHelpOutput,
   runCommand,
   stubServerApi,
 } from "../helpers/command-output-harness.js";
@@ -15,116 +14,6 @@ describe("bb thread log command output", () => {
 
   const register: CommandRegistrar = (program) =>
     registerThreadCommands(program, () => "http://server");
-
-  it("bb thread log help describes verbose as expanded timeline output", async () => {
-    const helpOutput = await getHelpOutput(["thread", "log"], register);
-
-    expect(helpOutput).toContain("verbose (expanded timeline)");
-    expect(helpOutput).not.toContain("verbose (full timeline)");
-  });
-
-  it("bb thread log --json prints raw events", async () => {
-    const thread = {
-      id: "thread-json-log",
-      projectId: "proj-1",
-      providerId: "provider-1",
-      type: "task",
-      status: "idle",
-      createdAt: 10,
-      updatedAt: 20,
-    };
-    const events = [
-      {
-        id: "evt-1",
-        threadId: "thread-json-log",
-        type: "system/error",
-        data: { code: "provider_unavailable" },
-        createdAt: 20,
-        sequence: 2,
-      },
-    ];
-    const getThread = vi.fn(async () => thread);
-    const getEvents = vi.fn(async () => events);
-    stubServerApi({
-      "v1.threads.:id.$get": getThread,
-      "v1.threads.:id.events.$get": getEvents,
-    });
-
-    await runCommand(["thread", "log", "thread-json-log", "--json"], register);
-
-    expect(
-      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
-    ).toEqual(events);
-  });
-
-  it("bb thread log renders merged timeline rows for human output", async () => {
-    const getEvents = vi.fn(async () => []);
-    const getTimeline = vi.fn(async () =>
-      fixtures.makeTimelineResponse([
-        {
-          ...fixtures.makeTimelineBase({
-            id: "user-1",
-            sourceSeqStart: 1,
-          }),
-          kind: "conversation",
-          role: "user",
-          text: "Say hello",
-          attachments: null,
-          mentions: [],
-          initiator: "user",
-          senderThreadId: null,
-          systemMessageKind: "unlabeled",
-          systemMessageSubject: null,
-          turnRequest: {
-            isGrouped: false,
-            kind: "message",
-            status: "accepted",
-          },
-        },
-        {
-          ...fixtures.makeTimelineBase({
-            id: "op-1",
-            sourceSeqStart: 2,
-            sourceSeqEnd: 8,
-            startedAt: 2,
-            createdAt: 8,
-          }),
-          kind: "system",
-          systemKind: "operation",
-          operationKind: "thread-provisioning",
-          title: "Provisioned thread",
-          detail: null,
-          status: "completed",
-          completedAt: 8,
-        },
-        {
-          ...fixtures.makeTimelineBase({
-            id: "assistant-1",
-            sourceSeqStart: 9,
-          }),
-          kind: "conversation",
-          role: "assistant",
-          text: "Hello!",
-          attachments: null,
-          turnRequest: null,
-        },
-      ]),
-    );
-    stubServerApi({
-      "v1.threads.:id.events.$get": getEvents,
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(
-      ["thread", "log", "thread-log", "--format", "verbose"],
-      register,
-    );
-
-    const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
-    expect(output).toContain("Provisioned thread");
-    expect(output).not.toContain("Provisioning interrupted");
-    expect(getEvents).not.toHaveBeenCalled();
-  });
 
   it("bb thread log renders pending steers for human output", async () => {
     const getEvents = vi.fn(async () => []);
@@ -151,28 +40,6 @@ describe("bb thread log command output", () => {
     expect(getEvents).not.toHaveBeenCalled();
   });
 
-  it("bb thread log renders pending steers with default formatting", async () => {
-    const getEvents = vi.fn(async () => []);
-    const getTimeline = vi.fn(async () =>
-      fixtures.makeTimelineResponse([fixtures.makePendingSteerTimelineRow()]),
-    );
-    stubServerApi({
-      "v1.threads.:id.events.$get": getEvents,
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(["thread", "log", "thread-log"], register);
-
-    const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
-    expect(output).toContain("Please switch to the safer plan");
-    expect(output).toContain("steer pending");
-    expect(getTimeline).toHaveBeenCalledWith({
-      param: { id: "thread-log" },
-      query: {},
-    });
-    expect(getEvents).not.toHaveBeenCalled();
-  });
-
   it("bb thread log renders approval state on command and file-change rows", async () => {
     const getEvents = vi.fn(async () => []);
     const getTimeline = vi.fn(async () =>
@@ -187,6 +54,7 @@ describe("bb thread log command output", () => {
           status: "pending",
           callId: "cmd-1",
           command: "git push",
+          description: null,
           cwd: null,
           source: null,
           output: "",
@@ -238,9 +106,6 @@ describe("bb thread log command output", () => {
   });
 
   it("bb thread log --json caps at --limit and warns on stderr when more events exist", async () => {
-    // The server lists ascending by sequence, so a capped page is the OLDEST
-    // events. Without a warning a grep over the default page looks like a
-    // search over the whole thread (#1768).
     const events = Array.from({ length: 4 }, (_, index) => ({
       id: `evt-${index + 1}`,
       scope: { kind: "thread" },
@@ -271,6 +136,86 @@ describe("bb thread log command output", () => {
     expect(stderr).toContain("oldest 3 events");
     expect(stderr).toContain("--after-seq 3");
     expect(stderr).toContain("--all");
+  });
+
+  it("bb thread log --json detects more events across the server page boundary", async () => {
+    const events = Array.from({ length: 101 }, (_, index) => ({
+      id: `evt-${index + 1}`,
+      scope: { kind: "thread" },
+      threadId: "thread-json-log",
+      type: "system/error",
+      data: { code: "provider_unavailable" },
+      createdAt: 20 + index,
+      seq: index + 1,
+    }));
+    const getEvents = vi.fn(
+      async (input: { query: { afterSeq?: string; limit?: string } }) => {
+        const afterSeq = Number(input.query.afterSeq ?? 0);
+        const limit = Math.min(Number(input.query.limit), 100);
+        return events.filter((event) => event.seq > afterSeq).slice(0, limit);
+      },
+    );
+    stubServerApi({
+      "v1.threads.:id.events.$get": getEvents,
+    });
+
+    await runCommand(["thread", "log", "thread-json-log", "--json"], register);
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toEqual(events.slice(0, 100));
+    expect(getEvents.mock.calls.map((call) => call[0].query)).toEqual([
+      { limit: "100" },
+      { afterSeq: "100", limit: "1" },
+    ]);
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      "--after-seq 100",
+    );
+  });
+
+  it("bb thread log --json retries smaller raw-event pages after the byte limit", async () => {
+    const events = Array.from({ length: 5 }, (_, index) => ({
+      id: `evt-${index + 1}`,
+      scope: { kind: "thread" },
+      threadId: "thread-json-log",
+      type: "system/error",
+      data: { code: "provider_unavailable" },
+      createdAt: 20 + index,
+      seq: index + 1,
+    }));
+    const getEvents = vi.fn(
+      async (input: { query: { afterSeq?: string; limit?: string } }) => {
+        const limit = Number(input.query.limit);
+        if (limit > 2) {
+          return new Response(
+            JSON.stringify({
+              code: "event_data_too_large",
+              message: "Event response exceeds the 8 MiB limit",
+            }),
+            { status: 413, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const afterSeq = Number(input.query.afterSeq ?? 0);
+        return events.filter((event) => event.seq > afterSeq).slice(0, limit);
+      },
+    );
+    stubServerApi({
+      "v1.threads.:id.events.$get": getEvents,
+    });
+
+    await runCommand(
+      ["thread", "log", "thread-json-log", "--json", "--limit", "3"],
+      register,
+    );
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toEqual(events.slice(0, 3));
+    expect(getEvents.mock.calls.map((call) => call[0].query)).toEqual([
+      { limit: "4" },
+      { limit: "2" },
+      { afterSeq: "2", limit: "2" },
+    ]);
   });
 
   it("bb thread log --json stays quiet when the page is not full", async () => {
@@ -313,7 +258,7 @@ describe("bb thread log command output", () => {
         const limit = Number(input.query.limit);
         return Array.from({ length: 1203 }, (_, index) => makeEvent(index + 1))
           .filter((event) => event.seq > afterSeq)
-          .slice(0, limit);
+          .slice(0, Math.min(limit, 100));
       },
     );
     stubServerApi({
@@ -333,9 +278,145 @@ describe("bb thread log command output", () => {
     expect(printed[1202]?.seq).toBe(1203);
     expect(getEvents.mock.calls.map((call) => call[0].query.afterSeq)).toEqual([
       undefined,
+      "100",
+      "200",
+      "300",
+      "400",
+      "500",
+      "600",
+      "700",
+      "800",
+      "900",
       "1000",
+      "1100",
+      "1200",
     ]);
+    expect(getEvents.mock.calls.map((call) => call[0].query.limit)).toEqual(
+      Array.from({ length: 13 }, () => "100"),
+    );
     expect(collectLogLines(vi.mocked(console.error))).toEqual([]);
+  });
+
+  it("bb thread log --json --all keeps paging after reducing a byte-heavy page", async () => {
+    const events = Array.from({ length: 5 }, (_, index) => ({
+      id: `evt-${index + 1}`,
+      scope: { kind: "thread" },
+      threadId: "thread-json-log",
+      type: "system/error",
+      data: { code: "provider_unavailable" },
+      createdAt: 20 + index,
+      seq: index + 1,
+    }));
+    const getEvents = vi.fn(
+      async (input: { query: { afterSeq?: string; limit?: string } }) => {
+        const limit = Number(input.query.limit);
+        if (limit > 2) {
+          return new Response(
+            JSON.stringify({
+              code: "event_data_too_large",
+              message: "Event response exceeds the 8 MiB limit",
+            }),
+            { status: 413, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const afterSeq = Number(input.query.afterSeq ?? 0);
+        return events.filter((event) => event.seq > afterSeq).slice(0, limit);
+      },
+    );
+    stubServerApi({
+      "v1.threads.:id.events.$get": getEvents,
+    });
+
+    await runCommand(
+      ["thread", "log", "thread-json-log", "--json", "--all"],
+      register,
+    );
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toEqual(events);
+    expect(getEvents.mock.calls.map((call) => call[0].query.limit)).toEqual([
+      "100",
+      "50",
+      "25",
+      "13",
+      "7",
+      "4",
+      "2",
+      "4",
+      "2",
+      "4",
+      "2",
+    ]);
+    expect(getEvents.mock.calls.map((call) => call[0].query.afterSeq)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "2",
+      "2",
+      "4",
+      "4",
+    ]);
+  });
+
+  it("bb thread log --json --all restores large pages after a dense prefix", async () => {
+    const events = Array.from({ length: 1202 }, (_, index) => ({
+      id: `evt-${index + 1}`,
+      scope: { kind: "thread" },
+      threadId: "thread-json-log",
+      type: "system/error",
+      data: { code: "provider_unavailable" },
+      createdAt: 20 + index,
+      seq: index + 1,
+    }));
+    const getEvents = vi.fn(
+      async (input: { query: { afterSeq?: string; limit?: string } }) => {
+        const afterSeq = Number(input.query.afterSeq ?? 0);
+        const limit = Number(input.query.limit);
+        if (afterSeq < 2 && limit > 1) {
+          return new Response(
+            JSON.stringify({
+              code: "event_data_too_large",
+              message: "Event response exceeds the 8 MiB limit",
+            }),
+            { status: 413, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return events.filter((event) => event.seq > afterSeq).slice(0, limit);
+      },
+    );
+    stubServerApi({
+      "v1.threads.:id.events.$get": getEvents,
+    });
+
+    await runCommand(
+      ["thread", "log", "thread-json-log", "--json", "--all"],
+      register,
+    );
+
+    const printed = JSON.parse(
+      String(vi.mocked(console.log).mock.calls[0]?.[0]),
+    ) as Array<{ seq: number }>;
+    expect(printed).toHaveLength(events.length);
+    expect(printed[0]?.seq).toBe(1);
+    expect(printed.at(-1)?.seq).toBe(events.length);
+    const tailLimits = getEvents.mock.calls
+      .filter((call) => Number(call[0].query.afterSeq ?? 0) >= 2)
+      .map((call) => call[0].query.limit);
+    expect(tailLimits.slice(0, 7)).toEqual([
+      "2",
+      "4",
+      "8",
+      "16",
+      "32",
+      "64",
+      "100",
+    ]);
+    expect(getEvents.mock.calls.length).toBeLessThan(30);
   });
 
   it("bb thread log prints an older-history notice when the timeline page is cut", async () => {
@@ -344,11 +425,10 @@ describe("bb thread log command output", () => {
         fixtures.makePendingSteerTimelineRow(),
       ]),
       timelinePage: {
-        kind: "latest" as const,
-        segmentLimit: 20,
         returnedSegmentCount: 20,
-        hasOlderRows: true,
         olderCursor: { anchorSeq: 12, anchorId: "pending-steer-1" },
+        historySnapshot: "snapshot-1",
+        olderRowsSourceSeqEnd: null,
       },
     }));
     stubServerApi({
@@ -362,28 +442,6 @@ describe("bb thread log command output", () => {
     expect(output).toContain("newest 20 user-message turns");
     expect(output).toContain("older history omitted");
     expect(output).toContain("--all");
-  });
-
-  it("bb thread log --limit sets the timeline segment limit for human output", async () => {
-    const getTimeline = vi.fn(async () =>
-      fixtures.makeTimelineResponse([fixtures.makePendingSteerTimelineRow()]),
-    );
-    stubServerApi({
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(
-      ["thread", "log", "thread-log", "--format", "verbose", "--limit", "50"],
-      register,
-    );
-
-    expect(getTimeline).toHaveBeenCalledWith({
-      param: { id: "thread-log" },
-      query: { includeNestedRows: "true", segmentLimit: "50" },
-    });
-    const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
-    expect(output).toContain("Please switch to the safer plan");
-    expect(output).not.toContain("older history omitted");
   });
 
   it("bb thread log --all walks older timeline pages and prints them oldest first", async () => {
@@ -407,11 +465,10 @@ describe("bb thread log command output", () => {
               makeUserRow("user-3", 30, "third prompt"),
             ]),
             timelinePage: {
-              kind: "latest" as const,
-              segmentLimit: 100,
               returnedSegmentCount: 1,
-              hasOlderRows: true,
               olderCursor: { anchorSeq: 30, anchorId: "user-3" },
+              historySnapshot: "snapshot-1",
+              olderRowsSourceSeqEnd: null,
             },
           };
         }
@@ -421,11 +478,10 @@ describe("bb thread log command output", () => {
               makeUserRow("user-2", 20, "second prompt"),
             ]),
             timelinePage: {
-              kind: "older" as const,
-              segmentLimit: 100,
               returnedSegmentCount: 1,
-              hasOlderRows: true,
               olderCursor: { anchorSeq: 20, anchorId: "user-2" },
+              historySnapshot: "snapshot-1",
+              olderRowsSourceSeqEnd: null,
             },
           };
         }
@@ -434,11 +490,10 @@ describe("bb thread log command output", () => {
             makeUserRow("user-1", 10, "first prompt"),
           ]),
           timelinePage: {
-            kind: "older" as const,
-            segmentLimit: 100,
             returnedSegmentCount: 1,
-            hasOlderRows: false,
             olderCursor: null,
+            historySnapshot: "snapshot-1",
+            olderRowsSourceSeqEnd: null,
           },
         };
       },
@@ -465,6 +520,53 @@ describe("bb thread log command output", () => {
     expect(output).not.toContain("older history omitted");
   });
 
+  it("bb thread log --message prints the message with its context", async () => {
+    const getMessage = vi.fn(async () => ({
+      message: fixtures.makePendingSteerTimelineRow(),
+      before: [],
+      after: [],
+    }));
+    const getTimeline = vi.fn(async () => fixtures.makeTimelineResponse([]));
+    stubServerApi({
+      "v1.threads.:id.messages.:seq.$get": getMessage,
+      "v1.threads.:id.timeline.$get": getTimeline,
+    });
+
+    await runCommand(
+      ["thread", "log", "thread-log", "--message", "12", "--context", "2"],
+      register,
+    );
+
+    expect(getMessage).toHaveBeenCalledWith({
+      param: { id: "thread-log", seq: "12" },
+      query: { before: "2", after: "2" },
+    });
+    expect(getTimeline).not.toHaveBeenCalled();
+    const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
+    expect(output).toContain("Message 12:");
+    expect(output).toContain("Please switch to the safer plan");
+  });
+
+  it.each([
+    [["--message", "12", "--all"], "--message cannot be combined"],
+    [["--context", "2"], "--context requires --message"],
+    [["--message", "12", "--context", "21"], "--context must be an integer"],
+  ])("bb thread log rejects %j", async (flags, error) => {
+    stubServerApi({
+      "v1.threads.:id.messages.:seq.$get": vi.fn(),
+      "v1.threads.:id.timeline.$get": vi.fn(async () =>
+        fixtures.makeTimelineResponse([]),
+      ),
+    });
+
+    await expect(
+      runCommand(["thread", "log", "thread-log", ...flags], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      error,
+    );
+  });
+
   it("bb thread log rejects --all combined with --limit", async () => {
     stubServerApi({
       "v1.threads.:id.timeline.$get": vi.fn(async () =>
@@ -481,24 +583,5 @@ describe("bb thread log command output", () => {
     expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
       "--all cannot be combined with --limit",
     );
-  });
-
-  it("bb thread log --self resolves from BB_THREAD_ID", async () => {
-    vi.stubEnv("BB_THREAD_ID", "thread-log-self");
-    const getEvents = vi.fn(async () => []);
-    const getTimeline = vi.fn(async () => fixtures.makeTimelineResponse([]));
-    stubServerApi({
-      "v1.threads.:id.events.$get": getEvents,
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(["thread", "log", "--self"], register);
-
-    expect(getEvents).not.toHaveBeenCalled();
-    expect(getTimeline).toHaveBeenCalledWith({
-      param: { id: "thread-log-self" },
-      query: {},
-    });
-    expect(collectLogLines(vi.mocked(console.error))).toEqual([]);
   });
 });

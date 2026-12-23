@@ -1,12 +1,22 @@
-import { useMemo, type ReactNode } from "react";
-import type { PluginPanelActionOpenOptions } from "@get-bb/plugin-sdk";
+import { PluginTabScope } from "./PluginTabs";
+import type {
+  ExperimentalPluginActionContext,
+  ExperimentalThreadEnvironment,
+} from "@get-bb/plugin-sdk";
+import { useMemo, type ReactNode, type RefObject } from "react";
 import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import {
-  usePluginSlots,
+  usePluginFrontendSettled,
+  usePluginSlotKind,
   type PluginNewThreadPanelActionSlot,
-  type PluginThreadPanelActionSlot,
+  isThreadTab,
+  isNavTab,
+  type PluginTabSlot,
 } from "@/lib/plugin-slots";
-import type { PluginPanelFixedPanelTab } from "@/lib/fixed-panel-tabs-state";
+import {
+  createPluginPanelFixedPanelTab,
+  type PluginPanelFixedPanelTab,
+} from "@/lib/fixed-panel-tabs-state";
 import {
   parsePersistedPluginPanelParams,
   serializePluginPanelParams,
@@ -19,15 +29,13 @@ import { PluginSlotMount } from "./PluginSlotMount";
 import { PluginReplacementSlot } from "./PluginReplacementSlot";
 import { resolveReplacement } from "@/lib/plugin-slot-resolvers";
 
-/**
- * Plugin panel-action slots (plugin design §5.2): surface-specific rows in
- * the secondary panel's new-tab Actions list. Activating one runs the
- * plugin's `run` (contained: a throw/rejection is logged and never breaks the
- * launcher), whose `openPanel` opens closable file-strip tabs rendering the
- * action's component with persisted JSON params.
- */
-
-/** Host-side open request produced by an action's `openPanel`. */
+import {
+  getThreadFixedTabOwnerId,
+  type AppFixedTabDestination,
+} from "@/lib/app-fixed-tab-navigation";
+import { createRetiredOpenPanel } from "@/lib/plugin-panel-controller";
+import type { ResolvedAppNavigationHostCapabilities } from "@/lib/app-navigation-host";
+import { useBindPluginActionContext } from "@/lib/plugin-action-context-provider";
 export interface OpenPluginPanelArgs {
   pluginId: string;
   actionId: string;
@@ -35,16 +43,14 @@ export interface OpenPluginPanelArgs {
   paramsJson: string | null;
 }
 
-type OpenPluginPanelHandler = (args: OpenPluginPanelArgs) => void;
+export type OpenPluginPanelHandler = (args: OpenPluginPanelArgs) => void;
 
-/** One launcher row for a plugin action, ready to render + invoke. */
 export interface PluginPanelActionEntry {
-  /** Launcher row id, unique across plugins. */
   id: string;
   pluginId: string;
-  /** Named-icon hint (used only when the plugin ships no logo). */
   icon: string | null;
   title: string;
+  tooltip?: string;
   onSelect: () => void;
 }
 
@@ -52,149 +58,195 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-interface PanelActionOpenPanelArgs {
-  action: { pluginId: string; id: string; title: string };
-  /** Slot name as it appears in log lines. */
-  slot: string;
+interface PanelActionDestinationArgs {
+  action: {
+    pluginId: string;
+    id: string;
+    title: string;
+    params?: import("@get-bb/plugin-sdk").JsonValue;
+  };
   openPluginPanel: OpenPluginPanelHandler;
 }
 
-/**
- * The `openPanel` handed to a panel action's `run`. A declined open — here
- * only non-JSON `params`, since the launcher lives in the panel the action
- * opens into — is logged and reported as `false` rather than thrown: `run`
- * errors are contained below, so a throw would be invisible to any plugin
- * that did not wrap the call itself.
- */
-function createPanelActionOpenPanel({
+export function createPanelActionDestination({
   action,
-  slot,
   openPluginPanel,
-}: PanelActionOpenPanelArgs): (
-  options?: PluginPanelActionOpenOptions,
-) => boolean {
-  return (options) => {
-    let paramsJson: string | null;
-    try {
-      paramsJson = serializePluginPanelParams(options?.params);
-    } catch (error) {
-      console.warn(
-        `[plugin:${action.pluginId}] ${slot} "${action.id}" openPanel declined: ${describeError(error)}`,
-      );
-      return false;
-    }
-    openPluginPanel({
-      pluginId: action.pluginId,
-      actionId: action.id,
-      title: options?.title ?? action.title,
-      paramsJson,
-    });
-    return true;
+}: PanelActionDestinationArgs): AppFixedTabDestination {
+  const serializeParams = (
+    params: import("@get-bb/plugin-sdk").JsonValue | undefined,
+  ) =>
+    serializePluginPanelParams(params === undefined ? action.params : params);
+  return {
+    tab: {
+      ownerId: getThreadFixedTabOwnerId(action.pluginId),
+      tabId: action.id,
+    },
+    availability: "action",
+    panelTabId(params) {
+      try {
+        return createPluginPanelFixedPanelTab({
+          actionId: action.id,
+          paramsJson: serializeParams(params),
+          pluginId: action.pluginId,
+          title: action.title,
+        }).id;
+      } catch {
+        return null;
+      }
+    },
+    open(_target, options) {
+      let paramsJson: string | null;
+      try {
+        paramsJson = serializeParams(options?.params);
+      } catch {
+        return false;
+      }
+      openPluginPanel({
+        pluginId: action.pluginId,
+        actionId: action.id,
+        title: options?.title ?? action.title,
+        paramsJson,
+      });
+      return true;
+    },
   };
 }
 
-interface RunPluginPanelActionArgs {
-  action: PluginThreadPanelActionSlot;
-  openPluginPanel: OpenPluginPanelHandler;
-  threadId: string;
-}
-
-function runPluginPanelAction({
-  action,
-  openPluginPanel,
-  threadId,
-}: RunPluginPanelActionArgs): void {
-  const openPanel = createPanelActionOpenPanel({
-    action,
-    slot: "threadPanelAction",
-    openPluginPanel,
-  });
+function runPanelActionLauncher(
+  action: { pluginId: string; id: string },
+  slot: string,
+  run: () => void | Promise<void>,
+): void {
   const warn = (error: unknown) => {
     console.warn(
-      `[plugin:${action.pluginId}] threadPanelAction "${action.id}" failed: ${describeError(error)}`,
+      `[plugin:${action.pluginId}] ${slot} "${action.id}" failed: ${describeError(error)}`,
     );
   };
   try {
-    if (action.run === undefined) {
-      openPanel();
-      return;
-    }
-    const result = action.run({ threadId, openPanel });
+    const result = run();
     if (result instanceof Promise) result.catch(warn);
   } catch (error) {
     warn(error);
   }
 }
 
-interface RunPluginNewThreadPanelActionArgs {
-  action: PluginNewThreadPanelActionSlot;
-  openPluginPanel: OpenPluginPanelHandler;
-  projectId: string | null;
+interface RunPluginPanelActionArgs {
+  action: Extract<PluginTabSlot, { availability: "action" }>;
+  context: import("./PluginTabs").PluginTabContext;
+  actionContext: ExperimentalPluginActionContext;
+}
+
+export function runPluginPanelAction({
+  action,
+  context,
+  actionContext,
+}: RunPluginPanelActionArgs): void {
+  const { panel } = actionContext;
+  const ownTab = {
+    id: action.id,
+    context: action.context,
+    availability: "action",
+  } as const;
+  const openPanel = createRetiredOpenPanel(panel, ownTab);
+  runPanelActionLauncher(action, "threadPanelAction", () => {
+    if (action.run === undefined) {
+      panel.openTab({ tab: ownTab });
+      return;
+    }
+    if (isThreadTab(action) && context.kind === "thread") {
+      const runContext = {
+        ...actionContext,
+        threadId: context.threadId,
+        environment: context.environment,
+        openPanel,
+      };
+      return action.run(runContext);
+    }
+    if (isNavTab(action) && context.kind === "nav-panel") {
+      const runContext = {
+        ...actionContext,
+        subPath: context.subPath,
+        openPanel,
+      };
+      return action.run(runContext);
+    }
+  });
 }
 
 function runPluginNewThreadPanelAction({
   action,
-  openPluginPanel,
   projectId,
-}: RunPluginNewThreadPanelActionArgs): void {
-  const openPanel = createPanelActionOpenPanel({
-    action,
-    slot: "experimental_newThreadPanelAction",
-    openPluginPanel,
-  });
-  const warn = (error: unknown) => {
-    console.warn(
-      `[plugin:${action.pluginId}] experimental_newThreadPanelAction "${action.id}" failed: ${describeError(error)}`,
-    );
-  };
-  try {
+  actionContext,
+}: {
+  action: PluginNewThreadPanelActionSlot;
+  projectId: string | null;
+  actionContext: ExperimentalPluginActionContext;
+}): void {
+  const { panel } = actionContext;
+  const ownTab = {
+    id: action.id,
+    context: { kind: "thread" },
+    availability: "action",
+  } as const;
+  const openPanel = createRetiredOpenPanel(panel, ownTab);
+  runPanelActionLauncher(action, "experimental_newThreadPanelAction", () => {
     if (action.run === undefined) {
-      openPanel();
+      panel.openTab({ tab: ownTab });
       return;
     }
-    const result = action.run({ projectId, openPanel });
-    if (result instanceof Promise) result.catch(warn);
-  } catch (error) {
-    warn(error);
-  }
+    const runContext = { ...actionContext, projectId, openPanel };
+    return action.run(runContext);
+  });
 }
 
-/**
- * Every registered plugin action as a launcher entry for the given thread.
- * Empty outside a thread context (actions are thread-scoped).
- */
 export function usePluginPanelActions({
-  openPluginPanel,
+  hostRef,
   threadId,
+  environmentId,
+  actions,
 }: {
-  openPluginPanel: OpenPluginPanelHandler;
+  hostRef: RefObject<ResolvedAppNavigationHostCapabilities>;
   threadId: string | null | undefined;
+  environmentId: string | null;
+  actions: readonly Extract<
+    PluginTabSlot,
+    { context: { kind: "thread" }; availability: "action" }
+  >[];
 }): readonly PluginPanelActionEntry[] {
-  const { threadPanelActions } = usePluginSlots();
+  const bind = useBindPluginActionContext();
   return useMemo(() => {
     if (threadId === null || threadId === undefined || threadId.length === 0) {
       return [];
     }
-    return threadPanelActions.map((action) => ({
+    return actions.map((action) => ({
       id: `plugin-action:${action.pluginId}:${action.id}`,
       pluginId: action.pluginId,
       icon: action.icon ?? null,
       title: action.title,
+      ...(action.tooltip === undefined ? {} : { tooltip: action.tooltip }),
       onSelect: () =>
-        runPluginPanelAction({ action, openPluginPanel, threadId }),
+        runPluginPanelAction({
+          action,
+          context: {
+            kind: "thread",
+            threadId,
+            environment: environmentId === null ? null : { id: environmentId },
+          },
+          actionContext: bind(action.pluginId, () => hostRef.current),
+        }),
     }));
-  }, [openPluginPanel, threadId, threadPanelActions]);
+  }, [actions, bind, environmentId, hostRef, threadId]);
 }
 
-/** Every registered root New thread action as a launcher entry. */
 export function usePluginNewThreadPanelActions({
-  openPluginPanel,
+  hostRef,
   projectId,
 }: {
-  openPluginPanel: OpenPluginPanelHandler;
+  hostRef: RefObject<ResolvedAppNavigationHostCapabilities>;
   projectId: string | null;
 }): readonly PluginPanelActionEntry[] {
-  const { newThreadPanelActions } = usePluginSlots();
+  const newThreadPanelActions = usePluginSlotKind("newThreadPanelActions");
+  const bind = useBindPluginActionContext();
   return useMemo(
     () =>
       newThreadPanelActions.map((action) => ({
@@ -205,23 +257,23 @@ export function usePluginNewThreadPanelActions({
         onSelect: () =>
           runPluginNewThreadPanelAction({
             action,
-            openPluginPanel,
             projectId,
+            actionContext: bind(action.pluginId, () => hostRef.current),
           }),
       })),
-    [newThreadPanelActions, openPluginPanel, projectId],
+    [bind, hostRef, newThreadPanelActions, projectId],
   );
 }
 
 type PluginPanelSurfaceContext =
-  | { kind: "thread"; threadId: string }
-  | { kind: "new-thread"; projectId: string | null };
+  | {
+      kind: "thread";
+      threadId: string;
+      environment: ExperimentalThreadEnvironment | null;
+    }
+  | { kind: "new-thread"; projectId: string | null }
+  | { kind: "nav-panel"; pluginId: string; panelId: string; subPath: string };
 
-/**
- * The content region of an open plugin panel tab. A persisted tab can
- * outlive its plugin (disabled/removed) or render before plugin frontends
- * finish loading — those degrade to a placeholder instead of crashing.
- */
 export function PluginPanelTabContent({
   tab,
   context,
@@ -229,7 +281,6 @@ export function PluginPanelTabContent({
 }: {
   tab: PluginPanelFixedPanelTab;
   context: PluginPanelSurfaceContext;
-  /** The view's real native file-preview node, with its live actions bound. */
   fileOpenerOriginal?: ReactNode;
 }) {
   const openerId = fileOpenerIdFromActionId(tab.actionId);
@@ -242,14 +293,18 @@ export function PluginPanelTabContent({
       />
     );
   }
-  return context.kind === "thread" ? (
-    <ThreadActionTabContent tab={tab} threadId={context.threadId} />
+  return context.kind !== "new-thread" ? (
+    <RegisteredActionTabContent tab={tab} context={context} />
   ) : (
     <NewThreadActionTabContent tab={tab} projectId={context.projectId} />
   );
 }
 
-function UnavailableActionTab() {
+function UnavailableActionTab({ pluginId }: { pluginId: string }) {
+  const pluginSettled = usePluginFrontendSettled(pluginId);
+  if (!pluginSettled) {
+    return null;
+  }
   return (
     <div className="p-4">
       <EmptyStatePanel className="rounded-lg p-6 text-sm">
@@ -260,48 +315,80 @@ function UnavailableActionTab() {
   );
 }
 
-function ThreadActionTabContent({
-  tab,
-  threadId,
+function PanelActionTabFrame({
+  layout,
+  testId,
+  children,
 }: {
-  tab: PluginPanelFixedPanelTab;
-  threadId: string;
+  layout: "padded" | "flush" | undefined;
+  testId: string;
+  children: ReactNode;
 }) {
-  const { threadPanelActions } = usePluginSlots();
-  const action =
-    threadPanelActions.find(
-      (candidate) =>
-        candidate.pluginId === tab.pluginId && candidate.id === tab.actionId,
-    ) ?? null;
-  // Parsed once per persisted payload, so the component sees a stable params
-  // identity across unrelated re-renders.
-  const params = useMemo(
-    () => parsePersistedPluginPanelParams(tab.paramsJson),
-    [tab.paramsJson],
-  );
-  if (action === null) return <UnavailableActionTab />;
   return (
     <div
       className={
-        action.layout === "flush"
-          ? // App-like content (e.g. an embedded ThreadChat) owns its own
-            // layout and scrolling; the host only provides a definite height.
-            "h-full min-h-0 flex-1 overflow-hidden"
+        layout === "flush"
+          ? "h-full min-h-0 flex-1 overflow-hidden"
           : "h-full min-h-0 flex-1 overflow-y-auto p-4"
       }
-      data-testid="plugin-panel-tab-content"
+      data-testid={testId}
     >
-      <PluginSlotMount
-        // Generation in the key: a P3.4 reload remounts the slot (fresh
-        // error-boundary state).
-        key={`thread/${action.pluginId}/${action.id}/${action.generation}`}
-        pluginId={action.pluginId}
-        slotKind="threadPanelAction"
-        slotId={action.id}
-      >
-        <action.component threadId={threadId} params={params} />
-      </PluginSlotMount>
+      {children}
     </div>
+  );
+}
+
+function usePersistedActionParams(tab: PluginPanelFixedPanelTab) {
+  return useMemo(
+    () => parsePersistedPluginPanelParams(tab.paramsJson),
+    [tab.paramsJson],
+  );
+}
+
+function RegisteredActionTabContent({
+  tab,
+  context,
+}: {
+  tab: PluginPanelFixedPanelTab;
+  context: Exclude<PluginPanelSurfaceContext, { kind: "new-thread" }>;
+}) {
+  const tabs = usePluginSlotKind("tabs");
+  const action = tabs.find(
+    (candidate) =>
+      candidate.pluginId === tab.pluginId &&
+      candidate.id === tab.actionId &&
+      candidate.availability === "action" &&
+      (candidate.context.kind === "thread"
+        ? context.kind === "thread"
+        : context.kind === "nav-panel" &&
+          candidate.context.panelId === context.panelId &&
+          candidate.pluginId === context.pluginId),
+  );
+  const params = usePersistedActionParams(tab);
+  if (action === undefined && context.kind === "nav-panel")
+    return <NewThreadActionTabContent tab={tab} projectId={null} />;
+  if (action === undefined || action.availability !== "action")
+    return <UnavailableActionTab pluginId={tab.pluginId} />;
+  return (
+    <PanelActionTabFrame
+      layout={action.layout}
+      testId="plugin-panel-tab-content"
+    >
+      <PluginTabScope
+        slot={action}
+        instanceId={`${context.kind}/${context.kind === "thread" ? context.threadId : `${context.panelId}/${context.subPath}`}/${tab.id}`}
+      >
+        {isThreadTab(action) && context.kind === "thread" ? (
+          <action.component
+            threadId={context.threadId}
+            environment={context.environment}
+            params={params}
+          />
+        ) : isNavTab(action) && context.kind === "nav-panel" ? (
+          <action.component subPath={context.subPath} params={params} />
+        ) : null}
+      </PluginTabScope>
+    </PanelActionTabFrame>
   );
 }
 
@@ -312,25 +399,18 @@ function NewThreadActionTabContent({
   tab: PluginPanelFixedPanelTab;
   projectId: string | null;
 }) {
-  const { newThreadPanelActions } = usePluginSlots();
+  const newThreadPanelActions = usePluginSlotKind("newThreadPanelActions");
   const action =
     newThreadPanelActions.find(
       (candidate) =>
         candidate.pluginId === tab.pluginId && candidate.id === tab.actionId,
     ) ?? null;
-  const params = useMemo(
-    () => parsePersistedPluginPanelParams(tab.paramsJson),
-    [tab.paramsJson],
-  );
-  if (action === null) return <UnavailableActionTab />;
+  const params = usePersistedActionParams(tab);
+  if (action === null) return <UnavailableActionTab pluginId={tab.pluginId} />;
   return (
-    <div
-      className={
-        action.layout === "flush"
-          ? "h-full min-h-0 flex-1 overflow-hidden"
-          : "h-full min-h-0 flex-1 overflow-y-auto p-4"
-      }
-      data-testid="plugin-new-thread-panel-tab-content"
+    <PanelActionTabFrame
+      layout={action.layout}
+      testId="plugin-new-thread-panel-tab-content"
     >
       <PluginSlotMount
         key={`new-thread/${action.pluginId}/${action.id}/${action.generation}`}
@@ -340,15 +420,10 @@ function NewThreadActionTabContent({
       >
         <action.component projectId={projectId} params={params} />
       </PluginSlotMount>
-    </div>
+    </PanelActionTabFrame>
   );
 }
 
-/**
- * A file diverted to a plugin `fileOpener` (see file-opener-tabs.ts). Same
- * degrade rules as action tabs: missing opener/plugin or unparsable params
- * render a placeholder, never a crash.
- */
 function FileOpenerTabContent({
   openerId,
   original,
@@ -358,7 +433,7 @@ function FileOpenerTabContent({
   original: ReactNode | undefined;
   tab: PluginPanelFixedPanelTab;
 }) {
-  const { fileOpeners } = usePluginSlots();
+  const fileOpeners = usePluginSlotKind("fileOpeners");
   const replacement = resolveReplacement(
     fileOpeners,
     (candidate) =>
@@ -368,11 +443,12 @@ function FileOpenerTabContent({
     () => parseFileOpenerParams(tab.paramsJson),
     [tab.paramsJson],
   );
-  if (
-    file === null ||
-    tab.fileOpenerOwner === undefined ||
-    original === undefined
-  ) {
+  const owner = tab.fileOpenerOwner;
+  const lineRange = useMemo(() => {
+    const range = owner?.tab.lineRange;
+    return range == null ? null : { ...range };
+  }, [owner]);
+  if (file === null || owner === undefined || original === undefined) {
     return <UnavailableFileOpenerTab />;
   }
   return (
@@ -383,17 +459,14 @@ function FileOpenerTabContent({
     >
       {(opener, BoundOriginal) => (
         <div
-          // `h-full` matters: the region this mounts into is a block box, so
-          // `flex-1` alone leaves the wrapper at content height and an opener
-          // that sizes itself with `flex-1` collapses to nothing. Same shape
-          // as the action-tab wrapper above.
           className="flex h-full min-h-0 flex-1 flex-col overflow-hidden"
           data-testid="plugin-file-opener-tab-content"
         >
           <opener.component
             path={file.path}
             source={file.source}
-            experimental_Original={BoundOriginal}
+            experimental_lineRange={lineRange}
+            Original={BoundOriginal}
           />
         </div>
       )}

@@ -1,138 +1,128 @@
 import { describe, expect, it } from "vitest";
 import { getExperiments } from "@bb/db";
-import { experimentsSchema } from "@bb/domain";
+import {
+  defaultAppSettings,
+  defaultExperiments,
+  earlyAdopterExperiments,
+  experimentsSchema,
+} from "@bb/domain";
 import { systemConfigResponseSchema } from "@bb/server-contract";
 import { readJson } from "../helpers/json.js";
-import { internalAuthHeaders } from "../helpers/commands.js";
-import { seedHostSession } from "../helpers/seed.js";
-import { withTestHarness } from "../helpers/test-app.js";
+import { type TestAppHarness, withTestHarness } from "../helpers/test-app.js";
+
+function putExperiments(harness: TestAppHarness, body: object) {
+  return harness.app.request("/api/v1/settings/experiments", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+function putGeneralSettings(harness: TestAppHarness, body: object) {
+  return harness.app.request("/api/v1/settings/general", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function configExperiments(harness: TestAppHarness) {
+  const response = await harness.app.request("/api/v1/system/config");
+  return systemConfigResponseSchema.parse(await readJson(response)).experiments;
+}
 
 describe("experiments settings", () => {
-  it("serves the shipped experiment defaults in /system/config", async () => {
+  it("persists every experiment a PUT sets and serves it in /system/config", async () => {
     await withTestHarness(async (harness) => {
-      const response = await harness.app.request("/api/v1/system/config");
-      expect(response.status).toBe(200);
-      const body = systemConfigResponseSchema.parse(await readJson(response));
-      expect(body.experiments).toEqual({
-        changelogPreview: false,
-        editMessages: true,
-        mobileApp: false,
-        providerSessionReaping: false,
-        timelineWindowing: false,
-      });
+      const allOn = Object.fromEntries(
+        Object.keys(defaultExperiments).map((key) => [key, true]),
+      );
+      const put = await putExperiments(harness, allOn);
+      expect(put.status).toBe(200);
+      expect(experimentsSchema.parse(await readJson(put))).toEqual(allOn);
+      expect(getExperiments(harness.db)).toEqual(allOn);
+      expect(await configExperiments(harness)).toEqual(allOn);
     });
   });
 
-  it("persists a PUT and reflects it in /system/config", async () => {
+  it("changes only the experiments a PUT names", async () => {
     await withTestHarness(async (harness) => {
-      const put = await harness.app.request("/api/v1/settings/experiments", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          changelogPreview: true,
-          editMessages: true,
-          mobileApp: true,
-          providerSessionReaping: true,
-          timelineWindowing: true,
-        }),
-      });
+      await putExperiments(harness, { serverMove: true });
+      const put = await putExperiments(harness, { serverRoutes: true });
       expect(put.status).toBe(200);
       expect(experimentsSchema.parse(await readJson(put))).toEqual({
-        changelogPreview: true,
-        editMessages: true,
-        mobileApp: true,
-        providerSessionReaping: true,
-        timelineWindowing: true,
+        ...defaultExperiments,
+        serverMove: true,
+        serverRoutes: true,
       });
-      expect(getExperiments(harness.db)).toEqual({
-        changelogPreview: true,
-        editMessages: true,
-        mobileApp: true,
-        providerSessionReaping: true,
-        timelineWindowing: true,
-      });
-
-      const config = await harness.app.request("/api/v1/system/config");
       expect(
-        systemConfigResponseSchema.parse(await readJson(config)).experiments,
-      ).toEqual({
-        changelogPreview: true,
-        editMessages: true,
-        mobileApp: true,
-        providerSessionReaping: true,
-        timelineWindowing: true,
-      });
+        harness.db.$client
+          .prepare<[], { key: string }>(
+            "SELECT key FROM system_experiments ORDER BY key",
+          )
+          .all()
+          .map((row) => row.key),
+      ).toEqual(["serverMove", "serverRoutes"]);
     });
   });
 
-  it("serves the current provider session policy to the daemon", async () => {
+  it.each([
+    ["an unknown experiment", { futureExperiment: true }],
+    ["a non-boolean value", { serverMove: "yes" }],
+  ])("rejects %s", async (_label, body) => {
     await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-runtime-policy",
-      });
-      const headers = internalAuthHeaders(harness, { hostId: host.id });
-
-      const initial = await harness.app.request("/internal/runtime-policy", {
-        headers,
-      });
-      expect(initial.status).toBe(200);
-      await expect(readJson(initial)).resolves.toEqual({
-        providerSessionReaping: false,
-      });
-      await harness.app.request("/api/v1/settings/experiments", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          changelogPreview: false,
-          editMessages: true,
-          mobileApp: false,
-          providerSessionReaping: true,
-          timelineWindowing: false,
-        }),
-      });
-      const updated = await harness.app.request("/internal/runtime-policy", {
-        headers,
-      });
-      await expect(readJson(updated)).resolves.toEqual({
-        providerSessionReaping: true,
-      });
-    });
-  });
-
-  it("does not expose legacy direct bb connect routes", async () => {
-    await withTestHarness(async (harness) => {
-      const disabled = await harness.app.request("/api/v1/connect/status");
-      expect(disabled.status).toBe(404);
-
-      const put = await harness.app.request("/api/v1/settings/experiments", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          changelogPreview: false,
-          editMessages: false,
-          mobileApp: false,
-          providerSessionReaping: false,
-          timelineWindowing: false,
-        }),
-      });
-      expect(put.status).toBe(200);
-
-      const enabled = await harness.app.request("/api/v1/connect/status");
-      expect(enabled.status).toBe(404);
-    });
-  });
-
-  it("rejects payloads that are not the full experiments object", async () => {
-    await withTestHarness(async (harness) => {
-      const response = await harness.app.request(
-        "/api/v1/settings/experiments",
-        {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({}),
-        },
-      );
+      const response = await putExperiments(harness, body);
       expect(response.status).toBe(400);
+      expect(getExperiments(harness.db)).toEqual(defaultExperiments);
+    });
+  });
+
+  it("serves the early adopter defaults while the setting is on and keeps experiments the user set", async () => {
+    await withTestHarness(async (harness) => {
+      await putExperiments(harness, {
+        compactExpiredCache: false,
+        pluginUpdates: false,
+      });
+      expect(
+        (
+          await putGeneralSettings(harness, {
+            ...defaultAppSettings,
+            earlyAdopter: true,
+          })
+        ).status,
+      ).toBe(200);
+      expect(await configExperiments(harness)).toEqual({
+        ...earlyAdopterExperiments,
+        compactExpiredCache: false,
+        pluginUpdates: false,
+      });
+
+      harness.db.$client.prepare("DELETE FROM system_experiments").run();
+      expect(await configExperiments(harness)).toEqual(earlyAdopterExperiments);
+      expect((await configExperiments(harness)).pluginUpdates).toBe(true);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(true);
+
+      expect(
+        (await putExperiments(harness, { sidebarPagination: false })).status,
+      ).toBe(200);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(false);
+      harness.db.$client.prepare("DELETE FROM system_experiments").run();
+
+      const { earlyAdopter: omitted, ...legacy } = defaultAppSettings;
+      expect(omitted).toBe(false);
+      expect((await putGeneralSettings(harness, legacy)).status).toBe(200);
+      expect(await configExperiments(harness)).toEqual(earlyAdopterExperiments);
+
+      await putGeneralSettings(harness, {
+        ...defaultAppSettings,
+        earlyAdopter: false,
+      });
+      expect(await configExperiments(harness)).toEqual(defaultExperiments);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(false);
+      expect(
+        (await putExperiments(harness, { sidebarPagination: true })).status,
+      ).toBe(200);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(true);
     });
   });
 });

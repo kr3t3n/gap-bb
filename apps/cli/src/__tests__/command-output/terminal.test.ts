@@ -5,7 +5,6 @@ import { TERMINAL_DATA_MAX_BYTES } from "@bb/domain";
 import {
   collectLogLines,
   collectLogPayloads,
-  getHelpOutput,
   runCommand,
   setupCommandOutputTestEnvironment,
   stubServerApi,
@@ -40,7 +39,6 @@ function makeHost(overrides: Record<string, unknown> = {}) {
   return {
     id: "host-1",
     name: "laptop",
-    type: "persistent",
     status: "connected",
     lastSeenAt: 1,
     createdAt: 1,
@@ -54,36 +52,6 @@ describe("bb terminal command output", () => {
 
   const register: CommandRegistrar = (program) =>
     registerTerminalCommands(program, () => "http://server");
-
-  it("documents scope selectors only on list and create", async () => {
-    const help = await getHelpOutput(["terminal"], register);
-    const createHelp = await getHelpOutput(["terminal", "create"], register);
-    const sendHelp = await getHelpOutput(["terminal", "send"], register);
-
-    expect(help).toContain("list [options]");
-    expect(help).toContain("create|start [options] [command...]");
-    expect(help).toContain("send [options] <terminalId>");
-    expect(createHelp).toContain("--thread <id>");
-    expect(createHelp).toContain("--environment <id>");
-    expect(createHelp).toContain("--machine <id-or-name>");
-    expect(sendHelp).not.toContain("--thread");
-    expect(sendHelp).not.toContain("<threadId>");
-  });
-
-  it.each([
-    ["thread", ["--thread", "thr-1"], { threadId: "thr-1" }],
-    ["environment", ["--environment", "env-1"], { environmentId: "env-1" }],
-  ])("lists the %s scope", async (_label, scopeArgs, query) => {
-    const list = vi.fn(async () => ({ sessions: [makeTerminalSession()] }));
-    stubServerApi({ "v1.terminals.$get": list });
-
-    await runCommand(["terminal", "list", ...scopeArgs], register);
-
-    expect(list).toHaveBeenCalledWith({ query });
-    expect(collectLogLines(vi.mocked(console.log)).join("\n")).toContain(
-      "Terminal 1",
-    );
-  });
 
   it("resolves an explicit machine and cwd without a primary-host fallback", async () => {
     const hosts = vi.fn(async () => [makeHost()]);
@@ -104,61 +72,76 @@ describe("bb terminal command output", () => {
     });
   });
 
-  it.each([
-    ["thread", ["--thread", "thr-1"], { kind: "thread", threadId: "thr-1" }],
-    [
-      "environment",
-      ["--environment", "env-1"],
-      { kind: "environment", environmentId: "env-1" },
-    ],
-  ])(
-    "creates a terminal in the %s scope",
-    async (_label, scopeArgs, target) => {
-      const create = vi.fn(async () => makeTerminalSession());
-      stubServerApi({ "v1.terminals.$post": create });
+  it("sends positional command arguments unquoted for the machine to quote", async () => {
+    const create = vi.fn(async () => makeTerminalSession());
+    stubServerApi({ "v1.terminals.$post": create });
 
-      await runCommand(
-        ["terminal", "create", ...scopeArgs, "--command", "echo hi"],
-        register,
-      );
-
-      expect(create).toHaveBeenCalledWith({
-        json: {
-          cols: 80,
-          rows: 24,
-          title: undefined,
-          start: { mode: "command", command: "echo hi" },
-          target,
-        },
-      });
-    },
-  );
-
-  it("creates a machine terminal at host home with an explicit host ID", async () => {
-    const hosts = vi.fn(async () => [makeHost()]);
-    const create = vi.fn(async () =>
-      makeTerminalSession({
-        threadId: null,
-        environmentId: null,
-        initialCwd: "/Users/test",
-      }),
+    await runCommand(
+      [
+        "terminal",
+        "create",
+        "--thread",
+        "thr-1",
+        "--",
+        "C:\\Program Files\\tool.exe",
+        "hello world",
+        "it's",
+      ],
+      register,
     );
-    stubServerApi({
-      "v1.hosts.$get": hosts,
-      "v1.terminals.$post": create,
-    });
 
-    await runCommand(["terminal", "create", "--host", "host-1"], register);
+    expect(create).toHaveBeenCalledWith({
+      json: expect.objectContaining({
+        start: {
+          mode: "argv",
+          argv: ["C:\\Program Files\\tool.exe", "hello world", "it's"],
+        },
+      }),
+    });
+  });
+
+  it("opens a thread's terminal in the environment it names, and refuses a machine beside it", async () => {
+    const create = vi.fn(async () =>
+      makeTerminalSession({ environmentId: "env-made" }),
+    );
+    stubServerApi({ "v1.terminals.$post": create });
+
+    await runCommand(
+      ["terminal", "create", "--thread", "thr-1", "--environment", "env-made"],
+      register,
+    );
 
     expect(create).toHaveBeenCalledWith({
       json: {
-        cols: 80,
-        rows: 24,
+        cols: 200,
+        rows: 50,
         title: undefined,
         start: { mode: "shell" },
-        target: { kind: "host_path", hostId: "host-1", cwd: null },
+        target: {
+          kind: "thread",
+          threadId: "thr-1",
+          environmentId: "env-made",
+        },
       },
     });
+
+    create.mockClear();
+    await expect(
+      runCommand(
+        [
+          "terminal",
+          "create",
+          "--thread",
+          "thr-1",
+          "--environment",
+          "env-made",
+          "--host",
+          "host-1",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(create).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -290,7 +273,7 @@ describe("bb terminal command output", () => {
     expect(send).toHaveBeenCalledWith({
       param: { terminalId: "term-1" },
       json: {
-        dataBase64: Buffer.from("echo hi\n", "utf8").toString("base64"),
+        dataBase64: Buffer.from("echo hi\r", "utf8").toString("base64"),
       },
     });
     expect(resize).toHaveBeenCalledWith({
@@ -303,7 +286,27 @@ describe("bb terminal command output", () => {
     });
   });
 
-  it("preserves arbitrary stdin bytes and appends enter as one byte", async () => {
+  it("bb terminal close --if-clean fails when the terminal is left open", async () => {
+    const close = vi.fn(async () =>
+      makeTerminalSession({ status: "running", lastUserInputAt: 2 }),
+    );
+    stubServerApi({ "v1.terminals.:terminalId.close.$post": close });
+
+    await expect(
+      runCommand(["terminal", "close", "term-1", "--if-clean"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(close).toHaveBeenCalledWith({
+      param: { terminalId: "term-1" },
+      json: { mode: "if-clean", reason: "user" },
+    });
+    expect(console.log).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: Terminal term-1 was left open because it received user input",
+    );
+  });
+
+  it("preserves arbitrary stdin bytes and presses Enter with a carriage return", async () => {
     const input = Buffer.from([0xff, 0xfe, 0x00, 0x80]);
 
     const result = await resolveSendData(
@@ -311,7 +314,7 @@ describe("bb terminal command output", () => {
       Readable.from([input]),
     );
 
-    expect(result).toEqual(Buffer.concat([input, Buffer.from("\n")]));
+    expect(result).toEqual(Buffer.concat([input, Buffer.from("\r")]));
   });
 
   it("splits large input into sequential requests at the wire byte limit", async () => {
@@ -345,46 +348,102 @@ describe("bb terminal command output", () => {
     expect(sentBytes.toString("utf8")).toBe(text);
   });
 
-  it("restarts by ID and prints the replacement session", async () => {
-    const replacement = makeTerminalSession({ id: "term-new" });
-    const restart = vi.fn(async () => replacement);
-    stubServerApi({
-      "v1.terminals.:terminalId.restart.$post": restart,
-    });
-
-    await runCommand(["terminal", "restart", "term-old", "--json"], register);
-
-    expect(restart).toHaveBeenCalledWith({
-      param: { terminalId: "term-old" },
-      json: {},
-    });
-    expect(
-      JSON.parse(collectLogPayloads(vi.mocked(console.log)).at(-1) ?? "{}"),
-    ).toMatchObject({ id: "term-new" });
-  });
-
-  it("prints terminal output without a thread selector", async () => {
-    const output = vi.fn(async () => ({
-      chunks: [
-        {
-          seq: 0,
-          dataBase64: Buffer.from("hello\n", "utf8").toString("base64"),
-        },
-      ],
-      nextSeq: 1,
+  function outputResponse(args: {
+    exitCode?: number | null;
+    nextSeq: number;
+    status?: string;
+    text: string;
+  }) {
+    return {
+      chunks:
+        args.text.length === 0
+          ? []
+          : [
+              {
+                seq: args.nextSeq - 1,
+                dataBase64: Buffer.from(args.text, "utf8").toString("base64"),
+              },
+            ],
+      nextSeq: args.nextSeq,
       truncated: false,
-    }));
+      status: args.status ?? "running",
+      exitCode: args.exitCode ?? null,
+      closeReason: args.status === "exited" ? "process-exit" : null,
+    };
+  }
+
+  it("prints a finished terminal's output and says how it exited", async () => {
     const write = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true);
-    stubServerApi({ "v1.terminals.:terminalId.output.$get": output });
-
-    await runCommand(["terminal", "output", "term-1"], register);
-
-    expect(output).toHaveBeenCalledWith({
-      param: { terminalId: "term-1" },
-      query: {},
+    stubServerApi({
+      "v1.terminals.:terminalId.output.$get": vi.fn(async () =>
+        outputResponse({
+          exitCode: 2,
+          nextSeq: 1,
+          status: "exited",
+          text: "build failed\n",
+        }),
+      ),
     });
-    expect(write).toHaveBeenCalledWith(Buffer.from("hello\n", "utf8"));
+
+    await runCommand(
+      ["terminal", "output", "term-1", "--thread", "thr-1"],
+      register,
+    );
+
+    expect(write).toHaveBeenCalledWith(Buffer.from("build failed\n", "utf8"));
+    expect(collectLogLines(vi.mocked(console.error))).toEqual([
+      "Terminal term-1 exited with code 2",
+    ]);
+  });
+
+  it("prints output without colors or progress redraws with --plain", async () => {
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    stubServerApi({
+      "v1.terminals.:terminalId.output.$get": vi.fn(async () =>
+        outputResponse({
+          nextSeq: 1,
+          text: "\u001b[1mLocal\u001b[22m: http://localhost:5173/\r\n 10%\r 99%\r100%\r\n",
+        }),
+      ),
+    });
+
+    await runCommand(["terminal", "output", "term-1", "--plain"], register);
+
+    expect(write).toHaveBeenCalledWith("Local: http://localhost:5173/\n100%\n");
+  });
+
+  it("fills in this thread when terminal list has no scope", async () => {
+    vi.stubEnv("BB_THREAD_ID", "thr_current");
+
+    await expect(
+      runCommand(["terminal", "list", "--json"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(collectLogLines(vi.mocked(console.error))).toEqual([
+      "Error: Provide exactly one terminal scope: --thread, --environment, or --machine/--host.",
+      "For this thread's terminals add --thread thr_current.",
+    ]);
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log)).at(-1) ?? "{}"),
+    ).toEqual({
+      ok: false,
+      error: {
+        code: "missing_required",
+        message:
+          "Provide exactly one terminal scope: --thread, --environment, or --machine/--host.",
+        hint: "For this thread's terminals add --thread thr_current.",
+      },
+    });
+  });
+
+  it("keeps stdout empty for a failure that was not asked for as JSON", async () => {
+    await expect(runCommand(["terminal", "list"], register)).rejects.toThrow(
+      "process.exit:1",
+    );
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([]);
   });
 });

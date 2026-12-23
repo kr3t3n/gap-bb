@@ -2,31 +2,34 @@ import {
   createActiveProfileConnector,
   type ActiveProfileConnector,
 } from "@/lib/connection";
-import { nativeAppState, nativeCookieStore } from "@/lib/native";
+import {
+  getDeviceAuthRegistry,
+  nativeAppState,
+  nativeCookieStore,
+  nativeSessionCache,
+} from "@/lib/native";
 import { getAppProfileClientRegistry } from "./client-registry";
 import { createSessionScheduler } from "@/lib/session";
 
 let instance: ActiveProfileConnector | null = null;
 
-/** App-wide connector: the live socket/session for the active profile. */
 export function getActiveProfileConnector(): ActiveProfileConnector {
   if (!instance) {
     instance = createActiveProfileConnector({
       registry: getAppProfileClientRegistry(),
       appState: nativeAppState,
+      cookieStore: nativeCookieStore,
+      deviceAuthFor: (profile) => getDeviceAuthRegistry().forProfile(profile),
       createSessionScheduler: () =>
-        createSessionScheduler({ cookieStore: nativeCookieStore }),
+        createSessionScheduler({
+          cookieStore: nativeCookieStore,
+          sessionCache: nativeSessionCache,
+        }),
     });
   }
   return instance;
 }
 
-/**
- * Resolve once the connector has activated `profileId` (the ProfilesProvider
- * activates the store's active profile on its next render), or after 5 s so
- * a deep link / notification never hangs on a profile that fails to come up.
- * Resolves immediately when it is already live.
- */
 export function waitForActiveConnection(profileId: string): Promise<boolean> {
   const timeoutMs = 5_000;
   const connector = getActiveProfileConnector();

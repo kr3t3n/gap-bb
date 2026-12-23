@@ -1,39 +1,36 @@
+import { queueSplitDownload } from "@/lib/split-prefetch";
+import { pluginDetailKeyFromRoute } from "@/components/plugin/plugin-detail-key";
 import { useMemo } from "react";
+import { disableGlobalCursorStyles } from "react-resizable-panels";
 import { matchPath, Navigate, useLocation } from "react-router-dom";
-// Route views render icons outside the shell's core set. Importing the
-// extended registry here ships it as a static dependency of this route chunk,
-// so those icons never flash blank waiting for an on-demand load.
+import { useAtomValue } from "jotai";
+import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { holdsPluginDetailPane } from "@/lib/split-layout/openPaneContentInSplit";
 import "@bb/shared-ui/icon-extended";
 import {
   APP_ROOT_ROUTE_PATH,
   LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
-  PLUGIN_PANEL_ROUTE_PATH,
 } from "@/lib/route-paths";
 import type { PaneContent } from "@/lib/split-layout";
 import { useRouteState } from "@/hooks/useRouteState";
-import { LegacyProjectComposeRedirect } from "./RootComposeView";
+import { LegacyProjectComposeRedirect } from "./LegacyProjectComposeRedirect";
 import { SplitThreadArea } from "./thread-detail/SplitThreadArea";
+import { paneContentForPathname } from "./thread-detail/splitThreadNavigation";
+import { LazyPluginsView } from "./ToolsViewSplits";
+
+disableGlobalCursorStyles();
 
 const ROOT_COMPOSE_CONTENT = { kind: "new-thread" } as const;
 
-/**
- * Stable route owner for every page that can live in the split workspace.
- *
- * All supported URLs intentionally match the same outer `*` route in App.tsx.
- * Focus-driven URL changes therefore update `routeContent` without replacing
- * this component or remounting the split tree and its plugin/compose panes.
- */
+queueSplitDownload("markdown-html");
+
 export default function SplitWorkspaceRoute() {
   const location = useLocation();
   const { projectId, threadId, isThreadView } = useRouteState();
-  const pluginMatch = matchPath(PLUGIN_PANEL_ROUTE_PATH, location.pathname);
   const legacyProjectMatch = matchPath(
     LEGACY_PROJECT_COMPOSE_ROUTE_PATH,
     location.pathname,
   );
-  const pluginId = pluginMatch?.params.pluginId;
-  const panelPath = pluginMatch?.params.panelPath;
-  const pluginSubPath = pluginMatch?.params["*"] ?? "";
 
   const routeContent = useMemo<PaneContent | null>(() => {
     if (location.pathname === APP_ROOT_ROUTE_PATH) {
@@ -42,24 +39,14 @@ export default function SplitWorkspaceRoute() {
     if (isThreadView && projectId && threadId) {
       return { kind: "thread", projectId, threadId };
     }
-    if (pluginId && panelPath) {
-      return {
-        kind: "plugin-panel",
-        pluginId,
-        panelPath,
-        subPath: pluginSubPath,
-      };
+    const content = paneContentForPathname(location.pathname, location.search);
+    if (content?.kind === "plugin-detail" || content?.kind === "plugin-panel") {
+      return content;
     }
     return null;
-  }, [
-    isThreadView,
-    location.pathname,
-    panelPath,
-    pluginId,
-    pluginSubPath,
-    projectId,
-    threadId,
-  ]);
+  }, [isThreadView, location.pathname, location.search, projectId, threadId]);
+
+  const layout = useAtomValue(splitLayoutAtom);
 
   const legacyProjectId = legacyProjectMatch?.params.projectId;
   if (legacyProjectId) {
@@ -67,6 +54,19 @@ export default function SplitWorkspaceRoute() {
   }
   if (routeContent === null) {
     return <Navigate to={APP_ROOT_ROUTE_PATH} replace />;
+  }
+  if (
+    routeContent.kind === "plugin-detail" &&
+    !holdsPluginDetailPane(layout, routeContent.pluginId)
+  ) {
+    return (
+      <LazyPluginsView
+        detailKey={pluginDetailKeyFromRoute(
+          routeContent.pluginId,
+          location.search,
+        )}
+      />
+    );
   }
   return <SplitThreadArea routeContent={routeContent} />;
 }

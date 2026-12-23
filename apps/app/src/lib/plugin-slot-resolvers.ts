@@ -1,13 +1,26 @@
-import type {
-  ComposerCustomization,
-  ComposerPlusMenuItem,
-  PluginComposerScope,
+import {
+  experimental_matchFileName,
+  type ComposerCustomization,
+  type ComposerPlusMenuItem,
+  type PluginComposerScope,
 } from "@get-bb/plugin-sdk";
+import {
+  AUTOMATIC_REPLACEMENT_PROVIDER,
+  BUILT_IN_REPLACEMENT_PROVIDER,
+  NO_AUTOMATIC_RULE,
+  REPLACEMENT_RULE,
+  replacementProviderKey,
+  resolveExclusive,
+  type ExclusiveBootState,
+  type ReplacementProviderIdentity,
+} from "./plugin-replacement-preference";
 import type {
+  PluginCodeFenceRendererSlot,
   PluginComposerCustomizationSlot,
   PluginFileOpenerSlot,
   PluginMessageDirectiveSlot,
   PluginPendingInteractionSlot,
+  PluginTimelineRendererSlot,
 } from "./plugin-slots";
 
 type ComposerAction = NonNullable<ComposerCustomization["actions"]>[number];
@@ -38,12 +51,10 @@ export interface ResolvedComposerPlusMenuItem extends ResolvedComposerContributi
   item: ComposerPlusMenuItem;
 }
 
-/** One plugin customization's ordered effect rules. */
 interface ResolvedComposerEditorEffects extends ResolvedComposerContribution {
   effects: readonly ComposerEditorEffect[];
 }
 
-/** One plugin customization's draft observer callback. */
 interface ResolvedComposerDraftObserver extends ResolvedComposerContribution {
   onDraftChange: ComposerDraftObserver;
 }
@@ -133,6 +144,23 @@ export function resolveComposerPlusMenuItems(
   return resolved;
 }
 
+export function resolveComposerSendMenuItems(
+  customizations: readonly PluginComposerCustomizationSlot[],
+  scopeKind: PluginComposerScope["kind"],
+): readonly ResolvedComposerPlusMenuItem[] {
+  const resolved: ResolvedComposerPlusMenuItem[] = [];
+  for (const customization of customizations) {
+    if (!composerCustomizationApplies(customization, scopeKind)) continue;
+    for (const item of customization.sendMenu ?? []) {
+      resolved.push({
+        ...resolvedComposerContribution(customization, item.id),
+        item,
+      });
+    }
+  }
+  return resolved;
+}
+
 export function resolveComposerEditorEffects(
   customizations: readonly PluginComposerCustomizationSlot[],
   scopeKind: PluginComposerScope["kind"],
@@ -180,43 +208,189 @@ export function resolvePendingInteraction(
   );
 }
 
+export function resolveTimelineRenderer(
+  registrations: readonly PluginTimelineRendererSlot[],
+  target:
+    | { kind: "extension"; extensionKind: string }
+    | { kind: "form"; pluginId: string; rendererId: string }
+    | { kind: "tool"; providerPluginId: string | null; toolName: string },
+): PluginTimelineRendererSlot | null {
+  if (target.kind === "extension") {
+    return (
+      registrations.find(
+        (registration) => registration.kind === target.extensionKind,
+      ) ?? null
+    );
+  }
+  if (target.kind === "form") {
+    const kind = `${target.pluginId}/${target.rendererId}`;
+    return (
+      registrations.find(
+        (registration) =>
+          registration.pluginId === target.pluginId &&
+          registration.kind === kind,
+      ) ?? null
+    );
+  }
+  const agentToolName = bbAgentToolName(target.toolName);
+  const owner =
+    agentToolName === null
+      ? undefined
+      : registrations.find(
+          (registration) =>
+            registration.kind === "tool" &&
+            claimsAgentTool(registration, agentToolName),
+        );
+  if (owner !== undefined) {
+    return owner;
+  }
+  if (target.providerPluginId === null) {
+    return null;
+  }
+  return (
+    registrations.find(
+      (registration) =>
+        registration.kind === "tool" &&
+        registration.ownsTool === undefined &&
+        registration.pluginId === target.providerPluginId,
+    ) ?? null
+  );
+}
+
+const BB_TOOL_SERVER_PREFIX = "bb:";
+
+export function bbAgentToolName(toolName: string): string | null {
+  if (toolName.startsWith(BB_TOOL_SERVER_PREFIX)) {
+    return toolName.slice(BB_TOOL_SERVER_PREFIX.length);
+  }
+  return toolName.includes(":") ? null : toolName;
+}
+
+function claimsAgentTool(
+  registration: PluginTimelineRendererSlot,
+  toolName: string,
+): boolean {
+  if (registration.ownsTool === undefined) {
+    return false;
+  }
+  try {
+    return registration.ownsTool(toolName) === true;
+  } catch {
+    return false;
+  }
+}
+
 export type ResolvedMessageDirective =
   | { status: "ok"; slot: PluginMessageDirectiveSlot }
+  | { status: "loading" }
+  | { status: "literal" }
   | { status: "collision"; pluginIds: readonly string[] };
 
-function resolveMessageDirectiveClaimants(
-  claimants: readonly PluginMessageDirectiveSlot[],
-): ResolvedMessageDirective | null {
-  if (claimants.length === 0) return null;
-  const only = claimants[0];
-  if (claimants.length === 1 && only !== undefined) {
-    return { status: "ok", slot: only };
+function groupClaimants<Slot>(
+  registrations: readonly Slot[],
+  keysOf: (registration: Slot) => readonly string[],
+): Map<string, Slot[]> {
+  const claimantsByKey = new Map<string, Slot[]>();
+  for (const registration of registrations) {
+    for (const key of keysOf(registration)) {
+      const claimants = claimantsByKey.get(key);
+      if (claimants === undefined) {
+        claimantsByKey.set(key, [registration]);
+      } else {
+        claimants.push(registration);
+      }
+    }
   }
-  return {
-    status: "collision",
-    pluginIds: [
-      ...new Set(claimants.map((claimant) => claimant.pluginId)),
-    ].sort(),
-  };
+  return claimantsByKey;
+}
+
+function distinctPluginIds(
+  claimants: readonly { pluginId: string }[],
+): readonly string[] {
+  return [...new Set(claimants.map((claimant) => claimant.pluginId))].sort();
 }
 
 export function resolveMessageDirectiveRegistry(
   registrations: readonly PluginMessageDirectiveSlot[],
+  picks: Readonly<Record<string, string>>,
+  boot: ExclusiveBootState,
 ): ReadonlyMap<string, ResolvedMessageDirective> {
-  const claimantsById = new Map<string, PluginMessageDirectiveSlot[]>();
-  for (const registration of registrations) {
-    const claimants = claimantsById.get(registration.id);
-    if (claimants === undefined) {
-      claimantsById.set(registration.id, [registration]);
-    } else {
-      claimants.push(registration);
+  const resolved = new Map<string, ResolvedMessageDirective>();
+  for (const [name, claimants] of groupClaimants(
+    registrations,
+    (registration) => [registration.id],
+  )) {
+    const directive = resolveExclusive({
+      claimants,
+      pick: picks[name] ?? AUTOMATIC_REPLACEMENT_PROVIDER,
+      rememberedAutomatic: null,
+      rule: NO_AUTOMATIC_RULE,
+      ...boot,
+    });
+    switch (directive.kind) {
+      case "plugin":
+        resolved.set(name, { status: "ok", slot: directive.registration });
+        break;
+      case "loading":
+        resolved.set(name, { status: "loading" });
+        break;
+      case "builtin":
+        resolved.set(name, { status: "literal" });
+        break;
+      case "contested":
+        resolved.set(name, {
+          status: "collision",
+          pluginIds: distinctPluginIds(claimants),
+        });
+        break;
     }
   }
+  return resolved;
+}
 
-  const resolved = new Map<string, ResolvedMessageDirective>();
-  for (const [id, claimants] of claimantsById) {
-    const directive = resolveMessageDirectiveClaimants(claimants);
-    if (directive !== null) resolved.set(id, directive);
+export type ResolvedCodeFenceRenderer =
+  | { status: "ok"; slot: PluginCodeFenceRendererSlot }
+  | { status: "loading" }
+  | { status: "waiting"; plugin: ReplacementProviderIdentity }
+  | { status: "builtin" };
+
+export function resolveCodeFenceRendererRegistry(
+  registrations: readonly PluginCodeFenceRendererSlot[],
+  picks: Readonly<Record<string, string>>,
+  boot: ExclusiveBootState,
+  remembered: Readonly<Record<string, ReplacementProviderIdentity>>,
+): ReadonlyMap<string, ResolvedCodeFenceRenderer> {
+  const claimantsByLanguage = groupClaimants(
+    registrations,
+    (registration) => registration.languages,
+  );
+  for (const language of Object.keys(remembered)) {
+    if (!claimantsByLanguage.has(language)) {
+      claimantsByLanguage.set(language, []);
+    }
+  }
+  const resolved = new Map<string, ResolvedCodeFenceRenderer>();
+  for (const [language, claimants] of claimantsByLanguage) {
+    const pick = picks[language] ?? AUTOMATIC_REPLACEMENT_PROVIDER;
+    const awaited = remembered[language];
+    const renderer = resolveExclusive({
+      claimants,
+      pick,
+      rememberedAutomatic:
+        awaited === undefined ? null : replacementProviderKey(awaited),
+      rule: REPLACEMENT_RULE,
+      ...boot,
+    });
+    resolved.set(
+      language,
+      renderer.kind === "plugin"
+        ? { status: "ok", slot: renderer.registration }
+        : renderer.kind === "loading"
+          ? { status: "loading" }
+          : awaited !== undefined && pick !== BUILT_IN_REPLACEMENT_PROVIDER
+            ? { status: "waiting", plugin: awaited }
+            : { status: "builtin" },
+    );
   }
   return resolved;
 }
@@ -227,11 +401,6 @@ export type ResolvedReplacement<Registration> =
 
 const OWNER_REPLACEMENT: ResolvedReplacement<never> = { kind: "owner" };
 
-/**
- * Select the first applicable registration in snapshot order. The slot store
- * makes that order deterministic; callers provide only capability-specific
- * applicability such as an extension or an explicit provider identity.
- */
 export function resolveReplacement<Registration>(
   registrations: readonly Registration[],
   applies?: (registration: Registration) => boolean,
@@ -245,40 +414,61 @@ export function resolveReplacement<Registration>(
     : { kind: "plugin", registration };
 }
 
-/**
- * A per-open viewer choice (the link context menu): "builtin" pins the
- * built-in preview; an opener ref forces that plugin opener. Absent means
- * follow the extension's automatic or pinned Settings choice.
- */
 export type FileOpenerOverride =
   | "builtin"
   | { pluginId: string; openerId: string };
 
-export type FileOpenerPreferenceMap = Record<string, string>;
+export type FileOpenerPreferenceMap = Readonly<Record<string, string>>;
 
-/** Persisted value for an explicit BB-preview choice. Missing means automatic. */
-export const BUILT_IN_FILE_OPENER_PREFERENCE = "__builtin__";
-
-/** Lowercased extension without the dot; null when the name has none. */
-export function getFileExtension(path: string): string | null {
-  const name = path.split("/").at(-1) ?? path;
-  const dotIndex = name.lastIndexOf(".");
-  if (dotIndex <= 0 || dotIndex === name.length - 1) return null;
-  return name.slice(dotIndex + 1).toLowerCase();
+export interface FileOpenerPicks {
+  byExtension: FileOpenerPreferenceMap;
+  byFilename: FileOpenerPreferenceMap;
 }
 
-export function buildFileOpenerRef(opener: {
-  pluginId: string;
-  id: string;
-}): string {
-  return `${opener.pluginId}:${opener.id}`;
+interface FileOpenerClaims {
+  readonly extensions: readonly string[];
+  readonly filenames: readonly string[];
+}
+
+export interface FileOpenerClaim<Opener> {
+  by: keyof FileOpenerPicks;
+  key: string;
+  claimants: Opener[];
+}
+
+export function getFileOpenerClaim<Opener extends FileOpenerClaims>(
+  openers: readonly Opener[],
+  path: string,
+): FileOpenerClaim<Opener> | null {
+  const matched = experimental_matchFileName(
+    path,
+    openers.flatMap((opener) => opener.filenames),
+  );
+  if (matched !== null) {
+    return {
+      by: "byFilename",
+      key: matched,
+      claimants: openers.filter((opener) => opener.filenames.includes(matched)),
+    };
+  }
+  const name = (path.split(/[\\/]/).at(-1) ?? path).toLowerCase();
+  const dotIndex = name.lastIndexOf(".");
+  if (dotIndex <= 0 || dotIndex === name.length - 1) return null;
+  const extension = name.slice(dotIndex + 1);
+  const byExtension = openers.filter((opener) =>
+    opener.extensions.includes(extension),
+  );
+  return byExtension.length > 0
+    ? { by: "byExtension", key: extension, claimants: byExtension }
+    : null;
 }
 
 export function resolveFileOpenerReplacement(args: {
   registrations: readonly PluginFileOpenerSlot[];
-  preference?: FileOpenerPreferenceMap;
+  picks: FileOpenerPicks;
   path: string;
   override?: FileOpenerOverride;
+  boot: ExclusiveBootState;
 }): ResolvedReplacement<PluginFileOpenerSlot> {
   const override = args.override;
   if (override === "builtin") return OWNER_REPLACEMENT;
@@ -291,17 +481,34 @@ export function resolveFileOpenerReplacement(args: {
     );
   }
 
-  const extension = getFileExtension(args.path);
-  if (extension === null) return OWNER_REPLACEMENT;
-  const preference = args.preference?.[extension];
-  if (preference === BUILT_IN_FILE_OPENER_PREFERENCE) {
-    return OWNER_REPLACEMENT;
-  }
-  return resolveReplacement(
-    args.registrations,
-    (candidate) =>
-      candidate.extensions.includes(extension) &&
-      (preference === undefined ||
-        buildFileOpenerRef(candidate) === preference),
+  const claim = getFileOpenerClaim(args.registrations, args.path);
+  if (claim === null) return OWNER_REPLACEMENT;
+  const resolved = resolveExclusive({
+    claimants: claim.claimants,
+    pick: args.picks[claim.by][claim.key] ?? AUTOMATIC_REPLACEMENT_PROVIDER,
+    rememberedAutomatic: null,
+    rule: REPLACEMENT_RULE,
+    ...args.boot,
+  });
+  return resolved.kind === "plugin"
+    ? { kind: "plugin", registration: resolved.registration }
+    : OWNER_REPLACEMENT;
+}
+
+export function resolveComposerPopups(
+  customizations: readonly PluginComposerCustomizationSlot[],
+  scopeKind: PluginComposerScope["kind"],
+) {
+  return customizations.flatMap((customization) =>
+    composerCustomizationApplies(customization, scopeKind)
+      ? (customization.experimental_popups ?? []).map((popup) => ({
+          ...resolvedComposerContribution(customization, popup.id),
+          popup,
+        }))
+      : [],
   );
 }
+
+export type ResolvedComposerPopup = ReturnType<
+  typeof resolveComposerPopups
+>[number];

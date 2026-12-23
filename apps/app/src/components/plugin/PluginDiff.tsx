@@ -1,18 +1,10 @@
 import { useMemo } from "react";
 import type { DiffProps } from "@get-bb/plugin-sdk";
 import { DiffHost } from "@/components/code/DiffHost";
-import { normalizeFilePatch } from "@/components/git-diff/git-diff-parsing";
+import { normalizeFilePatch } from "@bb/shared-ui/git-diff/parsing";
+import { useSelectionAddToChat } from "@/components/thread/SelectionAddToChatContext";
 import { cn } from "@bb/shared-ui/lib/utils";
 
-/**
- * The public `experimental_Diff` component. It normalizes whatever patch shape
- * the caller has (a `git diff` patch, a GitHub REST patch, a single `@@` hunk)
- * into one the renderer understands, then hands it to the host boundary.
- * Content that does not parse as a patch degrades to plain monospace text
- * rather than to an empty diff. Full-file enrichment stays behind the lazy
- * built-in renderer so a replacement that never delegates pays none of its
- * parsing cost.
- */
 export function PluginDiff({
   patch,
   path,
@@ -22,6 +14,7 @@ export function PluginDiff({
   experimental_fullFileContents: fullFileContents,
   className,
 }: DiffProps) {
+  const onSelectionAddToChat = useSelectionAddToChat();
   const normalized = useMemo(
     () => normalizeFilePatch({ patch, path }),
     [patch, path],
@@ -47,6 +40,7 @@ export function PluginDiff({
       overflow={overflow}
       showLineNumbers={showLineNumbers}
       className={className}
+      onSelectionAddToChat={onSelectionAddToChat}
     />
   );
 }

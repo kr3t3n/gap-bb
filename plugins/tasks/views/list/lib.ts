@@ -6,6 +6,12 @@ import {
   type TaskStatus,
 } from "../../shared/contract.js";
 import type { TaskSort } from "../../shared/pagination.js";
+import { sortTasks } from "../../shared/sort.js";
+
+export interface SubTaskProgress {
+  done: number;
+  total: number;
+}
 
 export const STATUS_LABELS: Record<TaskStatus, string> = {
   backlog: "Backlog",
@@ -35,11 +41,6 @@ interface StatusGroup {
   tasks: Task[];
 }
 
-/**
- * Buckets tasks into canonical status order, dropping empty groups. Within a
- * group the incoming order is preserved, so callers control ordering by
- * pre-sorting (the server default is board position).
- */
 export function groupTasksByStatus(tasks: readonly Task[]): StatusGroup[] {
   const byStatus = new Map<TaskStatus, Task[]>();
   for (const task of tasks) {
@@ -56,14 +57,9 @@ export function groupTasksByStatus(tasks: readonly Task[]): StatusGroup[] {
 export interface LabelFilterOption {
   name: string;
   color: string;
-  /** All label ids sharing this name (one per project on cross-project routes). */
   labelIds: string[];
 }
 
-/**
- * Collapses labels into name-keyed filter options so "Bug" on the All-tasks
- * route matches every project's Bug label with a single selection.
- */
 export function labelFilterOptions(
   labels: readonly Label[],
 ): LabelFilterOption[] {
@@ -91,22 +87,15 @@ export function selectedLabelIds(
     .flatMap((option) => option.labelIds);
 }
 
-/** "2026-07-18" → "Jul 18" (with the year appended when it isn't this year). */
 export function formatDueDate(dueDate: string, today = new Date()): string {
   const date = new Date(`${dueDate}T00:00:00`);
   return date.toLocaleDateString("en-US", {
     month: "short",
     day: "numeric",
-    ...(date.getFullYear() === today.getFullYear()
-      ? {}
-      : { year: "numeric" }),
+    ...(date.getFullYear() === today.getFullYear() ? {} : { year: "numeric" }),
   });
 }
 
-/**
- * Accessible name for the list-row activity dot. Callers only render the dot
- * when at least one thread is live, so the input is never empty.
- */
 export function activeWorkLabel(
   threads: readonly { liveStatus: string }[],
 ): string {
@@ -121,22 +110,21 @@ export function activeWorkLabel(
 interface LabelOverflow {
   visible: Label[];
   hidden: Label[];
+  hiddenTitle: string;
 }
 
-/**
- * Splits row labels into visible chips and a "+N" overflow so rows stay a
- * bounded width no matter how many labels a task carries.
- */
 export function partitionLabels(
   labels: readonly Label[],
   maxVisible: number,
 ): LabelOverflow {
   if (labels.length <= maxVisible) {
-    return { visible: [...labels], hidden: [] };
+    return { visible: [...labels], hidden: [], hiddenTitle: "" };
   }
+  const hidden = labels.slice(maxVisible);
   return {
     visible: labels.slice(0, maxVisible),
-    hidden: labels.slice(maxVisible),
+    hidden,
+    hiddenTitle: hidden.map((label) => label.name).join(", "),
   };
 }
 
@@ -153,3 +141,143 @@ export const DUE_DATE_PRESETS: readonly [label: string, days: number][] = [
   ["Tomorrow", 1],
   ["Next week", 7],
 ];
+
+function matchesFilters(
+  task: Task,
+  statuses: readonly TaskStatus[],
+  priorities: readonly TaskPriority[],
+  labelIds: readonly string[] | null,
+): boolean {
+  return (
+    (statuses.length === 0 || statuses.includes(task.status)) &&
+    (priorities.length === 0 || priorities.includes(task.priority)) &&
+    (labelIds === null ||
+      (labelIds.length > 0 &&
+        task.labelIds.some((id) => labelIds.includes(id))))
+  );
+}
+
+function matchesSearch(task: Task, search: string): boolean {
+  const needle = search.trim().toLowerCase();
+  if (needle === "") return true;
+  return (
+    task.key.toLowerCase().includes(needle) ||
+    task.title.toLowerCase().includes(needle)
+  );
+}
+
+export interface TaskMatchCriteria {
+  statuses: readonly TaskStatus[];
+  priorities: readonly TaskPriority[];
+  labelIds: readonly string[] | null;
+  search: string;
+  activeIds: ReadonlySet<string> | null;
+}
+
+function isFiltering(criteria: TaskMatchCriteria): boolean {
+  return (
+    criteria.search.trim() !== "" ||
+    criteria.statuses.length > 0 ||
+    criteria.priorities.length > 0 ||
+    criteria.labelIds !== null ||
+    criteria.activeIds !== null
+  );
+}
+
+export function parentIsOpen(
+  parentId: string,
+  expanded: readonly string[],
+  criteria: TaskMatchCriteria,
+  visibleChildren: ReadonlyMap<string, readonly Task[]>,
+): boolean {
+  return (
+    expanded.includes(parentId) ||
+    (isFiltering(criteria) && (visibleChildren.get(parentId)?.length ?? 0) > 0)
+  );
+}
+
+export function taskMatches(task: Task, criteria: TaskMatchCriteria): boolean {
+  return (
+    (criteria.activeIds === null || criteria.activeIds.has(task.id)) &&
+    matchesFilters(
+      task,
+      criteria.statuses,
+      criteria.priorities,
+      criteria.labelIds,
+    ) &&
+    matchesSearch(task, criteria.search)
+  );
+}
+
+export function childrenByParent(
+  tasks: readonly Task[],
+): ReadonlyMap<string, Task[]> {
+  const result = new Map<string, Task[]>();
+  for (const task of tasks) {
+    if (task.parentTaskId === null) continue;
+    const children = result.get(task.parentTaskId) ?? [];
+    children.push(task);
+    result.set(task.parentTaskId, children);
+  }
+  return result;
+}
+
+export function visibleChildrenByParent(
+  childrenByParent: ReadonlyMap<string, readonly Task[]>,
+  criteria: TaskMatchCriteria,
+  sort: TaskSort,
+): ReadonlyMap<string, Task[]> {
+  const result = new Map<string, Task[]>();
+  for (const [parentId, children] of childrenByParent) {
+    result.set(
+      parentId,
+      sortTasks(
+        children.filter((child) => taskMatches(child, criteria)),
+        sort,
+      ),
+    );
+  }
+  return result;
+}
+
+export function displayRows(
+  rows: readonly Task[],
+  criteria: TaskMatchCriteria,
+  visibleChildren: ReadonlyMap<string, readonly Task[]>,
+): Task[] {
+  return rows.filter(
+    (task) =>
+      taskMatches(task, criteria) ||
+      (visibleChildren.get(task.id)?.length ?? 0) > 0,
+  );
+}
+
+export function childrenForList(
+  all: ReadonlyMap<string, readonly Task[]>,
+  criteria: TaskMatchCriteria,
+  sort: TaskSort,
+) {
+  const visible = visibleChildrenByParent(all, criteria, sort);
+  const totals = new Map<string, SubTaskProgress>();
+  for (const [parentId, children] of all) {
+    totals.set(parentId, {
+      done: children.filter((child) => child.status === "done").length,
+      total: children.length,
+    });
+  }
+  return { visible, totals };
+}
+
+export function listTaskCount(
+  rows: readonly Task[],
+  criteria: TaskMatchCriteria,
+  visibleChildren: ReadonlyMap<string, readonly Task[]>,
+): number {
+  if (!isFiltering(criteria)) return rows.length;
+  let count = 0;
+  for (const task of rows) {
+    if (taskMatches(task, criteria)) count += 1;
+    count += visibleChildren.get(task.id)?.length ?? 0;
+  }
+  return count;
+}

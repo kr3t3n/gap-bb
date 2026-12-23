@@ -3,20 +3,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { createConnection, migrate, type DbConnection } from "@bb/db";
+import { type DbConnection } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { encodeClientTurnRequestIdNumber } from "@bb/domain";
 import type { Logger } from "@bb/logger";
-import { RESERVED_AGENT_TOOL_NAMES } from "../../../src/services/plugins/plugin-api.js";
+import { RESERVED_AGENT_TOOL_NAMES } from "@get-bb/plugin-sdk/internal/host-policy";
+import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
 import {
   createPluginService,
   type PluginService,
 } from "../../../src/services/plugins/plugin-service.js";
 import {
+  buildExecutionOptions,
   buildThreadStartCommand,
   prepareTurnSubmitCommandPayload,
 } from "../../../src/services/threads/thread-commands.js";
 import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME } from "../../../src/services/threads/thread-environment-directory.js";
-import { resolveExecutionOptions } from "../../../src/services/threads/thread-runtime-config.js";
 import { internalAuthHeaders } from "../../helpers/commands.js";
 import { readJson } from "../../helpers/json.js";
 import { textInput } from "../../helpers/prompt-input.js";
@@ -65,14 +67,16 @@ describe("bb.agents.registerTool", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-tools-test-"));
     service = createPluginService({
+      aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -174,6 +178,7 @@ describe("bb.agents.registerTool", () => {
     const ctx = {
       threadId: "thr_1",
       projectId: "proj_1",
+      callId: "call_1",
       signal: new AbortController().signal,
     };
     const alpha = service.findAgentTool("alpha_tool")!;
@@ -191,6 +196,48 @@ describe("bb.agents.registerTool", () => {
       contentItems: [{ type: "inputText", text: "beta result" }],
     });
     expect(service.findAgentTool("missing_tool")).toBeUndefined();
+  });
+
+  it("carries experimental_alwaysListed to the tool and rejects a non-boolean", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-listed",
+      serverSource: "export default function plugin() {}",
+    });
+    await service.installPath(rootDir);
+    const api = service.getApi("listed")!;
+    api.agents.registerTool({
+      name: "must_see",
+      description: "Always listed",
+      experimental_alwaysListed: true,
+      parameters: { type: "object" },
+      execute: () => "ok",
+    });
+    api.agents.registerTool({
+      name: "may_defer",
+      description: "Deferrable",
+      parameters: { type: "object" },
+      execute: () => "ok",
+    });
+    expect(() =>
+      api.agents.registerTool({
+        name: "bad_flag",
+        description: "Bad flag",
+        experimental_alwaysListed: "yes" as unknown as boolean,
+        parameters: { type: "object" },
+        execute: () => "ok",
+      }),
+    ).toThrow('tool "bad_flag" experimental_alwaysListed must be a boolean');
+    expect(
+      service
+        .listAgentTools()
+        .map((entry) => [entry.tool.name, entry.tool.alwaysListed]),
+    ).toEqual([
+      ["must_see", true],
+      ["may_defer", undefined],
+    ]);
+    expect(service.listAgentTools()[1]?.tool).not.toHaveProperty(
+      "alwaysListed",
+    );
   });
 
   it("zod parameters: converted to JSON schema, validated per call, bad input is not a plugin error", async () => {
@@ -219,6 +266,7 @@ describe("bb.agents.registerTool", () => {
     const ctx = {
       threadId: "thr_1",
       projectId: "proj_1",
+      callId: "call_1",
       signal: new AbortController().signal,
     };
     const found = service.findAgentTool("search_issues")!;
@@ -242,12 +290,10 @@ describe("bb.agents.registerTool", () => {
     expect((invalid.contentItems[0] as { text: string }).text).toContain(
       "query",
     );
-    // The model's bad arguments never count against the plugin.
     expect(
       service.list().find((p) => p.id === "zodded")?.handlerStats.errorCount,
     ).toBe(0);
 
-    // A throwing execute maps to an isError result and counts as an error.
     api!.agents.registerTool({
       name: "exploder",
       description: "Always throws",
@@ -269,6 +315,43 @@ describe("bb.agents.registerTool", () => {
     expect(
       service.list().find((p) => p.id === "zodded")?.handlerStats.errorCount,
     ).toBe(1);
+  });
+
+  it("uses a foreign zod schema's own JSON Schema converter", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-foreign-zod",
+      serverSource: "export default function plugin() {}",
+    });
+    await service.installPath(rootDir);
+    const api = service.getApi("foreign-zod")!;
+    const parameters = {
+      safeParse(input: unknown) {
+        return { success: true as const, data: input };
+      },
+      toJSONSchema() {
+        return {
+          type: "object",
+          properties: { name: { type: "string" } },
+          required: ["name"],
+        };
+      },
+    };
+
+    expect(() =>
+      api.agents.registerTool({
+        name: "foreign_schema",
+        description: "Uses a foreign schema package",
+        parameters,
+        execute: () => "ok",
+      }),
+    ).not.toThrow();
+    expect(service.findAgentTool("foreign_schema")?.record.inputSchema).toEqual(
+      {
+        type: "object",
+        properties: { name: { type: "string" } },
+        required: ["name"],
+      },
+    );
   });
 
   it("rejects recursive tool schemas before they reach a provider", async () => {
@@ -324,61 +407,6 @@ describe("bb.agents.registerTool", () => {
     ]);
   });
 
-  it("keeps experimental status labels with a registered native tool", async () => {
-    const rootDir = await writePlugin(workDir, {
-      name: "bb-plugin-readable-tool",
-      serverSource: "export default function plugin() {}",
-    });
-    await service.installPath(rootDir);
-    const api = service.getApi("readable-tool")!;
-
-    api.agents.registerTool({
-      name: "repository_context",
-      description: "Read project context",
-      experimental_statusLabels: {
-        pending: "Reading project overview",
-        completed: "Read project overview",
-      },
-      parameters: { type: "object" },
-      execute: () => "ok",
-    });
-
-    expect(service.findAgentTool("repository_context")?.record).toMatchObject({
-      experimentalStatusLabels: {
-        pending: "Reading project overview",
-        completed: "Read project overview",
-      },
-    });
-
-    expect(() =>
-      (api.agents.registerTool as (tool: unknown) => void)({
-        name: "invalid_status_labels",
-        description: "Invalid status-labels fixture",
-        experimental_statusLabels: { pending: "", completed: "Done" },
-        parameters: { type: "object" },
-        execute: () => "unused",
-      }),
-    ).toThrow(
-      'tool "invalid_status_labels" experimental_statusLabels must provide non-empty pending and completed strings',
-    );
-
-    // Labels ride on two stored events per call and share one timeline row.
-    expect(() =>
-      (api.agents.registerTool as (tool: unknown) => void)({
-        name: "oversized_status_labels",
-        description: "Oversized status-labels fixture",
-        experimental_statusLabels: {
-          pending: "x".repeat(81),
-          completed: "Done",
-        },
-        parameters: { type: "object" },
-        execute: () => "unused",
-      }),
-    ).toThrow(
-      'tool "oversized_status_labels" experimental_statusLabels exceed the 80-character limit',
-    );
-  });
-
   it("resolves one full row presentation per injected tool", async () => {
     const rootDir = await writePlugin(workDir, {
       name: "bb-plugin-presented-tools",
@@ -390,19 +418,12 @@ describe("bb.agents.registerTool", () => {
     api.agents.registerTool({
       name: "declared_tool",
       description: "Declares its whole presentation",
-      experimental_presentation: {
+      presentation: {
         label: { pending: "Looking things up", completed: "Looked things up" },
         icon: { glyph: "Search" },
         suppress: true,
         tint: { light: "#123456", dark: "#654321" },
       },
-      parameters: { type: "object" },
-      execute: () => "ok",
-    });
-    api.agents.registerTool({
-      name: "labelled_tool",
-      description: "Only status labels",
-      experimental_statusLabels: { pending: "Working", completed: "Worked" },
       parameters: { type: "object" },
       execute: () => "ok",
     });
@@ -422,12 +443,6 @@ describe("bb.agents.registerTool", () => {
       suppress: true,
       tint: { light: "#123456", dark: "#654321" },
     });
-    // Status labels still supply the label; the plugin's branding glyph
-    // ("Zap" in the fixture manifest) is the icon when the tool names none.
-    expect(byName.get("labelled_tool")?.presentation).toEqual({
-      label: { pending: "Working", completed: "Worked" },
-      icon: { glyph: "Zap" },
-    });
     expect(byName.get("plain_tool")?.presentation).toEqual({
       label: { pending: "Running plain_tool", completed: "Ran plain_tool" },
       icon: { glyph: "Zap" },
@@ -437,12 +452,12 @@ describe("bb.agents.registerTool", () => {
       (api.agents.registerTool as (tool: unknown) => void)({
         name: "bad_presentation",
         description: "Invalid presentation fixture",
-        experimental_presentation: { icon: { glyph: "" } },
+        presentation: { icon: { glyph: "" } },
         parameters: { type: "object" },
         execute: () => "unused",
       }),
     ).toThrow(
-      'tool "bad_presentation" experimental_presentation.icon must be { glyph: string }',
+      'tool "bad_presentation" presentation.icon must be { glyph: string }',
     );
   });
 
@@ -482,8 +497,6 @@ describe("bb.agents.registerTool", () => {
     await service.installPath(first);
     const entry = await service.installPath(second);
 
-    // The later plugin keeps running; the dropped tool rides its status
-    // detail, and its other tools are unaffected.
     expect(entry.status).toBe("running");
     expect(entry.statusDetail).toContain(
       'tool "shared_tool" is already registered by plugin "collide-a"',
@@ -495,6 +508,94 @@ describe("bb.agents.registerTool", () => {
       ["collide-b", "unique_tool"],
     ]);
     expect(service.findAgentTool("shared_tool")?.pluginId).toBe("collide-a");
+  });
+
+  it("fails a plugin's load when its environment provider id is already registered", async () => {
+    const first = await writePlugin(workDir, {
+      name: "bb-plugin-env-a",
+      serverSource: `
+        export default function plugin(bb: any) {
+          bb.experimental_environments.register({
+            id: "shared-env",
+            displayName: "Shared",
+            description: "Create a shared workspace.",
+            icon: "Folder",
+            create: async () => ({ status: "failed", message: "waiting" }), remove: async () => ({ status: "removed" }),
+          });
+        }
+      `,
+    });
+    const second = await writePlugin(workDir, {
+      name: "bb-plugin-env-b",
+      serverSource: `
+        export default function plugin(bb: any) {
+          bb.experimental_environments.register({
+            id: "shared-env",
+            displayName: "Shared again",
+            description: "Create another shared workspace.",
+            icon: "Folder",
+            create: async () => ({ status: "failed", message: "waiting" }), remove: async () => ({ status: "removed" }),
+          });
+        }
+      `,
+    });
+    await service.installPath(first);
+    const entry = await service.installPath(second);
+
+    expect(entry.status).toBe("error");
+    expect(entry.statusDetail).toContain(
+      'environment provider "shared-env" is already registered by plugin "env-a"',
+    );
+  });
+
+  it("runs a version-1 environment provider and reports every registration problem", async () => {
+    const first = await writePlugin(workDir, {
+      name: "bb-plugin-tool-owner",
+      serverSource: `
+        export default function plugin(bb: any) {
+          bb.agents.registerTool({
+            name: "shared_tool",
+            description: "First owner",
+            parameters: { type: "object" },
+            execute: () => "from tool-owner",
+          });
+        }
+      `,
+    });
+    const second = await writePlugin(workDir, {
+      name: "bb-plugin-legacy-env",
+      serverSource: `
+        export default function plugin(bb: any) {
+          bb.experimental_environments.register({
+            id: "legacy-env",
+            displayName: "Legacy",
+            description: "Create a workspace the version-1 way.",
+            icon: "Folder",
+            create: async () => ({ status: "failed", message: "waiting" }), remove: async () => ({ status: "removed" }),
+          });
+          bb.agents.registerTool({
+            name: "shared_tool",
+            description: "Second owner",
+            parameters: { type: "object" },
+            execute: () => "from legacy-env",
+          });
+        }
+      `,
+    });
+    await service.installPath(first);
+    const entry = await service.installPath(second);
+
+    expect(entry.status).toBe("running");
+    expect(entry.statusDetail).toContain(
+      'environment provider "legacy-env" uses the version-1 provider API',
+    );
+    expect(entry.statusDetail).toContain(
+      'tool "shared_tool" is already registered by plugin "tool-owner"',
+    );
+    expect(
+      service.environmentProviders.getEnvironmentProvider("legacy-env")
+        ?.provider.apiVersion,
+    ).toBe(1);
   });
 
   it("rejects the reserved built-in tool name at registration", async () => {
@@ -519,6 +620,43 @@ describe("bb.agents.registerTool", () => {
     expect(entry.statusDetail).toContain("built-in bb tool");
     expect(service.listAgentTools()).toEqual([]);
   });
+
+  it.each([
+    [
+      "experimental_presentation",
+      'registerTool: "experimental_presentation" was renamed to "presentation" in SDK 0.4.16 (tool "stale_tool")',
+    ],
+    [
+      "experimental_statusLabels",
+      'registerTool: "experimental_statusLabels" was folded into "presentation" (labels) in SDK 0.4.16 (tool "stale_tool")',
+    ],
+    [
+      "experimental_rowStyle",
+      'registerTool: tool "stale_tool" contains unknown field: experimental_rowStyle',
+    ],
+  ])(
+    "rejects a registration built against SDK <0.4.16 that carries %s",
+    async (field, message) => {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-stale-field",
+        serverSource: `
+        export default function plugin(bb: any) {
+          bb.agents.registerTool({
+            name: "stale_tool",
+            description: "Built against an SDK before 0.4.16",
+            ${field}: { pending: "Working", completed: "Worked" },
+            parameters: { type: "object" },
+            execute: () => "ok",
+          });
+        }
+      `,
+      });
+      const entry = await service.installPath(rootDir);
+      expect(entry.status).toBe("error");
+      expect(entry.statusDetail).toContain(message);
+      expect(service.listAgentTools()).toEqual([]);
+    },
+  );
 });
 
 describe("bb.agents.contributeInstructions", () => {
@@ -527,14 +665,16 @@ describe("bb.agents.contributeInstructions", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-instr-test-"));
     service = createPluginService({
+      aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -671,10 +811,11 @@ describe("plugin tools reach thread runtime config", () => {
       environmentId: environment.id,
       providerId: "codex",
     });
-    const execution = await resolveExecutionOptions(harness.deps, {
-      threadId: thread.id,
-      requestedExecution: { model: "gpt-5", source: "client/turn/requested" },
-    });
+    const execution = await buildExecutionOptions(
+      harness.deps,
+      { model: "gpt-5" },
+      { threadId: thread.id },
+    );
     const buildCommand = (requestValue: number) =>
       buildThreadStartCommand(harness.deps, {
         environment,
@@ -699,8 +840,6 @@ describe("plugin tools reach thread runtime config", () => {
       command.dynamicTools.find((tool) => tool.name === "demo_lookup")
         ?.inputSchema,
     ).toMatchObject({ type: "object" });
-    // Per-tool instructions: built-in snippet + the plugin tool's snippet,
-    // and nothing for the description-only tool.
     expect(command.instructions).toContain("update_environment_directory");
     expect(command.instructions).toContain(
       'The following instructions come from the BB plugin "tooldemo" for its tool "demo_lookup":',
@@ -845,13 +984,11 @@ describe("plugin tools reach thread runtime config", () => {
       model: "claude-opus-4-6",
     });
     const build = async (target: typeof alpha, requestValue: number) => {
-      const execution = await resolveExecutionOptions(harness.deps, {
-        threadId: target.thread.id,
-        requestedExecution: {
-          model: target.model,
-          source: "client/turn/requested",
-        },
-      });
+      const execution = await buildExecutionOptions(
+        harness.deps,
+        { model: target.model },
+        { threadId: target.thread.id },
+      );
       return buildThreadStartCommand(harness.deps, {
         environment: target.environment,
         execution,
@@ -941,8 +1078,6 @@ describe("plugin tools reach thread runtime config", () => {
       sourceThreadId: alpha.thread.id,
     });
     const sideCommand = await build({ ...alpha, thread: sideThread }, 12);
-    // A side chat is an ordinary plugin-owned fork: it keeps the built-in
-    // mutable environment tool, and configure() selections apply as usual.
     expect(sideCommand.dynamicTools.map((tool) => tool.name)).toEqual([
       "update_environment_directory",
       "alpha_tool",
@@ -970,17 +1105,13 @@ describe("plugin tools reach thread runtime config", () => {
         ?.handlerStats.errorCount,
     ).toBe(0);
     const betaAgain = await build(beta, 13);
-    // The side-chat resolution applied configure too, so this remains the
-    // fourth callback invocation without rebuilding the factory.
     expect(betaAgain.instructions).toContain("factory=1;configure=4");
 
-    const betaExecution = await resolveExecutionOptions(harness.deps, {
-      threadId: beta.thread.id,
-      requestedExecution: {
-        model: beta.model,
-        source: "client/turn/requested",
-      },
-    });
+    const betaExecution = await buildExecutionOptions(
+      harness.deps,
+      { model: beta.model },
+      { threadId: beta.thread.id },
+    );
     const turnSubmit = await prepareTurnSubmitCommandPayload(harness.deps, {
       environment: beta.environment,
       execution: betaExecution,
@@ -1018,6 +1149,7 @@ describe("internal tool-call dispatch to plugin tools", () => {
                 execute: (params: any, ctx: any) =>
                   "thread=" + ctx.threadId +
                   " project=" + ctx.projectId +
+                  " call=" + ctx.callId +
                   " aborted=" + String(ctx.signal?.aborted) +
                   " params=" + JSON.stringify(params),
               });
@@ -1026,8 +1158,6 @@ describe("internal tool-call dispatch to plugin tools", () => {
         });
         const entry = await harness.pluginService.installPath(rootDir);
         expect(entry.status).toBe("running");
-        // A zod-backed tool registered on the live handle (mid-session
-        // registration surface; applies to sessions started afterwards).
         harness.pluginService.getApi("wired")!.agents.registerTool({
           name: "strict_add",
           description: "Adds two numbers",
@@ -1073,7 +1203,7 @@ describe("internal tool-call dispatch to plugin tools", () => {
           contentItems: [
             {
               type: "inputText",
-              text: `thread=${thread.id} project=${project.id} aborted=false params={"foo":1}`,
+              text: `thread=${thread.id} project=${project.id} call=call-plugin-tool aborted=false params={"foo":1}`,
             },
           ],
         });
@@ -1084,8 +1214,6 @@ describe("internal tool-call dispatch to plugin tools", () => {
           contentItems: [{ type: "inputText", text: "sum=5" }],
         });
 
-        // Zod-invalid arguments come back as an isError tool result, not a
-        // crash or a 4xx.
         const badResponse = await postToolCall("strict_add", { a: 2 });
         expect(badResponse.status).toBe(200);
         const bad = (await readJson(badResponse)) as {
@@ -1097,7 +1225,6 @@ describe("internal tool-call dispatch to plugin tools", () => {
           'Invalid arguments for tool "strict_add"',
         );
 
-        // The built-in tool still wins its name.
         const builtinResponse = await postToolCall(
           UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
           { path: environmentPath },
@@ -1109,7 +1236,6 @@ describe("internal tool-call dispatch to plugin tools", () => {
         expect(builtin.success).toBe(true);
         expect(builtin.contentItems[0].text).toContain("already using");
 
-        // Unknown tools keep the unsupported-tool response.
         const unknownResponse = await postToolCall("never_registered", {});
         await expect(readJson(unknownResponse)).resolves.toEqual({
           success: false,

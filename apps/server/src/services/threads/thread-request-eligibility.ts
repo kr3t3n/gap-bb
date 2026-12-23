@@ -1,11 +1,9 @@
-import {
-  type Environment,
-  type LocalPathProjectSource,
-  PERSONAL_PROJECT_ID,
-} from "@bb/domain";
+import { type LocalPathProjectSource, PERSONAL_PROJECT_ID } from "@bb/domain";
+import type { EnvironmentRow } from "@bb/db";
 import type { EnvironmentArgs } from "@bb/server-contract";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
+import { assertEnvironmentPathAvailable } from "../environments/path-admission.js";
 import { requireEnvironment } from "../lib/entity-lookup.js";
 import {
   assertUsableHostId,
@@ -28,12 +26,6 @@ type ReuseThreadRequestEnvironment = Extract<
   { type: "reuse" }
 >;
 interface ResolveStableThreadRequestEnvironmentArgs {
-  /**
-   * A directory switch can leave a personal-project source thread attached to
-   * an unmanaged environment. Source-derived forks may reuse that exact
-   * environment, but a new root thread must still use a personal workspace.
-   */
-  allowUnmanagedPersonalProjectReuseEnvironmentId?: string;
   environment: ThreadRequestEnvironment;
   projectId: string;
 }
@@ -47,7 +39,7 @@ interface ResolvedHostThreadRequestEnvironment {
 }
 
 interface ResolvedReuseThreadRequestEnvironment {
-  environment: Environment;
+  environment: EnvironmentRow;
   type: "reuse";
 }
 
@@ -79,40 +71,7 @@ function assertPersonalWorkspaceProjectCompatibility(projectId: string): void {
     throw new ApiError(
       400,
       "invalid_request",
-      "Personal workspaces are only supported for the personal project",
-    );
-  }
-}
-
-function assertReuseWorkspaceProjectCompatibility(
-  projectId: string,
-  environment: Environment,
-  allowUnmanagedPersonalProjectReuseEnvironmentId: string | undefined,
-): void {
-  const projectIsPersonal = projectId === PERSONAL_PROJECT_ID;
-  const environmentIsPersonal =
-    environment.workspaceProvisionType === "personal";
-  const environmentIsUnmanaged =
-    environment.workspaceProvisionType === "unmanaged";
-  if (
-    projectIsPersonal &&
-    !environmentIsPersonal &&
-    !(
-      environmentIsUnmanaged &&
-      allowUnmanagedPersonalProjectReuseEnvironmentId === environment.id
-    )
-  ) {
-    throw new ApiError(
-      409,
-      "invalid_request",
-      "Personal project threads must reuse a personal workspace",
-    );
-  }
-  if (!projectIsPersonal && environmentIsPersonal) {
-    throw new ApiError(
-      409,
-      "invalid_request",
-      "Standard project threads cannot reuse personal workspaces",
+      "Personal folders are only supported for the personal project",
     );
   }
 }
@@ -162,13 +121,12 @@ function resolveHostThreadRequestEnvironment(
   };
 }
 
-function resolveReuseThreadRequestEnvironment(
+export function resolveReuseThreadRequestEnvironment(
   deps: ThreadRequestEnvironmentDeps,
   environment: ReuseThreadRequestEnvironment,
   projectId: string,
-  allowUnmanagedPersonalProjectReuseEnvironmentId: string | undefined,
 ): ResolvedReuseThreadRequestEnvironment {
-  const reusedEnvironment = requireEnvironment(
+  let reusedEnvironment = requireEnvironment(
     deps.db,
     environment.environmentId,
   );
@@ -179,12 +137,22 @@ function resolveReuseThreadRequestEnvironment(
       "Environment belongs to a different project",
     );
   }
-  assertReuseWorkspaceProjectCompatibility(
-    projectId,
-    reusedEnvironment,
-    allowUnmanagedPersonalProjectReuseEnvironmentId,
-  );
   assertUsableHostId(deps, { hostId: reusedEnvironment.hostId });
+  assertEnvironmentPathAvailable(deps, {
+    hostId: reusedEnvironment.hostId,
+    path: reusedEnvironment.path ?? reusedEnvironment.claimPath,
+    threadId: null,
+  });
+  reusedEnvironment = requireEnvironment(deps.db, environment.environmentId);
+  if (reusedEnvironment.ownerThreadId !== null) {
+    throw new ApiError(
+      409,
+      "workspace_busy",
+      reusedEnvironment.path === null
+        ? "Environment is still being prepared"
+        : "Cannot checkout branch while another thread is using this checkout",
+    );
+  }
   return {
     environment: reusedEnvironment,
     type: "reuse",
@@ -207,7 +175,6 @@ export function resolveStableThreadRequestEnvironment(
         deps,
         args.environment,
         args.projectId,
-        args.allowUnmanagedPersonalProjectReuseEnvironmentId,
       );
     default: {
       const exhaustiveCheck: never = args.environment;

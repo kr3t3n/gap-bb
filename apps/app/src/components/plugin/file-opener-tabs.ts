@@ -5,20 +5,15 @@ import {
   type PluginPanelFixedPanelTab,
   type SecondaryFileFixedPanelTab,
 } from "@/lib/fixed-panel-tabs-state";
-import type { FileOpenerPreferenceMap } from "@/lib/file-opener-preference";
+import type { ExclusiveBootState } from "@/lib/plugin-replacement-preference";
 import {
   resolveFileOpenerReplacement,
   type FileOpenerOverride,
+  type FileOpenerPicks,
 } from "@/lib/plugin-slot-resolvers";
 import type { PluginFileOpenerSlot } from "@/lib/plugin-slots";
 import type { OpenSecondaryPanelTabRequest } from "@/components/secondary-panel/useThreadFileTabs";
 
-/**
- * Plugin file-opener tabs ride the existing `plugin-panel` tab kind: the
- * action id carries this prefix + the opener's id, and `paramsJson` persists
- * the opened file (`PluginFileOpenerProps`). Same identity semantics as
- * action tabs — same opener + same file focuses the existing tab.
- */
 const FILE_OPENER_ACTION_ID_PREFIX = "file-opener:";
 
 type PluginFileOpenerFile = Pick<PluginFileOpenerProps, "path" | "source">;
@@ -55,7 +50,6 @@ export function buildFileOpenerPanelTab(
   };
 }
 
-/** Parse a persisted opener tab's params; null on any mismatch (degrade). */
 export function parseFileOpenerParams(
   paramsJson: string | null,
 ): PluginFileOpenerFile | null {
@@ -95,10 +89,6 @@ export function parseFileOpenerParams(
   };
 }
 
-/**
- * Rebuild the native preview behind a plugin file opener. Persisted params own
- * file/routing identity; the owner retains only native presentation state.
- */
 export function createFileOpenerOriginalTab(
   tab: PluginPanelFixedPanelTab,
 ): FileOpenerOriginalTab | null {
@@ -150,7 +140,8 @@ export function createFileOpenerOriginalTab(
 
 interface CreateFileOpenerTabForRequestArgs {
   fileOpeners: readonly PluginFileOpenerSlot[];
-  preference: FileOpenerPreferenceMap;
+  picks: FileOpenerPicks;
+  boot: ExclusiveBootState;
   projectHostId?: string | null;
   projectId: string | null;
   request: OpenSecondaryPanelTabRequest;
@@ -159,15 +150,10 @@ interface CreateFileOpenerTabForRequestArgs {
   viewer?: FileOpenerOverride;
 }
 
-/**
- * The plugin-opener tab a file-open request should divert to, or null for
- * the built-in path. Diversion applies only to live file content — working
- * tree, host, and thread-storage previews; git-ref snapshots and deleted
- * files always use the built-in preview.
- */
 export function createFileOpenerTabForRequest({
+  boot,
   fileOpeners,
-  preference,
+  picks,
   projectHostId,
   projectId,
   request,
@@ -198,7 +184,8 @@ export function createFileOpenerTabForRequest({
       : file;
   const resolved = resolveFileOpenerReplacement({
     registrations: fileOpeners,
-    preference,
+    picks,
+    boot,
     path: routedFile.path,
     ...(viewer !== undefined ? { override: viewer } : {}),
   });
@@ -214,11 +201,10 @@ function ownerRequestForOpenRequest({
   threadId,
 }: Omit<
   CreateFileOpenerTabForRequestArgs,
-  "fileOpeners" | "preference"
+  "boot" | "fileOpeners" | "picks"
 >): ThreadTabFileOpenerOwner | null {
   switch (request.kind) {
     case "workspace-file-preview": {
-      // Same guard as the built-in path, plus live-content-only rules.
       if (
         request.environmentId === undefined &&
         resolvedEnvironmentId === undefined
@@ -226,7 +212,6 @@ function ownerRequestForOpenRequest({
         return null;
       }
       if (request.tab.source.kind !== "working-tree") return null;
-      if (request.tab.statusLabel === "deleted") return null;
       const environmentId =
         request.environmentId ?? resolvedEnvironmentId ?? null;
       return {

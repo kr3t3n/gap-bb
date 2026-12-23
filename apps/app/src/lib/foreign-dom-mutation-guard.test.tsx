@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,63 +17,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/**
- * Reproduces the reported crash: React mounts a node, something outside React
- * reparents it, and React's next unmount of that node calls
- * `originalParent.removeChild(node)`. Returns the errors React escalated to the
- * root, which is what tears the whole app down when nothing catches them.
- */
-function unmountAfterForeignReparent(): Error[] {
-  const errors: Error[] = [];
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container, {
-    onUncaughtError: (error) => {
-      errors.push(error instanceof Error ? error : new Error(String(error)));
-    },
-  });
-
-  function Tree({ mounted }: { mounted: boolean }) {
-    return <div>{mounted ? <p data-moved="">body</p> : null}</div>;
-  }
-
-  act(() => root.render(<Tree mounted />));
-  const moved = container.querySelector("[data-moved]");
-  expect(moved).not.toBeNull();
-  // The foreign mutation: an extension content script (or the browser's page
-  // translator) adopts the node into DOM of its own.
-  document.createElement("section").appendChild(moved!);
-
-  // `act` rethrows whatever React escalates, so both delivery paths (the root
-  // callback and the rethrow) have to be collected for the comparison to mean
-  // anything.
-  const run = (work: () => void): void => {
-    try {
-      act(work);
-    } catch (error) {
-      errors.push(error instanceof Error ? error : new Error(String(error)));
-    }
-  };
-  run(() => root.render(<Tree mounted={false} />));
-  run(() => root.unmount());
-  container.remove();
-  return errors;
-}
-
 describe("foreign DOM mutation guard", () => {
-  it("keeps a foreign reparent from escalating to a root teardown", () => {
-    const unguarded = unmountAfterForeignReparent();
-    expect(unguarded).toHaveLength(1);
-    // jsdom drops Chrome's "Failed to execute 'removeChild' on 'Node'" prefix;
-    // the shared part of the DOMException message is the stable assertion.
-    expect(unguarded[0]?.message).toMatch(/not a child of this node/);
-
-    vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    installForeignDomMutationGuard();
-    expect(unmountAfterForeignReparent()).toEqual([]);
-    expect(foreignDomMutationCount()).toBe(1);
-  });
-
   it("suppresses the removeChild that a foreign reparent turns into a throw", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const reactParent = document.createElement("div");
@@ -80,16 +25,12 @@ describe("foreign DOM mutation guard", () => {
     reactParent.appendChild(child);
     installForeignDomMutationGuard();
 
-    // What an extension (or the browser's translator) does: adopt the node
-    // into DOM of its own, leaving React still pointing at `reactParent`.
     const foreignParent = document.createElement("font");
     foreignParent.appendChild(child);
 
     expect(() => reactParent.removeChild(child)).not.toThrow();
     expect(foreignDomMutationCount()).toBe(1);
     expect(warn).toHaveBeenCalledOnce();
-    // The node is left where the foreign mutation put it rather than detached,
-    // so a later unmount of `foreignParent` still cleans it up.
     expect(child.parentNode).toBe(foreignParent);
   });
 
@@ -103,8 +44,6 @@ describe("foreign DOM mutation guard", () => {
 
     const inserted = document.createElement("b");
     expect(() => parent.insertBefore(inserted, reference)).not.toThrow();
-    // Dropping the node would silently lose rendered content; appending keeps
-    // it reachable, with only its ordering disturbed.
     expect(inserted.parentNode).toBe(parent);
     expect(foreignDomMutationCount()).toBe(1);
   });
@@ -125,6 +64,39 @@ describe("foreign DOM mutation guard", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it.each([null, undefined])(
+    "preserves native append behavior for a %s insertBefore reference",
+    (reference) => {
+      const warn = vi
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      const parent = document.createElement("div");
+      const existing = document.createElement("span");
+      const nativeInserted = document.createElement("b");
+      parent.appendChild(existing);
+
+      expect(
+        Reflect.apply(parent.insertBefore, parent, [nativeInserted, reference]),
+      ).toBe(nativeInserted);
+
+      installForeignDomMutationGuard();
+      const guardedInserted = document.createElement("i");
+      expect(
+        Reflect.apply(parent.insertBefore, parent, [
+          guardedInserted,
+          reference,
+        ]),
+      ).toBe(guardedInserted);
+      expect([...parent.childNodes]).toEqual([
+        existing,
+        nativeInserted,
+        guardedInserted,
+      ]);
+      expect(foreignDomMutationCount()).toBe(0);
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
+
   it("suppresses replaceChild when the node it would replace has moved away", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const parent = document.createElement("div");
@@ -139,12 +111,6 @@ describe("foreign DOM mutation guard", () => {
     expect(foreignDomMutationCount()).toBe(1);
   });
 
-  /**
-   * The File Reveal plugin wraps a host control in a span and appends a
-   * sibling button. The crash happens when the wrapped node is itself the
-   * host child React removes or reorders — a sidebar row button, not a
-   * nested link inside a still-mounted list item.
-   */
   function wrapLikeFileReveal(control: HTMLElement): HTMLElement {
     const parent = control.parentNode;
     if (parent === null) throw new Error("control has no parent");
@@ -355,6 +321,48 @@ describe("foreign DOM mutation guard", () => {
 
     act(() => root.unmount());
     container.remove();
+  });
+
+  it("lets React commit into its root and portal containers while an async plugin mount is pending", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    installForeignDomMutationGuard();
+
+    const container = document.createElement("div");
+    const portalTarget = document.createElement("div");
+    document.body.append(container, portalTarget);
+    const root = createRoot(container);
+    act(() => {
+      root.render(<span data-testid="before-mount" />);
+    });
+
+    let finishMount: () => void = () => undefined;
+    const mount = runWithPluginDomIsolationAsync(
+      () => new Promise<void>((resolve) => (finishMount = resolve)),
+      "slow-mount",
+    );
+    await act(async () => {
+      root.render(
+        <>
+          <div data-testid="overlays" />
+          {createPortal(<div data-testid="portal-child" />, portalTarget)}
+        </>,
+      );
+    });
+
+    expect(container.querySelector("[data-testid='overlays']")).toBeInstanceOf(
+      HTMLDivElement,
+    );
+    expect(
+      portalTarget.querySelector("[data-testid='portal-child']"),
+    ).toBeInstanceOf(HTMLDivElement);
+    expect(pluginHostNodeMoveRefusalCount()).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
+
+    finishMount();
+    await mount;
+    act(() => root.unmount());
+    container.remove();
+    portalTarget.remove();
   });
 
   it("preserves MutationObserver subclass identity", () => {

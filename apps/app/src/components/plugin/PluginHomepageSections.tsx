@@ -1,37 +1,38 @@
 import {
-  usePluginSlots,
+  usePluginSlotKind,
   type PluginHomepageSectionSlot,
 } from "@/lib/plugin-slots";
-import { useRouteState } from "@/hooks/useRouteState";
 import { getPluginHomepageSectionAnchor } from "@/lib/plugin-homepage-section";
+import { PLUGIN_SLOT_REVEAL, useOrderedReveal } from "@/lib/lazy-parts";
 import { PluginSlotMount } from "./PluginSlotMount";
 
-/**
- * Plugin `homepageSection` slot mounts (plugin design §5.2), rendered under
- * the compose content on the root compose surface. Renders nothing while no
- * plugin contributes a section; each section is contained in its own
- * per-plugin error boundary. The route-derived props live in an inner
- * component so hosts without a Router (isolated tests/stories) can render
- * the empty state.
- */
-export function PluginHomepageSections() {
-  const { homepageSections } = usePluginSlots();
+export function PluginHomepageSections({
+  projectId,
+}: {
+  projectId: string | null;
+}) {
+  const homepageSections = usePluginSlotKind("homepageSections");
   if (homepageSections.length === 0) return null;
-  return <PluginHomepageSectionList sections={homepageSections} />;
+  return (
+    <PluginHomepageSectionList
+      projectId={projectId}
+      sections={homepageSections}
+    />
+  );
 }
 
 function PluginHomepageSectionList({
+  projectId,
   sections,
 }: {
+  projectId: string | null;
   sections: readonly PluginHomepageSectionSlot[];
 }) {
-  const { projectId } = useRouteState();
+  const revealed = useOrderedReveal(sections, PLUGIN_SLOT_REVEAL);
   return (
     <div className="mt-6 space-y-6" data-testid="plugin-homepage-sections">
-      {sections.map((section) => (
+      {revealed.map((section) => (
         <section
-          // Generation in the key: a P3.4 reload remounts the slot (fresh
-          // error-boundary state) instead of reusing a latched crash.
           key={`${section.pluginId}/${section.id}/${section.generation}`}
           id={getPluginHomepageSectionAnchor(section.pluginId, section.id)}
           className="space-y-3"
@@ -44,7 +45,7 @@ function PluginHomepageSectionList({
             slotKind="homepageSection"
             slotId={section.id}
           >
-            <section.component projectId={projectId ?? null} />
+            <section.component projectId={projectId} />
           </PluginSlotMount>
         </section>
       ))}

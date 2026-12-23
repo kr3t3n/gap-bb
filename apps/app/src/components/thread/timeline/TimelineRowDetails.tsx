@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   assertNever,
   fileNameFromPath,
-  type TimelineImageViewViewWorkRow,
   type TimelineViewWorkRow,
 } from "@bb/thread-view";
 import { Button } from "@bb/shared-ui/button";
@@ -10,32 +9,46 @@ import { Icon } from "@bb/shared-ui/icon";
 import { EventCodeBlock } from "../../ui/event-code-block.js";
 import { ImageLightbox } from "../../ui/image-lightbox.js";
 import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
-import { TerminalOutputBlock } from "./TerminalOutputBlock.js";
+import { LazyTerminalOutputBlock } from "./LazyTerminalOutputBlock.js";
 import { TimelineDetailScroll } from "./TimelineDetailScroll.js";
 import { LazyTimelineFileDiffBlock } from "./LazyTimelineFileDiffBlock.js";
 import { ToolCallDetailBlock } from "./ToolCallDetailBlock.js";
 import { QuestionWorkRowBody } from "./QuestionWorkRowBody.js";
 import { WorkflowWorkRowBody } from "./WorkflowWorkRowBody.js";
 import {
+  PlanStepsWorkRowBody,
+  PresentationDetail,
+} from "./PresentationWorkRowBodies.js";
+import {
   useTimelineWorkRowFullOutput,
   type TimelinePreviewableWorkRow,
   type TimelineWorkRowFullOutput,
   type TimelineWorkRowFullOutputState,
 } from "./useTimelineWorkRowFullOutput.js";
-import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
+import {
+  buildProjectAttachmentContentUrl,
+  buildThreadHostFileContentUrl,
+  isProjectAttachmentPath,
+} from "@/lib/file-content-urls";
+import { useRememberedImageSize } from "../../ui/markdown-image-sizes.js";
 import type { ThreadTimelineImageViewSrcResolver } from "./types.js";
 
 interface WorkRowBodyProps {
+  projectId?: string;
   resolveImageViewSrc?: ThreadTimelineImageViewSrcResolver;
   row: TimelineViewWorkRow;
   workspaceRootPath: string | undefined;
 }
 
-type DetailLine = string | null;
+type ImageWorkRow = Extract<
+  TimelineViewWorkRow,
+  { workKind: "image-view" | "image-generation" }
+>;
 
-interface ImageViewWorkRowBodyProps {
+interface ImageWorkRowBodyProps {
+  projectId: string | undefined;
   resolveImageViewSrc?: ThreadTimelineImageViewSrcResolver;
-  row: TimelineImageViewViewWorkRow;
+  row: ImageWorkRow;
 }
 
 interface CommandWorkRowBodyProps {
@@ -57,48 +70,70 @@ interface OutputPreviewNoteArgs {
 }
 
 interface ResolveImageViewSourceArgs {
+  projectId: string | undefined;
   resolveImageViewSrc: ThreadTimelineImageViewSrcResolver | undefined;
-  row: TimelineImageViewViewWorkRow;
-}
-
-function compactDetailLines(lines: readonly DetailLine[]): string[] {
-  const compactedLines: string[] = [];
-  for (const line of lines) {
-    if (line !== null) {
-      compactedLines.push(line);
-    }
-  }
-  return compactedLines;
+  row: ImageWorkRow;
 }
 
 function resolveImageViewSource({
+  projectId,
   resolveImageViewSrc,
   row,
-}: ResolveImageViewSourceArgs): string {
-  return resolveImageViewSrc
-    ? resolveImageViewSrc({ path: row.path, threadId: row.threadId })
-    : buildThreadHostFileContentUrl(row.threadId, row.path);
+}: ResolveImageViewSourceArgs): string | null {
+  if (!row.path || (row.workKind === "image-generation" && row.error)) {
+    return null;
+  }
+  if (resolveImageViewSrc) {
+    return resolveImageViewSrc({ path: row.path, threadId: row.threadId });
+  }
+  if (isProjectAttachmentPath({ path: row.path })) {
+    return projectId
+      ? buildProjectAttachmentContentUrl(projectId, row.path)
+      : null;
+  }
+  return buildThreadHostFileContentUrl(row.threadId, row.path);
 }
 
-function ImageViewWorkRowBody({
+function ImageWorkRowBody({
+  projectId,
   resolveImageViewSrc,
   row,
-}: ImageViewWorkRowBodyProps) {
+}: ImageWorkRowBodyProps) {
   const [loadError, setLoadError] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const imageSrc = resolveImageViewSource({ resolveImageViewSrc, row });
-  const imageName = fileNameFromPath(row.path);
-  const imageAlt = `Viewed image: ${imageName}`;
+  const imageSrc = resolveImageViewSource({
+    projectId,
+    resolveImageViewSrc,
+    row,
+  });
+  const imageName = row.path ? fileNameFromPath(row.path) : "";
+  const imageAlt = `${row.workKind === "image-generation" ? "Generated" : "Viewed"} image: ${imageName}`;
+  const remembered = useRememberedImageSize(imageSrc ?? "");
+  const size = remembered.size;
 
-  useEffect(() => {
+  const [resetKey, setResetKey] = useState({
+    completedAt: row.completedAt,
+    imageSrc,
+    status: row.status,
+  });
+  if (
+    resetKey.imageSrc !== imageSrc ||
+    resetKey.completedAt !== row.completedAt ||
+    resetKey.status !== row.status
+  ) {
+    setResetKey({ completedAt: row.completedAt, imageSrc, status: row.status });
     setLoadError(false);
     setLightboxOpen(false);
-  }, [imageSrc, row.completedAt, row.status]);
+  }
 
-  if (loadError) {
+  if (loadError || !imageSrc) {
     return (
       <EmptyStatePanel className="rounded-lg">
-        <div>Image preview unavailable.</div>
+        <div className="whitespace-pre-wrap break-words">
+          {row.workKind === "image-generation" && row.error
+            ? row.error
+            : "Image preview unavailable."}
+        </div>
         <div className="mt-1 break-all font-mono text-xs">{row.path}</div>
       </EmptyStatePanel>
     );
@@ -116,9 +151,15 @@ function ImageViewWorkRowBody({
           src={imageSrc}
           alt=""
           className="block h-auto w-full object-contain"
-          loading="lazy"
+          width={size?.width}
+          height={size?.height}
+          loading={size === null ? "eager" : "lazy"}
           decoding="async"
-          onError={() => setLoadError(true)}
+          onLoad={remembered.onLoad}
+          onError={() => {
+            remembered.onError();
+            setLoadError(true);
+          }}
         />
       </button>
       <ImageLightbox
@@ -139,6 +180,10 @@ function outputPreviewNoteText({
   switch (state) {
     case "streaming-preview":
       return `Preview of ${total}. The full output loads when this finishes.`;
+    case "limited-preview":
+      return `Preview of ${total}. The full output exceeds the detail response limit.`;
+    case "expired-preview":
+      return `Preview of ${total}. The full output is no longer available because its retention period ended.`;
     case "loading":
       return `Loading the full output (${total})…`;
     case "error":
@@ -151,15 +196,7 @@ function outputPreviewNoteText({
   }
 }
 
-/**
- * Footer under a previewed command/tool output. Says why the body is short
- * and offers a retry when the full-output load failed. Nothing renders once
- * the full output is in place.
- */
-function OutputPreviewNote({
-  fullOutput,
-  row,
-}: OutputPreviewNoteProps) {
+function OutputPreviewNote({ fullOutput, row }: OutputPreviewNoteProps) {
   if (row.outputPreview === undefined) {
     return null;
   }
@@ -196,11 +233,9 @@ function CommandWorkRowBody({ row }: CommandWorkRowBodyProps) {
   const fullOutput = useTimelineWorkRowFullOutput(row);
   return (
     <div className="space-y-1">
-      <TerminalOutputBlock
+      <LazyTerminalOutputBlock
         commandLine={`$ ${row.command}`}
-        metadataLines={compactDetailLines([
-          row.source ? `source: ${row.source}` : null,
-        ])}
+        metadataLines={row.source ? [`source: ${row.source}`] : []}
         output={fullOutput.output}
         exitCode={row.exitCode}
         streaming={row.status === "pending"}
@@ -214,6 +249,7 @@ function ToolWorkRowBody({ row }: ToolWorkRowBodyProps) {
   const fullOutput = useTimelineWorkRowFullOutput(row);
   return (
     <div className="space-y-1">
+      <PresentationDetail presentation={row.presentation} />
       <ToolCallDetailBlock
         toolName={row.toolName}
         args={row.toolArgs}
@@ -226,6 +262,7 @@ function ToolWorkRowBody({ row }: ToolWorkRowBodyProps) {
 }
 
 export function WorkRowBody({
+  projectId,
   resolveImageViewSrc,
   row,
   workspaceRootPath,
@@ -238,16 +275,8 @@ export function WorkRowBody({
     case "file-change":
       return (
         <div className="space-y-2">
-          <LazyTimelineFileDiffBlock
-            change={row.change}
-            workspaceRootPath={workspaceRootPath}
-          />
           {row.stderr ? (
-            <TimelineDetailScroll
-              size="base"
-              contentKey={row.stderr}
-              className="rounded-md"
-            >
+            <TimelineDetailScroll size="base" className="rounded-md">
               <EventCodeBlock
                 tone="danger"
                 className="rounded-none border-0 px-2 py-1.5"
@@ -256,21 +285,36 @@ export function WorkRowBody({
               </EventCodeBlock>
             </TimelineDetailScroll>
           ) : null}
+          {row.stderr && !row.change.diff?.trim() ? null : (
+            <LazyTimelineFileDiffBlock
+              change={row.change}
+              workspaceRootPath={workspaceRootPath}
+            />
+          )}
         </div>
       );
     case "delegation":
-      // Delegation expanded bodies are dispatched by `TimelineExpandableBody`
-      // (in `ThreadTimelineRows.tsx`), which wraps childRows + output text in
-      // a delegation-tier scroll container. This branch is unreachable for
-      // the App renderer; kept exhaustive for the type.
       return null;
     case "question":
       return <QuestionWorkRowBody row={row} />;
+    case "form":
+      return <PresentationDetail presentation={row.presentation} />;
     case "workflow":
-      return <WorkflowWorkRowBody row={row} />;
+      return (
+        <div className="space-y-2">
+          <PresentationDetail presentation={row.presentation} />
+          <WorkflowWorkRowBody row={row} />
+        </div>
+      );
+    case "plan-steps":
+      return <PlanStepsWorkRowBody row={row} />;
+    case "extension":
+      return <PresentationDetail presentation={row.presentation} />;
+    case "image-generation":
     case "image-view":
       return (
-        <ImageViewWorkRowBody
+        <ImageWorkRowBody
+          projectId={projectId}
           row={row}
           resolveImageViewSrc={resolveImageViewSrc}
         />
@@ -278,6 +322,8 @@ export function WorkRowBody({
     case "approval":
     case "web-search":
     case "web-fetch":
+    case "file-read":
+    case "search":
       return null;
     default:
       return assertNever(row);

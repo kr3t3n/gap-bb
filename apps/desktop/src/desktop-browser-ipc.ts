@@ -1,10 +1,16 @@
-// Channel names for the desktop-only web browser surface. Renderer → main
-// commands drive a hardened, isolated `WebContentsView`; main → renderer pushes
-// carry navigation state and popup-open requests. Mirrors the `bb-desktop:*`
-// convention in `desktop-update-ipc.ts`.
-
 export const BB_DESKTOP_BROWSER_ATTACH_CHANNEL = "bb-desktop:browser:attach";
+export const BB_DESKTOP_BROWSER_TARGET_CHANNEL = "bb-desktop:browser:target";
+export const BB_DESKTOP_BROWSER_CONTROL_CHANNEL = "bb-desktop:browser:control";
+export const BB_DESKTOP_BROWSER_GET_CONTROL_CHANNEL =
+  "bb-desktop:browser:get-control";
+export const BB_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL =
+  "bb-desktop:browser:release-control";
+export const BB_DESKTOP_BROWSER_REVEAL_CHANNEL = "bb-desktop:browser:reveal";
 export const BB_DESKTOP_BROWSER_DETACH_CHANNEL = "bb-desktop:browser:detach";
+export const BB_DESKTOP_BROWSER_SET_THREAD_DISCARDED_CHANNEL =
+  "bb-desktop:browser:set-thread-discarded";
+export const BB_DESKTOP_BROWSER_LIST_THREADS_WITH_TABS_CHANNEL =
+  "bb-desktop:browser:list-threads-with-tabs";
 export const BB_DESKTOP_BROWSER_NAVIGATE_CHANNEL =
   "bb-desktop:browser:navigate";
 export const BB_DESKTOP_BROWSER_GO_BACK_CHANNEL = "bb-desktop:browser:go-back";
@@ -33,3 +39,17 @@ export const BB_DESKTOP_BROWSER_STOP_FIND_IN_PAGE_CHANNEL =
   "bb-desktop:browser:stop-find-in-page";
 export const BB_DESKTOP_BROWSER_FIND_RESULT_CHANNEL =
   "bb-desktop:browser:find-result";
+export const BB_DESKTOP_BROWSER_LIST_IMPORT_SOURCES_CHANNEL =
+  "bb-desktop:browser:list-import-sources";
+export const BB_DESKTOP_BROWSER_IMPORT_COOKIES_CHANNEL =
+  "bb-desktop:browser:import-cookies";
+export const BB_DESKTOP_BROWSER_OPEN_FULL_DISK_ACCESS_SETTINGS_CHANNEL =
+  "bb-desktop:browser:open-full-disk-access-settings";
+export const BB_DESKTOP_BROWSER_EVALUATE_CHANNEL =
+  "bb-desktop:browser:evaluate";
+export const BB_DESKTOP_BROWSER_PAGE_MESSAGE_CHANNEL =
+  "bb-desktop:browser:page-message";
+export const BB_DESKTOP_BROWSER_GUEST_MESSAGE_CHANNEL =
+  "bb-desktop:browser:guest-message";
+export const BB_DESKTOP_BROWSER_PAGE_WORLD_ID = 1717;
+export const BB_DESKTOP_BROWSER_PAGE_BRIDGE_KEY = "__bbBrowserPage";

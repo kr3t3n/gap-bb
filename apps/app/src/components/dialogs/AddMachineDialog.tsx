@@ -1,444 +1,728 @@
-import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { nanoid } from "nanoid";
+import { MachineAccessControls } from "@/components/settings/MachineAccessSettings";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
+import { machineServerAccessReady } from "@/components/machines/machine-server-access";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import { useMutation } from "@tanstack/react-query";
 import type { Host } from "@bb/domain";
-import { z } from "zod";
 import { Button } from "@bb/shared-ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@bb/shared-ui/dialog";
+import {
+  formatCountdown,
+  useCountdown,
+} from "@bb/shared-ui/hooks/use-countdown";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
+import { InlineTextButton, PendingStatus } from "@bb/shared-ui/sign-in-panel";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import { useHosts } from "@/hooks/queries/host-queries";
+import { sdk } from "@/lib/sdk";
 import { useClipboardCopy } from "@/lib/clipboard";
-import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
+import { Link } from "react-router-dom";
 import {
-  getPluginConfigurationRoutePath,
-  getPluginDetailRoutePath,
-} from "@/lib/route-paths";
-import { BbHttpError, sdk } from "@/lib/sdk";
-import { getMutationErrorMessage } from "@/lib/mutation-errors";
+  getMutationErrorMessage,
+  isAbortLikeError,
+} from "@/lib/mutation-errors";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
 
-interface AddMachineDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  serverUrl: string | null;
-}
+const MANUAL_MACHINE_PROVIDER_ID = "manual";
 
-const connectMachineCodeSchema = z.object({
-  code: z.string(),
-  expiresAt: z.number(),
-  serverUrl: z.string(),
-});
-
-const pluginRpcErrorEnvelopeSchema = z.object({
-  error: z.object({ message: z.string() }),
-});
-
-type ConnectMachineCode = z.infer<typeof connectMachineCodeSchema>;
-
-function isNotPairedRpcError(error: BbHttpError): boolean {
-  const envelope = pluginRpcErrorEnvelopeSchema.safeParse(error.body);
-  return envelope.success && envelope.data.error.message === "not_paired";
-}
-
-/**
- * Outcome of asking the connect plugin for a machine code.
- * - `issued`: connect is paired; the command routes through getbb.app.
- * - `unpaired`: connect is installed but not paired (or not installed at all).
- *   Only a direct server URL can work.
- * - `disabled`: the user turned the connect plugin off. Retrying cannot help;
- *   the plugin must be enabled first. Only a direct server URL can work.
- * - `unavailable`: a temporary failure (for example the plugin is still
- *   starting). Nothing is known about pairing.
- */
-type ConnectMachineCodeResult =
-  | { kind: "issued"; code: ConnectMachineCode }
-  | { kind: "unpaired" }
-  | { kind: "disabled" }
-  | { kind: "unavailable" };
-
-/**
- * The rpc dispatcher answers 503 for any plugin that is not running, whether
- * it is disabled or merely still starting. The plugin list carries the real
- * status, so ask it instead of parsing the 503 message.
- */
-async function isConnectPluginDisabled(): Promise<boolean> {
-  try {
-    const { plugins } = await sdk.plugins.list();
-    const connect = plugins.find((plugin) => plugin.id === "connect");
-    return connect !== undefined && !connect.enabled;
-  } catch {
-    return false;
+export class MachineEnrollmentEndedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MachineEnrollmentEndedError";
   }
 }
 
-async function createConnectMachineCode(): Promise<ConnectMachineCodeResult> {
-  try {
-    const code = await sdk.plugins.callRpc({
-      pluginId: "connect",
-      method: "createMachineCode",
-      input: null,
-      outputSchema: connectMachineCodeSchema,
-    });
-    return { kind: "issued", code };
-  } catch (error) {
-    if (!(error instanceof BbHttpError)) throw error;
-    if (
-      error.code === "not_paired" ||
-      isNotPairedRpcError(error) ||
-      error.status === 404
-    ) {
-      return { kind: "unpaired" };
-    }
-    if (error.status === 503) {
-      return (await isConnectPluginDisabled())
-        ? { kind: "disabled" }
-        : { kind: "unavailable" };
-    }
-    if (error.status === 422) {
-      return { kind: "unavailable" };
-    }
-    throw error;
-  }
-}
+type EnrollmentFailureHandler = (error: unknown) => void;
 
-/**
- * Add-a-machine pairing dialog (multi-machine plan §4.4, Mockup D): mints a
- * join code on open, shows the one-line pairing command with an expiry
- * countdown, and flips to "connected" live when the new machine's daemon
- * appears in the host list.
- */
 export function AddMachineDialog({
   open,
   onOpenChange,
-  serverUrl,
-}: AddMachineDialogProps) {
+  onEnrollmentFailed,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onEnrollmentFailed?: EnrollmentFailureHandler;
+}) {
+  const hosts = useHosts();
+  const close = (next: boolean) => {
+    if (!next) void hosts.refetch();
+    onOpenChange(next);
+  };
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        {open ? (
-          <AddMachineDialogContent
-            onOpenChange={onOpenChange}
-            serverUrl={serverUrl}
+    <Dialog open={open} onOpenChange={close} modal={false}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+        {open && (
+          <AddMachineContent
+            onOpenChange={close}
+            onEnrollmentFailed={onEnrollmentFailed}
           />
-        ) : null}
+        )}
       </DialogContent>
     </Dialog>
   );
 }
 
-function formatCountdown(remainingMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(remainingMs / 1000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
-}
-
-/**
- * The pairing one-liner. S9 ships the install script this command downloads;
- * the flag names and order here are the contract it must honor
- * (`--join-code`, `--host-id`, `--server`, mapping onto
- * `bb-app host-daemon join`).
- *
- * With a machine code (tunnel pairing) the whole command targets the connect
- * serverUrl the code was minted for. Otherwise it uses the direct server URL
- * reported by system config, which may differ from the frontend origin in
- * source development.
- */
-function pairingCommand(
-  joinCode: string,
-  hostId: string,
-  machineCode: ConnectMachineCode | null,
-  directServerUrl: string | null,
-): string | null {
-  const serverUrl = machineCode?.serverUrl ?? directServerUrl;
-  if (serverUrl === null) return null;
-  const machineFlag =
-    machineCode === null ? "" : ` --machine-code ${machineCode.code}`;
-  return `curl -fL --progress-meter --connect-timeout 10 --max-time 60 --retry 2 ${serverUrl}/install.sh | sh -s -- --join-code ${joinCode} --host-id ${hostId} --server ${serverUrl}${machineFlag}`;
-}
-
-const REMOTE_ACCESS_ROUTE = getPluginConfigurationRoutePath({
-  pluginId: "connect",
-});
-// The plugin detail page carries the enable switch; the settings page only
-// says "Enable this plugin" while it is off.
-const CONNECT_PLUGIN_ROUTE = getPluginDetailRoutePath({
-  pluginId: "connect",
-  view: "installed",
-});
-
-/**
- * Shown instead of the pairing command when connect cannot issue a machine
- * code and the only server URL we know is loopback or unspecified (issue
- * #1690). bb listens on loopback by default, so a command that targets this
- * address dials the new machine itself instead of this server.
- */
-function UnreachableServerNotice({
-  serverUrl,
-  reason,
+export function AddMachineContent({
+  onOpenChange,
+  onEnrollmentFailed,
 }: {
-  serverUrl: string;
-  reason: "unpaired" | "disabled";
+  onOpenChange: (open: boolean) => void;
+  onEnrollmentFailed?: EnrollmentFailureHandler | undefined;
 }) {
+  const config = useSystemConfig();
+  const hosts = useHosts();
+  const accessReady = machineServerAccessReady(config.data?.serverAccess);
+  if (!accessReady) {
+    return (
+      <MachineAccessGate
+        state={
+          config.isPending
+            ? { status: "checking" }
+            : config.isError
+              ? { status: "failed", onRetry: () => void config.refetch() }
+              : { status: "blocked" }
+        }
+      >
+        <MachineAccessControls onNavigate={() => onOpenChange(false)} />
+      </MachineAccessGate>
+    );
+  }
+  const serverPrimaryHostId = config.data?.primaryHostId ?? null;
+  const serverMachineName =
+    hosts.data?.find((host) => host.id === serverPrimaryHostId)?.name ?? null;
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      className="space-y-2 rounded-md border border-border bg-muted/40 p-3"
-    >
-      <p className="text-sm text-foreground">
-        Another machine cannot use this address.
-      </p>
-      <p className="text-xs text-subtle-foreground">
-        The pairing command would target{" "}
-        <span className="font-mono">{serverUrl}</span>, which points to the
-        machine that runs it, not to this bb.{" "}
-        {reason === "disabled"
-          ? "The Connect plugin is disabled, so remote access is off. Enable it, then come back here to get a pairing command that works from anywhere."
-          : "Set up remote access first, then come back here to get a pairing command that works from anywhere."}
-      </p>
-      <div className="flex items-center gap-2">
-        <Button
-          asChild
-          size="sm"
-          variant="outline"
-          className="h-7 px-2.5 text-xs"
-        >
-          {reason === "disabled" ? (
-            <Link to={CONNECT_PLUGIN_ROUTE}>Enable the Connect plugin</Link>
-          ) : (
-            <Link to={REMOTE_ACCESS_ROUTE}>Set up remote access</Link>
-          )}
+    <ManualMachineSetup
+      serverMachineName={serverMachineName}
+      onOpenChange={onOpenChange}
+      onEnrollmentFailed={onEnrollmentFailed}
+    />
+  );
+}
+
+function serverMachineNotice(serverMachineName: string | null): string {
+  return serverMachineName === null
+    ? "The new machine will connect to your bb server. Keep the server machine on so the new machine can keep working."
+    : `The new machine will connect to the bb server on ${serverMachineName}. Keep that computer on so the new machine can keep working.`;
+}
+
+export type MachineAccessGateState =
+  | { status: "checking" }
+  | { status: "failed"; onRetry: () => void }
+  | { status: "blocked" };
+
+export function MachineAccessGate({
+  state,
+  children,
+}: {
+  state: MachineAccessGateState;
+  children: ReactNode;
+}) {
+  if (state.status === "checking") {
+    return (
+      <>
+        <DialogTitle className="sr-only">Add a machine</DialogTitle>
+        <p role="status" className="text-sm text-subtle-foreground">
+          Checking machine access…
+        </p>
+      </>
+    );
+  }
+  if (state.status === "failed") {
+    return (
+      <>
+        <DialogHeader>
+          <DialogTitle>Add a machine</DialogTitle>
+          <DialogDescription className="text-destructive-text">
+            Couldn’t check whether machines can reach this server.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex justify-end">
+          <Button variant="outline" size="sm" onClick={state.onRetry}>
+            Try again
+          </Button>
+        </div>
+      </>
+    );
+  }
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Set up machine access</DialogTitle>
+        <DialogDescription>
+          A new machine has to reach this server over the network. Set up at
+          least one route for it to get here.
+        </DialogDescription>
+      </DialogHeader>
+      {children}
+    </>
+  );
+}
+
+export interface EnrollmentCommand {
+  value: string;
+  windowsValue: string;
+  expiresAt: number;
+  unavailable: boolean;
+}
+
+interface ManualMachineEnrollment {
+  command: EnrollmentCommand | null;
+  connectedHost: Host | null;
+  errorMessage: string | null;
+  retry: () => void;
+  regenerate: () => void;
+}
+
+interface ManualMachineCreationRefs {
+  createController: RefObject<AbortController | null>;
+  createKey: RefObject<string | null>;
+  pendingHostIds: RefObject<Set<string>>;
+  lifecycleGeneration: RefObject<number>;
+}
+
+async function createManualMachine(
+  replaceLaunch: boolean,
+  refs: ManualMachineCreationRefs,
+  setCommand: Dispatch<SetStateAction<EnrollmentCommand | null>>,
+): Promise<Host> {
+  const generation = refs.lifecycleGeneration.current;
+  if (replaceLaunch) {
+    refs.createController.current?.abort();
+    refs.createController.current = null;
+    const ids = [...refs.pendingHostIds.current];
+    refs.pendingHostIds.current.clear();
+    await Promise.all(ids.map((hostId) => sdk.hosts.delete({ hostId })));
+    refs.createKey.current = null;
+  }
+  setCommand(null);
+  const controller = new AbortController();
+  refs.createController.current = controller;
+  refs.createKey.current ??= nanoid();
+  try {
+    let host = await sdk.hosts.experimental_create({
+      key: refs.createKey.current,
+      machineProviderId: MANUAL_MACHINE_PROVIDER_ID,
+      inputs: null,
+      wait: false,
+      signal: controller.signal,
+    });
+    refs.pendingHostIds.current.add(host.id);
+    if (generation !== refs.lifecycleGeneration.current) {
+      refs.pendingHostIds.current.delete(host.id);
+      await sdk.hosts.delete({ hostId: host.id });
+      throw new Error("Machine setup closed");
+    }
+    let enrollment: Awaited<
+      ReturnType<typeof sdk.hosts.experimental_getEnrollmentCommand>
+    > = null;
+    while (host.lifecycle.phase === "creating") {
+      controller.signal.throwIfAborted();
+      const currentEnrollment =
+        await sdk.hosts.experimental_getEnrollmentCommand({
+          hostId: host.id,
+          signal: controller.signal,
+        });
+      if (currentEnrollment !== null) {
+        enrollment = currentEnrollment;
+        setCommand({
+          value: currentEnrollment.command,
+          windowsValue: currentEnrollment.windowsCommand,
+          expiresAt: currentEnrollment.expiresAt,
+          unavailable: false,
+        });
+      } else if (enrollment !== null) {
+        const usedEnrollment = enrollment;
+        setCommand((previous) =>
+          previous?.unavailable
+            ? previous
+            : {
+                value: usedEnrollment.command,
+                windowsValue: usedEnrollment.windowsCommand,
+                expiresAt: usedEnrollment.expiresAt,
+                unavailable: true,
+              },
+        );
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+      controller.signal.throwIfAborted();
+      host = await sdk.hosts.get({
+        hostId: host.id,
+        signal: controller.signal,
+      });
+    }
+    refs.createKey.current = null;
+    refs.pendingHostIds.current.delete(host.id);
+    if (host.lifecycle.phase !== "active") {
+      throw new MachineEnrollmentEndedError(
+        host.lifecycle.message ?? "Machine setup cancelled",
+      );
+    }
+    return host;
+  } finally {
+    if (refs.createController.current === controller)
+      refs.createController.current = null;
+  }
+}
+
+function useManualMachineEnrollment(
+  onFailed: EnrollmentFailureHandler | undefined,
+): ManualMachineEnrollment {
+  const onFailedRef = useRef(onFailed);
+  useEffect(() => {
+    onFailedRef.current = onFailed;
+  });
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const createController = useRef<AbortController | null>(null);
+  const createKey = useRef<string | null>(null);
+  const pendingHostIds = useRef(new Set<string>());
+  const lifecycleGeneration = useRef(0);
+  const [command, setCommand] = useState<EnrollmentCommand | null>(null);
+  const [connectedHost, setConnectedHost] = useState<Host | null>(null);
+  useEffect(
+    () => () => {
+      lifecycleGeneration.current += 1;
+      createController.current?.abort();
+      createKey.current = null;
+      for (const hostId of pendingHostIds.current) {
+        void sdk.hosts.delete({ hostId }).catch(() => undefined);
+      }
+      pendingHostIds.current.clear();
+    },
+    [],
+  );
+  const createMachine = useMutation({
+    meta: { showErrorToast: false },
+    mutationFn: (options: { replaceLaunch: boolean }) =>
+      createManualMachine(
+        options.replaceLaunch,
+        { createController, createKey, pendingHostIds, lifecycleGeneration },
+        setCommand,
+      ),
+    onSuccess: (host: Host) => {
+      createKey.current = null;
+      setConnectedHost(host);
+    },
+    onError: (error) => {
+      if (!mountedRef.current || isAbortLikeError(error)) return;
+      onFailedRef.current?.(error);
+    },
+  });
+  const start = createMachine.mutate;
+  useEffect(() => {
+    start({ replaceLaunch: false });
+  }, [start]);
+
+  return {
+    command,
+    connectedHost,
+    errorMessage: createMachine.isError
+      ? getMutationErrorMessage({
+          error: createMachine.error,
+          fallbackMessage: "Couldn't prepare an enrollment command.",
+        })
+      : null,
+    retry: () => start({ replaceLaunch: false }),
+    regenerate: () => start({ replaceLaunch: true }),
+  };
+}
+
+export function ManualMachineSetup({
+  serverMachineName,
+  onOpenChange,
+  onEnrollmentFailed,
+}: {
+  serverMachineName: string | null;
+  onOpenChange: (open: boolean) => void;
+  onEnrollmentFailed?: EnrollmentFailureHandler | undefined;
+}) {
+  const enrollment = useManualMachineEnrollment(onEnrollmentFailed);
+  return (
+    <ManualMachineSetupView
+      command={enrollment.command}
+      connectedHost={enrollment.connectedHost}
+      serverMachineName={serverMachineName}
+      errorMessage={enrollment.errorMessage}
+      onRetry={enrollment.retry}
+      onRegenerate={enrollment.regenerate}
+      onOpenMachine={() => onOpenChange(false)}
+    />
+  );
+}
+
+export function AddMachineInline({
+  onEnrollmentFailed,
+}: {
+  onEnrollmentFailed?: EnrollmentFailureHandler;
+}) {
+  const enrollment = useManualMachineEnrollment(onEnrollmentFailed);
+  return (
+    <QuickMachineSetupView
+      command={enrollment.command}
+      connectedHost={enrollment.connectedHost}
+      errorMessage={enrollment.errorMessage}
+      onRetry={enrollment.retry}
+      onRegenerate={enrollment.regenerate}
+    />
+  );
+}
+
+export function QuickMachineSetupView({
+  command,
+  connectedHost,
+  errorMessage,
+  onRetry,
+  onRegenerate,
+}: {
+  command: EnrollmentCommand | null;
+  connectedHost: Host | null;
+  errorMessage: string | null;
+  onRetry: () => void;
+  onRegenerate: () => void;
+}) {
+  const [platform, setPlatform] = useState<MachineLaunchPlatform>("posix");
+  if (errorMessage !== null) {
+    return (
+      <div className="flex flex-col items-start gap-2 text-xs">
+        <p role="alert" className="text-destructive-text">
+          {errorMessage}
+        </p>
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          Try again
         </Button>
-        <a
-          href="https://github.com/get-bb/bb/blob/main/docs/multiple-devices.md"
-          target="_blank"
-          rel="noreferrer"
-          className="text-xs text-subtle-foreground underline underline-offset-2"
-        >
-          Other options
-        </a>
       </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3 text-xs text-muted-foreground">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <p className="text-foreground">On the other machine, run:</p>
+          <div
+            role="group"
+            aria-label="Machine operating system"
+            className="flex items-center gap-1"
+          >
+            {MACHINE_LAUNCH_PLATFORMS.map((option, index) => (
+              <span key={option.id} className="flex items-center gap-1">
+                {index > 0 ? <span aria-hidden="true">·</span> : null}
+                <button
+                  type="button"
+                  aria-pressed={platform === option.id}
+                  className={
+                    platform === option.id
+                      ? "rounded-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      : "rounded-sm underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  }
+                  onClick={() => setPlatform(option.id)}
+                >
+                  {option.shortLabel}
+                </button>
+              </span>
+            ))}
+          </div>
+        </div>
+        {command === null ? null : (
+          <QuickMachineCommand
+            key={command.value}
+            command={
+              platform === "windows" ? command.windowsValue : command.value
+            }
+            expiresAt={command.expiresAt}
+            unavailable={command.unavailable}
+            onRegenerate={onRegenerate}
+          />
+        )}
+      </div>
+      {connectedHost === null ? (
+        <PendingStatus>
+          {command === null
+            ? "Preparing a command…"
+            : "Waiting for it to connect…"}
+        </PendingStatus>
+      ) : (
+        <p role="status" className="flex items-center gap-1.5 text-foreground">
+          <Icon
+            name="CircleCheck"
+            aria-hidden
+            className="size-3.5 shrink-0 text-success"
+          />
+          {connectedHost.name} connected
+        </p>
+      )}
     </div>
   );
 }
 
-function AddMachineDialogContent({
-  onOpenChange,
-  serverUrl,
+function QuickMachineCommand({
+  command,
+  expiresAt,
+  unavailable,
+  onRegenerate,
 }: {
-  onOpenChange: (open: boolean) => void;
-  serverUrl: string | null;
+  command: string;
+  expiresAt: number;
+  unavailable: boolean;
+  onRegenerate: () => void;
 }) {
-  const hostsQuery = useHosts();
-  const mintJoinCode = useMutation({
-    meta: { showErrorToast: false },
-    mutationFn: async () => {
-      const [join, machine] = await Promise.all([
-        sdk.hosts.createJoinCode(),
-        createConnectMachineCode(),
-      ]);
-      return { join, machine };
-    },
-  });
-  const mint = mintJoinCode.mutate;
-  useEffect(() => {
-    mint();
-  }, [mint]);
+  const { copied, copy } = useClipboardCopy({ text: command });
+  const remaining = useCountdown(expiresAt);
+  const expired = remaining <= 0;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-start gap-2 rounded-md border border-border bg-background py-2 pl-3 pr-1.5">
+        <code className="min-w-0 flex-1 whitespace-pre-wrap break-all py-0.5 font-mono text-xs text-foreground">
+          {command}
+        </code>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-6 shrink-0"
+          aria-label={copied ? "Copied" : "Copy command"}
+          disabled={expired || unavailable}
+          onClick={() => void copy()}
+        >
+          <Icon
+            name={copied ? "Check" : "Copy"}
+            aria-hidden
+            className="size-3.5"
+          />
+        </Button>
+      </div>
+      {unavailable ? (
+        <p role="status">Command used</p>
+      ) : expired ? (
+        <p role="status" className="flex flex-wrap items-center gap-x-2">
+          Command expired
+          <InlineTextButton onClick={onRegenerate}>
+            Get a new command
+          </InlineTextButton>
+        </p>
+      ) : (
+        <p className="tabular-nums">Expires in {formatCountdown(remaining)}</p>
+      )}
+    </div>
+  );
+}
 
-  // Hosts known when the dialog opened. A connected host outside this set is
-  // the machine the user just paired.
-  const baselineHostIds = useRef<Set<string> | null>(null);
-  if (baselineHostIds.current === null && hostsQuery.data !== undefined) {
-    baselineHostIds.current = new Set(hostsQuery.data.map((host) => host.id));
-  }
-  const connectedNewHost: Host | null =
-    (baselineHostIds.current !== null
-      ? hostsQuery.data?.find(
-          (host) =>
-            host.status === "connected" &&
-            !baselineHostIds.current?.has(host.id),
-        )
-      : undefined) ?? null;
-
-  const joinCode = mintJoinCode.data?.join ?? null;
-  const machineCodeResult = mintJoinCode.data?.machine ?? null;
-  const machineCode =
-    machineCodeResult?.kind === "issued" ? machineCodeResult.code : null;
-  const expiresAt =
-    joinCode === null
-      ? null
-      : Math.min(joinCode.expiresAt, machineCode?.expiresAt ?? Infinity);
-  const localOnlyServerUrl =
-    serverUrl !== null && isLocalOnlyUrl(serverUrl) ? serverUrl : null;
-  // Connect cannot issue a machine code and the fallback URL cannot work:
-  // explain instead of showing a command that dials the wrong machine.
-  const unreachable =
-    (machineCodeResult?.kind === "unpaired" ||
-      machineCodeResult?.kind === "disabled") &&
-    localOnlyServerUrl !== null
-      ? { serverUrl: localOnlyServerUrl, reason: machineCodeResult.kind }
-      : null;
-  // Connect failed for a temporary reason and the fallback URL cannot work:
-  // offer a retry instead of a command that dials the wrong machine.
-  const connectUnavailable =
-    machineCodeResult?.kind === "unavailable" && localOnlyServerUrl !== null;
-  const showCommand =
-    joinCode !== null && unreachable === null && !connectUnavailable;
-
-  // Tick only while a command with an expiry is on screen.
-  const [now, setNow] = useState(() => Date.now());
-  const hasCountdown = showCommand && expiresAt !== null;
-  useEffect(() => {
-    if (!hasCountdown) return;
-    const interval = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(interval);
-  }, [hasCountdown]);
-  const remainingMs =
-    hasCountdown && expiresAt !== null ? expiresAt - now : null;
-  const expired = remainingMs !== null && remainingMs <= 0;
-  const command =
-    showCommand && joinCode !== null
-      ? pairingCommand(
-          joinCode.joinCode,
-          joinCode.hostId,
-          machineCode,
-          serverUrl,
-        )
-      : null;
-  const { copied, copy } = useClipboardCopy({ text: command ?? "" });
-
+export function ManualMachineSetupView({
+  command,
+  connectedHost,
+  serverMachineName,
+  errorMessage,
+  onRetry,
+  onRegenerate,
+  onOpenMachine,
+}: {
+  command: EnrollmentCommand | null;
+  connectedHost: Host | null;
+  serverMachineName: string | null;
+  errorMessage: string | null;
+  onRetry: () => void;
+  onRegenerate: () => void;
+  onOpenMachine: () => void;
+}) {
   return (
     <>
       <DialogHeader>
         <DialogTitle>Add a machine</DialogTitle>
-        <DialogDescription>
-          {unreachable !== null
-            ? "Pair a machine to run projects and threads on it."
-            : "Run this command on the machine you want to add. It installs bb and keeps the machine connected to this server."}
-         </DialogDescription>
-       </DialogHeader>
-       <div className="space-y-3">
-        {mintJoinCode.isError || connectUnavailable ? (
-          <div className="space-y-2">
-            <p className="text-sm text-destructive">
-              {connectUnavailable
-                ? "Remote access isn't ready yet."
-                : getMutationErrorMessage({
-                    error: mintJoinCode.error,
-                    fallbackMessage: "Couldn't create a join code.",
-                  })}
-            </p>
+        <DialogDescription
+          className={
+            errorMessage === null ? undefined : "text-destructive-text"
+          }
+        >
+          {errorMessage ??
+            "Run this command on the machine you want to add. It installs bb and keeps the machine connected to this server."}
+        </DialogDescription>
+      </DialogHeader>
+      {errorMessage === null ? null : (
+        <div className="flex justify-end">
+          <Button variant="outline" size="sm" onClick={onRetry}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {command === null ? null : (
+        <MachineLaunchCommand
+          key={command.value}
+          command={command.value}
+          windowsCommand={command.windowsValue}
+          expiresAt={command.expiresAt}
+          unavailable={command.unavailable}
+          onRegenerate={onRegenerate}
+        />
+      )}
+      {errorMessage === null ? (
+        <div className="flex items-center gap-2.5 rounded-md bg-muted/40 px-3 py-2.5">
+          {connectedHost === null ? (
+            <>
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                className="shrink-0 text-muted-foreground"
+                iconClassName="size-4"
+              />
+              <span role="status" className="text-sm text-muted-foreground">
+                {command === null
+                  ? "Preparing an enrollment command…"
+                  : "Waiting for the machine to connect…"}
+              </span>
+            </>
+          ) : (
+            <>
+              <MachineStatusDot connected />
+              <span
+                role="status"
+                className="min-w-0 flex-1 truncate text-sm text-foreground"
+              >
+                {connectedHost.name} connected
+              </span>
+              <Button
+                asChild
+                size="sm"
+                variant="ghost"
+                className="h-7 shrink-0 px-2 text-xs"
+              >
+                <Link
+                  to={getSettingsTargetPath({ machineId: connectedHost.id })}
+                  onClick={onOpenMachine}
+                >
+                  Open machine
+                  <Icon name="ArrowRight" />
+                </Link>
+              </Button>
+            </>
+          )}
+        </div>
+      ) : null}
+      {errorMessage === null ? (
+        <p className="text-xs text-subtle-foreground">
+          {serverMachineNotice(serverMachineName)}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+type MachineLaunchPlatform = "posix" | "windows";
+
+const MACHINE_LAUNCH_PLATFORMS: readonly {
+  id: MachineLaunchPlatform;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { id: "posix", label: "macOS or Linux", shortLabel: "Mac/Linux" },
+  { id: "windows", label: "Windows", shortLabel: "Windows" },
+];
+
+export function MachineLaunchCommand({
+  command,
+  windowsCommand,
+  expiresAt,
+  unavailable = false,
+  onRegenerate,
+}: {
+  command: string;
+  windowsCommand: string;
+  expiresAt: number;
+  unavailable?: boolean;
+  onRegenerate: () => void;
+}) {
+  const [platform, setPlatform] = useState<MachineLaunchPlatform>("posix");
+  const shownCommand = platform === "windows" ? windowsCommand : command;
+  const { copied, copy } = useClipboardCopy({ text: shownCommand });
+  const remaining = useCountdown(expiresAt);
+  const expired = remaining <= 0;
+  return (
+    <div className="overflow-hidden rounded-md border border-border bg-muted/30">
+      <div
+        role="group"
+        aria-label="Machine operating system"
+        className="flex items-center gap-1 border-b border-border px-2 py-1.5"
+      >
+        {MACHINE_LAUNCH_PLATFORMS.map((option) => (
+          <Button
+            key={option.id}
+            type="button"
+            size="sm"
+            variant={platform === option.id ? "secondary" : "ghost"}
+            aria-pressed={platform === option.id}
+            className="h-6 px-2 text-xs"
+            onClick={() => setPlatform(option.id)}
+          >
+            {option.label}
+          </Button>
+        ))}
+        {platform === "windows" ? (
+          <span className="ml-auto text-xs text-subtle-foreground">
+            Run in PowerShell
+          </span>
+        ) : null}
+      </div>
+      <pre className="overflow-x-auto whitespace-pre-wrap break-all p-3 font-mono text-xs text-foreground">
+        {shownCommand}
+      </pre>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-2">
+        {unavailable ? (
+          <span role="status" className="text-xs text-subtle-foreground">
+            Command used
+          </span>
+        ) : expired ? (
+          <>
+            <span role="status" className="text-xs text-subtle-foreground">
+              Command expired
+            </span>
             <Button
               type="button"
               size="sm"
-              variant="outline"
-              onClick={() => mintJoinCode.mutate()}
+              variant="ghost"
+              className="h-7 px-2 text-xs"
+              onClick={onRegenerate}
             >
-              Try again
+              Generate a new command
             </Button>
-          </div>
-        ) : unreachable !== null ? (
-          <UnreachableServerNotice
-            serverUrl={unreachable.serverUrl}
-            reason={unreachable.reason}
-          />
-        ) : command !== null ? (
-          <div
-            data-add-machine-command
-            className="overflow-hidden rounded-md border border-border bg-muted/30"
-          >
-            <pre className="overflow-x-auto whitespace-pre-wrap break-all p-3 font-mono text-xs text-foreground">
-              {command}
-            </pre>
-            <div className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-2">
-              {expired ? (
-                <>
-                  <span className="text-xs text-subtle-foreground">
-                    Code expired
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-7 px-2 text-xs"
-                    disabled={mintJoinCode.isPending}
-                    onClick={() => mintJoinCode.mutate()}
-                  >
-                    Generate a new code
-                  </Button>
-                </>
-              ) : remainingMs !== null ? (
-                <span className="text-xs tabular-nums text-subtle-foreground">
-                  Code expires in {formatCountdown(remainingMs)}
-                </span>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="ml-auto h-7 px-2.5 text-xs"
-                disabled={expired}
-                onClick={() => void copy()}
-              >
-                {copied ? "Copied" : "Copy"}
-              </Button>
-            </div>
-          </div>
+          </>
         ) : (
-          <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Icon name="Spinner" className="size-4 shrink-0 animate-spin" />
-            Creating a join code…
-          </p>
+          <span
+            role="status"
+            className="text-xs tabular-nums text-subtle-foreground"
+          >
+            Command expires in {formatCountdown(remaining)}
+          </span>
         )}
-        {unreachable !== null ? null : (
-          <div className="flex items-center gap-2.5 rounded-md bg-muted/40 px-3 py-2.5">
-            {connectedNewHost !== null ? (
-              <>
-                <MachineStatusDot connected />
-                <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                  {connectedNewHost.name} connected
-                </span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-7 shrink-0 px-2 text-xs"
-                  onClick={() => onOpenChange(false)}
-                >
-                  Set up a project on it →
-                </Button>
-              </>
-            ) : (
-              <>
-                <Icon
-                  name="Spinner"
-                  className="size-4 shrink-0 animate-spin text-muted-foreground"
-                />
-                <span className="text-sm text-muted-foreground">
-                  Waiting for the machine to connect…
-                </span>
-              </>
-            )}
-          </div>
-        )}
-      </div>
-      <DialogFooter>
         <Button
           type="button"
-          variant="ghost"
-          onClick={() => onOpenChange(false)}
+          size="sm"
+          variant="outline"
+          className="ml-auto h-7 px-2.5 text-xs"
+          disabled={expired || unavailable}
+          onClick={() => void copy()}
         >
-          Done
+          {copied ? "Copied" : "Copy"}
         </Button>
-      </DialogFooter>
-    </>
+      </div>
+    </div>
   );
 }

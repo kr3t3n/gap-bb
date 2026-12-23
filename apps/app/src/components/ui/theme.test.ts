@@ -3,33 +3,16 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-/**
- * Guards the relational structure of the neutral ramp. The whole light/dark
- * palette is derived from two anchors per mode (`--canvas`, `--ink`) by mixing
- * ink into the canvas; each token's mix percentage is its *contrast from the
- * canvas*. These tests fail if someone reintroduces a hand-set literal, inverts
- * a state relationship, or adds a token to only one mode — the regressions that
- * the flat token set used to hide.
- */
-
 const css = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "theme.css"),
   "utf8",
 );
-/** Declarations of the rule whose body contains `color-scheme: <scheme>;`. */
 function modeBlock(scheme: "light" | "dark", source = css): string {
   const at = source.indexOf(`color-scheme: ${scheme};`);
   if (at === -1) throw new Error(`no ${scheme} block in theme.css`);
   return source.slice(source.lastIndexOf("{", at) + 1, source.indexOf("}", at));
 }
 
-/**
- * token -> ink mix percentage, for tokens derived from the anchors. The base is
- * either the canvas (opaque steps, mixed in oklch) or `transparent` (translucent
- * interactive/overlay steps, mixed in oklab — see the guard below); over the
- * canvas both resolve to the same step, so the mix percentage is the comparable
- * "contrast from canvas" either way.
- */
 function rampSteps(block: string): Map<string, number> {
   const re =
     /--([a-z-]+):\s*color-mix\(in okl(?:ch|ab), var\(--ink\) ([\d.]+)%, (?:var\(--canvas\)|transparent)\);/g;
@@ -40,7 +23,6 @@ function rampSteps(block: string): Map<string, number> {
   return steps;
 }
 
-// Every neutral surface/line must be derived from the anchors, not hand-set.
 const REQUIRED_RAMP_TOKENS = [
   "secondary",
   "accent",
@@ -133,6 +115,36 @@ function contrastRatio(foreground: OklchColor, background: OklchColor): number {
 }
 
 describe("theme.css neutral ramp", () => {
+  it("keeps touch sidebar titles stable under hover and open action states", () => {
+    const mobileRules = css.slice(css.indexOf("@media (hover: none)"));
+
+    expect(mobileRules).toMatch(
+      /\.bb-sidebar-hover-actions-row:is\(:hover, :has\(:focus-visible\)\)\s+\.bb-sidebar-hover-actions-inset,\s+\.bb-sidebar-hover-actions-row:has\(\s+\.bb-sidebar-hover-actions\[data-sidebar-hover-actions-open="true"\]\s+\)\s+\.bb-sidebar-hover-actions-inset\s*\{\s*padding-right:\s*0;/,
+    );
+  });
+
+  it("brings hover-collapsed sidebar controls back into the row under the same states that reserve the actions inset", () => {
+    const activeRowStates = (target: string, declaration: string) => {
+      const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(
+        ([, selector, body]) =>
+          selector.includes(".bb-sidebar-hover-actions-row") &&
+          selector.includes(target) &&
+          body.includes(declaration),
+      );
+      expect(rule).toBeDefined();
+      return rule![1].replaceAll(target, "").replace(/\s+/g, " ").trim();
+    };
+
+    expect(
+      activeRowStates(
+        ".bb-sidebar-hover-actions-collapse",
+        "position: relative",
+      ),
+    ).toEqual(
+      activeRowStates(".bb-sidebar-hover-actions-inset", "padding-right: var("),
+    );
+  });
+
   it("backs selected sticky sidebar rows with an opaque sidebar layer", () => {
     const rule = css.match(
       /\[data-sidebar-sticky-tier\]\.bb-sidebar-selected-row\s*\{([^}]*)\}/s,
@@ -142,6 +154,73 @@ describe("theme.css neutral ramp", () => {
       "linear-gradient(var(--state-active), var(--state-active))",
     );
     expect(rule).toContain("linear-gradient(var(--sidebar), var(--sidebar))");
+  });
+
+  it("backs accent-tinted sticky sidebar rows with an opaque sidebar layer", () => {
+    const rule = css.match(
+      /\[data-sidebar-sticky-tier\]\.bb-sidebar-accent-row:is\([^{]+\)\s*\{([^}]*)\}/s,
+    )?.[1];
+
+    expect(rule).toContain(
+      "linear-gradient(var(--sidebar-accent), var(--sidebar-accent))",
+    );
+    expect(rule).toContain("linear-gradient(var(--sidebar), var(--sidebar))");
+  });
+
+  it("caps the scrollport strip above pinned sidebar rows", () => {
+    const rule = css
+      .replace(/\s+/g, " ")
+      .match(/\[data-sidebar-sticky-stack\]::before \{([^}]*)\}/)?.[1];
+
+    expect(rule).toContain("position: sticky");
+    expect(rule).toContain("top: 0");
+    expect(rule).toContain("background-color: var(--sidebar)");
+    expect(rule).toContain(
+      "height: var(--bb-sidebar-sticky-stack-padding-top)",
+    );
+    expect(rule).toContain(
+      "margin-top: calc(-1 * var(--bb-sidebar-sticky-stack-padding-top))",
+    );
+  });
+
+  it("keeps the scrollport cap below label controls but above project rows", () => {
+    const cap = Number(
+      css.match(
+        /\[data-sidebar-sticky-stack\]::before\s*\{[^}]*z-index:\s*(\d+)/,
+      )?.[1],
+    );
+    const tier = (name: string) =>
+      Number(
+        css.match(
+          new RegExp(
+            `\\[data-sidebar-sticky-tier="${name}"\\]\\s*\\{[^}]*--bb-sidebar-sticky-tier-z-index:\\s*(\\d+)`,
+          ),
+        )?.[1],
+      );
+
+    expect(cap).toBeLessThan(tier("label"));
+    expect(cap).toBeGreaterThan(tier("project"));
+  });
+
+  it("collapses the label slot when a section header is not sticky", () => {
+    const compact = css.replace(/\s+/g, " ");
+    const declarations = (selector: string): string | undefined =>
+      compact.match(new RegExp(`${selector} \\{([^}]*)\\}`))?.[1];
+
+    expect(
+      declarations(
+        '\\[data-sidebar-sticky-stack\\] \\[data-sidebar-sticky-header="false"\\]',
+      ),
+    ).toContain(
+      "--bb-sidebar-sticky-project-top: var(--bb-sidebar-sticky-stack-padding-top)",
+    );
+    expect(
+      declarations(
+        "\\[data-sidebar-sticky-stack\\] \\[data-sidebar-sticky-section\\]",
+      ),
+    ).toContain(
+      "--bb-sidebar-sticky-parent-base-top: var(--bb-sidebar-sticky-project-top)",
+    );
   });
 
   it("resolves the open-in-split thread tint to an opaque sidebar color", () => {
@@ -162,12 +241,6 @@ describe("theme.css neutral ramp", () => {
     expect(
       stickyRule?.match(/var\(--bb-sidebar-open-in-split-background\)/g),
     ).toHaveLength(2);
-
-    const interactiveRule = css.match(
-      /\[data-sidebar-sticky-tier\]\.bb-sidebar-open-in-split-row:is\([^{]+\)\s*\{([^}]*)\}/s,
-    )?.[1];
-    expect(interactiveRule).toContain("background-image: linear-gradient(");
-    expect(interactiveRule?.match(/var\(--sidebar-accent\)/g)).toHaveLength(2);
   });
 
   for (const mode of MODES) {
@@ -201,10 +274,6 @@ describe("theme.css neutral ramp", () => {
       });
 
       it("keeps card and popover flush with the background", () => {
-        // Elevation is conveyed by border + shadow, not a surface tint, so card
-        // and popover share the page's canvas value instead of sitting on the
-        // lift ramp. Guards against anyone reintroducing a fill tint (the change
-        // that silently broke sticky overlay headers).
         expect(steps.has("card")).toBe(false);
         expect(steps.has("popover")).toBe(false);
         expect(block).toMatch(/--card:\s*var\(--canvas\);/);
@@ -224,11 +293,6 @@ describe("theme.css neutral ramp", () => {
       });
 
       it("keeps the sidebar a quiet chrome lift below the fills", () => {
-        // Sidebar is chrome adjacent to the page, so it should be the faintest
-        // lift — below the secondary/accent fills — and never compete with
-        // content surfaces. This must hold in light and dark (the lift used to
-        // invert between modes). Cards are now flush with the page, so the floor
-        // this is measured against is the lowest fill rather than the card.
         expect(step("sidebar")).toBeLessThan(step("secondary"));
       });
     });
@@ -241,15 +305,6 @@ describe("theme.css neutral ramp", () => {
   });
 
   it("derives translucent (transparent-mixed) tokens in oklab, not oklch", () => {
-    // Mixing a color with `transparent` in a *polar* space (oklch) drops the
-    // result hue to `none`, which renders as hue 0 (red). The chroma survives,
-    // so any palette whose canvas/ink/primary isn't pure gray got a pink-tinted
-    // header (--surface-scrim), hover, and selection — the default palette only
-    // escaped because its anchors are chroma-0. Rectangular spaces (oklab) carry
-    // the hue through, so translucency must mix in oklab. Opaque color->canvas
-    // mixes can stay oklch. This guard keeps every future palette correct by
-    // construction, since palettes only set opaque anchors and never touch these
-    // derived tokens.
     const offenders = [
       ...css.matchAll(/color-mix\(\s*in oklch\b[^;]*?\btransparent\b/g),
     ].map((match) => match[0].replace(/\s+/g, " "));
@@ -295,6 +350,15 @@ describe("theme.css Cadence text tokens", () => {
   }
 });
 
+describe("theme.css terminal font token", () => {
+  it("provides the existing terminal font stack as the default", () => {
+    const fontFamily = variableValue(modeBlock("light"), "font-terminal");
+
+    expect(fontFamily).toContain('"JetBrainsMono Nerd Font Mono"');
+    expect(fontFamily).toContain('"Courier New", monospace');
+  });
+});
+
 describe("theme.css semantic update surfaces", () => {
   it("registers the attention surface utility with Tailwind", () => {
     expect(css).toMatch(
@@ -321,11 +385,7 @@ describe("theme.css desktop portal hit testing", () => {
   });
 });
 
-// The sidebar resize drag rewrites --sidebar-width every frame. Registered
-// non-inherited, the change restyles only the elements it is set on; inherited,
-// it restyles their whole subtrees (AppLayout.sidebar-resize.test.tsx covers
-// where it is set).
-describe("theme.css sidebar width registration", () => {
+describe("theme.css resize width registration", () => {
   it("registers --sidebar-width as a non-inherited length", () => {
     const rule = css.match(/@property --sidebar-width\s*\{([^}]*)\}/)?.[1];
 
@@ -334,44 +394,15 @@ describe("theme.css sidebar width registration", () => {
     expect(rule).toMatch(/inherits:\s*false;/);
     expect(rule).toMatch(/initial-value:\s*\d+px;/);
   });
-});
 
-// Paint-cost guards for iOS/WebKit: the shimmer sweep and the scroll-anchor
-// exclusion must not restyle or repaint more of the timeline than they need.
-describe("theme.css shimmer and scroll-anchor paint scope", () => {
-  function ruleBody(selector: string, source = css): string {
-    const at = source.indexOf(`${selector} {`);
-    if (at === -1) throw new Error(`no ${selector} rule in theme.css`);
-    return source.slice(at, source.indexOf("}", at));
-  }
-
-  it("promotes shimmering elements to their own layer only while active", () => {
-    // `.animate-shine` is only present on active rows, so the layer exists
-    // only while the sweep runs.
-    expect(ruleBody("  .animate-shine")).toMatch(/will-change:\s*transform;/);
-    expect(ruleBody("  .animate-shine-icon")).toMatch(
-      /will-change:\s*transform;/,
-    );
-  });
-
-  it("pauses the sweep and releases the layer under inert or aria-hidden hosts", () => {
+  it("registers --secondary-swipe-width as non-inherited, keeping its var() fallback", () => {
     const rule = css.match(
-      /\[inert\] \.animate-shine,\s*\[inert\] \.animate-shine-icon,\s*\[aria-hidden="true"\] \.animate-shine,\s*\[aria-hidden="true"\] \.animate-shine-icon \{([^}]*)\}/,
+      /@property --secondary-swipe-width\s*\{([^}]*)\}/,
     )?.[1];
-    expect(rule).toBeDefined();
-    expect(rule).toMatch(/animation-play-state:\s*paused;/);
-    expect(rule).toMatch(/will-change:\s*auto;/);
-  });
 
-  it("excludes the bottom-anchored wrapper without a universal descendant rule", () => {
-    // `.scroll-bottom-anchor-content *` would restyle every timeline node on
-    // each bottom attach/detach; the wrapper alone excludes its subtree.
-    expect(css).not.toMatch(/\.scroll-bottom-anchor-content\s*\*/);
-    expect(ruleBody(".scroll-bottom-anchor-content")).toMatch(
-      /overflow-anchor:\s*none;/,
-    );
-    expect(ruleBody(".scroll-bottom-anchor")).toMatch(
-      /overflow-anchor:\s*auto;/,
-    );
+    expect(rule).toBeDefined();
+    expect(rule).toMatch(/syntax:\s*"\*";/);
+    expect(rule).toMatch(/inherits:\s*false;/);
+    expect(rule).not.toMatch(/initial-value/);
   });
 });

@@ -1,3 +1,4 @@
+import { forkThreadRequestSchema } from "@bb/server-contract";
 import { describe, expect, it, vi } from "vitest";
 import {
   collectLogLines,
@@ -15,34 +16,28 @@ describe("bb thread fork command output", () => {
   const register: CommandRegistrar = (program) =>
     registerThreadCommands(program, () => "http://server");
 
-  it("creates an idle isolated fork by default", async () => {
-    const thread = fixtures.makeThread({
-      id: "thread-fork-idle",
-      originKind: "fork",
-      projectId: "proj-1",
-      providerId: "codex",
-      sourceThreadId: "thread-source",
-      status: "starting",
+  it("rejects explicitly empty lifecycle ownership instead of creating an independent thread", async () => {
+    const post = vi.fn(async ({ json }: { json: unknown }) => {
+      forkThreadRequestSchema.parse(json);
+      return fixtures.makeThread({
+        id: "unexpected-independent-thread",
+        projectId: "proj-1",
+        providerId: "codex",
+      });
     });
-    const post = vi.fn(async () => thread);
     stubServerApi({ "v1.threads.fork.$post": post });
-
-    await runCommand(["thread", "fork", "thread-source"], register);
-
+    await expect(
+      runCommand(
+        ["thread", "fork", "thread-source", "--lifecycle-owner-thread", ""],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
     expect(post).toHaveBeenCalledWith({
-      json: {
-        sourceThreadId: "thread-source",
-        origin: "cli",
-        workspace: "isolated",
-        visibility: "visible",
-      },
+      json: expect.objectContaining({ lifecycleOwnerThreadId: "" }),
     });
-    expect(collectLogLines(vi.mocked(console.log))).toContain(
-      "Thread forked: thread-fork-idle",
-    );
   });
 
-  it("forwards input, seed, fork point, permissions, visibility, and workspace", async () => {
+  it("forwards input, seed, fork point, permissions, visibility, and environment", async () => {
     const thread = fixtures.makeThread({
       id: "thread-fork-input",
       originKind: "fork",
@@ -69,8 +64,8 @@ describe("bb thread fork command output", () => {
         "accept-edits",
         "--visibility",
         "hidden",
-        "--workspace",
-        "reuse",
+        "--environment",
+        "env-fork",
       ],
       register,
     );
@@ -91,11 +86,105 @@ describe("bb thread fork command output", () => {
         origin: "cli",
         permissionMode: "accept-edits",
         visibility: "hidden",
-        workspace: "reuse",
+        environment: { type: "reuse", environmentId: "env-fork" },
       }),
     });
     expect(collectLogLines(vi.mocked(console.log))).toContain(
       "Visibility: hidden",
     );
+  });
+
+  it("forks with attachment tokens alone without adding text or looking up the source project", async () => {
+    const post = vi.fn(async () =>
+      fixtures.makeThread({
+        id: "thread-fork",
+        projectId: "proj-1",
+        providerId: "codex",
+        sourceThreadId: "thread-source",
+      }),
+    );
+    stubServerApi({ "v1.threads.fork.$post": post });
+
+    await runCommand(
+      [
+        "thread",
+        "fork",
+        "thread-source",
+        "--image",
+        "before.png",
+        "--file",
+        "notes.txt",
+        "--image",
+        "after.png",
+      ],
+      register,
+    );
+
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledExactlyOnceWith({
+      json: expect.objectContaining({
+        input: [
+          { type: "localFile", path: "notes.txt" },
+          { type: "localImage", path: "before.png" },
+          { type: "localImage", path: "after.png" },
+        ],
+      }),
+    });
+  });
+
+  it("creates a worktree on the source host when no host is explicit", async () => {
+    const source = fixtures.makeThread({
+      id: "thread-source",
+      environmentId: "env-source",
+      projectId: "proj-1",
+      providerId: "codex",
+    });
+    const sourceEnvironment = fixtures.makeEnvironment({
+      id: "env-source",
+      hostId: "host-source",
+      projectId: "proj-1",
+    });
+    const thread = fixtures.makeThread({
+      id: "thread-fork-worktree",
+      originKind: "fork",
+      projectId: "proj-1",
+      providerId: "codex",
+      sourceThreadId: source.id,
+    });
+    const post = vi.fn(async () => thread);
+    stubServerApi({
+      "v1.threads.:id.$get": vi.fn(async () => source),
+      "v1.environments.:id.$get": vi.fn(async () => sourceEnvironment),
+      "v1.threads.fork.$post": post,
+    });
+
+    await runCommand(
+      [
+        "thread",
+        "fork",
+        source.id,
+        "--new-environment",
+        "worktree",
+        "--base-branch",
+        "origin/release",
+      ],
+      register,
+    );
+
+    expect(post).toHaveBeenCalledWith({
+      json: {
+        sourceThreadId: source.id,
+        origin: "cli",
+        visibility: "visible",
+        environment: {
+          type: "host",
+          hostId: "host-source",
+          workspace: {
+            type: "managed-worktree",
+            baseBranch: { kind: "named", name: "origin/release" },
+          },
+        },
+      },
+    });
   });
 });

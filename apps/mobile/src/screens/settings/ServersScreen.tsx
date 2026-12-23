@@ -1,38 +1,40 @@
 import { Stack, useRouter } from "expo-router";
 import { useState } from "react";
-import { Pressable, View } from "react-native";
+import { View } from "react-native";
+import { useTheme } from "@/theme/ThemeProvider";
 import { useProfiles } from "@/app-shell";
 import { describeError } from "@/lib/describe-error";
+import { haptic } from "@/lib/haptics";
 import type { ServerProfile } from "@/lib/profiles";
-import { useTheme } from "@/theme";
 import {
   ActionSheet,
-  Button,
-  EmptyStatePanel,
+  confirmDestructive,
+  GroupedRow,
   Icon,
-  ListRow,
-  Pill,
-  Text,
   toast,
   useSheet,
+  type ActionSheetAction,
 } from "@/ui";
-import { connectEnrollHref } from "../shell/hrefs";
-import { Screen } from "../shell/Screen";
+import { addServerHref, connectEnrollHref } from "../shell/hrefs";
+import { GroupedScreen } from "./GroupedScreen";
+import {
+  HeaderIconButton,
+  ICON_ROW_SEPARATOR_INSET,
+  SettingsSection,
+} from "./SettingsRows";
 
-/** Saved servers: tap to switch, long-press for actions, "+" to add. */
+const IS_IOS = process.env.EXPO_OS === "ios";
+
 export function ServersScreen() {
   const router = useRouter();
   const { tokens } = useTheme();
   const { profiles, activeProfile, setActiveProfile, removeProfile } =
     useProfiles();
   const menu = useSheet();
-  const confirmRemove = useSheet();
+  const [confirmingRemoval, setConfirmingRemoval] = useState(false);
   const [target, setTarget] = useState<ServerProfile | null>(null);
 
-  const openMenu = (profile: ServerProfile) => {
-    setTarget(profile);
-    menu.present();
-  };
+  const addServer = () => router.push("/settings/servers/add");
 
   const activate = (profile: ServerProfile) => {
     if (profile.id === activeProfile?.id) return;
@@ -53,140 +55,186 @@ export function ServersScreen() {
       });
   };
 
+  const confirmRemove = (profile: ServerProfile) =>
+    confirmDestructive({
+      title: `Remove ${profile.label}?`,
+      message:
+        profile.mode === "connect"
+          ? "The app forgets this server and its device credential. The phone stays listed under Devices in the getbb.app dashboard until you remove it there."
+          : "The app forgets this server. Nothing on the server changes.",
+      actionLabel: "Remove",
+      onConfirm: () => remove(profile),
+    });
+
+  const actionsFor = (profile: ServerProfile): ActionSheetAction[] => [
+    ...(IS_IOS || profile.id !== activeProfile?.id
+      ? [
+          {
+            key: "activate",
+            label: "Use this server",
+            icon: "Check" as const,
+            disabled: profile.id === activeProfile?.id,
+            onPress: () => activate(profile),
+          },
+        ]
+      : []),
+    {
+      key: "reauth",
+      label: "Sign in again",
+      icon: "Lock" as const,
+      onPress: () => {
+        router.push(
+          profile.mode === "connect"
+            ? connectEnrollHref({ profileId: profile.id })
+            : addServerHref({ profileId: profile.id }),
+        );
+      },
+    },
+    {
+      key: "remove",
+      label: "Remove",
+      icon: "Trash2",
+      destructive: true,
+      dismissOnPress: IS_IOS,
+      onPress: () => {
+        if (IS_IOS) confirmRemove(profile);
+        else setConfirmingRemoval(true);
+      },
+    },
+  ];
+
+  const openMenu = (profile: ServerProfile) => {
+    haptic("impact-heavy");
+    setTarget(profile);
+    menu.present();
+  };
+
   return (
     <>
-      <Stack.Screen
-        options={{
-          headerRight: () => (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Add server"
-              hitSlop={8}
-              onPress={() => router.push("/settings/servers/add")}
-              testID="servers-add"
-            >
-              <Icon name="Plus" size={22} color={tokens.foreground} />
-            </Pressable>
-          ),
-        }}
-      />
-      <Screen testID="servers-screen">
+      {IS_IOS ? (
+        <Stack.Toolbar placement="right">
+          <Stack.Toolbar.Button
+            icon="plus"
+            accessibilityLabel="Add server"
+            onPress={addServer}
+          />
+        </Stack.Toolbar>
+      ) : (
+        <Stack.Screen
+          options={{
+            headerRight: () => (
+              <HeaderIconButton
+                icon="Plus"
+                accessibilityLabel="Add server"
+                onPress={addServer}
+                testID="servers-add"
+              />
+            ),
+          }}
+        />
+      )}
+      <GroupedScreen testID="servers-screen">
         {profiles.length === 0 ? (
-          <View className="gap-3">
-            <EmptyStatePanel>No servers saved yet.</EmptyStatePanel>
-            <Button
-              icon="Plus"
-              onPress={() => router.push("/settings/servers/add")}
-            >
-              Add server
-            </Button>
-          </View>
+          <SettingsSection footnote="No servers saved yet. Pair through getbb.app or enter a direct URL.">
+            <GroupedRow
+              title="Add server"
+              leading="Plus"
+              leadingTone="primary"
+              onPress={addServer}
+            />
+          </SettingsSection>
         ) : (
-          <View className="overflow-hidden rounded-lg border border-border bg-card">
+          <SettingsSection
+            title="Saved servers"
+            separatorInset={ICON_ROW_SEPARATOR_INSET}
+            footnote={
+              IS_IOS
+                ? "Tap a server to make it active."
+                : "Tap a server to make it active. Long-press for more."
+            }
+          >
             {profiles.map((profile) => (
-              <ListRow
+              <GroupedRow
                 key={profile.id}
                 title={profile.label}
                 subtitle={
-                  profile.mode === "connect"
-                    ? `@${profile.handle} · ${profile.serverUrl}`
+                  IS_IOS
+                    ? profile.mode === "connect"
+                      ? `@${profile.handle} · ${profile.serverUrl}`
+                      : profile.serverUrl
                     : profile.serverUrl
+                        .replace(/^https?:\/\//, "")
+                        .replace(/\/$/, "")
                 }
                 leading={profile.mode === "connect" ? "Globe" : "Laptop"}
+                value={
+                  IS_IOS
+                    ? profile.mode === "connect"
+                      ? "bb connect"
+                      : "Direct"
+                    : undefined
+                }
                 selected={profile.id === activeProfile?.id}
+                accessibilityLabel={`${profile.label}, ${profile.mode === "connect" ? "bb connect" : "Direct"}, ${profile.serverUrl}`}
                 trailing={
-                  <View className="flex-row items-center gap-2">
-                    <Pill
-                      variant={
-                        profile.mode === "connect" ? "emphasis" : "outline"
-                      }
-                      size="sm"
-                    >
-                      {profile.mode === "connect" ? "bb connect" : "direct"}
-                    </Pill>
-                    {profile.id === activeProfile?.id ? (
-                      <Icon name="Check" size={18} color={tokens.foreground} />
-                    ) : (
-                      <Icon
-                        name="MoreHorizontal"
-                        size={18}
-                        color={tokens.subtleForeground}
-                      />
-                    )}
-                  </View>
+                  IS_IOS ? (
+                    profile.id === activeProfile?.id ? (
+                      "checkmark"
+                    ) : undefined
+                  ) : (
+                    <View className="h-6 w-6 items-center justify-center">
+                      {profile.id === activeProfile?.id ? (
+                        <Icon
+                          name="CircleCheckFilled"
+                          size={20}
+                          color={tokens.success}
+                        />
+                      ) : null}
+                    </View>
+                  )
                 }
                 onPress={() => activate(profile)}
                 onLongPress={() => openMenu(profile)}
                 testID={`server-row-${profile.id}`}
               />
             ))}
-          </View>
+          </SettingsSection>
         )}
-        <Text variant="caption">
-          Tap a server to make it active. Long-press for more.
-        </Text>
-      </Screen>
+      </GroupedScreen>
 
       <ActionSheet
         controller={menu}
-        title={target?.label}
-        message={target?.serverUrl}
-        actions={[
-          {
-            key: "activate",
-            label: "Use this server",
-            icon: "Check",
-            disabled: target?.id === activeProfile?.id,
-            onPress: () => {
-              if (target) activate(target);
-            },
-          },
-          ...(target?.mode === "connect"
-            ? [
-                {
-                  key: "reauth",
-                  label: "Sign in again",
-                  icon: "Lock" as const,
-                  onPress: () => {
-                    if (target) {
-                      router.push(connectEnrollHref({ profileId: target.id }));
-                    }
-                  },
-                },
-              ]
-            : []),
-          {
-            key: "remove",
-            label: "Remove",
-            icon: "Trash2",
-            destructive: true,
-            onPress: () => {
-              // Present after the menu has started dismissing so the two
-              // sheets do not fight over the modal host.
-              setTimeout(() => confirmRemove.present(), 250);
-            },
-          },
-        ]}
-      />
-      <ActionSheet
-        controller={confirmRemove}
-        title={target ? `Remove ${target.label}?` : "Remove server?"}
-        message={
-          target?.mode === "connect"
-            ? "The app forgets this server and its device credential. The phone stays listed under Machines in the getbb.app dashboard until you revoke it there."
-            : "The app forgets this server. Nothing on the server changes."
+        cancelLabel={IS_IOS || confirmingRemoval ? "Cancel" : null}
+        status={
+          !IS_IOS && !confirmingRemoval && target?.id === activeProfile?.id
+            ? "Current"
+            : undefined
         }
-        actions={[
-          {
-            key: "confirm",
-            label: "Remove",
-            icon: "Trash2",
-            destructive: true,
-            onPress: () => {
-              if (target) remove(target);
-            },
-          },
-        ]}
+        presentation={confirmingRemoval ? "prompt" : "menu"}
+        title={confirmingRemoval ? `Remove ${target?.label}?` : target?.label}
+        message={
+          confirmingRemoval
+            ? target?.mode === "connect"
+              ? "This removes the server and its device credential from this phone. Remove the phone separately in getbb.app → Devices."
+              : "This removes the server from this phone. Nothing on the server changes."
+            : target?.serverUrl
+        }
+        actions={
+          target
+            ? confirmingRemoval
+              ? [
+                  {
+                    key: "confirm-remove",
+                    label: "Remove server",
+                    icon: "Trash2",
+                    destructive: true,
+                    onPress: () => remove(target),
+                  },
+                ]
+              : actionsFor(target)
+            : []
+        }
+        onDismiss={() => setConfirmingRemoval(false)}
       />
     </>
   );

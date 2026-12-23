@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { readFileSync } from "node:fs";
 import {
   access,
@@ -24,15 +25,32 @@ import {
   it,
 } from "vitest";
 import { PLUGIN_SDK_VERSION } from "@bb/domain";
+import { omitNpmScriptPolicyEnv } from "@bb/process-utils";
 import { scaffoldPlugin } from "../src/plugin-scaffold.js";
 
 const execFileAsync = promisify(execFile);
+const npmCommand =
+  process.platform === "win32"
+    ? {
+        file: process.execPath,
+        args: [
+          join(
+            dirname(process.execPath),
+            "node_modules",
+            "npm",
+            "bin",
+            "npm-cli.js",
+          ),
+        ],
+      }
+    : { file: "npm", args: [] };
 const pluginSdkRoot = resolve(process.cwd(), "../plugin-sdk");
 const dependencyRequire = createRequire(join(pluginSdkRoot, "package.json"));
 
 const EXTERNAL_DEPENDENCIES = [
   "@hugeicons/core-free-icons",
   "@hugeicons/react",
+  "@radix-ui/react-checkbox",
   "@radix-ui/react-dialog",
   "@radix-ui/react-slot",
   "@testing-library/react",
@@ -49,33 +67,173 @@ const EXTERNAL_DEPENDENCIES = [
   "react",
   "react-dom",
   "tailwind-merge",
+  "valibot",
   "vaul",
   "vitest",
   "zod",
 ] as const;
 
-const BACKEND_TEST = `
+function backendTest(next = false) {
+  return `
 import { describe, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import plugin from "./server";
+${
+  next
+    ? `import entry from "./server";
+import { testFactory } from "@get-bb/plugin-sdk/next";
+const plugin=testFactory(entry);`
+    : 'import plugin from "./server";'
+}
 
 describe("scaffold backend", () => {
   it("loads, inspects, and atomically reloads through the packed harness", async () => {
-    const host = createFakePluginHost({ pluginId: "external-backend" });
+    const host = createFakePluginHost({ pluginId: "${next ? "external-next" : "external-backend"}" });
     await plugin(host.bb);
-    await expect(host.harness.behavior.callRpc("greeting")).resolves.toEqual({
-      greeting: "hello",
-      loadCount: 1,
+    await expect(host.harness.behavior.callRpc("todos_list")).resolves.toEqual({
+      todos: [],
     });
-    expect(host.harness.inspection.registrations.rpcMethods).toEqual(["greeting"]);
+    await expect(host.harness.behavior.callRpc("todos_add", { title: "   " })).rejects.toMatchObject({code:"invalid_input"});
+    const added = await host.harness.behavior.callRpc("todos_add", {
+      title: "  Ship it  ",
+    });
+    expect(added).toMatchObject({ title: "Ship it", done: false });
+    expect(host.harness.inspection.registrations.rpcMethods).toEqual([
+      "todos_list",
+      "todos_add",
+      "todos_set_done",
+      "todos_remove",
+    ]);
 
+    // The todo store lives in bb.storage.kv, so it survives a reload.
     const next = await host.harness.lifecycle.reload(plugin);
-    await expect(next.harness.behavior.callRpc("greeting")).resolves.toEqual({
-      greeting: "hello",
-      loadCount: 2,
+    await expect(next.harness.behavior.callRpc("todos_list")).resolves.toEqual({
+      todos: [added],
     });
     await next.harness.lifecycle.dispose();
   });
+});
+`;
+}
+
+const DECLARED_SERVICE_TEST = `
+import { it, expect, expectTypeOf, vi } from "vitest";
+import * as v from "valibot";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { loadPluginApp } from "@get-bb/plugin-sdk/testing/app";
+import {
+  defineService, state, observable, local, definePlugin, testFactory, type Observable, type StreamSnapshot,
+  type ServiceInstance,
+} from "@get-bb/plugin-sdk/next";
+
+const counter = defineService("counter:items", {
+  current: state({ input: v.null(), output: v.number() }),
+  increment: local<() => Promise<number>>(),
+}, { discoverable: true });
+
+it("uses the public declaration on both sides without publishing local methods", async () => {
+  const host = createFakePluginHost({ pluginId: "counter" });
+  try {
+    await testFactory(definePlugin({
+      apply(ctx) {
+        const current = observable(3);
+        ctx.provide(counter, {
+          current,
+          async increment() {
+            current.set(current.getSnapshot() + 1);
+            return current.getSnapshot();
+          },
+        });
+      },
+    }))(host.bb);
+    expect(host.harness.inspection.registrations.rpcMethods).toEqual(["items.current"]);
+    expect(host.harness.registrations.experimental_publishedRpcMethods).toMatchObject([
+      { method: "items.current", inputSchema: { type: "null" }, outputSchema: { type: "number" } },
+    ]);
+    let client: Observable<StreamSnapshot<number>> | undefined;
+    await loadPluginApp(definePlugin({
+      runtime: "app", inject: [counter],
+      apply(ctx) {
+        expectTypeOf(ctx.items).not.toHaveProperty("increment");
+        const current = ctx.items.current();
+        client = current;
+        expectTypeOf(current).toEqualTypeOf<Observable<StreamSnapshot<number>>>();
+        const model = defineService<{current: typeof current}>("test-plugin:counter");
+        ctx.provide(model,{current});
+        expectTypeOf(ctx.service(model).getSnapshot()).toEqualTypeOf<{current:typeof current}|undefined>();
+      },
+    }), { remote: {
+      signal: new AbortController().signal,
+      call: (id, method, input) => {
+        expect(id).toBe("counter");
+        return host.harness.behavior.callRpc(method, input);
+      },
+    }});
+    const stop = client?.subscribe(() => {});
+    await vi.waitFor(() => expect(client?.getSnapshot()).toEqual({status: "ready", data: 3}));
+    stop?.();
+    const consumer = definePlugin({
+      inject: { counter },
+      apply(ctx) {
+        expectTypeOf(ctx.counter).toEqualTypeOf<ServiceInstance<typeof counter>>();
+        expectTypeOf(ctx.remote.connect(counter).current).returns.toEqualTypeOf<Promise<number>>();
+      },
+    });
+    expect(consumer.inject).toEqual({counter: "counter:items"});
+  } finally {
+    await host.harness.dispose();
+  }
+});
+`;
+
+const NEXT_FRONTEND_TEST = `
+// @vitest-environment jsdom
+import { act, fireEvent } from "@testing-library/react";
+import { expect, it } from "vitest";
+import { testFactory } from "@get-bb/plugin-sdk/next";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import server from "./server";
+
+it("synchronizes declared services and React slots through the packed SDK", async () => {
+  const pluginId = "external-next";
+  const host = createFakePluginHost({ pluginId });
+  const controller = new AbortController();
+  try {
+    await testFactory(server)(host.bb);
+    const app = await loadPluginApp(() => import("./app"), {
+      pluginId,
+      remote: {
+        signal: controller.signal,
+        call(id, method, input) {
+          expect(id).toBe(pluginId);
+          return host.harness.callRpc(method, input);
+        },
+        onInvalidate(_id, listener) {
+          return host.harness.experimental_onRpcInvalidation(() =>
+            queueMicrotask(() => listener(host.harness.experimental_rpcInvalidations.at(-1) ?? null)),
+          );
+        },
+      },
+    });
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "" });
+    await slot.findByText(/Nothing to do/);
+    await act(async () => { await host.harness.runCli(["add", "Ship it"]); });
+    await slot.findByText("Ship it");
+    fireEvent.change(slot.getByLabelText("New todo"), {target: {value: "Write docs"}});
+    fireEvent.click(slot.getByText("Add"));
+    await slot.findByText("Write docs");
+    fireEvent.click(slot.getByLabelText('Mark "Write docs" done'));
+    await slot.findByText("1 of 2 done");
+    fireEvent.click(slot.getByLabelText('Remove "Write docs"'));
+    await slot.findByText("0 of 1 done");
+    await expect(host.harness.callRpc("todos_list")).resolves.toMatchObject({
+      todos: [{ title: "Ship it" }],
+    });
+    slot.lifecycle.unmount();
+  } finally {
+    controller.abort();
+    await host.harness.dispose();
+  }
 });
 `;
 
@@ -86,20 +244,43 @@ import { describe, expect, it } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 
 describe("scaffold frontend", () => {
-  it("loads and renders a slot through the packed harness", async () => {
+  it("loads and renders the Example todos page through the packed harness", async () => {
     const app = await loadPluginApp(() => import("./app"));
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    let todos = [{ id: "a1", title: "Ship it", done: false, createdAt }];
     const slot = renderSlot(
-      app.homepageSections[0]!,
-      { projectId: "proj_external" },
+      app.navPanels[0]!,
+      { subPath: "" },
       {
         context: { projectId: "proj_external", threadId: null },
-        rpc: { greeting: () => ({ greeting: "external", loadCount: 3 }) },
+        rpc: {
+          todos_list: () => ({ todos }),
+          todos_add: (input: unknown) => {
+            const { title } = input as { title: string };
+            const todo = { id: "b2", title, done: false, createdAt };
+            todos = [...todos, todo];
+            return todo;
+          },
+        },
       },
     );
+    await slot.findByText("Ship it");
 
-    fireEvent.click(slot.getByText("Say hello"));
-    await slot.findByText("external (#3)");
-    expect(slot.inspection.rpcCalls).toEqual([{ method: "greeting", input: null }]);
+    fireEvent.change(slot.getByLabelText("New todo"), {
+      target: { value: "Write docs" },
+    });
+    fireEvent.click(slot.getByText("Add"));
+    await slot.findByText("Write docs");
+    expect(slot.inspection.rpcCalls.map((call) => call.method)).toEqual([
+      "todos_list",
+      "todos_add",
+      "todos_list",
+    ]);
+
+    // A server-side write (bb <id> remove …) reaches the page as a signal.
+    todos = [];
+    await slot.behavior.emitRealtime("todos-changed", { count: 0 });
+    await slot.findByText(/Nothing to do/);
     slot.lifecycle.unmount();
   });
 });
@@ -132,6 +313,8 @@ async function verifyFullSdk(bb: BbPluginApi) {
     prompt: "Verify the portable SDK contract",
   });
   const threadId: string = thread.id;
+  const {plugins}=await bb.sdk.plugins.list();
+  const missing: string[] | undefined=plugins[0]?.context?.missing;
 
   const file = await bb.sdk.files.read({ path: "/tmp/fixture.txt" });
   const sha256: string = file.sha256;
@@ -147,13 +330,13 @@ async function verifyFullSdk(bb: BbPluginApi) {
   });
   const attachmentPath: string = attachment.path;
 
-  const environment = await bb.sdk.environments.status({
+  const environment = await bb.sdk.environments.get({
     environmentId: "env_fixture",
   });
-  const outcome: "available" | "not_applicable" | "unavailable" =
-    environment.outcome;
+  const outcome: "creating" | "provisioning" | "ready" | "error" | "destroyed" =
+    environment.status;
 
-  return { attachmentPath, outcome, projectName, sha256, sourceId, threadId };
+  return { attachmentPath, missing, outcome, projectName, sha256, sourceId, threadId };
 }
 
 export default function plugin(bb: BbPluginApi) {
@@ -197,9 +380,7 @@ function packageRoot(name: string): string {
           readFileSync(join(current, "package.json"), "utf8"),
         ) as { name?: string };
         if (manifest.name === name) return current;
-      } catch {
-        // Keep walking to the package root.
-      }
+      } catch {}
       const parent = dirname(current);
       if (parent === current)
         throw new Error(`package root not found: ${name}`);
@@ -212,24 +393,17 @@ async function linkExternalDependencies(targetDir: string): Promise<void> {
   for (const name of EXTERNAL_DEPENDENCIES) {
     const target = join(targetDir, "node_modules", name);
     await mkdir(dirname(target), { recursive: true });
-    // The scaffold declares some of these as real dependencies (zod), so the
-    // install above may already have fetched a registry copy. Replace it, so
-    // what is typechecked and executed is always this repo's version.
     await rm(target, { recursive: true, force: true });
     await symlink(packageRoot(name), target, "dir");
   }
 }
 
-/**
- * `npm pack` the workspace SDK — the exact artifact the scaffold's pin will
- * resolve to once it is published. Turbo builds the SDK before this suite, so
- * skip the package's prepack build instead of rebuilding it during test fanout.
- */
 async function packPluginSdk(packDir: string): Promise<string> {
   await mkdir(packDir, { recursive: true });
   await execFileAsync(
-    "npm",
+    npmCommand.file,
     [
+      ...npmCommand.args,
       "pack",
       "--silent",
       "--ignore-scripts",
@@ -247,39 +421,47 @@ async function packPluginSdk(packDir: string): Promise<string> {
   return join(packDir, tarballs[0]!);
 }
 
-/**
- * Install the packed tarball as the plugin's `@get-bb/plugin-sdk` — the
- * scaffold's own devDependency, resolved from a real npm install rather than a
- * tsconfig path map.
- *
- * Dev dependencies stay in: the pin lives there, and `--omit=dev` would prune
- * the very package being installed. The explicit tarball argument outranks the
- * manifest's version spec, so this works before the version is published.
- */
 async function installPackedSdk(
   targetDir: string,
   tarball: string,
 ): Promise<void> {
+  const manifest: unknown = JSON.parse(
+    await readFile(join(pluginSdkRoot, "package.json"), "utf8"),
+  );
+  if (
+    typeof manifest !== "object" ||
+    manifest === null ||
+    !("dependencies" in manifest) ||
+    typeof manifest.dependencies !== "object" ||
+    manifest.dependencies === null
+  ) {
+    throw new Error("SDK manifest is missing runtime dependencies");
+  }
   await execFileAsync(
-    "npm",
+    npmCommand.file,
     [
+      ...npmCommand.args,
       "install",
+      "--offline",
+      "--cache",
+      join(targetDir, ".npm-cache"),
       "--ignore-scripts",
+      // npm 10 runs `prepare` for linked folder dependencies even with
+      // --ignore-scripts (cross-spawn's is `husky`); it skips that rebuild
+      // only when bin links are off too. None of these packages has a bin.
+      "--no-bin-links",
       "--legacy-peer-deps",
       "--no-package-lock",
       "--no-save",
-      // Registry round trips the install does not need: the audit and the
-      // funding banner, and a metadata refresh for packages the cache holds.
       "--no-audit",
       "--no-fund",
-      "--prefer-offline",
       tarball,
+      ...Object.keys(manifest.dependencies).map(packageRoot),
     ],
-    { cwd: targetDir },
+    { cwd: targetDir, env: omitNpmScriptPolicyEnv(process.env) },
   );
 }
 
-/** The `@get-bb/plugin-sdk` version a scaffold pins in devDependencies. */
 async function scaffoldSdkPin(targetDir: string): Promise<string | undefined> {
   const manifest = JSON.parse(
     await readFile(join(targetDir, "package.json"), "utf8"),
@@ -334,12 +516,6 @@ describe("external plugin scaffold types", () => {
   let tarball: string;
   let installedNodeModules: string;
 
-  /**
-   * Point a scaffold's `node_modules` at the one real install made in
-   * `beforeAll`: the packed SDK, its registry dependencies, and the linked
-   * workspace copies. Each of the installs this file used to run cost
-   * ~13s cold, and every scaffold here resolves the same packages.
-   */
   async function useInstalledNodeModules(targetDir: string): Promise<void> {
     await symlink(installedNodeModules, join(targetDir, "node_modules"), "dir");
   }
@@ -347,15 +523,12 @@ describe("external plugin scaffold types", () => {
   beforeAll(async () => {
     packRoot = await mkdtemp(join(tmpdir(), "bb-external-pack-"));
     tarball = await packPluginSdk(join(packRoot, "pack"));
-    // The app scaffold declares the superset of the backend scaffold's
-    // dependencies, so its install serves both.
-    const templateDir = join(packRoot, "template");
-    await scaffoldPlugin({
-      targetDir: templateDir,
-      packageName: "bb-plugin-external-template",
-      bbVersion: "0.9.0",
-      app: true,
-    });
+    const templateDir = join(packRoot, "installed");
+    await mkdir(templateDir);
+    await writeFile(
+      join(templateDir, "package.json"),
+      JSON.stringify({ name: "bb-plugin-external-fixture", private: true }),
+    );
     await installPackedSdk(templateDir, tarball);
     await linkExternalDependencies(templateDir);
     installedNodeModules = join(templateDir, "node_modules");
@@ -379,11 +552,9 @@ describe("external plugin scaffold types", () => {
       targetDir,
       packageName: "bb-plugin-external",
       bbVersion: "0.9.0",
-      app: true,
     });
     await writeFile(join(targetDir, "server.ts"), REPRESENTATIVE_SERVER);
     await writeFile(join(targetDir, "app.tsx"), REPRESENTATIVE_APP);
-    // The scaffold's own pin, satisfied by the packed artifact.
     expect(await scaffoldSdkPin(targetDir)).toBe(PLUGIN_SDK_VERSION);
     await useInstalledNodeModules(targetDir);
 
@@ -396,8 +567,6 @@ describe("external plugin scaffold types", () => {
       };
     };
     expect(tsconfig.compilerOptions.skipLibCheck).toBe(false);
-    // Nothing redirects @get-bb/plugin-sdk: what typechecks below is exactly
-    // what an editor resolves from node_modules.
     expect(Object.keys(tsconfig.compilerOptions.paths ?? {})).toEqual(["@/*"]);
     await expect(
       access(join(targetDir, "types", "bb-plugin-sdk.d.ts")),
@@ -418,10 +587,33 @@ describe("external plugin scaffold types", () => {
     await runTypecheck(targetDir);
   }, 300_000);
 
+  it("typechecks and runs both Next entries against the packed SDK outside the workspace", async () => {
+    const dir = join(workDir, "bb-plugin-external-next");
+    await scaffoldPlugin({
+      targetDir: dir,
+      packageName: "bb-plugin-external-next",
+      bbVersion: "0.9.0",
+      next: true,
+    });
+    await useInstalledNodeModules(dir);
+    const manifest = JSON.parse(
+      await readFile(join(dir, "package.json"), "utf8"),
+    );
+    expect(manifest.dependencies.valibot).toBeDefined();
+    expect(manifest.dependencies.zod).toBeUndefined();
+    await writeFile(join(dir, "server.test.ts"), backendTest(true));
+    await writeFile(join(dir, "service.test.ts"), DECLARED_SERVICE_TEST);
+    await writeFile(join(dir, "app.test.tsx"), NEXT_FRONTEND_TEST);
+    await writeFile(join(dir, "vitest.config.ts"), VITEST_CONFIG);
+    await includeTestsInTypecheck(dir);
+    await runTypecheck(dir);
+    await runVitest(dir);
+  }, 180_000);
+
   it("installs the packed testing runtimes and executes scaffold backend and frontend tests", async () => {
     const packedListing = (
       await execFileAsync("tar", ["-tzf", tarball])
-    ).stdout.split("\n");
+    ).stdout.split(/\r?\n/);
     expect(packedListing).toContain("package/dist/testing/index.js");
     expect(packedListing).toContain("package/dist/testing/app.js");
     expect(packedListing).toContain(
@@ -444,7 +636,7 @@ describe("external plugin scaffold types", () => {
       bbVersion: "0.9.0",
     });
     await useInstalledNodeModules(backendDir);
-    await writeFile(join(backendDir, "server.test.ts"), BACKEND_TEST);
+    await writeFile(join(backendDir, "server.test.ts"), backendTest());
     await includeTestsInTypecheck(backendDir);
 
     expect(await readdir(join(backendDir, "node_modules", "@get-bb"))).toEqual([
@@ -466,9 +658,6 @@ describe("external plugin scaffold types", () => {
       peerDependencies?: Record<string, string>;
       exports: Record<string, { import: string; types: string }>;
     };
-    // The packed package and the domain constant are two copies of one
-    // version; a plugin that resolves them differently loads against an SDK it
-    // did not declare.
     expect(installedManifest.version).toBe(PLUGIN_SDK_VERSION);
     expect(installedManifest.private).not.toBe(true);
     expect(JSON.stringify(installedManifest.dependencies ?? {})).not.toContain(
@@ -513,24 +702,19 @@ describe("external plugin scaffold types", () => {
       };
     };
     expect(backendTsconfig.compilerOptions.skipLibCheck).toBe(false);
-    // No mapping to fall back on: the testing declarations import the package
-    // root, which has to resolve through the install alone.
-    expect(backendTsconfig.compilerOptions.paths).toBeUndefined();
+    expect(backendTsconfig.compilerOptions.paths).toEqual({ "@/*": ["./*"] });
 
     const frontendDir = join(workDir, "bb-plugin-external-frontend");
     await scaffoldPlugin({
       targetDir: frontendDir,
       packageName: "bb-plugin-external-frontend",
       bbVersion: "0.9.0",
-      app: true,
     });
     await useInstalledNodeModules(frontendDir);
     await writeFile(join(frontendDir, "app.test.tsx"), FRONTEND_TEST);
     await writeFile(join(frontendDir, "vitest.config.ts"), VITEST_CONFIG);
     await includeTestsInTypecheck(frontendDir);
 
-    // The two scaffolds are independent; their typechecks (~3.5s each) and
-    // test runs overlap.
     await Promise.all(
       [backendDir, frontendDir].map(async (dir) => {
         await runTypecheck(dir);

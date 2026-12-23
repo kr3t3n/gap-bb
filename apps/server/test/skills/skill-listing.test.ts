@@ -24,13 +24,6 @@ describe("mapSkillScope", () => {
       manageable: true,
     },
     {
-      provider: "codex",
-      rootKind: "bb-project",
-      scope: "bb-project",
-      listedProvider: null,
-      manageable: true,
-    },
-    {
       provider: "claude-code",
       rootKind: "bb-data-dir",
       scope: "bb-user",
@@ -56,34 +49,6 @@ describe("mapSkillScope", () => {
       rootKind: "provider-user",
       scope: "provider-user",
       listedProvider: "claude-code",
-      manageable: true,
-    },
-    {
-      provider: "codex",
-      rootKind: "provider-project",
-      scope: "provider-project",
-      listedProvider: "codex",
-      manageable: true,
-    },
-    {
-      provider: "codex",
-      rootKind: "provider-user",
-      scope: "provider-user",
-      listedProvider: "codex",
-      manageable: true,
-    },
-    {
-      provider: "acp-cursor",
-      rootKind: "provider-project",
-      scope: "provider-project",
-      listedProvider: "acp-cursor",
-      manageable: true,
-    },
-    {
-      provider: "acp-cursor",
-      rootKind: "provider-user",
-      scope: "provider-user",
-      listedProvider: "acp-cursor",
       manageable: true,
     },
     {
@@ -141,6 +106,8 @@ describe("assembleSkillList", () => {
       description: null,
       rootKind,
       filePath,
+      realPath: filePath,
+      contentSha256: createHash("sha256").update(filePath).digest("hex"),
       linked: false,
     };
   }
@@ -187,8 +154,6 @@ describe("assembleSkillList", () => {
         ],
       },
     ]);
-    // bb-project sorts before claude-user before codex-user; the two `zed` skills are
-    // distinct files under different providers.
     expect(result.map((skill) => [skill.scope, skill.name])).toEqual([
       ["bb-project", "alpha"],
       ["provider-user", "zed"],
@@ -196,23 +161,23 @@ describe("assembleSkillList", () => {
     ]);
   });
 
-  it("protects a Cursor skill discovered through a symlinked root", () => {
-    const cursor = {
+  it("protects a Grok Build skill discovered through a symlinked root", () => {
+    const grokSkill = {
       ...discovered(
         "impeccable",
         "provider-project",
-        "/cwd/.cursor/skills/impeccable/SKILL.md",
+        "/cwd/.grok/skills/impeccable/SKILL.md",
       ),
       linked: true,
     };
 
     expect(
-      assembleSkillList([{ provider: "acp-cursor", skills: [cursor] }]),
+      assembleSkillList([{ provider: "acp-grok", skills: [grokSkill] }]),
     ).toContainEqual(
       expect.objectContaining({
         name: "impeccable",
         scope: "provider-project",
-        provider: "acp-cursor",
+        provider: "acp-grok",
         manageable: false,
       }),
     );

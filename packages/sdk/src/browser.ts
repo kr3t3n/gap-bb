@@ -22,11 +22,6 @@ export interface CreateBrowserBbSdkArgs extends CreateBrowserTransportArgs {
   context?: BbSdkContext;
 }
 
-/**
- * The browser SDK has every server-backed area but no `guide`. The guide is a
- * local, template-only area for the CLI and Node SDK; attaching it here would
- * ship its generated markdown in the web app's boot chunk.
- */
 export type BrowserBbSdk = BbSdkAreas;
 
 export function createBrowserTransport(
@@ -50,10 +45,9 @@ export function createBrowserBbSdk(
   });
 }
 
-export const bb = createBrowserBbSdk();
-
-export { BbHttpError, BbRequestTimeoutError } from "./response.js";
-export type { BbHttpErrorArgs } from "./response.js";
+export { BbHttpError } from "./http-error.js";
+export { BbRequestTimeoutError } from "./response.js";
+export type { BbHttpErrorArgs } from "./http-error.js";
 export { createBbSdk, createBuiltinPlanCommandTextInput, createHttpTransport };
 export type { BbSdk, BbSdkAreas, BbSdkContext, BbSdkTransport };
 export type * from "./areas/skills.js";

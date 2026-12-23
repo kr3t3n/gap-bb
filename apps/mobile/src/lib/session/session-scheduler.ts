@@ -3,9 +3,11 @@ import {
   type ConnectCredential,
   type DesktopSession,
 } from "@bb/connect-client";
+import { describeError } from "../describe-error";
 import type { ConnectServerProfile } from "../profiles/profile";
 import { mapAuthError } from "./auth-error";
 import { installSessionCookie, type CookieStoreLike } from "./cookie-store";
+import type { SessionCacheLike } from "./session-cache";
 
 const SESSION_RENEWAL_LEAD_MS = 5 * 60 * 1000;
 const SESSION_MIN_RENEWAL_DELAY_MS = 30 * 1000;
@@ -14,55 +16,26 @@ const SESSION_RETRY_DELAY_MS = 30 * 1000;
 export type SessionState =
   | { status: "idle" }
   | { status: "authenticating" }
-  | { status: "authenticated"; expiresAt: number }
-  /** The gate rejected the machine credential: re-pair this profile. */
+  | { status: "authenticated"; expiresAt: number; restored: boolean }
   | { status: "auth-required"; detail: string }
-  /** Transient failure; a retry is scheduled for `retryAt`. */
   | { status: "error"; detail: string; retryAt: number };
 
 export interface SessionSchedulerDeps {
   cookieStore: CookieStoreLike;
-  /** Defaults to `fetchDesktopSession` from @bb/connect-client. */
+  sessionCache: SessionCacheLike;
   fetchSession?: (credential: ConnectCredential) => Promise<DesktopSession>;
 }
 
 export interface SessionScheduler {
-  /** Mint + install a session for `profile` now and keep it renewed. */
   start(profile: ConnectServerProfile): Promise<SessionState>;
-  /** Renew now, coalescing with a renewal already in flight. */
   renewNow(): Promise<SessionState>;
-  /**
-   * The server or gate answered 401/403 while the session was believed
-   * valid (a query, the `/ws` upgrade). Re-mint: success installs a fresh
-   * cookie (the old one was lost or expired early), a gate refusal flips to
-   * `auth-required`, and a transient failure leaves the current state alone
-   * (the cookie we hold may still be fine; the regular renewal keeps
-   * running). Coalesces with a renewal already in flight.
-   */
   verifySession(): Promise<SessionState>;
-  /**
-   * Call on AppState `active`: renews when the session is spent, nearly
-   * spent, or in the error state (timers do not run in the background).
-   */
   renewIfDue(): void;
-  /** Forget the current session (profile switch, sign-out, unmount). */
   stop(): void;
   getState(): SessionState;
   onStateChange(listener: (state: SessionState) => void): () => void;
 }
 
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * Keeps a bb connect desktop-session cookie alive for one connect profile
- * (mirrors apps/desktop/src/connect-session-renewal.ts). The gate issues a
- * one-hour cookie; we re-mint `SESSION_RENEWAL_LEAD_MS` before expiry and on
- * demand. Every
- * `start()`/`stop()` bumps a generation so a slow renewal for a profile the
- * user already left cannot reschedule itself.
- */
 export function createSessionScheduler(
   deps: SessionSchedulerDeps,
 ): SessionScheduler {
@@ -72,8 +45,6 @@ export function createSessionScheduler(
   let generation = 0;
   let profile: ConnectServerProfile | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  // Tagged with its generation so a renewal started before `stop()`/`start()`
-  // is not handed back to the caller of the new `start()`.
   let inFlight: { generation: number; promise: Promise<SessionState> } | null =
     null;
   let state: SessionState = { status: "idle" };
@@ -108,7 +79,13 @@ export function createSessionScheduler(
     mode: "renew" | "verify",
   ): Promise<SessionState> {
     const isCurrent = (): boolean => generation === startedGeneration;
-    if (mode === "renew") setState({ status: "authenticating" });
+    if (
+      mode === "renew" &&
+      state.status !== "authenticated" &&
+      state.status !== "authenticating"
+    ) {
+      setState({ status: "authenticating" });
+    }
     try {
       const session = await fetchSession({
         serverUrl: target.serverUrl,
@@ -119,30 +96,89 @@ export function createSessionScheduler(
       await installSessionCookie(deps.cookieStore, target.serverUrl, session);
       if (!isCurrent()) return state;
       const expiresAt = session.cookie.expiresAt;
-      setState({ status: "authenticated", expiresAt });
-      scheduleAt(
-        Math.max(
-          Date.now() + SESSION_MIN_RENEWAL_DELAY_MS,
-          expiresAt - SESSION_RENEWAL_LEAD_MS,
-        ),
-        startedGeneration,
-      );
+      void deps.sessionCache
+        .write(target.id, {
+          serverUrl: target.serverUrl,
+          credential: target.credential,
+          session,
+        })
+        .catch(() => undefined);
+      authenticate(expiresAt, false, startedGeneration);
       return state;
     } catch (error) {
       if (!isCurrent()) return state;
       if (mapAuthError(error) === "auth-required") {
-        // A verification can arrive while a renewal is still scheduled;
-        // nothing is worth renewing once the credential is refused.
+        void deps.sessionCache.clear(target.id).catch(() => undefined);
         clearTimer();
-        setState({ status: "auth-required", detail: describe(error) });
+        setState({ status: "auth-required", detail: describeError(error) });
         return state;
       }
       if (mode === "verify") return state;
       const retryAt = Date.now() + SESSION_RETRY_DELAY_MS;
-      setState({ status: "error", detail: describe(error), retryAt });
+      setState({ status: "error", detail: describeError(error), retryAt });
       scheduleAt(retryAt, startedGeneration);
       return state;
     }
+  }
+
+  function authenticate(
+    expiresAt: number,
+    restored: boolean,
+    startedGeneration: number,
+  ): void {
+    setState({ status: "authenticated", expiresAt, restored });
+    scheduleAt(
+      Math.max(
+        Date.now() + SESSION_MIN_RENEWAL_DELAY_MS,
+        expiresAt - SESSION_RENEWAL_LEAD_MS,
+      ),
+      startedGeneration,
+    );
+  }
+
+  async function resumeOrMint(
+    target: ConnectServerProfile,
+    startedGeneration: number,
+  ): Promise<SessionState> {
+    const isCurrent = (): boolean => generation === startedGeneration;
+    const stored = await deps.sessionCache.read(target.id).catch(() => null);
+    if (!isCurrent()) return state;
+    if (
+      stored === null ||
+      stored.serverUrl !== target.serverUrl ||
+      stored.credential !== target.credential ||
+      stored.session.cookie.expiresAt - Date.now() <= SESSION_RENEWAL_LEAD_MS
+    ) {
+      return runRenewal(target, startedGeneration, "renew");
+    }
+    try {
+      await installSessionCookie(
+        deps.cookieStore,
+        target.serverUrl,
+        stored.session,
+      );
+    } catch {
+      return isCurrent()
+        ? runRenewal(target, startedGeneration, "renew")
+        : state;
+    }
+    if (!isCurrent()) return state;
+    authenticate(stored.session.cookie.expiresAt, true, startedGeneration);
+    return state;
+  }
+
+  function track(
+    run: (startedGeneration: number) => Promise<SessionState>,
+  ): Promise<SessionState> {
+    const startedGeneration = generation;
+    const entry = {
+      generation: startedGeneration,
+      promise: run(startedGeneration).finally(() => {
+        if (inFlight === entry) inFlight = null;
+      }),
+    };
+    inFlight = entry;
+    return entry.promise;
   }
 
   function mint(mode: "renew" | "verify"): Promise<SessionState> {
@@ -151,15 +187,9 @@ export function createSessionScheduler(
     if (inFlight !== null && inFlight.generation === generation) {
       return inFlight.promise;
     }
-    const startedGeneration = generation;
-    const entry = {
-      generation: startedGeneration,
-      promise: runRenewal(target, startedGeneration, mode).finally(() => {
-        if (inFlight === entry) inFlight = null;
-      }),
-    };
-    inFlight = entry;
-    return entry.promise;
+    return track((startedGeneration) =>
+      runRenewal(target, startedGeneration, mode),
+    );
   }
 
   function renewNow(): Promise<SessionState> {
@@ -177,12 +207,13 @@ export function createSessionScheduler(
     start(next) {
       stop();
       profile = next;
-      return renewNow();
+      setState({ status: "authenticating" });
+      return track((startedGeneration) =>
+        resumeOrMint(next, startedGeneration),
+      );
     },
     renewNow,
     verifySession() {
-      // Nothing to verify before the first mint or after a refusal: the
-      // regular path (start / retry) owns those states.
       if (state.status === "idle" || state.status === "auth-required") {
         return Promise.resolve(state);
       }

@@ -1,300 +1,240 @@
 ---
 kind: instruction
 title: bb Guide — Plugins
-summary: Command reference for installing, configuring, running, and authoring bb plugins and their contributed CLI commands.
-intent: Provide complete plugin command documentation plus an authoring walkthrough for agents and humans building bb plugins.
-editingNotes: Keep flags accurate against the CLI implementation (apps/cli/src/commands/plugin.ts, apps/cli/src/commands/marketplace.ts) and the server plugin service; a CLI test asserts every `bb plugin` and `bb marketplace` subcommand appears in this chapter. The full authoring reference is the bb-plugin-authoring builtin skill.
+summary: Command reference for installing, configuring, and running bb plugins, a summary of the bundled plugins, and the plugin authoring loop.
+intent: Provide complete plugin management documentation, route each bundled plugin to its own skill, and route plugin authors to the bb-plugin-authoring skill.
+editingNotes: Keep flags accurate against the CLI implementation (apps/cli/src/commands/plugin.ts, apps/cli/src/commands/marketplace.ts) and the server plugin service; a CLI test asserts every `bb plugin` and `bb marketplace` subcommand and flag appears in this chapter. Each bundled plugin gets a two-to-three-line summary here; its manual lives in the plugin's own skill. The full authoring reference is the bb-plugin-authoring builtin skill.
 ---
 Plugin commands
 
-A bb plugin is a TypeScript package that extends the bb server in-process and
-may also declare one bundled Node entry for enrolled hosts: background
-services, cron schedules, HTTP/RPC endpoints, thread lifecycle handlers,
-settings, storage, host-local operations — and `bb` CLI subcommands that agents
-and humans run like any other command. Plugins are full-trust code in both
-runtimes.
+A bb plugin is a TypeScript package that extends bb with server code, an
+optional entry that runs on enrolled hosts, UI, agent skills and tools, and
+`bb` CLI subcommands. Plugins are full-trust code.
 
-Plugins are on by default. Builtin plugins (`builtin:<name>`) ship with bb;
-user-installed plugins come from `bb plugin install` or the official store.
-Plugin state lives under `<bb-data-dir>/plugins/<id>/` (per-plugin SQLite file,
-secrets, logs).
+Builtin plugins (`builtin:<name>`) ship with bb and install automatically.
+Official store plugins ship with the app and install on request; third-party
+plugins come from marketplaces, Git, npm, or a local path. Plugin state lives
+under `<bb-data-dir>/plugins/<id>/` (SQLite database, secrets, logs).
 
-The builtin Custom instructions plugin adds a multiline editor under Settings
-→ Custom instructions. Saved text is persisted on this bb host and included in
-agent task instructions; blank text contributes nothing.
-
-The builtin Keep Awake plugin prevents macOS idle sleep while bb is running.
-Its settings page lets you target all hosts or selected hosts. The CLI
-equivalents are:
-
-```
-bb keep-awake status [--json]
-bb keep-awake enable [--json]
-bb keep-awake disable [--json]
-bb keep-awake hosts all
-bb keep-awake hosts <host-id>...
-```
-
-It reconciles when the plugin starts, a host connects, its configuration
-changes, or a worker exits unexpectedly. Disabling the plugin disposes its host
-workers and their child processes.
-
-The builtin Provider retry plugin is enabled on fresh installations. It
-continues Codex and Claude Code turns after a structured subscription window
-resets, keeps its timers in memory, coordinates waits by machine/provider
-subscription, and adds a composer banner with a Cancel action while an
-automatic retry is pending.
-The banner disappears when the retry starts, is cancelled, or the user
-continues the thread. A server restart or plugin reload clears pending timers
-without changing the original failed thread. Inspect it with
-`bb provider-retry status`. See `bb guide providers` for the eligibility rules.
-Prior output or tool activity does not block recovery. Its `maximumWait`
-setting defaults to `6 hours`; choose `24 hours` or `No limit` from the plugin
-detail page, or configure it with
-`bb plugin config provider-retry set maximumWait <value>`.
-
-The builtin Workflows plugin runs durable provider-independent JavaScript
-orchestration. It is disabled on fresh installations; enable `workflows` under
-Extensions → Plugins or run `bb plugin enable workflows` before using:
-
-  bb workflows validate (--script '<javascript>'|--source '<javascript>'|
-                        --file <path>|--name <name>)
-  bb workflows run (--script '<javascript>'|--source '<javascript>'|
-                   --file <path>|--name <name>)
-                   [--args '<json>'] [--resume <run-id>]
-  bb workflows status <run-id>
-  bb workflows history <run-id> [--cursor <call-index>] [--limit <1-100>]
-  bb workflows list [--limit <1-50>]
-  bb workflows stop <run-id>
-
-Commands must run from a BB project thread. Workflows has six plugin
-settings, configurable with `bb plugin config workflows set <key> <value>`:
-`maxActiveRuns` (default 4, range 1–32), `maxConcurrentAgents` (8, 1–64),
-`maxAgentCalls` (100, 1–1000), `totalRunTimeoutMs` (86400000, 60000–604800000),
-`retentionDays` (30, 1–3650), and `maxNotificationBytes` (16384,
-1024–262144). `maxActiveRuns` applies live; the other five are snapshotted for
-each new run. Settings changes do not require a plugin reload.
-
-`status` is a bounded polling summary, and `list` returns only compact run
-summaries. Detailed run and call records are paged JSONL: redirect `history`
-into `$BB_THREAD_STORAGE` before inspecting it, and continue with the final
-page record's `nextCursor`. The invoking shell writes
-that file on the thread's execution host, so this works the same on local and
-remote hosts without granting the plugin arbitrary filesystem access. Use `bb
-provider list --environment "$BB_ENVIRONMENT_ID" --json` and then `bb provider
-models <provider-id> --environment "$BB_ENVIRONMENT_ID" --json` before writing
-an explicit selection; never guess ACP model IDs.
-
-The Memory plugin is an opt-in install, bundled with the app:
-`bb plugin install memory`. Once installed, it injects a compact global and
-current-project memory index into agent context and progressively discloses
-full records through CLI-only commands. Because its store works across
-providers, we recommend disabling provider-native memory under Settings →
-Providers to avoid duplicate or conflicting stores. Settings → Memory lists
-every global and project memory and supports version-checked edits and soft
-deletion.
-
-  bb memory catalog [--scope project|global|all] [--json]
-  bb memory search <query> [--scope project|global|all] [--json]
-  bb memory get <id> [--scope project|global|all] [--json]
-  bb memory add --scope project|global --name <name> --summary <text>
-                --details <text> --reason <text> [--kind <kind>]
-                [--tag <tag>]... [--importance <0-100>] [--pinned] [--json]
-  bb memory update <id> --expected-version <n> [fields...] [--json]
-  bb memory forget <id> --expected-version <n> --reason <text> [--json]
-  bb memory history <id> [--scope project|global|all] [--limit 1-100] [--json]
-
-Project writes use the invoking CLI's current project. Global writes require
-the explicit `--scope global` flag.
-
-The Docs plugin is an opt-in official plugin bundled with the app:
-`bb plugin install docs`. Read-only discovery remains direct, while edits use
-a manifest-backed local workspace:
-
-  bb docs vaults [--json]
-  bb docs list [--vault <id>] [--json]
-  bb docs read <path> [--vault <id>]
-  bb docs pull <path> [--folder] [--vault <id>] [--into <dir>]
-  bb docs pull --all [--vault <id>] [--into <dir>]
-  bb docs status [workspace-dir] [--delete] [--diff] [--json]
-  bb docs push [workspace-dir] [--delete] [--dry-run] [--diff] [--json]
-
-Pull preserves vault-relative paths and writes `.bb-docs-state.json`; edit the
-ordinary files and leave that state file untouched. Push uses pulled SHA-256
-versions as compare-and-swap guards. Concurrent changes stop with exit 3.
-Local file and empty-directory deletions are warnings unless `--delete` is
-explicit; a pulled folder root is retained, so pull its parent or the whole
-vault to remove that folder. Use `--workspace-host <id>` when a standalone
-CLI's working directory is on a non-primary host. Direct `write`, `mkdir`,
-`move`, and `remove` remain only as deprecated compatibility commands.
-
-The Tasks plugin is an opt-in official plugin bundled with the app:
-`bb plugin install tasks`. It adds a task tracker, agent delegation,
-and the `bb tasks` command. Common agent operations are:
-
-  bb tasks show <key-or-id> [--json]
-  bb tasks list [--project <prefix-or-id>] [filters...] [--sort manual|priority|due] [--limit 1-500] [--cursor <opaque>] [--json]
-  bb tasks comment <key-or-id> (--body <markdown> | --body-file <path>) [--json]
-  bb tasks attachment add <key-or-comment-id> --file <path> [--json]
-  bb tasks attachment get <attachment-id> --out <path> [--json]
-  bb tasks attach <key-or-id> [--thread <thread-id>] [--json]
-  bb tasks detach <key-or-id> [--thread <thread-id>] [--json]
-  bb tasks update <key-or-id> --status in_review [--json]
-  bb tasks update <key-or-id> (--parent <parent-key-or-id> | --no-parent) [--json]
-
-Run `bb tasks --help` for project, folder, task, label, attachment, and demo-data
-commands, plus preset management, delegation, and attached-thread inspection.
-Delegated threads are attached automatically; use `bb tasks attach` only when
-work started outside Tasks, and `bb tasks detach` when a thread is done with a
-task or a respawned worker replaced it. `bb tasks threads <key>` lists live
-threads first, newest first. Task update resolves both task keys and IDs for
-`--parent`; use `--no-parent` to promote a subtask to the top level. File paths
-in tasks commands resolve on the invoking machine (the thread's machine inside
-an agent thread, otherwise the server's); pass `--machine <id-or-name>` to
-target another enrolled machine.
-Task lists default to 100 rows. JSON pages include `nextCursor`; human pages
-print the exact continuation option when more rows exist. Cursors are bound to
-the filters, sort, and task-list revision. Any add, removal, reorder, update,
-label-link/name change, active-thread change, or project-prefix change invalidates an
-outstanding cursor; restart without `--cursor` instead of accepting a mixed
-snapshot.
-
-The builtin Secrets plugin provides a secure credential form and guarded
-dotenv reconciliation:
-
-  bb secret request <NAME...> --write-env <path>
-                    [--purpose <text>] [--describe <NAME> <text>]...
-
-The command blocks until the user submits or cancels the form. Secret values
-never appear in command arguments, model-visible output, or persisted
-interaction data; success prints only the path, variable names, and
-added/updated/unchanged counts.
-
-  bb plugin search <query>       Search the store: the plugins bundled with
-                                 the app plus every registered marketplace
-                                 catalog
-  bb plugin install <entry>      Install a bundled official plugin by name
-                                 (github, docs, memory, tasks),
+  bb plugin search <query>       Search the store: the bundled official
+                                 plugins plus every registered marketplace.
+                                 Matches id, name, description, category,
+                                 marketplace, or tag; entries with the same id
+                                 and source in several marketplaces share one
+                                 row. Status shows installed, compatible,
+                                 requires newer bb, or `id in use by <source>`
+  bb plugin install <entry>      Install an official plugin by name (docs,
+                                 memory, tasks, github, ...),
                                  <entry-id>@<marketplace>, a Git repository
-                                 URL, local path, builtin:<name>,
+                                 URL, a local path, builtin:<name>,
                                  git:<url>[@<ref|semver-range>], or
-                                 npm:<package>[@<version|tag|range>]
-                                 (npm: needs npm on PATH; installs prompt —
-                                 pass --yes to skip). Managed git:/npm:
-                                 installs refuse engines.bb / engines.bbPluginSdk
-                                 mismatches, manifest/artifact identity
-                                 mismatches, and ids reserved by bundled plugins
-                                 Omitted npm specs, ranges, dist-tags, omitted
-                                 Git refs, Git branches, and Git semver ranges
-                                 track; exact npm versions, Git tags, and Git
-                                 commits are pinned
-                                 --subdirectory <path> installs one plugin
-                                 directory of a multi-plugin git:/path:
-                                 repository; --plugin <name> installs the
-                                 .bb/plugins.json entry with that name
-                                 (the two flags are mutually exclusive)
-                                 --tag-prefix <prefix> resolves a git: semver
-                                 range over <prefix>vX.Y.Z tags
-                                 Installing a local path for an id that is
-                                 already installed from another local path
-                                 moves it there and keeps its settings
+                                 npm:<package>[@<version|tag|range>].
+                                 Installs ask for confirmation; --yes skips it.
+                                 --subdirectory <path> or --plugin <name>
+                                 selects one plugin of a multi-plugin
+                                 repository; --tag-prefix <prefix> scopes a
+                                 git: semver range. Installing a local path
+                                 for an id already installed from another
+                                 path moves it and keeps its settings.
+                                 Installs run one at a time as server jobs
+                                 that continue if the CLI or app disconnects;
+                                 a repeat request joins the active job.
+                                 --no-wait starts the job and prints its id
+  bb plugin install-jobs         List queued, running, and recently finished
+                                 installs (--json for the jobs)
+  bb plugin cancel-install <job> Cancel an install: a queued job is dropped;
+                                 a running job stops its download or build
+                                 and installs nothing, unless it already
+                                 started registering, which then finishes
   bb plugin outdated             Check installed plugins for compatible
-                                 updates (table; --json for raw results).
-                                 Columns: installed, latest compatible,
-                                 blocked newer (incompatible releases not
-                                 selected), status. Dev builds (bb 0.0.0)
-                                 annotate that engines.bb is not enforced
+                                 updates (--json for raw results), including
+                                 newer releases blocked by engine ranges and
+                                 releases outside the saved version range
   bb plugin update <id> | --all  Apply compatible updates for one plugin or
-                                 every tracking plugin with an update. Same
-                                 full-trust confirmation as
-                                 install (--yes skips; non-TTY refuses without
-                                 --yes). Use outdated to preview; pinned
-                                 installs stay put
-  bb plugin list                 Status, services, schedules, handler timings.
-                                 `bb status` also names enabled plugins that
-                                 are incompatible, failed, or missing
-  bb plugin source <id> [--json] Show requested/resolved source, subdirectory,
-                                 semver range with its tag prefix and resolved
-                                 tag, engine ranges, install time, and recent
-                                 activation history
-  bb plugin enable|disable <id>  Load or unload an installed plugin
-  bb plugin reload [id]          Re-run factories against current sources.
-                                 Exits 1 when a plugin does not come up on
-                                 them (previous instance kept, or degraded
-                                 because a service ignored its abort)
+                                 every tracking plugin. Same confirmation as
+                                 install (--yes skips; non-TTY refuses
+                                 without --yes)
+  bb plugin update <id> --range <range>
+                                 Change one plugin's saved version range and
+                                 install the newest compatible release it
+                                 admits; settings, secrets, schedules, and
+                                 data are kept
+  bb plugin list                 Status, services, schedules, handler timings,
+                                 contributed CLI commands, and `offered by`:
+                                 the source that keeps the plugin at its
+                                 release (bb for builtin and official store
+                                 plugins) and whether it installed the plugin
+                                 automatically or you did. `bb status`
+                                 also names enabled plugins that are
+                                 incompatible, failed, or missing
+  bb plugin source <id> [--json] Requested and resolved source, subdirectory,
+                                 semver range and resolved tag, engine ranges,
+                                 install time, and recent activation history
+  bb plugin enable|disable <id>  Load or unload an installed plugin. A
+                                 builtin you never toggled follows bb's
+                                 default; an explicit choice persists across
+                                 releases. Enable exits 1 with the load error
+                                 when the plugin does not start
+  bb plugin safe-mode [on|off]   Show or change safe mode. `on` stops every
+                                 plugin you installed (official store plugins
+                                 included) without changing its enabled
+                                 setting; builtins keep running. `off`
+                                 restarts them and exits 1 if any fail.
+                                 Installs and updates of stopped plugins are
+                                 refused until it is off
+  bb plugin reload [id]          Restart plugins on their current sources.
+                                 Exits 1 when one does not come up (the
+                                 previous instance is kept or degraded)
   bb plugin config <id> [set <key> <value> | unset <key>]
-                                 Show or change a plugin's declared settings
-  bb plugin logs <id> [-n N] [-f]  Print (or follow) a plugin's bb.log output
-  bb plugin run <id> [args...]   Run the plugin's CLI command explicitly
-  bb plugin token <id> [--rotate]  Print the token for auth:"token" HTTP
-                                 routes; --rotate generates a new token,
-                                 invalidating the old one
+                                 Show or change a plugin's declared settings.
+                                 Running plugins receive changes live; a
+                                 plugin waiting for configuration retries
+  bb plugin logs <id> [-n N] [-f]  Print (or follow) a plugin's log: bb.log
+                                 output plus its load, handler, service and
+                                 host-worker failures
+  bb plugin run <id> [args...]   Run a plugin command explicitly (also works
+                                 when a core command owns its name)
+  bb plugin token <id> [--rotate]  Print the token for a plugin's
+                                 token-authenticated HTTP routes; --rotate
+                                 replaces it
   bb plugin remove <id>          Uninstall and delete the plugin's settings,
-                                 secrets, and schedules (managed git:/npm:
-                                 files deleted; local path sources stay on
-                                 disk; builtin removals are remembered)
-  bb plugin new <name> [--app]   Scaffold a new plugin and install its npm
-                                 dependencies, including @get-bb/plugin-sdk
-                                 pinned to this bb's exact SDK version (no
-                                 server required; --app adds a frontend entry,
-                                 app.tsx, plus a typecheck-only tsconfig.json)
-  bb plugin types [path]         Sync a plugin's @get-bb/plugin-sdk surface to
-                                 this bb (default: cwd): repin the npm
-                                 devDependency to this bb's SDK version, or
-                                 rewrite the vendored types/ of a plugin that
-                                 still carries them; --check writes nothing
-                                 and exits non-zero on a mismatch
-  bb plugin migrate [path]       Switch a plugin that still vendors types/ to
-                                 the @get-bb/plugin-sdk npm package (default:
-                                 cwd): pin the devDependency, drop the tsconfig
-                                 path map, delete the vendored declarations.
-                                 Prints the plan and asks first; --yes skips
-                                 the prompt (required when stdin is not a
-                                 terminal). The old layout keeps working, so
-                                 nothing migrates unless you ask
-  bb plugin build [path]         Compile the plugin into dist/ — the backend
-                                 bundle (server.js, server.meta.json); when
-                                 bb.app is declared, the minified frontend
-                                 bundle (app.js, app.css, app.meta.json); when
-                                 bb.host is declared, the self-contained Node
-                                 host bundle (host.js, host.js.map,
-                                 host.meta.json recording its digest — host
-                                 daemons fetch and verify the bundle by that
-                                 digest, and run it as a host RPC worker, a
-                                 provider bridge, or both). Each
-                                 *.meta.json is stamped with SDK
-                                 major/version, artifactFormatVersion,
-                                 pluginId, pluginVersion, and builtWith (bb +
-                                 plugin SDK versions); no server required
-  bb plugin dev [path]           Watch a plugin's sources (default: cwd) and
-                                 on every change rebuild its declared frontend
-                                 (unminified, for readable stack traces),
-                                 host, and provider-bridge bundles, then
-                                 reload the plugin; Ctrl+C to stop
+                                 secrets, stored files, and schedules (local
+                                 path sources stay on disk). bb remembers the
+                                 removal and does not install the plugin
+                                 automatically again until you install it
+  bb plugin prune [--dry-run]    Delete cached git:/npm: plugin versions no
+                                 installed plugin uses (left by earlier bb
+                                 releases, rolled-back updates, or
+                                 interrupted operations) and leftover cache
+                                 directories, and print what was freed.
+                                 Updates and removals already delete what
+                                 they replace. Never touches a running
+                                 version or a local path source. Also in the
+                                 command palette
 
   bb marketplace add <source>    Add a marketplace from an https manifest URL,
-                                 git:<url>[@<ref>], or path:<directory>. bb
-                                 validates the manifest, caches the catalog,
-                                 and fetches the entry icons. Adding a
-                                 marketplace installs nothing
-  bb marketplace list            Name, source, entry count, and last refresh of
-                                 every marketplace (--json for raw rows)
-  bb marketplace refresh [name]  Re-read one catalog, or every one of them.
-                                 Discovery metadata and icons only — a refresh
-                                 never installs, updates, or runs plugin code.
-                                 A failed refresh keeps the last catalog bb
-                                 validated and exits non-zero
-  bb marketplace remove <name>   Forget a marketplace. Its catalog rows and
-                                 cached icons are deleted; plugins installed
-                                 from it keep running as direct installs and
-                                 keep checking for updates from their recorded
-                                 source. bb-community cannot be removed
+                                 git:<url>[@<ref>], or path:<directory>.
+                                 Adding a marketplace installs nothing. For a
+                                 git: source, --subdirectory <path> reads
+                                 marketplace.json from that directory of the
+                                 repository instead of its root
+  bb marketplace list            Name, source, entry count, and last refresh,
+                                 or "disabled" (--json for raw rows)
+  bb marketplace refresh [name]  Re-read one catalog or all of them. Never
+                                 installs, updates, or runs plugin code; a
+                                 failed refresh keeps the last valid catalog
+                                 and exits non-zero
+  bb marketplace remove <name>   Forget a marketplace. Plugins installed from
+                                 it keep running as direct installs and keep
+                                 updating from their recorded source.
+                                 bb-official and bb-community cannot be
+                                 removed
+  bb marketplace disable <name>  Turn a marketplace off but keep it listed:
+                                 bb stops refreshing its catalog (no network
+                                 requests) and leaves its plugins out of
+                                 search and installs. Installed plugins keep
+                                 running and update from their recorded
+                                 source. Works for bb-community and added
+                                 marketplaces; bb-official cannot be disabled
+  bb marketplace enable <name>   Turn a disabled marketplace back on and
+                                 refresh its catalog
+
+Installed plugins and their settings also appear under Settings → Installed
+plugins.
+
+Plugin CLI commands
+
+A plugin can register one top-level `bb` subcommand (for example
+`bb github …`); run it like any core command. Core command names win on a
+collision, and `bb plugin list` then shows the `bb plugin run <id>` form.
+Inside agent threads the generated `plugin-commands` skill lists every
+available plugin command. Most plugin commands accept `--json` and `--help`.
+
+Bundled plugins
+
+Each bundled plugin documents its commands and behavior in its own skill.
+
+- Prompt Library (builtin, disabled by default): enable with
+  `bb plugin enable bb--prompt-library`. Open **+ → Prompts…** or press
+  **Ctrl+R** to search, preview, star, and insert prompts. Its commands and
+  behavior are documented in the `prompt-library` skill.
+- Custom instructions (builtin): up to 4,096 characters saved under
+  Settings → Custom instructions are added to every agent task on this host.
+  `bb instructions get`, `bb instructions set <text...>`, and
+  `bb instructions clear`.
+- Account Pooler (builtin, off by default): pools Claude and Codex accounts
+  behind the bb server with quota-aware failover. Run
+  `bb plugin enable account-pool`, then `bb pool account add`,
+  `bb pool status`, and `bb pool routing`; see the `account-pool` skill.
+- Keep Awake (builtin): prevents idle sleep on selected macOS and Windows
+  hosts while bb runs; closing the lid still sleeps.
+  `bb keep-awake status|enable|disable [--json]`, `bb keep-awake hosts all`,
+  or `bb keep-awake hosts <host-id>...`.
+- GitHub Star (builtin): asks once for a GitHub star after more than five
+  prompts. `bb plugin disable bb--github-star` stops it from asking.
+- Server switcher (builtin, off by default): a Servers item in the sidebar
+  footer of bb Desktop and the mobile app to switch servers, add one, or sign
+  in to bb Connect. `bb plugin enable bb--server-switcher` adds it.
+- Concurrency limit (builtin): caps running threads overall and per host.
+  `bb concurrency-limit status|global|host`; see the `concurrency-limit`
+  skill.
+- Provider usage (builtin): shows provider usage limits for each machine and
+  Account Pooler pool in a sidebar footer panel; see the `provider-usage`
+  skill.
+- Provider retry (builtin): queues an automatic retry after provider
+  overloads, server or connection errors, and subscription-window limits.
+  `bb provider-retry status|explain|retry|cancel`; see the `provider-retry`
+  skill.
+- Thread list (builtin): owns the sidebar's layout preferences, synced to
+  every window. `bb thread-list prefs list|get|set|reset`; see the
+  `thread-list` skill.
+- Push notifications (builtin): notifies mobile, web, and desktop clients
+  when a thread needs attention.
+  `bb push-notifications status|list|add|remove|test|thread`; see the
+  `push-notifications` skill.
+- Secrets (builtin): `bb secret request <NAME...> --write-env <path>` collects
+  credentials through a secure form into a dotenv file without exposing them
+  to the agent; see the `secrets` skill.
+- Inline previews (builtin): shows an HTML page inline in a reply, from a
+  fenced `inline-vis` code block or a `::inline-vis{file="demo.html"}`
+  folder or thread-storage file; see the `inline-vis` skill.
+- MCP server (builtin, disabled by default): `bb plugin enable bb--mcp` lets
+  ChatGPT, Claude, or another MCP client control this bb; an approved app can
+  run any `bb` command. `bb mcp status|clients|revoke`; see the `mcp` skill.
+- Storage & retention (builtin, disabled by default): enable with
+  `bb plugin enable bb--storage-retention`. Owns thread retention policies
+  and machine storage cleanup through its sidebar panel and `bb storage`
+  commands; see the `storage-retention` skill.
+- Automations (builtin): recurring or one-shot agent prompts and stored
+  server scripts. `bb automation create|list|show|update|pause|resume|run|runs|delete`;
+  see the `automations` skill.
+- Workflows (builtin, off by default): durable JavaScript orchestration of
+  worker threads. Run `bb plugin enable workflows`, then
+  `bb workflows validate|run|status|history|list|stop`; see the `workflows`
+  skill.
+- Memory (official, `bb plugin install memory`): durable cross-provider
+  agent memory. `bb memory catalog|search|get|add|update|forget|history`;
+  see the `memory` skill.
+- Docs (official, `bb plugin install docs`): document vaults with a
+  pull/edit/push loop and reviewable proposals.
+  `bb docs vaults|list|read|pull|status|push|propose`; see the `docs` skill.
+- Tasks (official, `bb plugin install tasks`): a task tracker with agent
+  delegation. `bb tasks show|list|comment|update|attach`, and
+  `bb tasks --help` for the rest; see the `tasks` skill.
+- Modal sandboxes (official, `bb plugin install environment-modal-sandbox`):
+  reusable Modal cloud machines. `bb modal account inspect`,
+  `bb machine create --provider modal-sandbox`, and `bb modal image|sandbox`;
+  see the `modal-sandboxes` skill.
+- Tailscale (official, `bb plugin install tailscale`): reach this bb at
+  `https://<machine>.<tailnet>.ts.net` through Tailscale Serve, set up in one
+  click, and offer that address as the `tailscale` machine access provider.
+  `bb tailscale status|setup|teardown [--json]`; see the `tailscale` skill.
 
 Multi-plugin repositories
 
-One repository can hold several plugins. Each plugin directory stays an
-ordinary plugin package with its own package.json and bb manifest. An optional
-collection manifest at .bb/plugins.json indexes them:
+One repository can hold several plugins, each an ordinary plugin directory
+with its own package.json. An optional `.bb/plugins.json` collection manifest
+indexes them:
 
   {
     "$schema": "https://getbb.app/schemas/plugins.schema.json",
@@ -306,449 +246,381 @@ collection manifest at .bb/plugins.json indexes them:
     ]
   }
 
-Every source is a repository-relative directory that starts with "./".
-Absolute paths, "..", and a source that selects the repository root are
-rejected, and so are duplicate entry names and unknown fields. The file is an
-index only: identity, branding, entry points, and engine ranges stay in each
-plugin's own manifest.
-
-Install one plugin of the repository:
+Every source is a repository-relative directory starting with "./"; absolute
+paths, "..", the repository root, duplicate names, and unknown fields are
+rejected. The file is an index only: identity, branding, entry points, and
+engine ranges stay in each plugin's manifest.
 
   bb plugin install git:github.com/acme/repo@main --plugin sidebar
   bb plugin install git:github.com/acme/repo@main --subdirectory plugins/sidebar
   bb plugin install path:/work/repo --plugin sidebar
 
---subdirectory is the primitive and works without a collection manifest.
---plugin resolves a name from .bb/plugins.json. Installs from one repository
-and commit share a single checkout. When a repository has a collection
-manifest, is not a plugin itself, and neither flag is given, the install fails
-and lists the entry names. bb records the subdirectory, so outdated, update,
-rollback, and remove keep working per plugin.
+--subdirectory works without a collection manifest; --plugin resolves a name
+from .bb/plugins.json. When a repository with a collection manifest is not a
+plugin itself and neither flag is given, the install fails and lists the
+entry names. bb records the subdirectory, so outdated, update, and remove
+work per plugin.
 
-BB Official plugins
+Marketplaces
 
-BB's official plugins — GitHub, Docs, Memory, and Tasks — ship bundled inside
-the app itself. They appear in Extensions → Plugins → Browse
-and install with one click from the local bundled copy: no network, no
-download, no separate release. Install from the CLI by bare name
-(`bb plugin install github`, `bb plugin install docs`, `bb plugin install
-memory`, or `bb plugin install tasks`). Installed official plugins are pinned
-to the bundled copy and update automatically when the BB app updates.
+`bb-official` lists the plugins bundled with the app. It reads a local catalog
+and never uses the network; install its entries by bare name or qualified name
+(`bb plugin install docs` or `bb plugin install docs@bb-official`). An app
+update also updates the bundled copy.
 
-The BB Community marketplace (reserved name `bb-community`) lists reviewed
-plugins that live outside the app bundle. bb reads its manifest from
-https://getbb.app/marketplace/v1/marketplace.json (override the URL with
-BB_MARKETPLACE_URL) at startup and every two hours, with a conditional
-request. bb stores the last catalog it validated: an unreachable server or an
-invalid manifest keeps that catalog, and the app bundles a seed snapshot for
-a first run with no network. A refresh updates discovery metadata and icons
-only — it never installs, updates, or runs plugin code. Entry icons are
-fetched, validated, and served by the bb server, so the app never requests a
-marketplace URL. Installing an entry runs the normal install pipeline against
-its listed git or npm source and records which marketplace listed it.
+`bb-community` lists public plugins that live outside the app bundle; BB does
+not review them. bb reads it from
+https://getbb.app/marketplace/v2/marketplace.json at startup and every two
+hours. Set BB_MARKETPLACE_URL (read at startup) to override the URL. An invalid
+manifest keeps the last valid catalog. `bb plugin search` shows install counts
+that bb measures through anonymous telemetry, so they undercount; third-party
+marketplaces have none. Builtins show "Built in", and a plugin under 25
+installs that was published in the last 30 days shows "New".
+`bb plugin search --json` returns the raw `installs`, `installedByDefault`,
+and long-form `overview` fields. `bb marketplace disable bb-community` stops
+those requests and hides its plugins; `bb marketplace enable bb-community`
+brings them back.
 
-Third-party marketplaces
-
-Anyone can host a marketplace manifest. Add one with its https manifest URL,
-with git:<url>[@<ref>] (bb reads marketplace.json from the checkout), or with
-path:<directory> on the bb server's machine:
+Anyone can host a third-party marketplace:
 
   bb marketplace add https://plugins.acme.dev/marketplace.json
   bb marketplace add git:github.com/acme/bb-marketplace@main
+  bb marketplace add git:github.com/acme/agent-plugins@main --subdirectory bb
   bb marketplace add path:/work/acme-marketplace
 
-The manifest's own `name` is the marketplace's identity, so adding refuses a
-name another marketplace already uses. `bb-community` is reserved: it cannot be
-added and cannot be removed. A git or path marketplace reads its icons from
-the checkout beside the manifest; an https one resolves relative icon URLs
-against the manifest URL. Either way the bb server fetches, validates, and
-serves the icons, so the app never requests a marketplace URL. A git
-marketplace is cloned into a throwaway checkout that bb deletes after reading
-it — the validated manifest and icon bytes are all bb keeps.
+--subdirectory follows the same path rules as `bb plugin install
+--subdirectory`; bb reads marketplace.json and relative icons from that
+directory on every refresh. `source.git.subdir` in a catalog entry stays
+relative to the repository root. bb downloads an https icon once per URL, so
+publish a changed icon under a new URL.
 
-Install an entry of a specific marketplace with <entry-id>@<marketplace>:
+The manifest `name` is the marketplace identity; duplicates and the reserved
+`bb-official` and `bb-community` names are refused. Install an entry of a
+specific marketplace with <entry-id>@<marketplace>:
 
   bb plugin install thread-hover-cards@acme-plugins
 
-A bare id resolves across every marketplace. Exactly one match installs, no
-match falls back to the bundled official plugin of that name, and several
-matches fail and list the id@marketplace choices. Every other source
-form — Git repository URLs, path:, npm:, git:, builtin:, and path-like
-syntax — is unchanged and still bypasses catalog resolution.
+A bare id resolves across every marketplace: one match installs, and several
+matches with the same source (normalized Git URL and subdirectory, or npm
+package and registry) install from the highest-ranked marketplace (bundled,
+then bb-community, then the rest by name), using its ref or version range.
+Matches with different sources fail and list the id@marketplace choices. A
+plugin installed from any of those same-source listings counts as installed
+for all of them, and the store shows one listing with a picker for which
+marketplace to install from. Other source forms bypass
+catalog resolution. Before installing from bb-community or a third-party
+marketplace, bb shows the marketplace, the entry's author, and the true source,
+including the exact release tag and commit a range lands on. `--yes` skips the prompt, not the
+resolution, and the install is refused if the listing or resolved commit
+changes after confirmation. Settings → Marketplaces manages the same
+list. To publish a marketplace, see the bb-plugin-authoring skill.
 
-Before an install from a marketplace other than bb-community, bb resolves and
-shows the true source: the npm package with its range or dist-tag, or the git
-URL with its ref or semver range, its subdirectory, and the exact release tag
-and commit that range currently lands on. The confirmation names the
-marketplace and the entry's author. `--yes` skips the prompt, not the
-resolution. The same disclosure appears in the app's install dialog, and
-Settings → Plugin marketplaces adds, refreshes, and removes marketplaces with
-the same server routes the CLI uses.
-The install must still match these confirmed source facts. bb refuses the
-install when the listing or its resolved git commit changes after confirmation.
+Updates and pinning
 
-Removing a marketplace never disturbs installed code. Each plugin it listed
-becomes a direct install that keeps its full source intent and exact
-resolution, so `bb plugin outdated` and `bb plugin update` keep working from
-the recorded source. Only the catalog rows and the cached icons are deleted.
+bb checks tracking sources every six hours. With the `pluginUpdates`
+experiment on (`bb settings experiment pluginUpdates true`, on for early
+adopters), Settings → Updates checks again when it opens, lists each compatible
+update with an Update button and Update all, shows candidates blocked by
+engines.bb or engines.bbPluginSdk with the reason, and the sidebar updates
+badge counts plugin updates. Updates are never applied automatically: `bb plugin outdated` checks on
+demand and `bb plugin update` applies compatible candidates. Reinstalling an
+installed managed plugin is refused; use `bb plugin update`. A failed
+activation restores the previous version and leaves the failure visible.
 
-The Browse tab groups entries by publisher: BB Official for the plugins
-bundled with the app, BB Community for the curated marketplace's listings, and
-each third-party marketplace under its own display name. Grouping keys on the
-marketplace identity, not on the display name, so a marketplace cannot join
-another publisher's group by copying its name — and only bb-community may
-present the BB Official or BB Community labels. Entry cards show the author.
+Exact npm versions, Git tags and commits, path sources, and bundled official
+plugins are pinned. npm ranges, dist-tags, and omitted specs, omitted Git refs
+(the default branch), Git branches, and Git semver ranges track compatible
+updates. Change a pinned git:/npm: source with `bb plugin remove` (which
+deletes settings, secrets, stored files, and schedules) and a fresh install. Edit a local
+path plugin in place and `bb plugin reload <id>`, or move it with
+`bb plugin install path:<new dir>`; both keep its configuration. Before bb
+deletes a thread's storage folder or removes a bb-managed folder (such as
+a worktree), it copies any path plugin installed from inside it to
+<dataDir>/plugins/<id>/preserved-source and moves the plugin there, keeping
+its configuration. Such a plugin carries a `sourceNotice` that says so;
+`bb plugin install` and `bb plugin list` print it as `note:`, and the app shows
+it in the install toast and on Plugin details.
 
-For direct git:/npm: installs, updates are manual: `bb plugin outdated`
-checks tracking sources and `bb plugin update` applies compatible candidates.
-Reinstalling an already-installed managed plugin is refused — use
-`bb plugin update`. A failed activation restores the pre-update snapshot and
-leaves the latest failure visible as needing attention. Exact npm versions,
-git tags and commits, path sources, and bundled official plugins are pinned;
-npm ranges/omitted specs/dist-tags, omitted Git refs (the repository default
-branch), Git branches, and Git semver ranges track compatible updates. A
-pinned git:/npm: source changes only through `bb plugin remove` (which
-deletes the plugin's settings, secrets, and schedules) and a fresh install. A
-local path plugin is never removed to change it: edit it in place and
-`bb plugin reload <id>`, or `bb plugin install path:<new dir>` to move it to
-another directory; both keep its configuration.
+Managed git:/npm: installs refuse engines.bb and engines.bbPluginSdk
+mismatches, manifest and artifact identity mismatches, and ids reserved by
+bundled plugins. Git and path installs build the plugin on install (git
+sources need `git`; bb ships its own npm), and a build failure fails the
+install. npm packages must ship their prebuilt app and host bundles.
 
 Git semver ranges
 
-A git source can track releases the way an npm range does, over the
-repository's tags:
+A git source can track releases over the repository's tags:
 
   bb plugin install git:github.com/acme/repo@^1.2.0
   bb plugin install git:github.com/acme/repo@semver:^1.2.0
   bb plugin install git:github.com/acme/repo@^1.2.0 --tag-prefix notes/
 
-bb lists refs/tags, keeps the tags named [<tag-prefix>]vX.Y.Z that parse as
-semver, and installs the highest one the range allows. Prereleases are
-excluded unless the range itself names one (^1.0.0-beta.1), exactly as for an
-npm range. Without --tag-prefix the tags are repository-wide (v1.2.3); with
-it they version one plugin of a repository (notes/v1.2.3).
+bb keeps tags named [<tag-prefix>]vX.Y.Z and installs the highest one the
+range allows. Prereleases are excluded unless the range names one. Without
+--tag-prefix tags are repository-wide (v1.2.3); with it they version one
+plugin (notes/v1.2.3).
 
-bb records the tag it selected and the commit that tag pointed at. If that
-tag later points at another commit, bb refuses to resolve it and names both
-commits: a released version is not allowed to change under you. Remove and
-reinstall the plugin to accept the new commit.
+bb records the selected tag and its commit. If that tag later points at
+another commit, bb refuses it and names both commits; remove and reinstall
+the plugin to accept the new commit.
+
+Releases outside the saved range
+
+bb saves a plugin's range at install and updates only within it; on 0.x a
+caret range admits patches only (`^0.2.0` stops before 0.3.0). Each update
+check also reports one newer release outside that range, for git semver and
+npm range sources. A plugin installed from a marketplace is offered only a
+release its entry's current range admits, and that range is proposed; if the
+marketplace no longer lists the plugin, none is offered. A plugin from a removed
+or disabled marketplace is offered its newest stable release instead. Other plugins are
+offered their newest stable release with `^<version>`. Pinned sources are never
+offered one, and --range still takes any release you choose. `bb plugin outdated` prints the release, the
+proposed range, whether it may break (a new major, or a new minor on 0.x),
+and the command to take it:
+
+  bb plugin update theme-toggle --range '^0.3.0'
+
+bb never applies these on its own: `bb plugin update --all` and Update all
+skip them. With --range bb confirms the release it checked and refuses one
+that changed since, a range with nothing newer, or a downgrade. It keeps the
+engines checks and the same snapshot and rollback as any update; a failed
+activation restores the previous release and range. Plugin details and the
+installed list show it with a Review action that names both ranges.
 
 A bare spec that reads as a range (`^1.2.0`, `1.x`, `>=1 <2`) resolves over
-tags only when the repository has no branch or tag of that literal name; when
-it has both, the install fails and asks you to choose. Write
-`@semver:<range>` for the range or `@ref:<name>` for the literal ref. Bare
+tags only when no branch or tag has that literal name; when one does, the
+install fails and asks you to choose `@semver:<range>` or `@ref:<name>`. Bare
 version tags such as `v1` and `v1.2.3` are always the literal tag.
-
-`bb plugin search <query>` matches id, display name, description, category,
-and tags across the bundled plugins and every registered marketplace catalog
-(status: installed / compatible / requires newer bb). Entries carry tags,
-which feed the category filter. Install a bundled plugin by its bare name. Direct
-HTTP(S) Git repository URLs, `path:`, `npm:`, `git:`, and `builtin:`
-sources—and path-like syntax—continue to bypass official-plugin resolution.
-
-Builds are automatic once installed. Git installs run `npm install`
-(lifecycle scripts disabled), then compile both bundles — so a git plugin may
-depend on third-party packages. node_modules is kept, because bundling cannot
-inline data files a dependency reads at runtime. A committed dist/ is always
-replaced by the bundles bb builds. Path installs compile dist/ at install time
-from dependencies you have already installed. A build failure fails the
-install. npm packages must ship a metadata-validated prebuilt app or the
-install is refused. The server rebuilds source-built apps after a bb upgrade.
-
-Installing or updating a git plugin requires `npm` on PATH. Checking for
-updates does not: a check reads the candidate's manifest and stops, so
-polling never resolves a dependency tree or builds. A candidate that fails to
-build is reported as available and fails when you apply it.
-
-bb ships no build toolchain. The first time a git or path plugin is built on
-a machine, bb downloads a pinned esbuild + Tailwind set into
-`<dataDir>/plugins/toolchain-<versions>/` and reuses it afterwards. Installing
-a prebuilt npm plugin never triggers that download.
-
-To build a plugin yourself — in CI, or to check it compiles without a running
-bb — depend on the published `bb-app` package and call the CLI:
-
-```jsonc
-// your plugin's package.json
-"devDependencies": { "bb-app": "^0.35.1" },
-"scripts": { "build": "bb plugin build" }
-```
-
-`bb plugin build` talks to no server. Depending on `bb-app@X` builds with
-exactly that release's shim configuration, so the bundle cannot be built
-against a mismatched host runtime. Cache the toolchain directory in CI to skip
-the download on later runs. Only `bb plugin dev` needs a running bb, because
-it reloads the installed plugin after each rebuild.
-
-The backend half is prebuilt too: when a builtin/official/git/npm install ships
-a dist/server.js built for the running SDK major, the server loads it instead
-of the TypeScript source. A declared `bb.host` is bundled into a self-contained
-Node 22 ESM artifact and delivered lazily to the targeted daemon after digest
-verification. Host production code may import public
-`@get-bb/plugin-sdk` entrypoints, Node APIs, and ordinary dependencies, but no
-private `@bb/*` workspace packages; the host build rejects direct, transitive,
-type-only, and relative imports that resolve into those packages.
-Keep the SDK in exact devDependencies: the builder supplies and bundles its
-small host runtime, so managed installs and remote workers do not resolve an
-SDK package at runtime.
-Path installs always load server.ts from source, so `bb plugin dev`/reload see
-edits immediately.
-
-`bb plugin dev` is the edit loop: it requires the directory to already be
-installed as a plugin (`bb plugin install .` first), ignores dist/,
-node_modules/, and .git/, batches saves, and prints one line per cycle. A
-build or reload failure prints the error and keeps watching (a failed build
-skips that cycle's reload). Reloads reach open app pages live — changed
-frontend bundles re-import and their UI slots remount without a page refresh —
-and replace host worker generations on their next call.
-
-Frontend entries (app.tsx) default-export `definePluginApp` from
-`@get-bb/plugin-sdk/app` and register UI slots: homepageSection (root compose),
-settingsSection (per-plugin settings page below the host-rendered settings
-form; no props in V1, optional host-rendered title),
-navPanel (own sidebar entry + /plugins/<id>/<path>/* route; the remainder
-arrives as the component's subPath prop for panel-internal deep links; the
-host always renders the shared plugin title bar and the component owns a
-zero-padding full-bleed body, including its scrolling; optional
-experimental_sidebarAccessory mounts a presentational live-value component at
-the trailing edge of the sidebar row on wide viewports, bounded to one short
-line, replaced visually by the host options button on hover/focus, and omitted
-on compact viewports),
-threadPanelAction
-(a thread-only entry in an existing thread's right-panel new-tab Actions list;
-it is never offered on root compose, and its run() can
-open closable panel tabs with recursive `JsonValue` params; restored
-components read a required `threadId` plus `JsonValue | null`),
-experimental_newThreadPanelAction (the root New thread counterpart, with
-`projectId: string | null` instead of `threadId`), pendingInteraction (temporarily replace a thread composer with a
-plugin form), fileOpener (register as a per-extension file viewer/editor;
-users pick defaults under Settings → File openers and can right-click a
-file link for a one-off choice), and messageDirective (replace a leaf
-`::name{k="v"}` block inside assistant / nested-agent Markdown with a plugin
-component; unknown, disabled, incomplete, code-fenced, or crashing
-directives fall back to the original source; components receive a nullable
-openWorkspaceFile(path) callback for opening a worktree-relative file in the
-host workspace viewer and a nullable
-openThreadPanel({ actionId, title?, params? }) callback for opening one of the
-same plugin's thread-panel actions). Hooks:
-useRpc, useRealtime, useRealtimeConnectionState (the shared realtime socket's
-connecting/connected/reconnecting lifecycle; reconcile on later connected
-transitions, not the initial connection), useSettings (secrets excluded),
-useBbContext,
-useBbNavigate (including experimental_openUrl(url), which applies the current
-client's in-app/external-browser preference, plus
-experimental_openFilePreview({ target, location }) and
-experimental_openFileExternally({ target, location }) for explicit live
-workspace/host/thread-storage files), useComposer
-(read/replace/update/clear scoped composer text,
-apply a class-based text effect, lock input, quote selections, insert mention
-pills, and focus the composer), and useComposerView (reactive bound scope,
-layout, draft, and run state). Plain-text edits preserve attachments and
-reconcile only inline mentions overlapped by the edit. Define RPC methods with `defineRpcContract`
-and Standard Schema-compatible input/output validators (Zod works directly),
-register via `bb.rpc.register(contract, handlers)`, then use a type-only
-backend contract import with `useRpc<typeof contract>()` for exact frontend
-method/input/result inference. The server validates both schemas and rejects
-non-JSON results (including cyclic and non-finite values) with structured
-error codes. Components are vendored shadcn source the plugin owns (the
-shadcn model): `bb plugin new --app` pre-vendors a starter set into
-components/ui/ and `npx shadcn add @bb/<name>` pulls more from the BB
-component registry (the full stock shadcn set, version-matched to the
-running BB via the pinned ref in components.json). Product capabilities are
-the exception: experimental_UrlLink renders a real anchor whose ordinary
-HTTP(S) activation uses the same client preference as first-party links while
-leaving app routes, modifiers, copying, unsupported schemes, and explicit
-targets browser-owned. A `_blank` or named target preserves your `rel` tokens
-but adds `noopener noreferrer` unless `rel` explicitly contains `opener`.
-experimental_FileLink renders a real explicit live-file anchor whose ordinary activation uses the same
-preview/file-opener controller as first-party links. Valid targets expose an
-encoded, scheme-safe href; traversal paths, ill-formed Unicode, and other
-malformed runtime targets are inert in both the app and SDK test harness. Its
-lazy context menu adds Open with, preferred-external, installed-app, and copy
-actions without reading the file or discovering editors on mount.
-experimental_ProviderModelPicker is the controlled
-`{ providerId, model, reasoningLevel, serviceTier? }` selector backed by the
-same catalog and picker as bb's composers; provider switches emit only after
-the target provider's verified defaults and capabilities resolve. Its optional
-`routing` targets a host or existing environment; `disabled` renders the same
-selection summary read-only. Tasks presets and Automations use this component
-instead of plugin-owned catalog RPCs.
-Every `experimental_fixedTabs` registration must include `panelId` equal to its
-containing nav panel's `id`; it is also an owner-scoped reference. Add
-`experimental_target: { validate }` for a typed JSON-safe transient target,
-select it with `experimental_useAppPanel().openFixedTab({ surface: { kind:
-"current" }, tab, target? })`, and read the target state inside the fixed tab
-with `experimental_useFixedTabTarget(tab)`. Target state survives tab, panel,
-and route remounts for the current app session; call `clear()` when returning to
-the tab's untargeted state. Selection persists across refreshes, but targets do
-not. A plugin can address only its own eligible tab on the current nav panel.
-`import { toast } from
-"sonner"` reaches the host toaster; react, the portaling radix families,
-sonner, vaul, @pierre/diffs, and the host-resident clsx, tailwind-merge, and
-class-variance-authority libraries are runtime-shimmed (never bundled) —
-though source and diffs should go through the host's own
-experimental_SourceCode / experimental_Diff components rather than
-@pierre/diffs directly, so bb owns patch normalization, syntax
-highlighting, and the live code theme. A Diff caller that has loaded complete
-old/new UTF-8 file contents can pass them through
-`experimental_fullFileContents` to enable
-expand-context controls without exposing Pierre types. BB's original renderer
-validates those paths and hunk lines before enabling expansion; a replacement
-that implements its own expansion must do the same.
-Everything else (zod included) bundles from the plugin's node_modules (`npm install` for authors; BB installs
-release packages with their declared production dependencies). A crashing slot collapses to a
-"plugin <id> crashed" chip without
-touching the rest of the app. Installed plugins and their declared settings
-(same data as `bb plugin config`) also appear under Extensions → Plugins.
-
-Plugin CLI commands: a plugin can register one top-level subcommand (for
-example `bb github …`). Unknown `bb` commands are looked up against installed
-plugins and proxied to the server, so plugin commands work exactly like core
-commands; core command names always win. Inside agent threads the generated
-`plugin-commands` skill lists the available plugin commands.
-
-Settings changes do not auto-reload a plugin — run `bb plugin reload <id>`
-after configuring. Add --json to plugin commands for machine-readable output.
-Plugin CLI stdout plus stderr is capped at 1,048,576 UTF-8 bytes from the
-shared `@get-bb/plugin-sdk` constant. Results above the ceiling are rejected in
-full with a structured `plugin_cli_output_too_large` error; output is never
-silently clipped. Page growing collections and use file/streaming commands for
-large content.
 
 Authoring a plugin
 
-The loop: `bb plugin new <name>` scaffolds `./bb-plugin-<name>` (add --app
-for a frontend entry); `bb plugin install .` registers it; `bb plugin dev`
-watches and reloads on every save. The manifest is package.json: required
-`bb.name` and `bb.description` human identity, required `bb.branding` with at
-least `icon` or `logo.light`, `bb.server`
-(backend entry, loaded as TypeScript — no build step), optional `bb.app`
-(frontend entry), optional singular `bb.host` (full-trust Node entry run by
-targeted enrolled daemons), optional `bb.skills` (static skill directories auto-imported
-into agent threads unless filtered by `bb.agents.configure`; default
-`skills/`), `engines.bb` (supported bb range),
-and optional `engines.bbPluginSdk` (the lowest plugin SDK you need, read as a
-floor rather than a ceiling; scaffold writes `">=0.4.3"` for SDK 0.4.3). Use
-`bb-plugin-hello` for the package name by
-default. Scoped names such as `@acme/bb-plugin-hello` are also supported. The
-plugin id is the final package-name component minus `bb-plugin-`, so both forms
-use `hello`.
+  bb plugin new <name>           Scaffold ./bb-plugin-<name> (backend, sidebar
+                                 page, `bb <name>` command, skill) and install
+                                 its npm dependencies; no server required
+  bb plugin new <name> --next    Opt the todo server and app into SDK Next
+  bb plugin doctor [path] [--json]  Check local entries, SDK dependency
+                                 placement and detected Next minimum
+  bb plugin graph [--json]       Show active and waiting server Contexts,
+                                 services they provide, require and lack
+  bb plugin graph --legacy       Filter to explicit @bb/legacy dependencies
+  bb plugin install .            Register the directory in place
+  bb plugin dev [path]           Watch sources, rebuild, and reload the
+                                 installed plugin on every save
+  bb plugin build [path]         Compile the plugin into dist/; no server
+                                 required
+  bb plugin types [path] [--check]  Sync the plugin's SDK and shimmed-package
+                                 type pins to this bb; keep the SDK in
+                                 dependencies when an entry needs its own
+                                 SDK install; --check reports stale pins
+                                 and the wrong dependency field. Without
+                                 --check, raise low detected Next floors
+  bb plugin migrate [path] [--yes]  Move a plugin that vendors types/ to the
+                                 @get-bb/plugin-sdk npm package
+  bb plugin publish --check [dir] [--source github|npm] [--offline] [--json]
+                                 Check a plugin against the public
+                                 marketplace's listing rules and print the
+                                 exact steps to get listed. Never pushes,
+                                 tags, or publishes; exits 1 on errors.
+                                 --offline skips the live catalog, GitHub,
+                                 and npm lookups
 
-Plugins can contribute palettes with `bb.themes`: an array of
-`{ id, name, description?, css, codeTheme? }`, where `css` is a
-plugin-relative `.css` file and optional `codeTheme` is
-`{ dark?, light? }` (a bundled Shiki / Pierre name or a plugin-relative
-VS Code theme `.json`). Loaded plugin palettes appear in Settings →
-Appearance and `bb theme list`; their selectable id is
-`plugin:<plugin-id>:<theme-id>`. Disabling or removing the owning plugin
-makes bb fall back to the default palette.
+SDK Next is opt-in per entry. The --next starter uses Valibot for RPC
+schemas; the default starter still uses Zod. Both implement Standard Schema.
+With SDK 0.6.270+, bb converts supported synchronous Valibot schemas for
+RPC discovery on the server. Value imports from @get-bb/plugin-sdk/next
+are bundled from dependencies; Git installs omit devDependencies. Doctor,
+build and publish --check compare the declared SDK and engines.bbPluginSdk
+against detected helpers, not every API call. Review the floor for indirect
+uses. After install, read the same graph from (await sdk.plugins.list()).plugins:
+each optional context has state, provides, requires and missing. Optional
+lookups, remote calls and app slots are not required service edges.
 
-Branding is explicit. Declare `bb.branding.icon` as either the plugin's
-canonical BB icon name or a plugin-relative compact SVG such as
-`./assets/icon.svg`. BB validates and hash-serves path-shaped SVGs, then
-renders them as masks that inherit the surrounding text color. Compact chrome
-prefers the manifest icon, then a contribution's local icon hint, and finally
-Zap. Roomy surfaces reuse the same icon when no logo override is declared.
+In SDK 0.6.272+, import core tokens from @get-bb/plugin-sdk/next and
+declare them in each entry. For example, inject: { cli, storage, bb: legacy }
+provides ctx.cli, ctx.storage and ctx.bb. Server tokens are cli, logger,
+settings, storage and legacy. Apps can request slots, threads (0.6.324+) and legacy. Hosts
+can request paths on the worker and legacy on each invocation. The
+legacy token is never implicit. Look for @bb/legacy in the server graph;
+older built helpers may have implicit access without declaring it.
 
-Add `bb.branding.logo.light` only for intentionally different rich/full-size
-identity artwork; optional `bb.branding.logo.dark` is preferred in dark mode.
-Logo paths must be plugin-relative `.svg`, `.png`, or `.webp` files. Root logo
-files are not auto-detected, and a dark logo requires a light logo. Logo-only
-manifests remain supported for compatibility, so at least an icon or light logo
-is required. Do not duplicate the same artwork across fields. BB rejects nulls,
-empty strings, missing or escaping assets, and unsupported extensions. Reload
-the plugin to pick up branding changes.
+SDK 0.6.324+: inject hosts. Use ctx.hosts.list(), ctx.hosts.get(id) and ctx.on('host/changed', listener) for machine changes and reconnects. Return the disposer from a scoped effect.
+In an app, useObserve(ctx.hosts.observe(id)) reads a host from the live host list. Only ready snapshots have non-null data.
 
-The backend entry default-exports a factory receiving the full plugin API:
+SDK 0.6.324+: inject environments. Use ctx.environments.list({ limit: 20 }) and ctx.environments.repos(id). Creation requires hold: "plugin" or "user"; the caller provides no plugin ID.
+In an app, useObserve(ctx.environments.observe(id)) reads the existing live detail cache. Ready data is the environment record, not the legacy hook's display labels.
 
-  import type { BbPluginApi } from "@get-bb/plugin-sdk";
-  export default async function plugin(bb: BbPluginApi) { ... }
+SDK 0.6.324+: inject projects. Use ctx.projects.list({ includePersonal: true }) and ctx.projects.get(id) for one project. Branches require a hostId; choose at most one hostId or environmentId for routed file reads.
+In an app, useObserve(ctx.projects.observe(id)) reads project data from the project list, including the personal project.
 
-The import is type-only and erased at load; the scaffold depends on the npm
-package @get-bb/plugin-sdk, pinned to this bb's exact SDK version, so
-`npm install && npx tsc --noEmit` typechecks anywhere — no bb checkout
-needed. The full API lands at
-node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts (plus
--app.d.ts and -host.d.ts): ordinary readable declarations, not a minified
-bundle — read them
-for an exact signature. Plugins scaffolded before this switch instead vendor
-the root/app declarations in types/, mapped through tsconfig; that layout still
-works for existing entries. Run `bb plugin migrate` before adding `bb.host` so
-the `/host` and `/testing/host` declaration subpaths are available; migration
-shows every change and asks first.
-The SDK surface grows every release, so `bb plugin types` syncs a plugin to
-the running bb — repinning the devDependency, or rewriting types/ for a
-plugin that still vendors them. Run it in a cloned or older plugin, and `bb
-plugin types --check` in CI. `bb plugin build` and `bb plugin dev` keep a
-vendored plugin in step for you. Need a symbol the types
-don't explain? Clone the repo: https://github.com/get-bb/bb. The API in
-one line each — bb.log (plugin-scoped logger behind `bb plugin logs`);
-bb.settings.define (declarative settings incl. secrets, editable via
-`bb plugin config`); bb.storage.kv (JSON rows ≤256KB) and
-bb.storage.database()+migrate (the plugin's own database); bb.sdk (the full
-bb SDK — handlers/services only, not the factory; spawned threads are
-attributed to the plugin; `visibility: "hidden"` creates directly addressable
-background workers omitted from sidebar organization and unread/pending
-favicon attention, with other behavior unchanged; a child thread inherits
-its parent's visibility and still notifies that parent; plugins must archive
-finished hidden workers when appropriate and call `threads.stop` in a
-`finally` block to release each agent runtime promptly);
-bb.events.on (observe thread.created/idle/failed/deleted);
-bb.http.route (routes under /api/v1/plugins/<id>/http/* with
-local/token/none auth); defineRpcContract + bb.rpc.register (Standard
-Schema-validated frontend data plane with inferred backend handlers and
-type-only frontend method/input/result inference);
-defineRpcContract + bb.hosts.experimental_client (typed calls, typed ephemeral
-host signals, and unexpected-worker-exit notifications to the plugin's own
-`bb.host` entry; the host context also provides plugin-scoped data/temp paths
-and daemon-owned native file watching; active calls and watches retain the
-lazy worker automatically, while independent background work can hold an
-explicit `experimental_retainWorker()` lease; the host entry uses
-experimental_defineHostEntry from
-`@get-bb/plugin-sdk/host` and can be unit-tested with
-experimental_createHostEntryHarness from
-`@get-bb/plugin-sdk/testing/host`);
-bb.realtime.publish (ephemeral signals to open app pages);
-bb.background.service (long-lived, AbortSignal, restart w/ backoff) and
-bb.background.schedule (durable cron rows); bb.cli.register (a top-level
-`bb <name>` command agents run through bash, with a shared 1 MiB combined
-stdout/stderr ceiling and atomic structured over-limit errors); bb.agents.registerTool
-(static native tools with zod or JSON-schema parameters) and
-bb.agents.configure (one synchronous per-resolution callback selecting this
-plugin's own tool/skill ids and optional dynamic instructions; tools apply on
-the next provider session start/resume, while busy skill runtimes defer catalog
-changes); bb.ui
-registerMentionProvider (host-rendered UI — no
-frontend bundle needed); bb.status.needsConfiguration (report
-"unconfigured" instead of crashing); bb.onDispose (LIFO cleanup on
-reload/disable/shutdown).
+SDK 0.6.323+: Grant agent/configure and agent/instructions individually in inject. Use ctx.on('agent/configure', session => ({ skills: [...] })) for per-session selection and ctx.on('agent/instructions', ({ projectId }) => text) for dynamic instructions. One synchronous listener per owner and event. Return null for no dynamic text.
 
-Frontend entries register React slots (homepageSection, settingsSection,
-navPanel, threadPanelAction, experimental_newThreadPanelAction, fileOpener,
-messageDirective) and composer
-customizations via `app.composer.customize({ actions, plusMenu, banners,
-richText })`; action/banner components use `useComposer()` and
-`useComposerView()`, while the host renders plus-menu rows and editor
-decorations. The deprecated pre-1.0 `slots.composerAccessory` footer API was
-removed; migrate controls to actions or the plus menu and larger content to
-banners. Register all frontend surfaces via
-definePluginApp, use the hooks
-listed above, and render vendored components; styling is Tailwind against
-the host theme's tokens only (semantic classes like bg-background and
-tw-animate-css utilities compile in plugin builds).
+SDK 0.6.283+: Register ctx.agents.tool({ name, description, input, execute }) on the server. Use a Valibot object or another Standard Schema v1 validator with input JSON Schema export. The handler gets validated output and a call signal scoped to invocation and plugin lifetime.
 
-For the complete authoring reference — exact signatures, working snippets
-for every surface, the reload lifecycle, testing tips, and gotchas — use
-the built-in `bb-plugin-authoring` skill (agents: it loads on demand;
-humans: apps/server/src/services/skills/builtin-skills/bb-plugin-authoring/
-in a checkout). The builtin `inline-vis` plugin renders
-`::inline-vis{file="demo.html" height="480"}` through the sidebar's
-path-shaped, sandboxed worktree HTML iframe preview; `height` is optional.
-Its card header includes an open-in-sidebar action for the source HTML file.
-The `plugins/` directory contains every bundled plugin: the auto-installed
-builtins and the store-only BB Official GitHub, Docs, Memory, and Tasks
-plugins. The `examples/plugins/` reference plugins cover slack-bot (webhook
-bot), agent-enrichment (agent surfaces), and composer-customization (all
-composer regions). Thread Hover
-Cards installs from the BB Community marketplace (source: the bb-plugins
-repo).
+SDK 0.6.323+: Use ctx.agents.toolSource({ list, execute }) to list tools synchronously per session. Treat dynamic input as unknown and validate it when executing. Grant agent/mcpServers and use ctx.on('agent/mcpServers', session => servers). Return null to opt out.
+
+SDK 0.6.324+: Inject providers. Use ctx.providers.catalog() for registered providers or ctx.providers.list({ environmentId }) for availability. Pass the provider ID first to models, state, usage and setEnabled. Model reads accept a host plus optional project or an environment, never both.
+
+SDK 0.6.323+: Register providers in the server entry with ctx.providers.register(declaration). Choose placement and use serverBridge only for server placement. Registration follows the plugin lifetime. Grant provider/environment and provider/environmentHealth separately. Use ctx.on('provider/environment', resolve, { providerId }) and the same filter for health. Only contributors for this provider are eligible.
+
+SDK 0.6.324+: Inject providers in an app entry. Read the directory with useObserve(ctx.providers.observe()) or use useObserve(ctx.providers.models(id, route)) and similarly state and usage. Snapshots are read-only; provider mutations and registration are server-only.
+
+SDK 0.6.288+: Inject { navigation: navigate } with navigate from /next/app. Use ctx.navigation.toThread(id), toProject, toPluginPanel, toSettings, toPluginManagement, openUrl, threadHref or settingsHref. The navigation token remains the panel registration target.
+
+SDK 0.6.289+: Inject composer from /next/app. ctx.composer.open({ initialPrompt, focusPrompt: true }) opens a draft without sending a turn. Use replacePrompt only to intentionally replace an existing draft. insert(parts) and focus() return false when there is no active composer.
+
+SDK 0.6.290+: Inject workspace from /next. On the server, workspace.thread(id) binds open, pane and tabs.get/update. In the app, use workspace.observe() for the split layout, and thread(id).open(), focus() or tabs.observe() for local UI.
+
+SDK 0.6.291+: Use sidebar and dialogs from /next/app in either entry. Server: sidebar.bootstrap(options?), sidebar.page({ cursor }), dialogs.pickFolder({ hostId, clientHostId }). App: useObserve(ctx.sidebar.observe()) for the full navigation snapshot; dialogs.pickFolder({ hostId }) resolves the local client identity and rejects unsupported or remote targets. A null path means dismissal.
+
+SDK 0.6.292+: Share defineInteraction({ id, input, output }) from /next/app. Inject interactions from the same React-free entry on the server; request(contract, payload, { threadId, title, signal }) validates Standard Schema v1 wire data and returns a submitted value or a cancellation reason. An invalid submission rejects rather than reporting dismissal.
+
+SDK 0.6.293+: Register the shared contract with ctx.slots.register(question, { component: Card, invalid: Fallback }). InteractionProps<typeof question> exposes validated interaction.payload, submit(value) and cancel(). On the server, inject mentions from /next/app and call mentions.register({ id, label, search, resolve }); use call.signal and return { context, images }.
+
+SDK 0.6.294+: Inject files from /next on the server. ctx.files.onHost(hostId) binds a host without looking it up; defaultHost() explicitly requests normal SDK routing. Use read({ path, rootPath, ref }), list or listPaths. A revision needs the repository root and absolute working-tree path.
+
+SDK 0.6.295+: A host-bound file handle also exposes write, mkdir, move, remove and createPreview. Use expectedSha256 to guard edits, null for create-only, and handle a conflict explicitly. Keep rootPath on root-scoped operations. Preview requests accept ttlMs and signal.
+
+SDK 0.6.326+: Inject environmentProviders to register an environment or composition and recheck waiting work. Inject machineProviders separately to register a machine provider, read getResource(hostId) or bootstrap a machine with the provisioning signal. Resource reads (environments and hosts) do not grant registration.
+
+SDK 0.6.325+: Inject http for ctx.http.route(method, path, handler, options), ctx.http.websocket(path, handler, options) and ctx.http.caller(context). Routes default to local auth. Use oauthScope only with local HTTP routes. Inject server separately for appUrl (nullable), dataDir and loopbackBaseUrl. Read loopbackBaseUrl after startup, not in apply.
+
+SDK 0.6.324+: Inject terminals from /next on the server. list({ scope }) and create({ scope, cols, rows, start }) use thread, environment or host_path scopes. Creation returns id and initial metadata. Use get(id), rename(id, title), resize(id, size), input(id, { dataBase64 }), output(id, { sinceSeq }), restart(id) and close(id, { mode: 'if-clean' }). Restart returns a replacement session; use its new id.
+
+SDK 0.6.324+: Inject terminals from /next in an app. useObserve(ctx.terminals.observe(id)) reads session metadata, not the PTY stream. Use output(id, { sinceSeq, limitChunks }) explicitly for bounded replay. App entries cannot send input, resize, restart or close a session.
+
+SDK 0.6.298+: Register fileOpener from /next/app with ctx.slots.register(fileOpener, { id, title, extensions, filenames, component }). The component receives path, source with optional hostId, lineRange and Original. Inject navigate to openFilePreview, openFileExternally or openTerminal({ terminalId }) in the owning surface.
+
+SDK 0.6.299+: Inject system from /next on the server. Read config(), version({ force: true }) or attention() with an optional signal. The primaryHostId in config may be null. Select the host explicitly before using files.onHost(id).
+
+SDK 0.6.300+: Inject system and hosts from /next in an app. useObserve(ctx.system.observe()) reads the current config; useObserve(ctx.hosts.observe()) reads the host directory. Both use the existing app cache and release subscriptions on teardown.
+
+SDK 0.6.301+: Inject preferences from /next. On the server, list() returns saved UI preferences. Use set({ key, value, expectedRevision }) for a guarded write; reset({ key }) resets unconditionally. In an app, useObserve(ctx.preferences.observe()) reads the shared saved snapshot.
+
+SDK 0.6.302+: On the server inject systemSettings from /next/system separately from system reads. Use updateGeneral with a complete settings object, replaceKeyboard with the full override list, updateExperiments with a patch, or reload() to reload configuration. These commands change bb, not plugin-owned settings.
+
+SDK 0.6.303+: Inject platform from /next/system on the server for explicit administrative operations. updates has status, apply, acknowledge, schedule, cancel and setAuto. cli has status, install, remove, skillsStatus and installSkills. mobile has downloads and releases. quitStatus() only reads desktop state.
+
+SDK 0.6.304+: Server-only tokens from /next/system: aiServices has list, select, test and transcribe({ file, signal }); machineEnvironment has list, set, remove and replace. They are separate from system reads and platform operations. Machine environment values remain redacted on reads.
+
+
+
+
+
+
+SDK 0.6.327+: Import targets such as sidebarNavigation, composerRenderer, browserToolbarAction, environmentProviderInputs and messageAction from @get-bb/plugin-sdk/next/app. Inject slots and call ctx.slots.register(target, registration). Keep page.onMessage scoped to its tab and onChange scoped to its form. Message and new-thread actions receive a panel, not the V1 SDK.
+
+SDK 0.6.314+: Import command and threadAction from @get-bb/plugin-sdk/next/app. Inject slots and use ctx.slots.register(command, registration) or ctx.slots.register(threadAction, registration). Use keyScope: "pluginPage" for a page-only shortcut. A thread action reads { threadIds, threads } in useData and returns data for item and bulkItem.
+
+SDK 0.6.315+: Import messageDirective and codeFenceRenderer from @get-bb/plugin-sdk/next/app. Inject slots, then call ctx.slots.register(messageDirective, { id, component }) or ctx.slots.register(codeFenceRenderer, { id, languages, component }). Treat message content as untrusted. Render Original for a fence you cannot display.
+
+SDK 0.6.316+: Import composerCustomization and composerCommand from @get-bb/plugin-sdk/next/app. Inject slots and call ctx.slots.register(composerCustomization, { id, plusMenu, popups }) or ctx.slots.register(composerCommand, { id, title, run }). Both menu and command handlers receive { composer } for the editor handling the action. Use composer.replace(update) or composer.openPopup(id) on that handle.
+
+SDK 0.6.317+: Import sidebarFooter from @get-bb/plugin-sdk/next/app and inject slots. Register a disclosure with ctx.slots.register(sidebarFooter, { kind: "disclosure", id, label, icon, component }) and keep its open, close and toggle controls. For a button use kind: "action" with onActivate instead of component.
+
+SDK 0.6.320+: In state sources use watch({ input, signal, refresh }) or watch({ key, signal, refresh }). Subscribe synchronously and return cleanup. Calling refresh() schedules a reread of just this input or key. The host also reconciles after setup. Late callbacks do nothing.
+
+SDK 0.6.319+: On the server, use ctx.inject([notes], child => { child.on("notes/changed", handle); }) for an optional local integration. Only the child restarts on provider replacement. Return synchronous cleanup from setup; call the returned stop function to detach permanently.
+
+SDK 0.6.322+: Server decisions use the normal listener API. Grant the exact
+event with inject: ["message/beforeDispatch"] then register
+ctx.on("message/beforeDispatch", handler) during apply. Read submission and
+queuedMessages. Return proceed, wait with a reason, or reject with a message.
+For wakeups also inject threads and call await ctx.threads.queue.recheck()
+after activation. Grant thread/beforePurge separately for a proceed or wait
+decision before physical removal. Core retries purge automatically. Set
+engines.bbPluginSdk explicitly; doctor cannot infer string grants.
+
+SDK 0.6.318+: Server entries can read the installed ID from ctx.pluginId without injection. Register ctx.on("plugin/install", handler) for a fresh user install only, not reload, update, enable or bundled startup. Set the SDK floor explicitly for these features. Doctor checks imported helpers, not individual Context members.
+
+SDK 0.6.313+: definePlugin from @get-bb/plugin-sdk/next selects a server by default, runtime: "app" for a UI entry or runtime: "host" for a worker. Use inject: ["threads"] to get ctx.threads. A runtime: "shared" plugin mounted with ctx.use(reader, config) only receives its declared commands and events.
+
+Use ctx.on or ctx.once with thread/changed, project/changed, environment/changed, host/changed, system/changed or system/configChanged and the corresponding injection. connection/changed needs no product. Declare service events with defineService(key, methods, { events }). The publisher declares provides: { tasks }, calls ctx.provide("tasks", methods) and awaits ctx.emit("tasks/changed", payload). A required server reader or the owning app uses inject: { tasks } and ctx.on("tasks/changed", handler).
+
+SDK 0.6.328+: For a plugin and its own app, defineService(":layout", methods) takes the installed plugin ID. Declare provides: { layout } and ctx.provide("layout", implementation) on the server; inject: [layout] in the app. Use an explicit owner for other consumers. A state member can declare legacyTag to keep one old whole-snapshot refresh name; new members need no tag. SDK 0.6.329+: For V1 readers grouped by a required string ID, declare legacyGroup: { name: "runs", by: "threadId" } on each matching state member. Calling refresh("active", { threadId }) preserves the runs:ID group across those views. Pass the canonical ID. Omit migration aliases for new services.
+
+SDK 0.6.313+: Declare state({ input, output }) next to remote methods. Implement a null-input member with observable(initial), or supply { read, watch } for externally owned data. The app calls useObserve(ctx.tasks.member(input)); no request starts during render. Use defineService<Model>(key) for app-local models.
+
+SDK 0.6.274 adds the server token background. During apply register
+ctx.background.service(name, start) or ctx.background.schedule(name, cron, work).
+Each attempt or cron invocation gets a fresh run.signal, run.effect and
+run.sleep(ms). Sleep resolves on cancellation; check run.signal.aborted
+before doing more work. Use ctx.effect for activation-wide resources.
+
+SDK 0.6.275 adds the server token threads. In handlers or workers, call
+ctx.threads.retry(threadId, { turnRequestId, sendAt, reason }) to retry
+a failed turn. Pass a row from ctx.threads.queue.list({ threadId }) to
+ctx.threads.queue.send(row) or ctx.threads.queue.cancel(row). A send or
+retry can still return delivery: "queued".
+
+SDK 0.6.324+: pass IDs to methods. Use await ctx.threads.get(id),
+await ctx.threads.send(id, "Continue"), await ctx.threads.wait(id, { signal }),
+then await ctx.threads.output(id). spawn(options) and fork(id, options)
+return id and initial snapshot. Iterate ctx.threads.events.follow(id, { afterSeq, signal })
+for ordered events. Use ctx.threads.queue.list(id) for one thread and
+ctx.threads.queue.list(filters) for the workspace. Calls use the plugin's identity and lifetime.
+
+SDK 0.6.324 lets app entries inject threads for read-only snapshots.
+In an owned slot use useObserve(ctx.threads.observe(id)) from
+@get-bb/plugin-sdk/next/react. Only status "ready" has a non-null thread.
+The last unsubscribe or app unload releases the watch.
+
+From SDK 0.6.269, share a `defineService("owner:name", methods)` declaration
+and use `ctx.provide(service, implementation)` on the server. Use
+`inject: { serviceName: service }` on both sides. The server gets a required
+local binding; its app gets the projected client as `ctx.serviceName`.
+There is no automatic RPC fallback. Methods marked `remote` or
+`state` become RPC endpoints; `local` methods never cross that boundary.
+
+SDK 0.6.321+: use `await ctx.discover(service)` to find plugins publishing
+its projected method. With multiple projections, select the exact one:
+`await ctx.discover(usage, { by: "listResources", signal })`. Call methods
+on each returned client; use its pluginId and displayName to identify it.
+`defineService("provider-usage.v1", methods)` without an owner is for
+discovery only. For explicit RPC to a declared owner, use
+`ctx.remote.connect(service)`. Neither operation adds a local dependency.
+
+Mark a snapshot read with `state({ input, output })`. Publish an observable
+cell or an external read source. In the app, use
+`const items = ctx.serviceName.list()`. Read with
+`items.getSnapshot()` and subscribe with `items.subscribe(listener)`.
+Only subscribed reads stay live. Use ordinary methods for commands.
+Share a model with `defineService<Model>("owner:model")`,
+`ctx.provide(token, model)` and `ctx.service(token)` in app entries.
+
+From SDK 0.6.273, inject slots and register navigation or settingsSection
+from @get-bb/plugin-sdk/next/app. Use defineSlot<Props>("owner:name") for
+a plugin-owned outlet. In a mounted component, @get-bb/plugin-sdk/next/react
+provides usePluginContext<typeof app>(), createContextHook<typeof app>(),
+useObserve(ctx.serviceName.list()) and useService(token). The owner of
+the contributing component supplies its Context, not the surrounding page.
+Run bb plugin new hello --next for a working example.
+
+Getting listed on bb-community is self-service; there is no pull request.
+Fill in `bbMarketplace` (a category, recommended; secondaryCategories and
+screenshots, optional) and PLUGIN_OVERVIEW.md, run `bb plugin publish --check`, then
+either give the public GitHub repository the `bb-plugin` topic and push a
+semver tag (`vX.Y.Z`, or `<dir>/vX.Y.Z` for a plugin in a subdirectory listed
+in .bb/plugins.json; the `v` is required), or keep `bb-plugin` in package.json `keywords` and run
+`npm publish`. The crawler reads the newest release, never the default
+branch, and the listing appears within about 30 minutes. A release of a
+plugin already in the catalog updates its listing the same way. Per-source
+results, with the same reason codes the check prints, are at
+https://getbb.app/marketplace/index/v1/report.json.
+
+The full authoring reference (manifest, every API surface, build and release,
+testing, and getting listed) is the built-in `bb-plugin-authoring`
+skill; in a checkout it lives under plugins/bb-guide/skills/bb-plugin-authoring/.
+`plugins/` holds every bundled plugin and `examples/plugins/` holds reference
+plugins.
+
+## Inspect plugin RPC
+
+`bb plugin rpc list [plugin-id] [--method <exact-name>] [--json]` lists discoverable methods from running plugins, optionally restricted to one plugin. `bb plugin rpc inspect <plugin-id> [method] [--json]` dumps registration and method descriptions plus input/output JSON Schemas. Copy the relevant schema into your consumer and call the existing plugin RPC endpoint. Discovery is opt-in advertising, not access control; method names may carry versions such as `provider-usage.v1.listResources`.
+
+`bb plugin rpc call <plugin-id> <method> [--input-file <json-path>] [--json]` invokes a method using server-side schema validation. Omitting the input file sends JSON null. Input files avoid putting sensitive values in command arguments. Handler refusals print their code and message and exit non-zero: `forbidden` (403), `not_found` (404), `conflict` (409), or `invalid` (422).
+
+### Background updates
+
+`bb plugin update <id> --yes` starts a server job and waits by polling, so the activation stability check does not hold one HTTP request open. Add `--no-wait` to return immediately. Use `bb plugin update-jobs [job-id] --json` for progress and results, including automatic rollback. Queued/running updates continue after the CLI or app disconnects. Finished jobs remain for ten minutes; jobs do not survive server restarts. Running updates cannot be cancelled midway through activation.
+
+SDK: `plugins.applyUpdate({ pluginId })` waits; `plugins.experimental_startUpdate({ pluginId })` returns the job. Inspect with `plugins.experimental_updateJobs.list()` or `.get({ jobId })`. Raw HTTP callers opt in with `Prefer: respond-async`; legacy callers still receive the completed result.

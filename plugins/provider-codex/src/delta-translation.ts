@@ -1,18 +1,3 @@
-/**
- * Codex dialect parsing → narrow-grammar deltas.
- *
- * Codex's app-server natively emits turn/item/delta notifications with
- * provider ids, so this module is a near-1:1 mapping onto `thread/delta`
- * semantic deltas: every delta carries codex's own turn id as the vouched
- * `providerTurnId` join key and item ids as `key.providerItemId`; the runtime
- * delta assembler mints the bb ids and constructs the canonical events.
- *
- * The one dialect state here is the rate-limit snapshot merge (sparse rolling
- * updates inherit the previous snapshot's windows and keep the reached-reason
- * sticky while it is still provably active). It stays bridge-side because it
- * is seeded from a per-child `account/rateLimits/read` post-initialize call
- * the assembler never sees.
- */
 import {
   type ProviderErrorCategory,
   type ProviderErrorInfo,
@@ -20,6 +5,8 @@ import {
   type ProviderRateLimitStatus,
   type ProviderRateLimitWindow,
   providerRawEventSchema,
+  type BackgroundTaskStatus,
+  type DeltaBackgroundTaskShape,
   type DeltaItemShape,
   type DeltaPresentation,
   type ProviderRawEvent,
@@ -28,8 +15,17 @@ import {
   type ThreadEventTurnStatus,
   type JsonRpcMessage,
   type ProviderRuntimeEvent,
+  experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
+  experimental_REASONING_PRESENTATION as REASONING_PRESENTATION,
+  experimental_toolPresentation as toolPresentation,
+  experimental_webFetchPresentation as webFetchPresentation,
+  experimental_webSearchPresentation as webSearchPresentation,
+  LOCAL_BASH_TASK_TYPE,
+  backgroundTaskItemStatus,
+  isSettledBackgroundTaskStatus,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import {
+  codexAsyncQuestionItemSchema,
   codexBridgeEnvelopeSchema,
   codexHandledEventSchema,
   codexHandledThreadItemSchema,
@@ -45,21 +41,21 @@ import {
 } from "./schemas.js";
 import {
   AGENT_MESSAGE_PRESENTATION,
-  COMPACTION_PRESENTATION,
   PLAN_PRESENTATION,
-  REASONING_PRESENTATION,
+  SLEEP_PRESENTATION,
+  backgroundCommandDescription,
+  backgroundCommandPresentation,
   collabAgentPresentation,
   commandPresentation,
-  dynamicToolPresentation,
   fileChangePresentation,
-  imageViewPresentation,
+  imageGenerationPresentation,
   mcpToolPresentation,
   planStepsPresentation,
-  webFetchPresentation,
-  webSearchPresentation,
 } from "./presentation.js";
 import {
+  CODEX_ASYNC_QUESTION_EXTENSION_KIND,
   CODEX_GOAL_EXTENSION_KIND,
+  type CodexAsyncQuestionState,
   type CodexGoalState,
 } from "./extension-kinds.js";
 import { codexVisibilityMetadata } from "./visibility.js";
@@ -68,44 +64,293 @@ function assertNever(value: never): never {
   throw new Error(`Unexpected value: ${String(value)}`);
 }
 
-/**
- * A bb-injected tool the session was constructed with (Q31). The definition
- * carries its presentation once the server resolved one; a definition from
- * before the field existed presents generically.
- */
 export interface CodexInjectedTool {
   name: string;
   presentation?: DeltaPresentation;
 }
 
-/**
- * The structured classification Codex attached to a retried failure, keyed by
- * `threadId\0turnId`. Codex labels every reconnect attempt with the specific
- * error info (for example `responseStreamDisconnected`) but downgrades the
- * terminal error for the same failure to `other` once its retry budget is
- * exhausted, so the bridge carries the retry-time classification forward.
- */
 interface CodexRetryErrorContext {
   errorInfo: CodexErrorInfo;
   failureText: string;
 }
 
+interface CodexRunningCommand {
+  processId: string;
+  command: string;
+  cwd: string;
+  turnId: string;
+  background: boolean;
+  stopRequested: boolean;
+}
+
 interface CodexEventTranslationState {
-  rateLimits: CodexRateLimitSnapshot | null;
-  /**
-   * The bb-injected tools of the session, by name. A `dynamicToolCall` to one
-   * of them is a bb tool (`server: "bb"`) and reads the way its definition
-   * says; every other dynamic tool call is codex's own.
-   */
+  rateLimitsByLimitId: Map<string, CodexRateLimitSnapshot>;
+  latestRateLimitId: string;
   injectedToolsByName: Map<string, CodexInjectedTool>;
   retryErrorsByTurnKey: Map<string, CodexRetryErrorContext>;
+  runningCommandsByThreadId: Map<string, Map<string, CodexRunningCommand>>;
+  mcpServersNeedingSignIn: Set<string>;
 }
 
 export function createCodexEventTranslationState(): CodexEventTranslationState {
   return {
-    rateLimits: null,
+    rateLimitsByLimitId: new Map(),
+    latestRateLimitId: "codex",
     injectedToolsByName: new Map(),
     retryErrorsByTurnKey: new Map(),
+    runningCommandsByThreadId: new Map(),
+    mcpServersNeedingSignIn: new Set(),
+  };
+}
+
+export function beginCodexBackgroundCommandStop(
+  state: CodexEventTranslationState,
+  args: { providerThreadId: string; itemId: string },
+): string | null {
+  const command = state.runningCommandsByThreadId
+    .get(args.providerThreadId)
+    ?.get(args.itemId);
+  if (command === undefined || !command.background) {
+    return null;
+  }
+  command.stopRequested = true;
+  return command.processId;
+}
+
+export function cancelCodexBackgroundCommandStop(
+  state: CodexEventTranslationState,
+  args: { providerThreadId: string; itemId: string },
+): void {
+  const command = state.runningCommandsByThreadId
+    .get(args.providerThreadId)
+    ?.get(args.itemId);
+  if (command !== undefined) {
+    command.stopRequested = false;
+  }
+}
+
+function backgroundCommandKey(itemId: string): {
+  providerItemId: string;
+  parentRef: string;
+} {
+  return { providerItemId: `background:${itemId}`, parentRef: itemId };
+}
+
+function buildBackgroundCommandShape(
+  itemId: string,
+  command: CodexRunningCommand,
+  taskStatus: BackgroundTaskStatus,
+): DeltaBackgroundTaskShape {
+  return {
+    type: "backgroundTask",
+    familyId: itemId,
+    taskType: LOCAL_BASH_TASK_TYPE,
+    description: backgroundCommandDescription(command.command),
+    status: backgroundTaskItemStatus(taskStatus),
+    taskStatus,
+    skipTranscript: false,
+    ...(isSettledBackgroundTaskStatus(taskStatus)
+      ? {}
+      : { stoppable: true as const }),
+  };
+}
+
+function openBackgroundCommands(
+  state: CodexEventTranslationState,
+  args: {
+    providerThreadId: string;
+    providerTurnId: string;
+    turnStatus: ThreadEventTurnStatus;
+  },
+): ThreadDelta[] {
+  const { providerThreadId, providerTurnId } = args;
+  const running = state.runningCommandsByThreadId.get(providerThreadId);
+  if (running === undefined) {
+    return [];
+  }
+  if (args.turnStatus === "interrupted") {
+    for (const [itemId, command] of running) {
+      if (!command.background) {
+        running.delete(itemId);
+      }
+    }
+    if (running.size === 0) {
+      state.runningCommandsByThreadId.delete(providerThreadId);
+    }
+    return [];
+  }
+  const deltas: ThreadDelta[] = [];
+  for (const [itemId, command] of running) {
+    if (command.background) {
+      continue;
+    }
+    command.background = true;
+    deltas.push({
+      kind: "item.open",
+      key: backgroundCommandKey(itemId),
+      item: buildBackgroundCommandShape(itemId, command, "running"),
+      presentation: backgroundCommandPresentation(command.command),
+      providerTurnId,
+    });
+  }
+  return deltas;
+}
+
+function settleRunningCommand(
+  itemId: string,
+  command: CodexRunningCommand,
+): ThreadDelta[] {
+  const closes: ThreadDelta[] = [
+    {
+      kind: "item.close",
+      key: { providerItemId: itemId },
+      status: "interrupted",
+      item: { type: "command", command: command.command, cwd: command.cwd },
+      presentation: commandPresentation(command.command),
+      providerTurnId: command.turnId,
+    },
+  ];
+  if (command.background) {
+    const shape = buildBackgroundCommandShape(itemId, command, "stopped");
+    closes.push({
+      kind: "item.close",
+      key: backgroundCommandKey(itemId),
+      status: shape.status,
+      item: shape,
+      presentation: backgroundCommandPresentation(command.command),
+    });
+  }
+  return closes;
+}
+
+function forgetRunningCommand(
+  state: CodexEventTranslationState,
+  providerThreadId: string,
+  running: Map<string, CodexRunningCommand>,
+  itemId: string,
+): void {
+  running.delete(itemId);
+  if (running.size === 0) {
+    state.runningCommandsByThreadId.delete(providerThreadId);
+  }
+}
+
+export function settleCodexRunningCommands(
+  state: CodexEventTranslationState,
+  args: { providerThreadId: string },
+): ThreadDelta[] {
+  const running = state.runningCommandsByThreadId.get(args.providerThreadId);
+  if (running === undefined) {
+    return [];
+  }
+  const closes: ThreadDelta[] = [];
+  for (const [itemId, command] of running) {
+    closes.push(...settleRunningCommand(itemId, command));
+    forgetRunningCommand(state, args.providerThreadId, running, itemId);
+  }
+  return closes;
+}
+
+export function settleCodexRunningCommand(
+  state: CodexEventTranslationState,
+  args: { providerThreadId: string; itemId: string },
+): ThreadDelta[] {
+  const running = state.runningCommandsByThreadId.get(args.providerThreadId);
+  const command = running?.get(args.itemId);
+  if (running === undefined || command === undefined) {
+    return [];
+  }
+  forgetRunningCommand(state, args.providerThreadId, running, args.itemId);
+  return settleRunningCommand(args.itemId, command);
+}
+
+function finalBackgroundTaskStatus(
+  status: CodexItemStatus,
+  stopRequested: boolean,
+): BackgroundTaskStatus {
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return stopRequested ? "stopped" : "failed";
+    case "declined":
+    case "inProgress":
+      return "failed";
+  }
+}
+
+function withoutCommandExitCode(shape: DeltaItemShape): DeltaItemShape {
+  if (shape.type !== "command") {
+    return shape;
+  }
+  const { exitCode: _killedExitCode, ...rest } = shape;
+  return rest;
+}
+
+function trackCodexCommandExecution(
+  state: CodexEventTranslationState,
+  args: {
+    providerThreadId: string;
+    providerTurnId: string;
+    started: boolean;
+    item: CodexHandledThreadItem;
+  },
+): { closeDeltas: ThreadDelta[]; stopRequested: boolean } {
+  const none = { closeDeltas: [], stopRequested: false };
+  if (args.item.type !== "commandExecution") {
+    return none;
+  }
+  const item = args.item;
+  if (args.started) {
+    if (
+      item.status === "inProgress" &&
+      item.processId !== undefined &&
+      item.processId !== null
+    ) {
+      let running = state.runningCommandsByThreadId.get(args.providerThreadId);
+      if (running === undefined) {
+        running = new Map();
+        state.runningCommandsByThreadId.set(args.providerThreadId, running);
+      }
+      running.set(item.id, {
+        processId: item.processId,
+        command: item.command,
+        cwd: item.cwd,
+        turnId: args.providerTurnId,
+        background: false,
+        stopRequested: false,
+      });
+    }
+    return none;
+  }
+  const running = state.runningCommandsByThreadId.get(args.providerThreadId);
+  const command = running?.get(item.id);
+  if (running === undefined || command === undefined) {
+    return none;
+  }
+  running.delete(item.id);
+  if (running.size === 0) {
+    state.runningCommandsByThreadId.delete(args.providerThreadId);
+  }
+  if (!command.background) {
+    return none;
+  }
+  const shape = buildBackgroundCommandShape(
+    item.id,
+    command,
+    finalBackgroundTaskStatus(item.status, command.stopRequested),
+  );
+  return {
+    closeDeltas: [
+      {
+        kind: "item.close",
+        key: backgroundCommandKey(item.id),
+        status: shape.status,
+        item: shape,
+        presentation: backgroundCommandPresentation(command.command),
+      },
+    ],
+    stopRequested: command.stopRequested,
   };
 }
 
@@ -132,9 +377,17 @@ function normalizeCodexRateLimitWindow(
 ): ProviderRateLimitWindow | null {
   if (!window) return null;
   const usedPercent = clampRateLimitPercent(window.usedPercent);
+  const label =
+    window.windowDurationMins === 10_080
+      ? "Weekly limit"
+      : window.windowDurationMins === 300
+        ? "Current session"
+        : key === "primary"
+          ? "Current session"
+          : "Weekly limit";
   return {
     providerKey: key,
-    label: key === "primary" ? "Current session" : "Weekly limit",
+    label,
     status: codexWindowStatus(usedPercent),
     resetsAtMs: window.resetsAt === null ? null : window.resetsAt * 1_000,
   };
@@ -168,15 +421,17 @@ function codexReachedReasonIsActive(
 function mergeCodexRateLimitSnapshot(
   previous: CodexRateLimitSnapshot | null,
   update: CodexRateLimitSnapshotUpdate,
+  limitId: string,
 ): CodexRateLimitSnapshot {
   const merged: CodexRateLimitSnapshot = {
-    limitId: update.limitId ?? previous?.limitId ?? null,
+    limitId,
     limitName: update.limitName ?? previous?.limitName ?? null,
     primary: update.primary ?? previous?.primary ?? null,
     secondary: update.secondary ?? previous?.secondary ?? null,
     credits: update.credits ?? previous?.credits ?? null,
     individualLimit:
       update.individualLimit ?? previous?.individualLimit ?? null,
+    spendControlReached: update.spendControlReached ?? null,
     planType: update.planType ?? previous?.planType ?? null,
     rateLimitReachedType: update.rateLimitReachedType ?? null,
   };
@@ -195,12 +450,18 @@ export function applyCodexRateLimitUpdate(
   state: CodexEventTranslationState,
   update: CodexRateLimitSnapshotUpdate,
 ): CodexRateLimitSnapshot {
-  const rateLimits = mergeCodexRateLimitSnapshot(state.rateLimits, update);
-  state.rateLimits = rateLimits;
+  const limitId = update.limitId ?? "codex";
+  const rateLimits = mergeCodexRateLimitSnapshot(
+    state.rateLimitsByLimitId.get(limitId) ?? null,
+    update,
+    limitId,
+  );
+  state.rateLimitsByLimitId.set(limitId, rateLimits);
+  state.latestRateLimitId = limitId;
   return rateLimits;
 }
 
-function normalizeCodexRateLimits(
+function normalizeCodexRateLimitSnapshot(
   snapshot: CodexRateLimitSnapshot,
 ): ProviderRateLimitState {
   const windows = [
@@ -221,6 +482,9 @@ function normalizeCodexRateLimits(
   }
 
   const reachedReason = snapshot.rateLimitReachedType;
+  const isIndividualLimitBlocked =
+    snapshot.individualLimit !== null &&
+    snapshot.individualLimit.remainingPercent <= 0;
   const kind =
     reachedReason === "rate_limit_reached"
       ? "subscription-window"
@@ -230,14 +494,12 @@ function normalizeCodexRateLimits(
           ? "spend-control"
           : reachedReason !== null
             ? "unknown"
-            : snapshot.credits !== null &&
-                !snapshot.credits.unlimited &&
-                !snapshot.credits.hasCredits
-              ? "credits"
-              : snapshot.individualLimit !== null
-                ? "spend-control"
-                : snapshot.primary !== null || snapshot.secondary !== null
-                  ? "subscription-window"
+            : isIndividualLimitBlocked
+              ? "spend-control"
+              : snapshot.primary !== null || snapshot.secondary !== null
+                ? "subscription-window"
+                : snapshot.individualLimit !== null
+                  ? "spend-control"
                   : "unknown";
   const status =
     reachedReason !== null
@@ -249,16 +511,99 @@ function normalizeCodexRateLimits(
           : windows.length > 0 || snapshot.credits?.hasCredits === true
             ? "allowed"
             : "unknown";
+  const isSpendControlBlocked = snapshot.spendControlReached === true;
 
   return {
     providerId: "codex",
-    status,
-    kind,
+    status: isSpendControlBlocked ? "blocked" : status,
+    kind: isSpendControlBlocked ? "spend-control" : kind,
     windows,
     reachedReason,
     overageStatus: null,
     overageReason: null,
   };
+}
+
+function rateLimitStatusRank(status: ProviderRateLimitStatus): number {
+  switch (status) {
+    case "blocked":
+      return 3;
+    case "warning":
+      return 2;
+    case "allowed":
+      return 1;
+    case "unknown":
+      return 0;
+    default:
+      return assertNever(status);
+  }
+}
+
+type CodexRateLimitCandidate = {
+  explicitlyBlocked: boolean;
+  limitId: string;
+  nonResettableBlock: boolean;
+  rateLimits: ProviderRateLimitState;
+};
+
+export function normalizeCodexRateLimits(
+  state: CodexEventTranslationState,
+  preferredLimitId: string,
+): ProviderRateLimitState {
+  const candidates: CodexRateLimitCandidate[] = [];
+  for (const limitId of new Set(["codex", preferredLimitId])) {
+    const snapshot = state.rateLimitsByLimitId.get(limitId);
+    if (snapshot === undefined) continue;
+    const rateLimits = normalizeCodexRateLimitSnapshot(snapshot);
+    candidates.push({
+      explicitlyBlocked:
+        snapshot.rateLimitReachedType !== null ||
+        snapshot.spendControlReached === true,
+      limitId,
+      nonResettableBlock:
+        rateLimits.status === "blocked" &&
+        rateLimits.kind !== "subscription-window",
+      rateLimits,
+    });
+  }
+  let selected: CodexRateLimitCandidate | undefined;
+  for (const candidate of candidates) {
+    const { explicitlyBlocked, limitId, rateLimits } = candidate;
+    const selectedExplicitlyBlocked = selected?.explicitlyBlocked ?? false;
+    if (
+      selected === undefined ||
+      rateLimitStatusRank(rateLimits.status) >
+        rateLimitStatusRank(selected.rateLimits.status) ||
+      (rateLimits.status === selected.rateLimits.status &&
+        candidate.nonResettableBlock &&
+        !selected.nonResettableBlock) ||
+      (rateLimits.status === selected.rateLimits.status &&
+        candidate.nonResettableBlock === selected.nonResettableBlock &&
+        explicitlyBlocked &&
+        !selectedExplicitlyBlocked) ||
+      (rateLimits.status === selected.rateLimits.status &&
+        candidate.nonResettableBlock === selected.nonResettableBlock &&
+        explicitlyBlocked === selectedExplicitlyBlocked &&
+        limitId === preferredLimitId)
+    ) {
+      selected = candidate;
+    }
+  }
+  if (selected === undefined) {
+    throw new Error("Expected at least one Codex rate-limit snapshot");
+  }
+  const windows = candidates.flatMap((candidate) =>
+    candidate === selected
+      ? candidate.rateLimits.windows
+      : candidate.rateLimits.status === "blocked"
+        ? candidate.rateLimits.windows.filter(
+            (window) => window.status === "blocked",
+          )
+        : [],
+  );
+  return windows.length === selected.rateLimits.windows.length
+    ? selected.rateLimits
+    : { ...selected.rateLimits, windows };
 }
 
 type CodexErrorEvent = Extract<CodexHandledEvent, { method: "error" }>;
@@ -268,8 +613,7 @@ type CodexItemTranslationResult =
   | {
       kind: "translated";
       shape: DeltaItemShape;
-      /** How the row reads (grammar v3); restated on every open and close. */
-      presentation: DeltaPresentation;
+      presentation: DeltaPresentation | undefined;
       status: ThreadEventItemStatus;
       approvalDenied: boolean;
     }
@@ -295,6 +639,9 @@ function getCodexErrorProviderCode(errorInfo: CodexErrorInfo): string {
   if ("activeTurnNotSteerable" in errorInfo) {
     return "activeTurnNotSteerable";
   }
+  if ("unrecognized" in errorInfo) {
+    return errorInfo.unrecognized;
+  }
   return assertNever(errorInfo);
 }
 
@@ -314,7 +661,7 @@ function getCodexErrorHttpStatusCode(errorInfo: CodexErrorInfo): number | null {
   if ("responseTooManyFailedAttempts" in errorInfo) {
     return errorInfo.responseTooManyFailedAttempts.httpStatusCode;
   }
-  if ("activeTurnNotSteerable" in errorInfo) {
+  if ("activeTurnNotSteerable" in errorInfo || "unrecognized" in errorInfo) {
     return null;
   }
   return assertNever(errorInfo);
@@ -327,11 +674,20 @@ function getProviderErrorCategory(
     switch (errorInfo) {
       case "contextWindowExceeded":
         return "context-window-exceeded";
+      case "sessionBudgetExceeded":
+        return "budget-exceeded";
       case "usageLimitExceeded":
+      case "rateLimitExceeded":
         return "rate-limit";
       case "serverOverloaded":
+      case "flexUnavailable":
+      case "policyCapacityUnavailable":
         return "overloaded";
+      case "modelNotFound":
+        return "bad-request";
       case "cyberPolicy":
+      case "misalignmentPolicyViolation":
+      case "tooManyDenials":
         return "policy";
       case "internalServerError":
         return "internal";
@@ -361,6 +717,9 @@ function getProviderErrorCategory(
   }
   if ("activeTurnNotSteerable" in errorInfo) {
     return "active-turn-not-steerable";
+  }
+  if ("unrecognized" in errorInfo) {
+    return "unknown";
   }
   return assertNever(errorInfo);
 }
@@ -402,15 +761,9 @@ export function clearCodexEventTranslationThreadState(
       state.retryErrorsByTurnKey.delete(key);
     }
   }
+  state.runningCommandsByThreadId.delete(threadId);
 }
 
-/**
- * Codex reports the underlying failure in `additionalDetails` while it is
- * retrying ("Reconnecting... n/m"), then moves the same text to `message` and
- * downgrades `codexErrorInfo` to `other` on the terminal event. Correlate the
- * two by failure text, scoped to the turn, so the terminal error keeps the
- * structured classification without interpreting provider prose.
- */
 function resolveCodexErrorInfo(
   state: CodexEventTranslationState,
   params: CodexErrorParams,
@@ -471,8 +824,6 @@ function buildUnhandledCodexDeltas(
       kind: "unhandled",
       raw: toRawEvent(args.rawEvent),
       rawType: args.rawType ?? description.kind,
-      // Codex's own notifications name their turn; only a vouched turn id
-      // may turn-scope the event (the only-caller-vouched-turn-ids rule).
       vouchedTurn: args.providerTurnId !== undefined,
       ...(args.providerTurnId !== undefined
         ? { providerTurnId: args.providerTurnId }
@@ -614,7 +965,7 @@ function normalizeCodexWebItemShape(
       }
       return {
         shape: { type: "webSearch", queries },
-        presentation: webSearchPresentation(queries),
+        presentation: webSearchPresentation(queries[0]),
       };
     }
     case "openPage": {
@@ -656,17 +1007,12 @@ function toolStatusFields(status: CodexItemStatus): {
 } {
   return {
     status: toItemStatus(status),
-    // Only completed declined items represent a denied approval/policy; the
-    // caller applies this on item.close only (a started event is not
-    // terminal even if Codex includes a terminal-looking status).
     approvalDenied: status === "declined",
   };
 }
 
-/** Provider-anonymous key for the plan-steps snapshots of a thread. */
 const PLAN_STEPS_CHANNEL = "planSteps";
 
-/** The `server` a bb-injected tool call carries (Q31). */
 const BB_TOOL_SERVER = "bb";
 
 function isTerminalCodexItemStatus(status: CodexItemStatus): boolean {
@@ -686,7 +1032,6 @@ const COLLAB_DELEGATION_VERBS: Readonly<Record<string, string>> = {
   closeAgent: "Close agent",
 };
 
-/** The delegation's human label: the prompt when the call carries one. */
 function collabDelegationLabel(item: CodexCollabAgentToolCall): string {
   if (item.prompt !== null && item.prompt.trim().length > 0) {
     return item.prompt.trim();
@@ -694,11 +1039,6 @@ function collabDelegationLabel(item: CodexCollabAgentToolCall): string {
   return COLLAB_DELEGATION_VERBS[item.tool] ?? item.tool;
 }
 
-/**
- * The child's terminal summary as codex reports it: `agentsStates` maps each
- * agent thread id to its final state (a status string or a structured
- * record). Rendered as one line per agent; absent when codex reported none.
- */
 function summarizeCollabAgentsStates(
   agentsStates: Record<string, unknown>,
 ): string | undefined {
@@ -709,16 +1049,28 @@ function summarizeCollabAgentsStates(
   return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
+function translateCodexAsyncQuestion(item: unknown): ThreadDelta[] {
+  const parsed = codexAsyncQuestionItemSchema.safeParse(item);
+  if (!parsed.success) {
+    return [];
+  }
+  const state: CodexAsyncQuestionState = {
+    itemId: parsed.data.id,
+    questions: parsed.data.questions,
+  };
+  return [
+    {
+      kind: "extension.state",
+      extensionKind: CODEX_ASYNC_QUESTION_EXTENSION_KIND,
+      payload: state,
+    },
+  ];
+}
+
 function translateCodexItemShape(
-  item: unknown,
+  parsedItem: CodexHandledThreadItem,
   state: CodexEventTranslationState,
 ): CodexItemTranslationResult {
-  const parsed = codexHandledThreadItemSchema.safeParse(item);
-  if (!parsed.success) {
-    return { kind: "unhandled" };
-  }
-
-  const parsedItem: CodexHandledThreadItem = parsed.data;
   switch (parsedItem.type) {
     case "agentMessage":
       return {
@@ -729,8 +1081,6 @@ function translateCodexItemShape(
         approvalDenied: false,
       };
     case "userMessage":
-      // bb already owns the user message it sent; the provider's echo of it
-      // would render a duplicate.
       return { kind: "ignored" };
     case "commandExecution":
       return {
@@ -799,9 +1149,6 @@ function translateCodexItemShape(
     case "dynamicToolCall": {
       const result = extractDynamicToolCallResult(parsedItem.contentItems);
       const error = buildDynamicToolCallError(parsedItem.success, result);
-      // A dynamic tool bb injected at session construction is a bb tool:
-      // `server: "bb"` names its origin and its definition says how the row
-      // reads, so no tool-name table is needed anywhere downstream.
       const injected = state.injectedToolsByName.get(parsedItem.tool);
       return {
         kind: "translated",
@@ -820,7 +1167,7 @@ function translateCodexItemShape(
             : { durationMs: parsedItem.durationMs }),
         },
         presentation:
-          injected?.presentation ?? dynamicToolPresentation(parsedItem.tool),
+          injected?.presentation ?? toolPresentation(parsedItem.tool),
         ...toolStatusFields(parsedItem.status),
       };
     }
@@ -831,10 +1178,6 @@ function translateCodexItemShape(
       });
       const childRef = parsedItem.receiverThreadIds[0];
       if (childRef !== undefined && childRef.length > 0) {
-        // A collab call that names its child agent IS a delegation to it
-        // (grammar v3): spawnAgent/resumeAgent/sendInput with a receiver,
-        // and a wait/closeAgent scoped to one agent. The child's own turns
-        // link back through the call id as their parentRef.
         return {
           kind: "translated",
           shape: {
@@ -852,9 +1195,6 @@ function translateCodexItemShape(
           ...toolStatusFields(parsedItem.status),
         };
       }
-      // Without a receiver there is no child to delegate to: codex's bare
-      // `wait` (wait for every agent) and `closeAgent` stay generic tool
-      // calls, presented as the collab verb they are.
       return {
         kind: "translated",
         shape: {
@@ -876,8 +1216,6 @@ function translateCodexItemShape(
       };
     }
     case "subAgentActivity":
-      // The translator handles this statefully so it can correlate the
-      // activity with the child turn and close the synthetic delegation row.
       return { kind: "ignored" };
     case "webSearch": {
       if (shouldIgnoreCodexWebItem(parsedItem)) {
@@ -894,14 +1232,48 @@ function translateCodexItemShape(
           }
         : { kind: "unhandled" };
     }
+    case "sleep":
+      return {
+        kind: "translated",
+        shape: {
+          type: "tool",
+          tool: "clock.sleep",
+          args: { duration_ms: parsedItem.durationMs },
+        },
+        presentation: SLEEP_PRESENTATION,
+        status: "completed",
+        approvalDenied: false,
+      };
     case "imageView":
       return {
         kind: "translated",
         shape: { type: "imageView", path: parsedItem.path },
-        presentation: imageViewPresentation(parsedItem.path),
+        presentation: undefined,
         status: "completed",
         approvalDenied: false,
       };
+    case "imageGeneration": {
+      const path = parsedItem.savedPath ?? null;
+      const prompt = parsedItem.revisedPrompt;
+      return {
+        kind: "translated",
+        shape: {
+          type: "imageGeneration",
+          prompt,
+          path,
+          ...(parsedItem.result.length === 0
+            ? {}
+            : { result: parsedItem.result }),
+          error:
+            parsedItem.failure === null
+              ? null
+              : "Image generation usage limit exceeded",
+          transparentBackground: parsedItem.transparentBackground ?? false,
+        },
+        presentation: imageGenerationPresentation({ path, prompt }),
+        ...toolStatusFields(parsedItem.status),
+      };
+    }
     case "reasoning":
       return {
         kind: "translated",
@@ -967,7 +1339,10 @@ export function translateCodexEventToDeltas(
       return [
         {
           kind: "provider.rateLimits",
-          rateLimits: normalizeCodexRateLimits(rateLimits),
+          rateLimits: normalizeCodexRateLimits(
+            state,
+            rateLimits.limitId ?? "codex",
+          ),
         },
       ];
     }
@@ -982,6 +1357,11 @@ export function translateCodexEventToDeltas(
       });
       const status = toTurnStatus(handledEvent.params.turn.status);
       return [
+        ...openBackgroundCommands(state, {
+          providerThreadId: handledEvent.params.threadId,
+          providerTurnId: handledEvent.params.turn.id,
+          turnStatus: status,
+        }),
         {
           kind: "turn.boundary",
           providerTurnId: handledEvent.params.turn.id,
@@ -989,14 +1369,7 @@ export function translateCodexEventToDeltas(
           ...(handledEvent.params.turn.error?.message
             ? { error: { message: handledEvent.params.turn.error.message } }
             : {}),
-          // The Codex turn id is the value codex thread/fork accepts as
-          // lastTurnId, and unlike any in-memory map it survives bridge and
-          // runtime restarts. Completed and interrupted turns are persisted
-          // fork points. Failed turns can be absent from older Codex rollouts,
-          // so do not claim a checkpoint for those without equivalent proof.
-          ...(status === "completed" || status === "interrupted"
-            ? { providerCheckpointId: handledEvent.params.turn.id }
-            : {}),
+          providerCheckpointId: handledEvent.params.turn.id,
         },
       ];
     }
@@ -1031,8 +1404,6 @@ export function translateCodexEventToDeltas(
         },
       ];
     case "thread/goal/updated": {
-      // Codex's Goal is codex vocabulary: a `provider-codex/goal` thread
-      // state snapshot (latest wins), not a core event.
       const goal: CodexGoalState = {
         objective: handledEvent.params.goal.objective,
         status: handledEvent.params.goal.status,
@@ -1058,14 +1429,16 @@ export function translateCodexEventToDeltas(
       ];
     case "item/started":
     case "item/completed": {
-      const translation = translateCodexItemShape(
+      const parsedItem = codexHandledThreadItemSchema.safeParse(
         handledEvent.params.item,
-        state,
       );
+      const translation: CodexItemTranslationResult = parsedItem.success
+        ? translateCodexItemShape(parsedItem.data, state)
+        : { kind: "unhandled" };
       if (translation.kind === "ignored") {
         return [];
       }
-      if (translation.kind === "unhandled") {
+      if (translation.kind === "unhandled" || !parsedItem.success) {
         return buildUnhandledCodexDeltas({
           rawEvent,
           rawType: handledEvent.method,
@@ -1073,6 +1446,12 @@ export function translateCodexEventToDeltas(
         });
       }
       const key = { providerItemId: handledEvent.params.item.id };
+      const commandTracking = trackCodexCommandExecution(state, {
+        providerThreadId: handledEvent.params.threadId,
+        providerTurnId: handledEvent.params.turnId,
+        started: handledEvent.method === "item/started",
+        item: parsedItem.data,
+      });
       if (handledEvent.method === "item/started") {
         return [
           {
@@ -1084,16 +1463,22 @@ export function translateCodexEventToDeltas(
           },
         ];
       }
+      const stopped =
+        commandTracking.stopRequested && translation.status === "failed";
       return [
         {
           kind: "item.close",
           key,
-          status: translation.status,
+          status: stopped ? "interrupted" : translation.status,
           ...(translation.approvalDenied ? { approvalStatus: "denied" } : {}),
-          item: translation.shape,
+          item: stopped
+            ? withoutCommandExitCode(translation.shape)
+            : translation.shape,
           presentation: translation.presentation,
           providerTurnId: handledEvent.params.turnId,
         },
+        ...commandTracking.closeDeltas,
+        ...translateCodexAsyncQuestion(handledEvent.params.item),
       ];
     }
     case "item/agentMessage/delta":
@@ -1168,10 +1553,6 @@ export function translateCodexEventToDeltas(
         },
       ];
     case "thread/tokenUsage/updated": {
-      // Codex reports exact cumulative totals, so the `usage` delta forwards
-      // them verbatim; its `last.totalTokens` is also the context-window
-      // reading, which rides the `contextWindow` delta beside it (both scoped
-      // to the same vouched turn).
       const { tokenUsage, turnId } = handledEvent.params;
       return [
         {
@@ -1180,6 +1561,12 @@ export function translateCodexEventToDeltas(
             totalTokens: tokenUsage.total.totalTokens,
             inputTokens: tokenUsage.total.inputTokens,
             cachedInputTokens: tokenUsage.total.cachedInputTokens,
+            cacheReadInputTokens: tokenUsage.total.cachedInputTokens,
+            ...(tokenUsage.total.cacheWriteInputTokens === undefined
+              ? {}
+              : {
+                  cacheWriteInputTokens: tokenUsage.total.cacheWriteInputTokens,
+                }),
             outputTokens: tokenUsage.total.outputTokens,
             reasoningOutputTokens: tokenUsage.total.reasoningOutputTokens,
           },
@@ -1187,6 +1574,12 @@ export function translateCodexEventToDeltas(
             totalTokens: tokenUsage.last.totalTokens,
             inputTokens: tokenUsage.last.inputTokens,
             cachedInputTokens: tokenUsage.last.cachedInputTokens,
+            cacheReadInputTokens: tokenUsage.last.cachedInputTokens,
+            ...(tokenUsage.last.cacheWriteInputTokens === undefined
+              ? {}
+              : {
+                  cacheWriteInputTokens: tokenUsage.last.cacheWriteInputTokens,
+                }),
             outputTokens: tokenUsage.last.outputTokens,
             reasoningOutputTokens: tokenUsage.last.reasoningOutputTokens,
           },
@@ -1204,10 +1597,6 @@ export function translateCodexEventToDeltas(
       ];
     }
     case "turn/plan/updated": {
-      // Codex's `update_plan` surfaces only as this turn-level notification,
-      // so each update is one settled `planSteps` snapshot (grammar v3): a
-      // channel-keyed close mints a fresh item per snapshot, and the latest
-      // one supersedes the rest — the same shape as a Claude TodoWrite call.
       const steps = handledEvent.params.plan.map((step) => ({
         step: step.step,
         status:
@@ -1255,8 +1644,6 @@ export function translateCodexEventToDeltas(
             ? { willRetry: handledEvent.params.willRetry }
             : {}),
           ...(errorInfo ? { errorInfo } : {}),
-          // Codex names its turn when the error belongs to one; an error
-          // without a native turn id must stay thread-scoped even mid-turn.
           ...(handledEvent.params.turnId !== undefined
             ? { providerTurnId: handledEvent.params.turnId }
             : { threadScoped: true }),
@@ -1274,6 +1661,14 @@ export function translateCodexEventToDeltas(
             : {}),
         },
       ];
+    case "warning":
+      return [
+        {
+          kind: "provider.warning",
+          category: "general",
+          summary: handledEvent.params.message,
+        },
+      ];
     case "configWarning":
       return [
         {
@@ -1285,6 +1680,31 @@ export function translateCodexEventToDeltas(
             : {}),
         },
       ];
+    case "mcpServer/startupStatus/updated": {
+      const { name, status, error, failureReason } = handledEvent.params;
+      if (status === "ready") {
+        state.mcpServersNeedingSignIn.delete(name);
+        return [];
+      }
+      if (
+        status !== "failed" ||
+        (failureReason !== "reauthenticationRequired" &&
+          !(error ?? "").includes("mcp login")) ||
+        state.mcpServersNeedingSignIn.has(name)
+      ) {
+        return [];
+      }
+      state.mcpServersNeedingSignIn.add(name);
+      return [
+        {
+          kind: "provider.warning",
+          category: "general",
+          summary: `MCP server "${name}" needs you to sign in again`,
+          details: `Run codex mcp login ${name} on the machine running this thread, then send a message.`,
+          mcpSignIn: { server: name },
+        },
+      ];
+    }
     default:
       return assertNever(handledEvent);
   }

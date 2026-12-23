@@ -9,15 +9,13 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import viteReact from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { unstable_readConfig } from "wrangler";
+import { fetchAcpRegistryAgentIds } from "./src/server/acp-registry.js";
 import { resolveCloudDevViteSettings } from "./src/server/cloud-dev-vite.js";
+import { fetchGitHubStars } from "./src/server/github-stars.js";
 import { resolveSiteOrigin } from "./src/server/site-origin.js";
 
-export default defineConfig(({ command }) => {
+export default defineConfig(async ({ command }) => {
   const cloudDev = resolveCloudDevViteSettings(command, process.env);
-  // Read APP_URL back out of the wrangler env this build targets (wrangler's
-  // own reader handles the JSONC and the production env's inheritance), so the
-  // unfurl tags advertise the deployment they actually ship to. Cloud dev
-  // overrides it with the tunnel URL, same as every other var.
   const siteOrigin = resolveSiteOrigin(
     cloudDev?.vars.APP_URL ??
       unstable_readConfig({
@@ -25,6 +23,9 @@ export default defineConfig(({ command }) => {
         env: process.env.CLOUDFLARE_ENV,
       }).vars.APP_URL,
   );
+  const githubStars = await fetchGitHubStars({
+    token: process.env.GITHUB_TOKEN,
+  });
   const cloudflareConfig: PluginConfig = {
     viteEnvironment: { name: "ssr" },
     ...(cloudDev
@@ -40,20 +41,36 @@ export default defineConfig(({ command }) => {
       : {}),
   };
 
+  const acpAgentIds = await fetchAcpRegistryAgentIds();
+
   return {
-    define: { __SITE_ORIGIN__: JSON.stringify(siteOrigin) },
+    define: {
+      __SITE_ORIGIN__: JSON.stringify(siteOrigin),
+      __GITHUB_STARS__: JSON.stringify(githubStars),
+      __ACP_AGENT_IDS__: JSON.stringify(acpAgentIds),
+    },
     resolve: {
       alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
+      dedupe: ["react", "react-dom"],
     },
-    // Dev binds all interfaces so the server is reachable over the tailnet
-    // (see the dev script's --host 0.0.0.0); allow Tailscale MagicDNS names.
     server: {
       allowedHosts: [".localhost", ".ts.net"],
     },
     plugins: [
       cloudflare(cloudflareConfig),
       tailwindcss(),
-      tanstackStart(),
+      tanstackStart({
+        server: { entry: "server-entry.ts" },
+        router: {
+          quoteStyle: "double",
+          semicolons: true,
+          routeTreeFileHeader: [
+            "/* oxlint-disable */",
+            "// @ts-nocheck",
+            "// noinspection JSUnusedGlobalSymbols",
+          ],
+        },
+      }),
       viteReact(),
     ],
   };

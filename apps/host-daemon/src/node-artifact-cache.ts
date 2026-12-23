@@ -1,107 +1,42 @@
 import { randomUUID } from "node:crypto";
-import {
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  utimes,
-  writeFile,
-} from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  FileTransferVerificationError,
+  hashFile,
+  writeVerifiedFile,
+} from "@bb/file-transfer";
 import { HOST_ARTIFACT_MAX_BYTES } from "@bb/host-daemon-contract";
 import type { HostDaemonLogger } from "./logger.js";
-import { sha256Hex } from "./sha256-hex.js";
-
-/**
- * The daemon's one content-addressed cache for executable artifacts it is
- * asked to run: plugin host bundles and provider bridge bundles alike.
- *
- * The invariant is absolute and identical for both: the bytes are
- * hash-verified BEFORE the atomic rename into the cache, and a cached file is
- * re-verified before every use — the daemon never executes bytes whose digest
- * it has not just confirmed. A download that fails verification is retried
- * once (transient transport damage), then fails loudly.
- *
- * Layout is `<cacheDir>/<digest>/<fileName>`. The caller owns `cacheDir`, so
- * the scoping question ("one family per plugin" vs "one family per delivery
- * path") stays with the caller and this function stays generic.
- */
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
+const RACY_TIMESTAMP_WINDOW_NS = 2_000_000_000n;
+const ARTIFACT_MODE = 0o600;
 
 type FetchNodeArtifact = (args: {
   digest: string;
   byteLength: number;
-}) => Promise<Uint8Array>;
-
-/**
- * What to do with the digests in `cacheDir` that are not the one just used.
- *
- * - `keep-only-current`: for a family with exactly one live artifact at a
- *   time (a plugin's host bundle), where any other digest is superseded.
- * - `keep-recently-used`: for a family whose members are live concurrently
- *   (provider bridges — several providers run at once and the daemon cannot
- *   tell which digests belong to which plugin until bridges become host
- *   artifacts). Every use touches its digest directory, so age is a real
- *   "nobody has run this in a month" signal rather than a guess.
- */
-type NodeArtifactPruneStrategy =
-  | { kind: "keep-only-current" }
-  | { kind: "keep-recently-used"; maxAgeMs: number };
+}) => Promise<AsyncIterable<Uint8Array>>;
 
 interface EnsureCachedNodeArtifactArgs {
-  /** Root of one artifact family. Digest directories are its children. */
   cacheDir: string;
   digest: string;
   byteLength: number;
-  /** Basename inside the digest directory, e.g. `host.mjs`. */
   fileName: string;
-  /** Previous basenames that may contain the same verified artifact. */
-  legacyFileNames?: readonly string[];
   fetchArtifact: FetchNodeArtifact;
-  prune: NodeArtifactPruneStrategy;
   logger: Pick<HostDaemonLogger, "debug" | "warn">;
 }
 
-/** In-flight pulls keyed by `${cacheDir}\0${digest}` so concurrent callers
- *  for the same artifact share one download. */
 const pendingPulls = new Map<string, Promise<string>>();
+const verifiedArtifactStatKeys = new Map<string, string>();
 
-function describeMismatch(
-  digest: string,
-  byteLength: number,
-  bytes: Uint8Array,
-): string | null {
-  if (bytes.byteLength !== byteLength) {
-    return `expected ${byteLength} bytes, received ${bytes.byteLength}`;
-  }
-  const actual = sha256Hex(bytes);
-  if (actual !== digest) {
-    return `expected sha256 ${digest}, received ${actual}`;
-  }
-  return null;
-}
-
-/**
- * Ensure the artifact is cached at `<cacheDir>/<digest>/<fileName>` and return
- * that absolute path. Verifies a cached file before returning it, downloads
- * through the injected fetch when it is missing or corrupt, verifies the
- * received bytes before an atomic rename into place, retries once on
- * verification failure, and then prunes according to {@link
- * NodeArtifactPruneStrategy}.
- */
 export async function ensureCachedNodeArtifact(
   args: EnsureCachedNodeArtifactArgs,
 ): Promise<string> {
   if (!DIGEST_PATTERN.test(args.digest)) {
     throw new Error(`Invalid artifact digest: "${args.digest}"`);
   }
-  // The download is buffered whole to hash-verify it before it can be
-  // executed, so the declared size is checked before a byte is fetched. The
-  // wire schemas enforce the same cap; this is the guard for callers that
-  // build the args themselves.
   if (args.byteLength > HOST_ARTIFACT_MAX_BYTES) {
     throw new Error(
       `Artifact is too large: ${args.byteLength} bytes exceeds the ${HOST_ARTIFACT_MAX_BYTES}-byte limit`,
@@ -129,18 +64,6 @@ async function ensureCachedNodeArtifactUnlocked(
       { cacheDir: args.cacheDir, digest: args.digest },
       "Using cached host artifact",
     );
-    await removeLegacyArtifactFiles(directory, args);
-    await touchDirectory(directory);
-    await pruneStaleDigests(args);
-    return artifactPath;
-  }
-
-  const migratedLegacyPath = await migrateLegacyArtifact(
-    directory,
-    artifactPath,
-    args,
-  );
-  if (migratedLegacyPath) {
     await touchDirectory(directory);
     await pruneStaleDigests(args);
     return artifactPath;
@@ -153,29 +76,34 @@ async function ensureCachedNodeArtifactUnlocked(
   await mkdir(directory, { recursive: true });
   let lastMismatch = "unknown mismatch";
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const bytes = await args.fetchArtifact({
-      digest: args.digest,
-      byteLength: args.byteLength,
-    });
-    const mismatch = describeMismatch(args.digest, args.byteLength, bytes);
-    if (mismatch !== null) {
-      lastMismatch = mismatch;
-      continue;
-    }
     const staged = join(directory, `.staged-${randomUUID()}.tmp`);
     try {
-      // 0o600: the artifact is executable code, and the daemon data dir can
-      // be readable by other accounts on a shared host.
-      await writeFile(staged, bytes, { mode: 0o600 });
-      // Same directory, so the rename is atomic; a concurrent writer of the
-      // same content-addressed path produces identical bytes, so whichever
-      // rename lands last is equally valid.
+      await writeVerifiedFile({
+        destinationPath: staged,
+        durable: false,
+        expected: {
+          maxBytes: HOST_ARTIFACT_MAX_BYTES,
+          sha256: args.digest,
+          sizeBytes: args.byteLength,
+        },
+        label: "Host artifact",
+        mode: { kind: "create", mode: ARTIFACT_MODE },
+        source: await args.fetchArtifact({
+          digest: args.digest,
+          byteLength: args.byteLength,
+        }),
+      });
+    } catch (error) {
+      if (!(error instanceof FileTransferVerificationError)) throw error;
+      lastMismatch = error.message;
+      continue;
+    }
+    try {
       await rename(staged, artifactPath);
     } catch (error) {
       await rm(staged, { force: true });
       throw error;
     }
-    await removeLegacyArtifactFiles(directory, args);
     await pruneStaleDigests(args);
     return artifactPath;
   }
@@ -184,71 +112,49 @@ async function ensureCachedNodeArtifactUnlocked(
   );
 }
 
-async function migrateLegacyArtifact(
-  directory: string,
-  artifactPath: string,
-  args: EnsureCachedNodeArtifactArgs,
-): Promise<boolean> {
-  for (const legacyFileName of args.legacyFileNames ?? []) {
-    if (legacyFileName === args.fileName) continue;
-    const legacyPath = join(directory, legacyFileName);
-    if (!(await isVerifiedCachedArtifact(legacyPath, args))) continue;
-
-    await rename(legacyPath, artifactPath);
-    args.logger.debug(
-      {
-        cacheDir: args.cacheDir,
-        digest: args.digest,
-        legacyFileName,
-        fileName: args.fileName,
-      },
-      "Migrated cached host artifact",
-    );
-    await removeLegacyArtifactFiles(directory, args);
-    return true;
-  }
-  return false;
-}
-
-async function removeLegacyArtifactFiles(
-  directory: string,
-  args: EnsureCachedNodeArtifactArgs,
-): Promise<void> {
-  const legacyPaths = (args.legacyFileNames ?? [])
-    .filter((fileName) => fileName !== args.fileName)
-    .map((fileName) => join(directory, fileName));
-  const results = await Promise.allSettled(
-    legacyPaths.map((path) => rm(path, { force: true })),
-  );
-  results.forEach((result, index) => {
-    if (result.status === "fulfilled") return;
-    args.logger.warn(
-      { path: legacyPaths[index], err: result.reason },
-      "Failed to remove legacy host artifact",
-    );
-  });
-}
-
 async function isVerifiedCachedArtifact(
   artifactPath: string,
   args: EnsureCachedNodeArtifactArgs,
 ): Promise<boolean> {
-  let bytes: Buffer;
-  try {
-    bytes = await readFile(artifactPath);
-  } catch {
+  const before = await stat(artifactPath, { bigint: true }).catch(() => null);
+  if (before === null) {
+    verifiedArtifactStatKeys.delete(artifactPath);
     return false;
   }
-  if (
-    bytes.byteLength === args.byteLength &&
-    sha256Hex(bytes) === args.digest
-  ) {
+  const statKey = fileStatKey(before);
+  if (verifiedArtifactStatKeys.get(artifactPath) === statKey) {
     return true;
   }
-  // Corrupted cache entry: never serve it, remove it so the download path
-  // replaces it.
+  verifiedArtifactStatKeys.delete(artifactPath);
+  if (before.isFile() && before.size === BigInt(args.byteLength)) {
+    const hashed = await hashFile(artifactPath).catch(() => null);
+    if (
+      hashed?.sha256 === args.digest &&
+      hashed.sizeBytes === args.byteLength
+    ) {
+      const after = await stat(artifactPath, { bigint: true });
+      if (fileStatKey(after) === statKey && !hasRacyTimestamp(after)) {
+        verifiedArtifactStatKeys.set(artifactPath, statKey);
+      }
+      return true;
+    }
+  }
   await rm(artifactPath, { force: true });
   return false;
+}
+
+function fileStatKey(stats: BigIntStats): string {
+  return [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(
+    ":",
+  );
+}
+
+function hasRacyTimestamp(stats: BigIntStats): boolean {
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  return (
+    nowNs - stats.mtimeNs < RACY_TIMESTAMP_WINDOW_NS ||
+    nowNs - stats.ctimeNs < RACY_TIMESTAMP_WINDOW_NS
+  );
 }
 
 async function touchDirectory(directory: string): Promise<void> {
@@ -269,23 +175,16 @@ async function pruneStaleDigests(
     );
     return;
   }
-  const candidates = entries.filter(
-    (entry) =>
-      entry.isDirectory() &&
-      entry.name !== args.digest &&
-      DIGEST_PATTERN.test(entry.name),
-  );
-  const stale: string[] = [];
-  for (const entry of candidates) {
-    const directory = join(args.cacheDir, entry.name);
-    if (args.prune.kind === "keep-only-current") {
-      stale.push(directory);
-      continue;
-    }
-    const stats = await stat(directory).catch(() => null);
-    if (stats !== null && Date.now() - stats.mtimeMs > args.prune.maxAgeMs) {
-      stale.push(directory);
-    }
+  const stale = entries
+    .filter(
+      (entry) =>
+        entry.isDirectory() &&
+        entry.name !== args.digest &&
+        DIGEST_PATTERN.test(entry.name),
+    )
+    .map((entry) => join(args.cacheDir, entry.name));
+  for (const directory of stale) {
+    verifiedArtifactStatKeys.delete(join(directory, args.fileName));
   }
   const results = await Promise.allSettled(
     stale.map((directory) => rm(directory, { recursive: true, force: true })),

@@ -1,11 +1,15 @@
 import { useMemo } from "react";
-import type { WorkspacePathEntry } from "@bb/server-contract";
-import { useDebounceValue } from "usehooks-ts";
+import { joinHostPath } from "@bb/domain";
+import type {
+  WorkspacePathEntry,
+  WorkspaceSearchPathEntry,
+} from "@bb/server-contract";
 import { useEnvironmentPathSuggestions } from "./queries/environment-queries";
 import { useProjectPathSuggestions } from "./queries/project-queries";
-import { useThreadStoragePaths } from "./queries/thread-queries";
+import { useThreadStoragePaths } from "./queries/thread-panel-queries";
 import { isProjectlessProjectId } from "@/lib/route-paths";
 import type { PathListOptions } from "@/lib/path-list-options";
+import { useDebouncedValue } from "./useDebouncedValue";
 
 export const PATH_SUGGESTION_DEBOUNCE_MS = 120;
 
@@ -20,6 +24,7 @@ type WorkspaceSource = "environment" | "project" | "none";
 export interface PathSuggestion {
   source: PathSuggestionSource;
   entryKind: PathSuggestionEntryKind;
+  folderPath: string | null;
   path: string;
   name: string;
   score: number;
@@ -34,11 +39,13 @@ interface UsePathSuggestionsArgs {
   hostId?: string | null;
   currentThreadId?: string;
   includeDirectories: boolean;
+  includeExtraFolders: boolean;
 }
 
 interface UsePathSuggestionsResult {
   suggestions: PathSuggestion[];
   isLoading: boolean;
+  isRefreshing: boolean;
   isError: boolean;
   isDebouncing: boolean;
 }
@@ -77,6 +84,7 @@ function toPathSuggestion(
   return {
     source: rankedSuggestion.source,
     entryKind: rankedSuggestion.entryKind,
+    folderPath: rankedSuggestion.folderPath,
     path: rankedSuggestion.path,
     name: rankedSuggestion.name,
     score: rankedSuggestion.score,
@@ -86,12 +94,13 @@ function toPathSuggestion(
 
 interface ToRankedPathSuggestionArgs {
   pathEntry: WorkspacePathEntry;
+  folderPath: string | null;
   source: PathSuggestionSource;
   sourceOrder: number;
 }
 
 interface BuildPathSuggestionsArgs {
-  workspacePaths: readonly WorkspacePathEntry[];
+  workspacePaths: readonly WorkspaceSearchPathEntry[];
   threadStoragePaths: readonly WorkspacePathEntry[];
   limit: number;
 }
@@ -104,7 +113,14 @@ function toRankedPathSuggestion(
     sourceRank: getSourceRank(args.source),
     sourceOrder: args.sourceOrder,
     entryKind: args.pathEntry.kind,
-    path: args.pathEntry.path,
+    folderPath: args.folderPath,
+    path:
+      args.folderPath === null
+        ? args.pathEntry.path
+        : (joinHostPath({
+            rootPath: args.folderPath,
+            relativePath: args.pathEntry.path,
+          }) ?? args.pathEntry.path),
     name: args.pathEntry.name,
     score: args.pathEntry.score,
     positions: args.pathEntry.positions,
@@ -120,6 +136,7 @@ export function buildPathSuggestions(
     rankedSuggestions.push(
       toRankedPathSuggestion({
         pathEntry,
+        folderPath: pathEntry.folderPath,
         source: "workspace",
         sourceOrder,
       }),
@@ -129,6 +146,7 @@ export function buildPathSuggestions(
     rankedSuggestions.push(
       toRankedPathSuggestion({
         pathEntry,
+        folderPath: null,
         source: "thread-storage",
         sourceOrder,
       }),
@@ -146,7 +164,7 @@ export function usePathSuggestions(
 ): UsePathSuggestionsResult {
   const limit = args.limit ?? DEFAULT_PATH_SUGGESTION_LIMIT;
   const oversampleLimit = limit * SOURCE_OVERSAMPLE_MULTIPLIER;
-  const [debouncedNonNullQuery] = useDebounceValue(
+  const debouncedNonNullQuery = useDebouncedValue(
     args.query,
     PATH_SUGGESTION_DEBOUNCE_MS,
   );
@@ -156,17 +174,15 @@ export function usePathSuggestions(
   const debouncedTrimmedQuery = debouncedQuery?.trim() ?? "";
   const isDebouncing = hasQuery && trimmedQuery !== debouncedTrimmedQuery;
   const hasDebouncedQuery = debouncedTrimmedQuery.length > 0;
-  // The workspace source for an existing thread is its environment; the
-  // selected project source is only used by the new-thread compose box before
-  // an environment exists. Projectless (personal) threads have no project
-  // source, so without an environment there is no workspace to search.
   const workspaceSource: WorkspaceSource = args.environmentId
     ? "environment"
     : args.projectId && !isProjectlessProjectId(args.projectId)
       ? "project"
       : "none";
   const includeWorkspace = workspaceSource !== "none";
-  const includeThreadStorage = Boolean(args.currentThreadId);
+  const includeThreadStorage = Boolean(
+    args.currentThreadId && args.environmentId,
+  );
   const isWorkspaceQueryEnabled = includeWorkspace && hasDebouncedQuery;
   const isThreadStorageQueryEnabled = includeThreadStorage && hasDebouncedQuery;
 
@@ -180,7 +196,7 @@ export function usePathSuggestions(
     [args.includeDirectories, debouncedQuery, oversampleLimit],
   );
 
-  const projectWorkspaceQuery = useProjectPathSuggestions({
+  const projectArgs = {
     projectId: workspaceSource === "project" ? args.projectId : undefined,
     environmentId: null,
     hostId: args.hostId ?? null,
@@ -188,26 +204,47 @@ export function usePathSuggestions(
     limit: oversampleLimit,
     includeFiles: true,
     includeDirectories: args.includeDirectories,
-  });
-  const environmentWorkspaceQuery = useEnvironmentPathSuggestions({
+  };
+  const environmentArgs = {
     environmentId:
       workspaceSource === "environment" ? args.environmentId : undefined,
     query: debouncedQuery,
     limit: oversampleLimit,
     includeFiles: true,
     includeDirectories: args.includeDirectories,
+  };
+  const projectWorkspaceQuery = useProjectPathSuggestions({
+    ...projectArgs,
+    folders: "main",
+  });
+  const projectExtraFoldersQuery = useProjectPathSuggestions({
+    ...projectArgs,
+    projectId: args.includeExtraFolders ? projectArgs.projectId : undefined,
+    folders: "extra",
+  });
+  const environmentWorkspaceQuery = useEnvironmentPathSuggestions({
+    ...environmentArgs,
+    folders: "main",
+  });
+  const environmentExtraFoldersQuery = useEnvironmentPathSuggestions({
+    ...environmentArgs,
+    environmentId: args.includeExtraFolders
+      ? environmentArgs.environmentId
+      : undefined,
+    folders: "extra",
   });
   const workspaceQuery =
     workspaceSource === "environment"
       ? environmentWorkspaceQuery
       : projectWorkspaceQuery;
+  const extraFoldersQuery =
+    workspaceSource === "environment"
+      ? environmentExtraFoldersQuery
+      : projectExtraFoldersQuery;
   const threadStorageQuery = useThreadStoragePaths(
     args.currentThreadId ?? "",
     threadStorageOptions,
     {
-      // Match the workspace query: only search once there is a (debounced)
-      // query. Without this an empty input still fires a storage request whose
-      // results we discard, and whose failure surfaces as a spurious error.
       enabled: isThreadStorageQueryEnabled,
     },
   );
@@ -218,7 +255,14 @@ export function usePathSuggestions(
     }
 
     return buildPathSuggestions({
-      workspacePaths: includeWorkspace ? (workspaceQuery.data?.paths ?? []) : [],
+      workspacePaths: includeWorkspace
+        ? [
+            ...(workspaceQuery.data?.paths ?? []),
+            ...(args.includeExtraFolders
+              ? (extraFoldersQuery.data?.paths ?? [])
+              : []),
+          ]
+        : [],
       threadStoragePaths: includeThreadStorage
         ? (threadStorageQuery.data?.paths ?? [])
         : [],
@@ -231,26 +275,33 @@ export function usePathSuggestions(
     limit,
     threadStorageQuery.data?.paths,
     workspaceQuery.data?.paths,
+    extraFoldersQuery.data?.paths,
+    args.includeExtraFolders,
   ]);
 
+  const isExtraFoldersQueryEnabled =
+    isWorkspaceQueryEnabled && args.includeExtraFolders;
   const isFetching =
     (isWorkspaceQueryEnabled && workspaceQuery.isFetching) ||
+    (isExtraFoldersQueryEnabled && extraFoldersQuery.isFetching) ||
     (isThreadStorageQueryEnabled && threadStorageQuery.isFetching);
   const isPending =
     (isWorkspaceQueryEnabled && workspaceQuery.isPending) ||
+    (isExtraFoldersQueryEnabled && extraFoldersQuery.isPending) ||
     (isThreadStorageQueryEnabled && threadStorageQuery.isPending);
-  const isLoading =
-    hasQuery &&
-    suggestions.length === 0 &&
-    (isDebouncing || isPending || isFetching);
+  const isSearching = isDebouncing || isPending || isFetching;
+  const isLoading = hasQuery && suggestions.length === 0 && isSearching;
+  const isRefreshing = hasQuery && suggestions.length > 0 && isSearching;
   const isError =
     hasQuery &&
     ((isWorkspaceQueryEnabled && workspaceQuery.isError) ||
+      (isExtraFoldersQueryEnabled && extraFoldersQuery.isError) ||
       (isThreadStorageQueryEnabled && threadStorageQuery.isError));
 
   return {
     suggestions,
     isLoading,
+    isRefreshing,
     isError,
     isDebouncing,
   };

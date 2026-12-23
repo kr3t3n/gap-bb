@@ -1,4 +1,8 @@
-import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
+import {
+  experimental_BbHttpError,
+  type BbPluginApi,
+  type PluginCliContext,
+} from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 const hostSchema = z.object({ id: z.string().min(1), name: z.string().min(1) });
@@ -26,16 +30,6 @@ export class ShareHostNotFoundError extends Error {
   }
 }
 
-function isNotFoundError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    error.status === 404
-  );
-}
-
-/** Resolves share ownership from trusted bb server state. */
 export class ShareHostResolver {
   constructor(private readonly getSdk: () => BbPluginApi["sdk"]) {}
 
@@ -43,13 +37,18 @@ export class ShareHostResolver {
     return this.byId(await this.serverHostId(), true);
   }
 
-  async serverHostId(): Promise<string> {
+  async primaryHostId(): Promise<string | null> {
     const config = serverHostConfigSchema.parse(
       await this.getSdk().system.config(),
     );
-    if (config.primaryHostId !== null) return config.primaryHostId;
+    return config.primaryHostId;
+  }
+
+  async serverHostId(): Promise<string> {
+    const primaryHostId = await this.primaryHostId();
+    if (primaryHostId !== null) return primaryHostId;
     throw new Error(
-      "this bb has no primary host yet — connect a machine before sharing ports",
+      "this bb has no server machine yet — connect a machine before sharing ports",
     );
   }
 
@@ -62,7 +61,8 @@ export class ShareHostResolver {
         await this.getSdk().hosts.get({ hostId: normalized }),
       );
     } catch (error) {
-      if (isNotFoundError(error)) throw new ShareHostNotFoundError(normalized);
+      if (error instanceof experimental_BbHttpError && error.status === 404)
+        throw new ShareHostNotFoundError(normalized);
       throw error;
     }
     const server = knownServerHost ? null : await this.serverHost();
@@ -79,33 +79,24 @@ export class ShareHostResolver {
   ): Promise<ShareHost> {
     if (override !== undefined) return this.byNameOrId(override);
     if (ctx.threadId === undefined) return this.serverHost();
-
-    const thread = threadEnvironmentSchema.parse(
-      await this.getSdk().threads.get({
-        threadId: ctx.threadId,
-        include: "environment",
-      }),
-    );
-    if (!thread.environment) {
-      throw new Error(
-        `thread ${ctx.threadId} has no environment, so its share host cannot be resolved; pass --host <name-or-id>`,
-      );
-    }
-    return this.byId(thread.environment.hostId);
+    return this.byId(await this.threadHostId(ctx.threadId));
   }
 
-  /** Resolve only the durable owner id; removal must not require a live host. */
   async resolveId(ctx: Pick<PluginCliContext, "threadId">): Promise<string> {
     if (ctx.threadId === undefined) return this.serverHostId();
+    return this.threadHostId(ctx.threadId);
+  }
+
+  private async threadHostId(threadId: string): Promise<string> {
     const thread = threadEnvironmentSchema.parse(
       await this.getSdk().threads.get({
-        threadId: ctx.threadId,
+        threadId,
         include: "environment",
       }),
     );
     if (!thread.environment) {
       throw new Error(
-        `thread ${ctx.threadId} has no environment, so its share host cannot be resolved; pass --host <name-or-id>`,
+        `thread ${threadId} has no environment, so its share host cannot be resolved; pass --host <name-or-id>`,
       );
     }
     return thread.environment.hostId;

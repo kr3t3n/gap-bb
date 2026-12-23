@@ -1,23 +1,29 @@
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { QueryKey } from "@tanstack/react-query";
-import type { PermissionMode, ProviderInfo } from "@bb/domain";
+import { useCallback, useSyncExternalStore } from "react";
+import {
+  hashKey,
+  partialMatchKey,
+  queryOptions,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type {
+  PermissionMode,
+  ProviderInfo,
+  ProviderModelCatalogScope,
+} from "@bb/domain";
 import { SYSTEM_EXECUTION_OPTIONS_QUERY_KEY } from "@/hooks/queries/query-keys";
 import { permissionModeValues } from "@bb/domain";
-import { toRecord } from "@bb/core-ui";
 import type {
-  SystemCliSkillsStatusResponse,
-  SystemConfigResponse,
   SystemExecutionOptionsResponse,
+  SystemProviderCatalogEntry,
   SystemProvidersQuery,
   SystemProviderStatesResponse,
   SystemVersionResponse,
 } from "@bb/server-contract";
-import type {
-  ProviderCliStatusResponse,
-  ProviderUsage,
-  ProviderUsageResponse,
-} from "@bb/host-daemon-contract";
+import type { ProviderCliStatusResponse } from "@bb/host-daemon-contract";
 import { BbHttpError, sdk } from "@/lib/sdk";
+import { isAbortLikeError } from "@/lib/mutation-errors";
 import {
   modelCatalogCacheKey,
   readCachedModelCatalog,
@@ -28,29 +34,49 @@ import {
   readCachedProviderList,
   writeCachedProviderList,
 } from "@/lib/provider-list-cache";
-import { useSystemRealtimeSubscription } from "@/hooks/useRealtimeSubscription";
 import {
+  readCachedProviderCatalog,
+  writeCachedProviderCatalog,
+} from "@/lib/provider-catalog-cache";
+import {
+  useHostListRealtimeSubscription,
+  useSystemRealtimeSubscription,
+} from "@/hooks/useRealtimeSubscription";
+import {
+  allSystemExecutionOptionsQueryKeyPrefix,
+  allSystemProvidersQueryKeyPrefix,
   hostProviderCliStatusQueryKey,
-  systemCliSkillsQueryKey,
   systemConfigQueryKey,
   systemExecutionOptionsQueryKey,
   systemProvidersQueryKey,
+  systemProviderCatalogQueryKey,
   systemProviderStatesQueryKey,
-  systemUsageLimitsQueryKey,
   systemVersionQueryKey,
+  uiPreferencesQueryKey,
 } from "./query-keys";
 import { requireEnabledQueryArg, type QueryOptions } from "./query-helpers";
+import type { ExecutionOptionsRouting } from "@/hooks/thread-creation-options/selection-state";
 import {
-  FOCUS_OWNED_LIVE_QUERY_POLICY,
   SERVER_SESSION_QUERY_POLICY,
   SESSION_STATIC_QUERY_POLICY,
 } from "./query-policies";
 
 interface UseSystemExecutionOptionsArgs {
+  selectedModel?: string;
   enabled?: boolean;
   environmentId?: string;
   hostId?: string;
   providerId?: string;
+  projectId?: string;
+}
+
+interface SystemExecutionOptionsQueryArgs {
+  selectedModel?: string;
+  environmentId: string | null;
+  hostId: string | null;
+  providerId: string | null;
+  projectId: string | null;
+  writeLastKnown: boolean;
 }
 
 interface UseSystemProviderStatesOptions extends QueryOptions {
@@ -64,41 +90,12 @@ type SystemProviderRoutingArgs =
   | { environmentId?: never; hostId: string }
   | { environmentId?: never; hostId?: never };
 
-type UseSystemProvidersArgs = QueryOptions &
+export type UseSystemProvidersArgs = QueryOptions &
   SystemProviderRoutingArgs &
   Pick<SystemProvidersQuery, "capability">;
 
-type UseSystemProviderInfoArgs = UseSystemProvidersArgs & {
-  providerId?: string;
-};
-
 const SYSTEM_EXECUTION_OPTIONS_RETRY_DELAY_MS = 250;
 const SYSTEM_EXECUTION_OPTIONS_RETRY_COUNT = 1;
-// Model probes run on the host (Claude's spawns a CLI process; every provider
-// pays a round trip), so waiting for one leaves the composer with no model list
-// for seconds on each full load. Render the last catalog this routing actually
-// reported immediately and let the authoritative rows replace it when the probe
-// lands: its ids match what the fresh probe will return, so a selection made
-// during the preload window survives instead of snapping back to a default.
-//
-// On a cold cache there is nothing to replay: the app vendors no provider
-// roster and no model catalog of its own (a provider's declared cold-cache
-// fallback is served by the server when a probe fails), so the composer waits
-// for the first probe, and a provider that no replayable list can vouch for
-// waits too.
-//
-// The provider list rides along from its own last-known cache: the live list
-// carries the host's custom and installed ACP agents. If the remembered
-// provider is not in the list we can replay, there is no honest provisional
-// frame and the composer waits.
-//
-// Callers must gate model recovery on `isPlaceholderData` either way: a cached
-// catalog can be stale, so absence from this list is not evidence that a stored
-// model was retired.
-//
-// The placeholder's permission ceiling is the most restrictive mode. Consumers
-// ignore the ceiling while data is provisional, so the value is never used —
-// but a replay must fail safe if a future reader forgets that gate.
 const PLACEHOLDER_PERMISSION_CEILING: PermissionMode = permissionModeValues[0];
 
 function isSameExecutionOptionsRoute(
@@ -120,6 +117,7 @@ function resolveExecutionOptionsPlaceholder({
   hostId,
   providerId,
   catalogCacheKey,
+  machineCatalogCacheKey,
   providersCacheKey,
 }: {
   previousData: SystemExecutionOptionsResponse | undefined;
@@ -128,10 +126,9 @@ function resolveExecutionOptionsPlaceholder({
   hostId: string | null;
   providerId: string | null;
   catalogCacheKey: string;
+  machineCatalogCacheKey: string;
   providersCacheKey: string;
 }): SystemExecutionOptionsResponse | undefined {
-  // Same-route provider roster from the prior response: dynamic (ACP) tabs
-  // stay visible while the newly selected provider's models load.
   const previousProviders = isSameExecutionOptionsRoute(
     previousQueryKey,
     environmentId,
@@ -139,15 +136,9 @@ function resolveExecutionOptionsPlaceholder({
   )
     ? previousData?.providers
     : undefined;
-  // Only the exact routing key replays. The model endpoint resolves the
-  // environment's path as its working directory and a host's account decides
-  // its entitlements, so a catalog observed on one environment or host says
-  // nothing about another — and a placeholder is enough for a composer to
-  // offer a model, so a cross-route replay could let it submit one the current
-  // route never returned. A routing that was never fetched to completion (a
-  // composer mounted before its environment is known) gets no rows and waits
-  // for its own probe.
-  const cached = readCachedModelCatalog(catalogCacheKey);
+  const cached =
+    readCachedModelCatalog(catalogCacheKey) ??
+    readCachedModelCatalog(machineCatalogCacheKey);
   const remembered = readCachedProviderList(providersCacheKey);
   const providers =
     previousProviders ??
@@ -161,39 +152,11 @@ function resolveExecutionOptionsPlaceholder({
   }
   return {
     providers,
-    // A prior response's models belong to the prior provider. Only this
-    // provider's own remembered catalog may stand in while its probe runs.
     models: cached?.models ?? [],
     selectedOnlyModels: cached?.selectedOnlyModels ?? [],
     permissionCeiling: PLACEHOLDER_PERMISSION_CEILING,
     modelLoadError: null,
   };
-}
-
-/**
- * The freshest ProviderInfo the client already has for a provider id, scanned
- * across every cached execution-options response (any environment/host).
- * Null when no cached response mentions the id — callers treat that as the
- * capability being absent (graceful absence for unknown providers).
- */
-export function findCachedProviderInfo(
-  queryClient: import("@tanstack/react-query").QueryClient,
-  providerId: string,
-): ProviderInfo | null {
-  const entries = queryClient.getQueriesData<SystemExecutionOptionsResponse>({
-    queryKey: [SYSTEM_EXECUTION_OPTIONS_QUERY_KEY],
-  });
-  for (const [, data] of entries) {
-    const match = data?.providers.find((info) => info.id === providerId);
-    if (match !== undefined) {
-      return match;
-    }
-  }
-  return null;
-}
-
-function isAbortLikeError(error: unknown): boolean {
-  return toRecord(error)?.name === "AbortError";
 }
 
 function shouldRetrySystemExecutionOptions(
@@ -215,121 +178,317 @@ function shouldRetrySystemExecutionOptions(
   return true;
 }
 
-/**
- * The provider roster with the server's display names. Cheaper than the full
- * execution-options query (no model probe), which is what surfaces that only
- * need provider metadata or capabilities should use.
- */
-export function useSystemProviders(args: UseSystemProvidersArgs = {}) {
-  const capability = args.capability ?? null;
-  const environmentId = args.environmentId ?? null;
-  const hostId = args.hostId ?? null;
-  const enabled = args.enabled ?? true;
-  useSystemRealtimeSubscription({ enabled });
-  return useQuery<ProviderInfo[]>({
-    queryKey: systemProvidersQueryKey({ capability, environmentId, hostId }),
-    queryFn: ({ signal }) => {
-      if (args.environmentId !== undefined) {
-        return sdk.providers.list({
-          ...(args.capability === undefined
-            ? {}
-            : { capability: args.capability }),
-          environmentId: args.environmentId,
-          signal,
-        });
-      }
-      if (args.hostId !== undefined) {
-        return sdk.providers.list({
-          ...(args.capability === undefined
-            ? {}
-            : { capability: args.capability }),
-          hostId: args.hostId,
-          signal,
-        });
-      }
-      return sdk.providers.list({
-        ...(args.capability === undefined
-          ? {}
-          : { capability: args.capability }),
-        signal,
-      });
-    },
-    enabled,
-    staleTime: 60_000,
-  });
-}
-
-/**
- * Resolve one provider from the lightweight provider roster. Unlike the full
- * execution-options request, this does not wait for model discovery, so
- * capability-gated controls can render as soon as provider metadata arrives.
- * A just-submitted composer has already loaded the same provider facts through
- * execution options, so reuse that warm cache synchronously during navigation
- * while the lightweight roster fills its own route-scoped cache.
- */
-export function useSystemProviderInfo({
-  providerId,
-  ...args
-}: UseSystemProviderInfoArgs): ProviderInfo | null {
-  const queryClient = useQueryClient();
-  const providersQuery = useSystemProviders({
-    ...args,
-    enabled: (args.enabled ?? true) && providerId !== undefined,
-  });
-  return (
-    providersQuery.data?.find((provider) => provider.id === providerId) ??
-    (providerId === undefined
-      ? null
-      : findCachedProviderInfo(queryClient, providerId))
+export function findKnownProviderModelCatalogScope(
+  queryClient: QueryClient,
+  providerId: string,
+): ProviderModelCatalogScope | undefined {
+  if (providerId.length === 0) {
+    return undefined;
+  }
+  const scopeIn = (
+    providers: readonly ProviderInfo[] | undefined,
+  ): ProviderModelCatalogScope | undefined =>
+    providers?.find((provider) => provider.id === providerId)?.capabilities
+      .modelCatalogScope;
+  for (const [, options] of queryClient.getQueriesData<{
+    providers: ProviderInfo[];
+  }>({ queryKey: allSystemExecutionOptionsQueryKeyPrefix() })) {
+    const scope = scopeIn(options?.providers);
+    if (scope !== undefined) {
+      return scope;
+    }
+  }
+  const catalogQueryHash = hashKey(systemProviderCatalogQueryKey());
+  for (const [, providers] of queryClient.getQueriesData<ProviderInfo[]>({
+    queryKey: allSystemProvidersQueryKeyPrefix(),
+    predicate: (query) => query.queryHash !== catalogQueryHash,
+  })) {
+    const scope = scopeIn(providers);
+    if (scope !== undefined) {
+      return scope;
+    }
+  }
+  const catalog = queryClient.getQueryData<SystemProviderCatalogEntry[]>(
+    systemProviderCatalogQueryKey(),
+  );
+  return scopeIn(
+    catalog === undefined ? undefined : selectProviderDirectory(catalog),
   );
 }
 
-export function useSystemExecutionOptions(
+function subscribeToProviderCatalogQueries(
+  queryClient: QueryClient,
+  onChange: () => void,
+): () => void {
+  const executionOptionsPrefix = allSystemExecutionOptionsQueryKeyPrefix();
+  const providersPrefix = allSystemProvidersQueryKeyPrefix();
+  return queryClient.getQueryCache().subscribe((event) => {
+    const { queryKey } = event.query;
+    if (
+      partialMatchKey(queryKey, executionOptionsPrefix) ||
+      partialMatchKey(queryKey, providersPrefix)
+    ) {
+      onChange();
+    }
+  });
+}
+
+export function useKnownProviderModelCatalogScope(
+  providerId: string,
+): ProviderModelCatalogScope | undefined {
+  const queryClient = useQueryClient();
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      subscribeToProviderCatalogQueries(queryClient, onChange),
+    [queryClient],
+  );
+  return useSyncExternalStore(subscribe, () =>
+    findKnownProviderModelCatalogScope(queryClient, providerId),
+  );
+}
+
+export function systemProvidersQueryOptions(args: UseSystemProvidersArgs = {}) {
+  const capability = args.capability ?? null;
+  const environmentId = args.environmentId ?? null;
+  const hostId = args.hostId ?? null;
+  const providersCacheKey = providerListCacheKey({ environmentId, hostId });
+  return queryOptions<ProviderInfo[]>({
+    queryKey: systemProvidersQueryKey({ capability, environmentId, hostId }),
+    queryFn: async ({ signal }) => {
+      const capabilityFilter =
+        args.capability === undefined ? {} : { capability: args.capability };
+      const providers = await (args.environmentId !== undefined
+        ? sdk.providers.list({
+            ...capabilityFilter,
+            environmentId: args.environmentId,
+            signal,
+          })
+        : args.hostId !== undefined
+          ? sdk.providers.list({
+              ...capabilityFilter,
+              hostId: args.hostId,
+              signal,
+            })
+          : sdk.providers.list({ ...capabilityFilter, signal }));
+      if (capability === null) {
+        writeCachedProviderList(providersCacheKey, providers);
+      }
+      return providers;
+    },
+    enabled: args.enabled ?? true,
+    staleTime: 60_000,
+    placeholderData: () => {
+      const remembered = readCachedProviderList(providersCacheKey);
+      if (remembered === null) return undefined;
+      const eligible =
+        capability === null
+          ? remembered
+          : remembered.filter((provider) => provider.maintenance[capability]);
+      return eligible.length > 0 ? eligible : undefined;
+    },
+  });
+}
+
+export function useSystemProviders(args: UseSystemProvidersArgs = {}) {
+  useSystemRealtimeSubscription({ enabled: args.enabled ?? true });
+  return useQuery(systemProvidersQueryOptions(args));
+}
+
+async function requestOfferedProviderExecutionOptions({
+  environmentId,
+  hostId,
+  providerId,
+  projectId,
+  selectedModel,
+  signal,
+  authErrorProviderId,
+}: Omit<SystemExecutionOptionsQueryArgs, "writeLastKnown"> & {
+  signal: AbortSignal;
+  authErrorProviderId: string | undefined;
+}): Promise<{
+  response: SystemExecutionOptionsResponse;
+  loadedProviderId: string | null;
+}> {
+  const request = (requestedProviderId: string | null) =>
+    sdk.system.executionOptions({
+      environmentId: environmentId ?? undefined,
+      hostId: hostId ?? undefined,
+      providerId: requestedProviderId ?? undefined,
+      projectId: projectId ?? undefined,
+      selectedModel:
+        requestedProviderId === providerId ? selectedModel : undefined,
+      preferCached:
+        authErrorProviderId === undefined ||
+        (requestedProviderId !== null &&
+          requestedProviderId !== authErrorProviderId),
+      signal,
+    });
+  const response = await request(providerId);
+  const fallbackProviderId = response.providers[0]?.id;
+  if (
+    providerId === null ||
+    fallbackProviderId === undefined ||
+    response.providers.some((provider) => provider.id === providerId)
+  ) {
+    return { response, loadedProviderId: providerId };
+  }
+  return {
+    response: await request(fallbackProviderId),
+    loadedProviderId: fallbackProviderId,
+  };
+}
+
+function systemExecutionOptionsQueryOptions({
+  environmentId,
+  hostId,
+  providerId,
+  projectId,
+  writeLastKnown,
+  selectedModel,
+}: SystemExecutionOptionsQueryArgs) {
+  const queryKey = systemExecutionOptionsQueryKey({
+    environmentId,
+    hostId,
+    providerId,
+    projectId,
+    selectedModel,
+  });
+  return queryOptions<SystemExecutionOptionsResponse>({
+    queryKey,
+    queryFn: async ({ signal, client }) => {
+      const cachedError =
+        client.getQueryData<SystemExecutionOptionsResponse>(
+          queryKey,
+        )?.modelLoadError;
+      const { response, loadedProviderId } =
+        await requestOfferedProviderExecutionOptions({
+          environmentId,
+          hostId,
+          providerId,
+          projectId,
+          signal,
+          selectedModel,
+          authErrorProviderId:
+            cachedError?.code === "auth_required"
+              ? cachedError.providerId
+              : undefined,
+        });
+      const modelsProviderId =
+        loadedProviderId ?? response.providers[0]?.id ?? null;
+      if (writeLastKnown) {
+        writeCachedProviderList(
+          providerListCacheKey({ environmentId, hostId }),
+          response.providers,
+        );
+        if (response.modelLoadError === null) {
+          const catalog = {
+            models: response.models,
+            selectedOnlyModels: response.selectedOnlyModels,
+          };
+          writeCachedModelCatalog(
+            modelCatalogCacheKey({
+              environmentId,
+              hostId,
+              providerId: loadedProviderId,
+              projectId,
+            }),
+            catalog,
+          );
+          if (loadedProviderId === null && modelsProviderId !== null) {
+            writeCachedModelCatalog(
+              modelCatalogCacheKey({
+                environmentId,
+                hostId,
+                providerId: modelsProviderId,
+                projectId,
+              }),
+              catalog,
+            );
+          }
+        }
+      }
+      if (
+        writeLastKnown &&
+        response.modelLoadError?.providerId === modelsProviderId &&
+        response.models.length === 0 &&
+        response.selectedOnlyModels.length === 0 &&
+        (response.modelLoadError?.code === "failed" ||
+          response.modelLoadError?.code === "timeout")
+      ) {
+        const cached = readCachedModelCatalog(
+          modelCatalogCacheKey({
+            environmentId,
+            hostId,
+            providerId: modelsProviderId,
+            projectId,
+          }),
+        );
+        if (
+          cached !== null &&
+          (cached.models.length > 0 || cached.selectedOnlyModels.length > 0)
+        ) {
+          return { ...response, ...cached, modelLoadError: null };
+        }
+      }
+      return response;
+    },
+    staleTime: 60_000,
+    retry: shouldRetrySystemExecutionOptions,
+    retryDelay: SYSTEM_EXECUTION_OPTIONS_RETRY_DELAY_MS,
+  });
+}
+
+export function prefetchSystemExecutionOptions(
+  queryClient: QueryClient,
+  args: { routing: ExecutionOptionsRouting; providerId: string },
+): void {
+  void queryClient.prefetchQuery(
+    systemExecutionOptionsQueryOptions({
+      environmentId: args.routing.environmentId ?? null,
+      hostId: args.routing.hostId ?? null,
+      providerId: args.providerId,
+      projectId: args.routing.projectId ?? null,
+      writeLastKnown: false,
+    }),
+  );
+}
+
+export function liveSystemExecutionOptionsQueryOptions(
   args: UseSystemExecutionOptionsArgs = {},
+) {
+  return executionOptionsWithPlaceholderQueryOptions(args, true);
+}
+
+function executionOptionsWithPlaceholderQueryOptions(
+  args: UseSystemExecutionOptionsArgs,
+  writeLastKnown: boolean,
 ) {
   const environmentId = args.environmentId ?? null;
   const hostId = args.hostId ?? null;
   const providerId = args.providerId ?? null;
-  const enabled = args.enabled ?? true;
-  useSystemRealtimeSubscription({ enabled });
+  const projectId = args.projectId ?? null;
   const providersCacheKey = providerListCacheKey({ environmentId, hostId });
-  const catalogCacheKey = modelCatalogCacheKey({
+  const machineCatalogCacheKey = modelCatalogCacheKey({
     environmentId,
     hostId,
     providerId,
   });
-  return useQuery<SystemExecutionOptionsResponse>({
-    queryKey: systemExecutionOptionsQueryKey({
+  const catalogCacheKey = modelCatalogCacheKey({
+    environmentId,
+    hostId,
+    providerId,
+    projectId,
+  });
+  return queryOptions({
+    ...systemExecutionOptionsQueryOptions({
       environmentId,
       hostId,
       providerId,
+      projectId,
+      writeLastKnown,
+      selectedModel: args.selectedModel,
     }),
-    queryFn: async ({ signal }) => {
-      const response = await sdk.system.executionOptions({
-        environmentId: args.environmentId,
-        hostId: args.hostId,
-        providerId: args.providerId,
-        signal,
-      });
-      // The provider list is authoritative whether or not the model probe
-      // succeeded. Only a verified catalog is worth remembering, though:
-      // caching a provisional list would let the server's probe-failure
-      // fallback masquerade as this routing's real models on the next cold
-      // load.
-      writeCachedProviderList(providersCacheKey, response.providers);
-      if (response.modelLoadError === null) {
-        const catalog = {
-          models: response.models,
-          selectedOnlyModels: response.selectedOnlyModels,
-        };
-        writeCachedModelCatalog(catalogCacheKey, catalog);
-      }
-      return response;
-    },
-    enabled,
-    staleTime: 60_000,
-    retry: shouldRetrySystemExecutionOptions,
-    retryDelay: SYSTEM_EXECUTION_OPTIONS_RETRY_DELAY_MS,
+    enabled: args.enabled ?? true,
     placeholderData: (previousData, previousQuery) =>
       resolveExecutionOptionsPlaceholder({
         previousData,
@@ -338,8 +497,53 @@ export function useSystemExecutionOptions(
         hostId,
         providerId,
         catalogCacheKey,
+        machineCatalogCacheKey,
         providersCacheKey,
       }),
+  });
+}
+
+export function useSystemExecutionOptions(
+  args: UseSystemExecutionOptionsArgs = {},
+) {
+  const enabled = args.enabled ?? true;
+  useSystemRealtimeSubscription({ enabled });
+  useHostListRealtimeSubscription({ enabled });
+  return useQuery(liveSystemExecutionOptionsQueryOptions(args));
+}
+
+export function useProviderPreviewExecutionOptions(
+  args: UseSystemExecutionOptionsArgs,
+) {
+  const enabled = args.enabled ?? true;
+  useSystemRealtimeSubscription({ enabled });
+  useHostListRealtimeSubscription({ enabled });
+  return useQuery(executionOptionsWithPlaceholderQueryOptions(args, false));
+}
+
+export function systemConfigQueryOptions() {
+  return queryOptions({
+    queryKey: systemConfigQueryKey(),
+    queryFn: ({ signal }) => sdk.system.config({ signal }),
+    staleTime: 60_000,
+  });
+}
+
+export function uiPreferencesQueryOptions() {
+  return queryOptions({
+    queryKey: uiPreferencesQueryKey(),
+    queryFn: ({ signal }) => sdk.system.uiPreferences.list({ signal }),
+    staleTime: 60_000,
+  });
+}
+
+export function useUiPreferences(options?: QueryOptions) {
+  const enabled = options?.enabled ?? true;
+  useSystemRealtimeSubscription({ enabled });
+
+  return useQuery({
+    ...uiPreferencesQueryOptions(),
+    enabled,
   });
 }
 
@@ -347,25 +551,9 @@ export function useSystemConfig(options?: QueryOptions) {
   const enabled = options?.enabled ?? true;
   useSystemRealtimeSubscription({ enabled });
 
-  return useQuery<SystemConfigResponse>({
-    queryKey: systemConfigQueryKey(),
-    queryFn: ({ signal }) => sdk.system.config({ signal }),
+  return useQuery({
+    ...systemConfigQueryOptions(),
     enabled,
-    staleTime: 60_000,
-  });
-}
-
-/**
- * Per-machine install state of bb's built-in CLI skills. Each read asks every
- * enrolled machine's daemon, so it is fetched on demand (the settings section)
- * rather than kept fresh in the background.
- */
-export function useCliSkillsStatus(options?: QueryOptions) {
-  return useQuery<SystemCliSkillsStatusResponse>({
-    queryKey: systemCliSkillsQueryKey(),
-    queryFn: ({ signal }) => sdk.system.cliSkillsStatus({ signal }),
-    enabled: options?.enabled ?? true,
-    staleTime: 30_000,
   });
 }
 
@@ -383,11 +571,11 @@ interface UseHostProviderCliStatusArgs {
   enabled?: boolean;
 }
 
-export function useHostProviderCliStatus({
+export function hostProviderCliStatusQueryOptions({
   hostId,
   enabled,
 }: UseHostProviderCliStatusArgs) {
-  return useQuery<ProviderCliStatusResponse>({
+  return queryOptions<ProviderCliStatusResponse>({
     queryKey: hostProviderCliStatusQueryKey(hostId),
     queryFn: ({ signal }) =>
       sdk.hosts.providerCliStatus({
@@ -403,13 +591,16 @@ export function useHostProviderCliStatus({
   });
 }
 
-/** Live provider readiness for unset composer selection. */
-export function useSystemProviderStates(
+export function useHostProviderCliStatus(args: UseHostProviderCliStatusArgs) {
+  return useQuery(hostProviderCliStatusQueryOptions(args));
+}
+
+export function systemProviderStatesQueryOptions(
   options: UseSystemProviderStatesOptions = {},
 ) {
   const environmentId = options.environmentId ?? null;
   const hostId = options.hostId ?? null;
-  return useQuery<SystemProviderStatesResponse>({
+  return queryOptions<SystemProviderStatesResponse>({
     queryKey: systemProviderStatesQueryKey({ environmentId, hostId }),
     queryFn: ({ signal }) =>
       sdk.system.providerStates({
@@ -418,67 +609,48 @@ export function useSystemProviderStates(
         signal,
       }),
     enabled: options.enabled ?? true,
-    // Each read starts sessionless bridge health checks. The root composer's
-    // provider default wants one answer rather than a polling query.
     ...(options.poll === false
       ? { staleTime: 60_000 }
       : { refetchInterval: 15_000 }),
   });
 }
 
-export interface ProviderUsageQueryState {
-  isError: boolean;
-  isLoading: boolean;
-}
-
-interface UseSystemProviderUsageLimitsArgs extends QueryOptions {
-  hostId?: string;
-  providerIds: readonly string[];
-}
-
-/** Loads each provider independently so one slow bridge cannot block peers. */
-export function useSystemProviderUsageLimits(
-  args: UseSystemProviderUsageLimitsArgs,
+export function useSystemProviderStates(
+  options: UseSystemProviderStatesOptions = {},
 ) {
-  const hostId = args.hostId ?? null;
-  const enabled = args.enabled ?? true;
-  const queries = useQueries({
-    queries: args.providerIds.map((providerId) => ({
-      queryKey: systemUsageLimitsQueryKey(hostId, providerId),
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        sdk.system.usageLimits({
-          ...(args.hostId === undefined ? {} : { hostId: args.hostId }),
-          providerId,
-          signal,
-        }),
-      enabled,
-      ...FOCUS_OWNED_LIVE_QUERY_POLICY,
-    })),
-  });
-  const usage: ProviderUsageResponse = {};
-  const providerStates: Record<string, ProviderUsageQueryState> = {};
+  return useQuery(systemProviderStatesQueryOptions(options));
+}
 
-  args.providerIds.forEach((providerId, index) => {
-    const query = queries[index];
-    if (query === undefined) return;
-    const providerUsage: ProviderUsage | undefined = query.data?.[providerId];
-    if (providerUsage !== undefined) {
-      usage[providerId] = providerUsage;
-    }
-    providerStates[providerId] = {
-      isError: query.isError,
-      isLoading: query.isLoading,
-    };
-  });
+async function fetchSystemProviderCatalog(): Promise<
+  SystemProviderCatalogEntry[]
+> {
+  const catalog = await sdk.providers.catalog();
+  writeCachedProviderCatalog(catalog);
+  return catalog;
+}
 
-  return {
-    isError: queries.some((query) => query.isError),
-    isFetching: queries.some((query) => query.isFetching),
-    isLoading: queries.some((query) => query.isLoading),
-    providerStates,
-    refetch: async () => {
-      await Promise.all(queries.map((query) => query.refetch()));
-    },
-    usage,
-  };
+export function systemProviderCatalogQueryOptions() {
+  return queryOptions({
+    queryKey: systemProviderCatalogQueryKey(),
+    queryFn: fetchSystemProviderCatalog,
+  });
+}
+
+export function selectProviderDirectory(
+  catalog: SystemProviderCatalogEntry[],
+): ProviderInfo[] {
+  return catalog.flatMap((entry) => (entry.info === null ? [] : [entry.info]));
+}
+
+export function providerDirectoryQueryOptions() {
+  return queryOptions({
+    ...systemProviderCatalogQueryOptions(),
+    placeholderData: () => readCachedProviderCatalog() ?? undefined,
+    select: selectProviderDirectory,
+  });
+}
+
+export function useProviderDirectory() {
+  useSystemRealtimeSubscription({ enabled: true });
+  return useQuery(providerDirectoryQueryOptions());
 }

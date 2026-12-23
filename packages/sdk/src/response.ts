@@ -1,4 +1,5 @@
 import { extractErrorMessage } from "@bb/core-ui";
+import { BbHttpError } from "./http-error.js";
 
 export const DEFAULT_BB_REQUEST_TIMEOUT_MS = 75_000;
 
@@ -31,13 +32,6 @@ interface WrapRequestTimeoutBodyArgs {
   stream: ReadableStream<Uint8Array>;
 }
 
-/**
- * The subset of `Response` the SDK reads. Constraining on this instead of the
- * global `Response` keeps typed Hono client responses assignable in every
- * runtime whose global `Response`/`FormData` declarations differ from lib.dom
- * (React Native declares its own `FormData` with `getParts()`, which makes
- * `Response.formData()` incompatible even though the SDK never calls it).
- */
 export type SdkResponseLike = Pick<
   Response,
   "arrayBuffer" | "headers" | "json" | "ok" | "status" | "statusText" | "text"
@@ -79,35 +73,6 @@ export class BbRequestTimeoutError extends Error {
   }
 }
 
-export interface BbHttpErrorArgs {
-  body: unknown;
-  code: string | null;
-  message: string;
-  status: number;
-}
-
-/**
- * Non-2xx HTTP response surfaced by the transport. `status` is the HTTP
- * status code; `code` carries the server's machine-readable error code when
- * the error body provides one, so callers can branch on the failure kind
- * instead of parsing the message. `body` is the parsed JSON error payload
- * (null when the body was empty or not JSON) for callers that need
- * structured error details beyond `code`.
- */
-export class BbHttpError extends Error {
-  readonly body: unknown;
-  readonly code: string | null;
-  readonly status: number;
-
-  constructor(args: BbHttpErrorArgs) {
-    super(`HTTP ${args.status}: ${args.message}`);
-    this.name = "BbHttpError";
-    this.body = args.body;
-    this.code = args.code;
-    this.status = args.status;
-  }
-}
-
 export function createRequestTimeoutFetch(
   options: RequestTimeoutFetchOptions,
 ): FetchImplementation {
@@ -143,12 +108,6 @@ export async function readJsonResponse<TResponse extends SdkResponseLike>(
   return resolved.json();
 }
 
-export async function readVoidResponse<TResponse extends SdkResponseLike>(
-  response: Promise<TResponse>,
-): Promise<void> {
-  await resolveResponse(response);
-}
-
 export async function resolveResponse<TResponse extends SdkResponseLike>(
   responsePromise: Promise<TResponse>,
 ): Promise<TResponse> {
@@ -159,6 +118,7 @@ export async function resolveResponse<TResponse extends SdkResponseLike>(
     if (isTypeErrorWithCauseCode(error, "ECONNREFUSED")) {
       throw new Error(
         "Cannot connect to BB server. Ensure it is running and BB_SERVER_URL is correct.",
+        { cause: error },
       );
     }
     throw error;
@@ -263,8 +223,6 @@ function isRequestTimeoutError(
   context: RequestTimeoutContext,
   error: unknown,
 ): boolean {
-  // Some paths reject with the timeout reason directly; others wrap it as a
-  // platform AbortError/TimeoutError while preserving the composed reason.
   if (context.timeoutSignal.aborted && error === context.timeoutSignal.reason) {
     return true;
   }
@@ -278,7 +236,6 @@ function isRequestTimeoutError(
 }
 
 function validateRequestTimeoutMs(timeoutMs: number): void {
-  // timeoutMs=0 is an effectively immediate abort knob for tests and callers.
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
     throw new RangeError(
       "BB request timeout must be a non-negative finite number.",
@@ -310,11 +267,18 @@ function readHttpErrorCode(parsed: unknown): string | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return null;
   }
-  if (!("code" in parsed)) {
-    return null;
+  if ("code" in parsed && typeof parsed.code === "string") return parsed.code;
+  if ("ok" in parsed && parsed.ok === false && "error" in parsed) {
+    const error = parsed.error;
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string"
+    )
+      return error.code;
   }
-  const { code } = parsed;
-  return typeof code === "string" ? code : null;
+  return null;
 }
 
 async function readHttpErrorInfo(
@@ -340,8 +304,6 @@ async function readHttpErrorInfo(
     normalized.startsWith("{") ||
     normalized.startsWith("[");
   if (!shouldParseJson) {
-    // An HTML body (proxy error page, auth redirect target) is useless as a
-    // user-facing message; fall back to the status line instead.
     const message = normalized.startsWith("<")
       ? response.statusText || `Request failed with status ${response.status}`
       : normalized;

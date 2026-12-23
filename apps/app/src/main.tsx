@@ -2,61 +2,80 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter } from "react-router-dom";
-import { disableGlobalCursorStyles } from "react-resizable-panels";
+import { PluginActionContextProvider } from "./lib/plugin-action-context-provider";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
+import { ApplicationUrlDialog } from "./components/ApplicationUrlDialog";
 import { AppToaster } from "./components/AppToaster";
-import { registerProviderCliInstallQueryClient } from "./components/provider-cli/provider-cli-install-store";
+import { RouteNavigationProvider } from "./components/ui/app-route-anchor";
 import { initializePreferredTheme } from "./hooks/useTheme";
 import { initializeFavicon } from "./lib/favicon-color-preference";
 import { installForeignDomMutationGuard } from "./lib/foreign-dom-mutation-guard";
+import { installAppQueryClientBrowserEvents } from "./lib/query-client";
+import { appQueryClient } from "./lib/app-query-client";
+import { seedPluginShellSummaryFromAppShell } from "./lib/app-shell-plugin-list";
+import { evictPluginShellOnAccessLoss } from "./lib/plugin-shell-access";
 import {
-  createAppQueryClient,
-  installAppQueryClientBrowserEvents,
-} from "./lib/query-client";
-import { applyCachedAppThemeCss } from "./lib/themes";
+  getAccessState,
+  PAIR_ROUTE_PATH,
+  readAccessStateFromAppShell,
+  showPairingScreen,
+  watchSessionOnSocketLoss,
+} from "./lib/access-state";
+import { sdk } from "./lib/sdk";
+import { startInitialThreadReads } from "./lib/initial-thread-reads";
 import { wsManager } from "./lib/ws";
+import { pairingCodeFromHash } from "./components/access/pairing-code";
+import { AccessGate } from "./components/access/AccessGate";
+import { applyAppFrameGeometry, getBbDesktopInfo } from "./lib/bb-desktop";
+import { applyCachedAppThemeCss } from "./lib/themes";
+import { installStaleChunkRecovery } from "./lib/stale-chunk-recovery";
+import { moveStylesheetPropertiesToRegistry } from "./lib/stylesheet-property-registry";
+import { installTouchSelectionPassthrough } from "./lib/touch-selection-passthrough";
 import "./app.css";
 
-// Before anything renders: a content script that moves a React-owned node out
-// from under React turns the next unmount into a blank page. See the module
-// doc for why this is a wrapper rather than a fix in our own components.
+installStaleChunkRecovery();
 installForeignDomMutationGuard();
+installTouchSelectionPassthrough(document);
 
-// V8 keeps 10 frames by default, which a React commit-phase throw fills
-// entirely with reconciler internals — a crash report then names no bb
-// component at all. Deep enough to reach our own frames, cheap because it only
-// costs anything when an Error is actually constructed.
 Error.stackTraceLimit = 50;
 
-const queryClient = createAppQueryClient({
-  // While the realtime socket is connected, change events and the reconnect
-  // watermark own cache freshness; a focus refetch on top would re-request
-  // every active query on each phone unlock and app switch.
-  shouldRefetchOnWindowFocus: () =>
-    wsManager.getConnectionState() !== "connected",
+installAppQueryClientBrowserEvents(appQueryClient);
+evictPluginShellOnAccessLoss(appQueryClient);
+const shellAccess = readAccessStateFromAppShell(document);
+if (window.location.pathname === PAIR_ROUTE_PATH) {
+  if (
+    shellAccess === "unknown" &&
+    pairingCodeFromHash(window.location.hash) !== null
+  ) {
+    showPairingScreen();
+  } else if (shellAccess !== "signed-out") {
+    window.history.replaceState(window.history.state, "", "/");
+  }
+}
+startInitialThreadReads(appQueryClient, {
+  pathname: window.location.pathname,
+  signedIn: getAccessState().signedIn,
 });
-installAppQueryClientBrowserEvents(queryClient);
-// The provider CLI install store outlives every component, so it takes the
-// client here rather than reading it from context when an install finishes.
-registerProviderCliInstallQueryClient(queryClient);
+watchSessionOnSocketLoss({
+  onSocketLost: (listener) => wsManager.onSocketLost(listener),
+  readSession: () => sdk.experimental_access.session(),
+});
+seedPluginShellSummaryFromAppShell(
+  appQueryClient,
+  document,
+  performance.timeOrigin,
+);
 
 initializePreferredTheme();
-// Apply the palette cached from the last load before React renders, so a
-// non-default theme doesn't flash the default. useAppTheme reconciles it with
-// the server's authoritative appearance once /system/config loads.
 applyCachedAppThemeCss();
 initializeFavicon();
-// react-resizable-panels injects a global `*{cursor: ew-resize !important}`
-// rule while a handle is hovered or dragged, which fights the col-resize /
-// row-resize cursors set on our handles. Take ownership of the cursor before
-// any PanelGroup mounts so panel splitters match the sidebar splitter.
-disableGlobalCursorStyles();
+applyAppFrameGeometry(document.documentElement, getBbDesktopInfo());
+if (typeof CSS.registerProperty === "function") {
+  moveStylesheetPropertiesToRegistry(document.styleSheets, CSS);
+}
 
 createRoot(document.getElementById("root")!, {
-  // An uncaught render/commit error unmounts the whole root. React's default
-  // handler reports only the error, so the report never says which subtree
-  // died; the component stack is the one piece that makes it actionable.
   onUncaughtError: (error, errorInfo) => {
     console.error(
       "[bb] uncaught render error — the app root was torn down",
@@ -66,14 +85,19 @@ createRoot(document.getElementById("root")!, {
   },
 }).render(
   <StrictMode>
-    {/* Outside the providers: a crash in the query client or the router has to
-        land here too, or it still takes the window white. */}
     <AppErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
-          <App />
-          <AppToaster position="bottom-right" />
-        </BrowserRouter>
+      <QueryClientProvider client={appQueryClient}>
+        <AccessGate>
+          <BrowserRouter>
+            <RouteNavigationProvider>
+              <PluginActionContextProvider>
+                <App />
+              </PluginActionContextProvider>
+            </RouteNavigationProvider>
+            <AppToaster />
+            <ApplicationUrlDialog />
+          </BrowserRouter>
+        </AccessGate>
       </QueryClientProvider>
     </AppErrorBoundary>
   </StrictMode>,

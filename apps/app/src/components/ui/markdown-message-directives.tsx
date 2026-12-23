@@ -1,83 +1,76 @@
-import {
-  createContext,
-  useContext,
-  type ComponentType,
-  type ReactNode,
-} from "react";
-import type { Nodes, Parent, RootContent } from "mdast";
-// Side-effect import: augments mdast's `Data` with `hName`/`hProperties`.
+import { createContext, memo, useContext, type ReactNode } from "react";
+import type { Nodes, Paragraph, Parent, RootContent } from "mdast";
 import type {} from "mdast-util-to-hast";
-import type {
-  BbNavigate,
-  PluginMessageDirectiveProps,
-} from "@get-bb/plugin-sdk";
-import { visit } from "unist-util-visit";
+import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk";
+import { SKIP, visit } from "unist-util-visit";
+import type {} from "remark-parse";
+import { directive as directiveSyntax } from "micromark-extension-directive";
+import type { Extension } from "micromark-util-types";
+import type { Processor } from "unified";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount.js";
-import { PluginThreadPanelNavigationProvider } from "@/components/plugin/plugin-thread-panel-navigation.js";
+import { useNavigate } from "react-router-dom";
+import { useSetAtom } from "jotai";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@bb/shared-ui/dropdown-menu";
+import { Icon } from "@bb/shared-ui/icon";
+import { PluginIcon } from "@/components/plugin/PluginIcon";
+import { getPluginDisplayName } from "@/lib/plugin-logos";
+import {
+  messageDirectivePicksAtom,
+  MARKDOWN_SETTINGS_TITLE,
+} from "@/lib/plugin-choice-picks";
+import { SETTINGS_SEARCH_ANCHOR_STATE_KEY } from "@/components/settings/settings-search";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import {
+  replacementProviderKey,
+  type ExclusiveBootState,
+} from "@/lib/plugin-replacement-preference";
 import {
   resolveMessageDirectiveRegistry,
   type ResolvedMessageDirective,
 } from "@/lib/plugin-slot-resolvers.js";
 import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots.js";
 
-/**
- * Assistant-message plugin directives (`::inline-vis{file="demo.html"}`).
- *
- * Parsing is owned by the unified/remark-directive ecosystem — not plugin
- * regex callbacks. Only the assistant conversation path activates this
- * pipeline (via {@link MarkdownMessageDirectives}); user messages and generic
- * Markdown previews leave directives as ordinary text.
- *
- * Recognized mounts use an indexed custom HAST element (same pattern as prompt
- * mentions) so attributes stay in a host-owned table rather than DOM attrs.
- */
-
-/** Max plugin directive components mounted per message body. */
 export const MESSAGE_DIRECTIVE_MOUNT_LIMIT = 32;
 
 const MESSAGE_DIRECTIVE_HAST_NAME = "bb-message-directive";
-// hast property key — `mdast-util-to-hast` lowercases it into
-// `data-directive-index` for the component to read back.
 const MESSAGE_DIRECTIVE_INDEX_PROPERTY = "dataDirectiveIndex";
 
-type MessageDirectiveRegistryEntry = ResolvedMessageDirective;
+export type UnclaimedMessageDirectivePolicy = "hold" | "literal";
 
-/** Directive name → unique registration, or an explicit cross-plugin collision. */
-export type MessageDirectiveRegistry = ReadonlyMap<
-  string,
-  MessageDirectiveRegistryEntry
->;
-
-export interface MountedMessageDirective {
-  attributes: Readonly<Record<string, string>>;
-  index: number;
-  slot: PluginMessageDirectiveSlot;
-  source: string;
+export interface MessageDirectiveRegistry {
+  directives: ReadonlyMap<string, ResolvedMessageDirective>;
+  unclaimed: UnclaimedMessageDirectivePolicy;
 }
 
+export type MountedMessageDirective =
+  | {
+      kind: "plugin";
+      attributes: Readonly<Record<string, string>>;
+      index: number;
+      slot: PluginMessageDirectiveSlot;
+      source: string;
+    }
+  | {
+      kind: "contested";
+      index: number;
+      name: string;
+      pluginIds: readonly string[];
+      source: string;
+    };
+
 export interface MarkdownMessageDirectives {
-  /** Pre-built registry from the timeline-level plugin-slot subscription. */
   registry: MessageDirectiveRegistry;
   message: PluginMessageDirectiveProps["message"];
   openWorkspaceFile: PluginMessageDirectiveProps["openWorkspaceFile"];
-  openThreadPanel: MarkdownMessageDirectiveOpenThreadPanel | null;
 }
 
-export type MarkdownMessageDirectiveOpenThreadPanel = (
-  options: Parameters<BbNavigate["openThreadPanel"]>[0] & {
-    pluginId: string;
-  },
-) => boolean;
-
-/**
- * `remark-directive` emits three node kinds from a single `:` grammar. Only the
- * leaf form (`::name`) mounts a plugin component; the text form is handled
- * solely to rewrite it back to literal prose. Container directives (`:::name`)
- * are deliberately left alone — `:::` at the start of a line is not incidental
- * prose the way an inline `:` is, and rewriting the block to literal text would
- * both stop a nested `::name` from mounting and collapse the block's line
- * structure.
- */
 type DirectiveNodeType = "textDirective" | "leafDirective";
 
 interface DirectiveNode {
@@ -91,7 +84,6 @@ interface DirectiveNode {
   };
 }
 
-/** Source marker for each directive kind (used to reconstruct literal text). */
 const DIRECTIVE_MARKERS: Record<DirectiveNodeType, string> = {
   textDirective: ":",
   leafDirective: "::",
@@ -113,35 +105,24 @@ declare module "react" {
   }
 }
 
-/**
- * Build a deterministic registry from flattened slot rows. When two or more
- * plugins claim the same directive id, neither wins — the entry is a collision
- * and a single console warning is issued (not per message).
- */
 export function buildMessageDirectiveRegistry(
   slots: readonly PluginMessageDirectiveSlot[],
-  options?: { warn?: (message: string) => void },
+  options: {
+    unclaimed: UnclaimedMessageDirectivePolicy;
+    picks: Readonly<Record<string, string>>;
+    boot: ExclusiveBootState;
+  },
 ): MessageDirectiveRegistry {
-  const warn = options?.warn ?? defaultCollisionWarn;
-  const registry = resolveMessageDirectiveRegistry(slots);
-  for (const [id, directive] of registry) {
-    if (directive.status === "collision") {
-      warn(
-        `[plugin] message directive "${id}" claimed by multiple plugins (${directive.pluginIds.join(", ")}); rendering as literal text`,
-      );
-    }
-  }
-  return registry;
+  return {
+    directives: resolveMessageDirectiveRegistry(
+      slots,
+      options.picks,
+      options.boot,
+    ),
+    unclaimed: options.unclaimed,
+  };
 }
 
-function defaultCollisionWarn(message: string): void {
-  console.warn(message);
-}
-
-/**
- * Normalize directive attributes to untrusted string values. Non-string
- * attribute values from the parser are dropped.
- */
 export function normalizeDirectiveAttributes(
   attributes: Record<string, string | null | undefined> | null | undefined,
 ): Record<string, string> {
@@ -157,9 +138,6 @@ export function normalizeDirectiveAttributes(
   return normalized;
 }
 
-/**
- * Reconstruct `::name{k="v"}` source when AST position offsets are unavailable.
- */
 export function reconstructDirectiveSource(
   name: string,
   attributes: Readonly<Record<string, string>>,
@@ -196,9 +174,15 @@ function directiveSourceFromNode(
   return reconstructDirectiveSource(name, attributes, marker);
 }
 
+function heldMessageDirectiveNode(): RootContent {
+  return {
+    type: "paragraph",
+    children: [],
+    data: { hName: MESSAGE_DIRECTIVE_HAST_NAME },
+  };
+}
+
 function messageDirectiveMountNode(index: number): RootContent {
-  // Block-level stand-in: empty paragraph rewritten to the custom element via
-  // `data.hName`, matching the prompt-mention indexed-sentinel pattern.
   return {
     type: "paragraph",
     children: [],
@@ -209,17 +193,6 @@ function messageDirectiveMountNode(index: number): RootContent {
   };
 }
 
-/**
- * Replace the directive at `index` with its literal source and return the index
- * traversal should resume from.
- *
- * A text directive lives inside phrasing content (e.g. mid-paragraph), so it is
- * rewritten inline — not as a block paragraph, which would split the
- * surrounding text onto its own line — and merged into an adjacent `text`
- * sibling so the rewritten prose stays a single text node, indistinguishable
- * from text that was never parsed as a directive. A leaf directive is
- * block-level, so a paragraph is the correct literal stand-in.
- */
 function spliceLiteralDirective(
   parent: Parent,
   index: number,
@@ -234,9 +207,6 @@ function spliceLiteralDirective(
     return index;
   }
 
-  // A merged node no longer spans its recorded source range, and nothing
-  // downstream reads text positions, so drop the stale span rather than leave a
-  // wrong one — the same as the freshly built nodes below, which have none.
   const previous = parent.children[index - 1];
   const next = parent.children[index + 1];
   if (previous?.type === "text") {
@@ -271,35 +241,94 @@ function asDirectiveNode(node: unknown): DirectiveNode | null {
   return null;
 }
 
-/**
- * Remark transformer: rewrite recognized leaf directives (`::name`) into indexed
- * custom elements; leave unknown / collision / over-limit leaf directives as
- * literal source text. Text directives (`:name`) never mount and are always
- * rewritten to their literal source, so incidental prose colons (`13:30`,
- * `key:value`, `:D`) render verbatim instead of collapsing into
- * `mdast-util-to-hast`'s empty-`<div>` fallback. Container directives are not
- * touched. Must run after `remark-directive` has produced the directive nodes.
- *
- * Mutates `mounts` in document order so indices stay stable when later text
- * streams in after an already-complete directive.
- */
-export function remarkMessageDirectives(args: {
-  mounts: MountedMessageDirective[];
-  registry: MessageDirectiveRegistry;
-}) {
-  const { mounts, registry } = args;
+function gluedDirectiveSyntax(registry: MessageDirectiveRegistry): Extension {
+  const constructs = directiveSyntax().text?.[58];
+  const textDirective = Array.isArray(constructs) ? constructs[0] : constructs;
+  if (textDirective === undefined) {
+    throw new Error("Directive text tokenizer is unavailable");
+  }
+  return {
+    text: {
+      58: {
+        previous: (code) => code === null,
+        tokenize(effects, ok, nok) {
+          const eventStart = this.events.length;
+          const startLine = this.now().line;
+          const start = textDirective.tokenize.call(
+            this,
+            effects,
+            (code) => {
+              let name = "";
+              let hasAttributes = false;
+              for (let i = eventStart; i < this.events.length; i += 1) {
+                const [kind, token] = this.events[i]!;
+                if (kind !== "exit") continue;
+                if (token.type === "directiveTextName") {
+                  name = this.sliceSerialize(token);
+                } else if (token.type === "directiveTextAttributes") {
+                  hasAttributes =
+                    token.start.line === startLine &&
+                    token.end.line === startLine;
+                }
+              }
+              const entry = registry.directives.get(name);
+              const claimable =
+                entry === undefined
+                  ? registry.unclaimed === "hold"
+                  : entry.status !== "literal";
+              return hasAttributes && claimable ? ok(code) : nok(code);
+            },
+            nok,
+          );
+          return (code) => {
+            const afterMarker = start(code);
+            return (secondColon) => {
+              if (secondColon !== 58 || afterMarker === undefined) {
+                return nok(secondColon);
+              }
+              effects.enter("directiveTextMarker");
+              effects.consume(secondColon);
+              effects.exit("directiveTextMarker");
+              return afterMarker;
+            };
+          };
+        },
+      },
+    },
+  };
+}
+
+export function remarkMessageDirectives(
+  this: Processor,
+  args: {
+    indexBase: number;
+    limit: number;
+    mounts: MountedMessageDirective[];
+    registry: MessageDirectiveRegistry;
+  },
+) {
+  const { indexBase, limit, mounts, registry } = args;
+  const data = this.data();
+  const extensions =
+    data.micromarkExtensions ?? (data.micromarkExtensions = []);
+  extensions.push(gluedDirectiveSyntax(registry));
   return (tree: Nodes, file: RemarkMessageDirectiveFile): void => {
     const markdownSource =
       typeof file.value === "string" ? file.value : String(file.value ?? "");
-    // Each parse owns the mount table: clear so a re-transform with the same
-    // array reference does not accumulate duplicate indices.
     mounts.length = 0;
     visit(tree, (node, index, parent: Parent | undefined) => {
-      const directive = asDirectiveNode(node);
-      if (directive === null || parent === undefined || index === undefined) {
-        return;
-      }
-      const marker = DIRECTIVE_MARKERS[directive.type];
+      if (parent === undefined || index === undefined) return;
+      const paragraph = node.type === "paragraph" ? node : null;
+      const leadingDirective = asDirectiveNode(paragraph?.children[0]);
+      const isGlued =
+        leadingDirective?.type === "textDirective" &&
+        markdownSource.startsWith(
+          "::",
+          leadingDirective.position?.start?.offset ?? -1,
+        );
+      const directive = isGlued ? leadingDirective : asDirectiveNode(node);
+      if (directive === null) return;
+      const marker = isGlued ? "::" : DIRECTIVE_MARKERS[directive.type];
       const name = typeof directive.name === "string" ? directive.name : "";
       const attributes = normalizeDirectiveAttributes(directive.attributes);
       const source = directiveSourceFromNode(
@@ -310,112 +339,203 @@ export function remarkMessageDirectives(args: {
         marker,
       );
 
-      // Only leaf directives (`::name`) mount a plugin component. A text
-      // directive (`:name`) is almost always an incidental parse of ordinary
-      // prose — a time like `13:30`, a `key:value` pair, an emoticon like `:D`.
-      // Left in the tree it reaches `mdast-util-to-hast`, which renders an
-      // unknown directive as an empty block `<div>`; nested inside a paragraph
-      // that both drops the directive's text and injects a stray line break.
-      // Rewrite it back to literal source so the prose renders verbatim.
-      if (directive.type !== "leafDirective") {
+      const entry = registry.directives.get(name);
+      const isBlock = isGlued || directive.type === "leafDirective";
+      if (
+        isBlock &&
+        name.length > 0 &&
+        ((entry === undefined && registry.unclaimed === "hold") ||
+          entry?.status === "loading")
+      ) {
+        const remainder: Paragraph | null =
+          isGlued && paragraph !== null && paragraph.children.length > 1
+            ? { ...paragraph, children: paragraph.children.slice(1) }
+            : null;
+        parent.children.splice(
+          index,
+          1,
+          heldMessageDirectiveNode(),
+          ...(remainder === null ? [] : [remainder]),
+        );
+        return [SKIP, index];
+      }
+      if (
+        !isBlock ||
+        name.length === 0 ||
+        entry === undefined ||
+        (entry.status !== "ok" && entry.status !== "collision") ||
+        mounts.length >= limit
+      ) {
+        if (isGlued) return;
         return spliceLiteralDirective(parent, index, directive.type, source);
       }
 
-      if (name.length === 0) {
-        return spliceLiteralDirective(parent, index, directive.type, source);
-      }
-
-      const entry = registry.get(name);
-      if (entry === undefined || entry.status === "collision") {
-        return spliceLiteralDirective(parent, index, directive.type, source);
-      }
-
-      if (mounts.length >= MESSAGE_DIRECTIVE_MOUNT_LIMIT) {
-        return spliceLiteralDirective(parent, index, directive.type, source);
-      }
-
-      const mountIndex = mounts.length;
-      mounts.push({
-        attributes,
-        index: mountIndex,
-        slot: entry.slot,
-        source,
-      });
-      parent.children.splice(index, 1, messageDirectiveMountNode(mountIndex));
-      return index;
+      const mountIndex = indexBase + mounts.length;
+      mounts.push(
+        entry.status === "ok"
+          ? {
+              kind: "plugin",
+              attributes,
+              index: mountIndex,
+              slot: entry.slot,
+              source,
+            }
+          : {
+              kind: "contested",
+              index: mountIndex,
+              name,
+              pluginIds: entry.pluginIds,
+              source,
+            },
+      );
+      const remainder: Paragraph | null =
+        isGlued && paragraph !== null && paragraph.children.length > 1
+          ? { ...paragraph, children: paragraph.children.slice(1) }
+          : null;
+      parent.children.splice(
+        index,
+        1,
+        messageDirectiveMountNode(mountIndex),
+        ...(remainder === null ? [] : [remainder]),
+      );
+      return [SKIP, index];
     });
   };
 }
 
-interface BuildMessageDirectiveComponentArgs {
-  mounts: readonly MountedMessageDirective[];
+export interface MessageDirectiveRenderContext {
   message: PluginMessageDirectiveProps["message"];
   openWorkspaceFile: PluginMessageDirectiveProps["openWorkspaceFile"];
-  openThreadPanel: MarkdownMessageDirectiveOpenThreadPanel | null;
 }
 
-/**
- * `components` renderer for the custom hast element. Looks the mount up by
- * sentinel index and wraps the plugin component in {@link PluginSlotMount}
- * so plugin context, scoped CSS, and crash isolation apply. Crash fallback is
- * the original directive source (not the generic crash chip).
- */
-export function buildMessageDirectiveComponent({
-  mounts,
-  message,
-  openWorkspaceFile,
-  openThreadPanel,
-}: BuildMessageDirectiveComponentArgs): ComponentType<MessageDirectiveElementProps> {
-  function MessageDirectiveElement(props: MessageDirectiveElementProps) {
-    const rawIndex = props["data-directive-index"];
-    if (rawIndex === undefined) {
-      return null;
-    }
-    const mount = mounts[Number(rawIndex)];
-    if (mount === undefined) {
-      return null;
-    }
-    const { slot, attributes, source } = mount;
-    const Component = slot.component;
-    return (
-      <PluginSlotMount
-        key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
-        pluginId={slot.pluginId}
-        slotKind="messageDirective"
-        slotId={slot.id}
-        crashFallback={source}
-      >
-        {openThreadPanel === null ? (
-          <Component
-            attributes={attributes}
-            source={source}
-            message={message}
-            openWorkspaceFile={openWorkspaceFile}
-          />
-        ) : (
-          <PluginThreadPanelNavigationProvider
-            openThreadPanel={openThreadPanel}
-          >
-            <Component
-              attributes={attributes}
-              source={source}
-              message={message}
-              openWorkspaceFile={openWorkspaceFile}
-            />
-          </PluginThreadPanelNavigationProvider>
-        )}
-      </PluginSlotMount>
-    );
+export const EMPTY_MOUNTED_MESSAGE_DIRECTIVES: readonly MountedMessageDirective[] =
+  [];
+
+export const MessageDirectiveMountsContext = createContext<{
+  mounts: readonly MountedMessageDirective[];
+  render: MessageDirectiveRenderContext | null;
+}>({ mounts: EMPTY_MOUNTED_MESSAGE_DIRECTIVES, render: null });
+
+export function MessageDirectiveElement(props: MessageDirectiveElementProps) {
+  const { mounts, render } = useContext(MessageDirectiveMountsContext);
+  const rawIndex = props["data-directive-index"];
+  if (rawIndex === undefined || render === null) {
+    return null;
   }
-
-  return MessageDirectiveElement;
+  const mount = mounts[Number(rawIndex)];
+  if (mount === undefined) {
+    return null;
+  }
+  if (mount.kind === "contested") {
+    return <ContestedMessageDirective mount={mount} />;
+  }
+  return <MountedMessageDirectiveView mount={mount} render={render} />;
 }
 
-/**
- * Timeline-level registry context: subscribe once via {@link usePluginSlots},
- * build the registry, and provide it here so individual messages do not each
- * open a store subscription.
- */
+function ContestedMessageDirective({
+  mount,
+}: {
+  mount: Extract<MountedMessageDirective, { kind: "contested" }>;
+}) {
+  const setPicks = useSetAtom(messageDirectivePicksAtom);
+  const navigate = useNavigate();
+  const directive = `::${mount.name}`;
+  return (
+    <div
+      data-contested-message-directive={mount.name}
+      className="my-2 flex items-start gap-2 overflow-hidden rounded-md border border-border bg-surface-recessed py-1.5 pl-3 pr-1.5"
+    >
+      <pre className="min-w-0 flex-1 whitespace-pre-wrap break-words py-px font-mono text-xs">
+        {mount.source}
+      </pre>
+      <div data-clipboard-ignore className="shrink-0">
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={`Choose a plugin to show ${directive}`}
+              className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground"
+            >
+              Choose plugin
+              <Icon name="ChevronDown" className="size-3" aria-hidden="true" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="end"
+            mobileTitle={`Show ${directive} with`}
+          >
+            <DropdownMenuLabel className="font-normal text-subtle-foreground">
+              Always show {directive} with
+            </DropdownMenuLabel>
+            {mount.pluginIds.map((pluginId) => (
+              <DropdownMenuItem
+                key={pluginId}
+                onSelect={() =>
+                  setPicks((previous) => ({
+                    ...previous,
+                    [mount.name]: replacementProviderKey({
+                      pluginId,
+                      id: mount.name,
+                    }),
+                  }))
+                }
+              >
+                <PluginIcon pluginId={pluginId} icon={null} />
+                {getPluginDisplayName(pluginId)}
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onSelect={() => {
+                void navigate(
+                  getSettingsTargetPath({ section: "appearance" }),
+                  {
+                    state: {
+                      [SETTINGS_SEARCH_ANCHOR_STATE_KEY]:
+                        MARKDOWN_SETTINGS_TITLE,
+                    },
+                  },
+                );
+              }}
+            >
+              <Icon name="Settings" aria-hidden="true" />
+              Settings…
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </div>
+  );
+}
+
+const MountedMessageDirectiveView = memo(function MountedMessageDirectiveView({
+  mount,
+  render,
+}: {
+  mount: Extract<MountedMessageDirective, { kind: "plugin" }>;
+  render: MessageDirectiveRenderContext;
+}) {
+  const { message, openWorkspaceFile } = render;
+  const { slot, attributes, source } = mount;
+  const Component = slot.component;
+  return (
+    <PluginSlotMount
+      key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
+      pluginId={slot.pluginId}
+      slotKind="messageDirective"
+      slotId={slot.id}
+      crashFallback={source}
+    >
+      <Component
+        attributes={attributes}
+        source={source}
+        message={message}
+        openWorkspaceFile={openWorkspaceFile}
+      />
+    </PluginSlotMount>
+  );
+});
+
 const MessageDirectiveRegistryContext =
   createContext<MessageDirectiveRegistry | null>(null);
 

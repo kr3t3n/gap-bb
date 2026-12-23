@@ -7,6 +7,7 @@ import {
   HOST_AUTH_FILE_NAME,
   HOST_ID_FILE_NAME,
 } from "@bb/host-daemon-contract";
+import { makeTempDir } from "@bb/test-helpers";
 import {
   expectedDevDataDir,
   expectedDevServerUrl,
@@ -14,7 +15,6 @@ import {
 import type * as RunHostDaemonModule from "../src/commands/run-host-daemon.js";
 import type { HostDaemonRuntimeEnvironment } from "../src/lib/host-daemon-runtime.js";
 
-const tempDirs: string[] = [];
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, "..", "..", "..");
 let runHostDaemon: typeof RunHostDaemonModule;
@@ -22,6 +22,7 @@ let runHostDaemon: typeof RunHostDaemonModule;
 type TestFetchInput = RequestInfo | URL;
 
 interface RecordedFetchRequest {
+  authorization: string | null;
   body: string | null;
   url: string;
 }
@@ -42,17 +43,9 @@ function createTestRuntimeEnv({
     BB_HOST_ENROLL_KEY: undefined,
     BB_HOST_DAEMON_PORT: "3002",
     BB_HOST_ID: undefined,
-    BB_HOST_NAME: undefined,
-    BB_HOST_TYPE: undefined,
     BB_SERVER_URL: serverUrl,
     NODE_ENV: "development",
   };
-}
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
 }
 
 beforeEach(async () => {
@@ -63,42 +56,12 @@ beforeEach(async () => {
   runHostDaemon = await import("../src/commands/run-host-daemon.js");
 });
 
-afterEach(async () => {
+afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
 });
 
 describe("run-host-daemon auto join", () => {
-  it("uses the production data dir when production overrides are absent", () => {
-    vi.stubEnv("BB_DATA_DIR", undefined);
-
-    const env = runHostDaemon.resolveHostDaemonRuntimeEnvironment("prod");
-
-    expect(env.BB_DATA_DIR).toBe(path.join(os.homedir(), ".bb"));
-    expect(env.NODE_ENV).toBe("production");
-  });
-
-  it("runs the daemon from source in dev and from dist in prod", () => {
-    expect(runHostDaemon.resolveHostDaemonProcessCommand("dev")).toEqual({
-      args: [
-        "--conditions=source",
-        "--import",
-        "tsx",
-        "apps/host-daemon/src/index.ts",
-      ],
-      command: process.execPath,
-    });
-    expect(runHostDaemon.resolveHostDaemonProcessCommand("prod")).toEqual({
-      args: ["apps/host-daemon/dist/index.js"],
-      command: process.execPath,
-    });
-  });
-
   it("requires an explicit port when dev extra-host overrides are absent", () => {
     vi.stubEnv("BB_DATA_DIR", undefined);
     vi.stubEnv("BB_HOST_DAEMON_PORT", undefined);
@@ -156,25 +119,17 @@ describe("run-host-daemon auto join", () => {
     );
   });
 
-  it("rejects a dev server URL override without a data-dir override", () => {
-    vi.stubEnv("BB_DATA_DIR", undefined);
-    vi.stubEnv("BB_SERVER_URL", "http://127.0.0.1:19333");
-
-    expect(() =>
-      runHostDaemon.resolveHostDaemonRuntimeEnvironment("dev"),
-    ).toThrow(
-      "Dev host-daemon overrides must set both BB_DATA_DIR and BB_SERVER_URL, or neither.",
-    );
-  });
-
   it("skips auto join when auth state already exists", async () => {
     const dataDir = await makeTempDir("bb-run-host-daemon-");
+    await fs.writeFile(
+      path.join(dataDir, "local-access-token"),
+      "dev-secret\n",
+    );
     await fs.writeFile(
       path.join(dataDir, HOST_AUTH_FILE_NAME),
       JSON.stringify({
         hostId: "host_existing",
         hostKey: "bbdh_existing",
-        hostType: "persistent",
         serverUrl: "http://127.0.0.1:3334",
       }),
     );
@@ -192,6 +147,10 @@ describe("run-host-daemon auto join", () => {
 
   it("reuses a persisted host ID when requesting an enroll key", async () => {
     const dataDir = await makeTempDir("bb-run-host-daemon-");
+    await fs.writeFile(
+      path.join(dataDir, "local-access-token"),
+      "dev-secret\n",
+    );
     const persistedHostId = "host_persisted";
     await fs.writeFile(
       path.join(dataDir, HOST_ID_FILE_NAME),
@@ -209,6 +168,7 @@ describe("run-host-daemon auto join", () => {
               ? input.toString()
               : input;
         requests.push({
+          authorization: new Headers(init?.headers).get("authorization"),
           body: typeof init?.body === "string" ? init.body : null,
           url,
         });
@@ -240,8 +200,8 @@ describe("run-host-daemon auto join", () => {
 
     expect(env.BB_HOST_ID).toBe(persistedHostId);
     expect(env.BB_HOST_ENROLL_KEY).toBe("bbde_test_enroll_key");
-    expect(env.BB_HOST_TYPE).toBeUndefined();
     expect(requests).toHaveLength(2);
+    expect(requests[1]?.authorization).toBe("Bearer bbl_dev-secret");
     expect(requests[1]?.url).toBe(
       "http://127.0.0.1:3334/internal/hosts/enroll-key",
     );
@@ -254,6 +214,10 @@ describe("run-host-daemon auto join", () => {
 
   it("requests a fresh enroll key when no host ID is persisted", async () => {
     const dataDir = await makeTempDir("bb-run-host-daemon-");
+    await fs.writeFile(
+      path.join(dataDir, "local-access-token"),
+      "dev-secret\n",
+    );
 
     const requests: RecordedFetchRequest[] = [];
     vi.stubGlobal(
@@ -266,6 +230,7 @@ describe("run-host-daemon auto join", () => {
               ? input.toString()
               : input;
         requests.push({
+          authorization: new Headers(init?.headers).get("authorization"),
           body: typeof init?.body === "string" ? init.body : null,
           url,
         });
@@ -297,12 +262,15 @@ describe("run-host-daemon auto join", () => {
 
     expect(env.BB_HOST_ID).toBe("host_generated");
     expect(env.BB_HOST_ENROLL_KEY).toBe("bbde_generated_enroll_key");
-    expect(env.BB_HOST_TYPE).toBeUndefined();
     expect(requests[1]?.body).toBe(JSON.stringify({}));
   });
 
   it("surfaces enroll-key request failures", async () => {
     const dataDir = await makeTempDir("bb-run-host-daemon-");
+    await fs.writeFile(
+      path.join(dataDir, "local-access-token"),
+      "dev-secret\n",
+    );
 
     vi.stubGlobal("fetch", async (input: TestFetchInput): Promise<Response> => {
       const url =

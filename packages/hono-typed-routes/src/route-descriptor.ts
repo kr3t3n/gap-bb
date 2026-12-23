@@ -203,10 +203,7 @@ export function optionalQueryRequest<
   Schema extends ZodType = ZodType<QueryInput>,
 >(
   schema: Schema,
-): QueryRouteRequest<
-  InputPrefix & { query?: QueryInput },
-  z.output<Schema>
-> {
+): QueryRouteRequest<InputPrefix & { query?: QueryInput }, z.output<Schema>> {
   return { source: "query", schema };
 }
 

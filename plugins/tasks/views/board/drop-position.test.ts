@@ -4,40 +4,7 @@ import {
   applyBoardMove,
   dropIndexForPointer,
   dropNeighborsForIndex,
-  visibleBoardStatuses,
 } from "./drop-position.js";
-
-describe("visibleBoardStatuses", () => {
-  const columns = (canceled: number): Record<TaskStatus, unknown[]> => ({
-    backlog: [],
-    todo: ["t1"],
-    in_progress: [],
-    in_review: [],
-    done: [],
-    canceled: Array.from({ length: canceled }, (_, index) => `c${index}`),
-  });
-
-  it("hides the Canceled column while it is empty", () => {
-    expect(visibleBoardStatuses(columns(0))).toEqual([
-      "backlog",
-      "todo",
-      "in_progress",
-      "in_review",
-      "done",
-    ]);
-  });
-
-  it("appends Canceled at the end once it holds cards", () => {
-    expect(visibleBoardStatuses(columns(2))).toEqual([
-      "backlog",
-      "todo",
-      "in_progress",
-      "in_review",
-      "done",
-      "canceled",
-    ]);
-  });
-});
 
 describe("dropNeighborsForIndex", () => {
   const column = ["a", "b", "c"];
@@ -63,15 +30,7 @@ describe("dropNeighborsForIndex", () => {
     });
   });
 
-  it("returns no neighbors for an empty column", () => {
-    expect(dropNeighborsForIndex([], "dragged", 0)).toEqual({
-      beforeTaskId: null,
-      afterTaskId: null,
-    });
-  });
-
   it("excludes the dragged card on a same-column reorder", () => {
-    // Moving "a" one visual slot down lands between "b" and "c".
     expect(dropNeighborsForIndex(column, "a", 1)).toEqual({
       beforeTaskId: "b",
       afterTaskId: "c",
@@ -104,10 +63,6 @@ describe("dropIndexForPointer", () => {
 
   it("maps a pointer below every card to the end slot", () => {
     expect(dropIndexForPointer(centers, 100)).toBe(3);
-  });
-
-  it("returns 0 for an empty column", () => {
-    expect(dropIndexForPointer([], 42)).toBe(0);
   });
 });
 

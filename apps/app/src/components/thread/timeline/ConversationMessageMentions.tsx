@@ -2,39 +2,24 @@ import type { KeyboardEvent, MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import type { PromptMentionResource, PromptTextMention } from "@bb/domain";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
-import {
-  getProjectComposeRoutePath,
-  getThreadRoutePath,
-} from "@/lib/route-paths";
+import { getProjectComposeRoutePath } from "@/lib/route-paths";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   PROMPT_MENTION_PILL_CLASS,
   promptMentionTooltipLabel,
-} from "@/components/promptbox/mentions/prompt-mention-display";
+} from "@bb/client-core";
 import { PromptMentionIcon } from "@/components/promptbox/mentions/PromptMentionIcon";
-import { promptMentionClipboardDataAttributes } from "@/components/promptbox/mentions/prompt-mention-clipboard";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
+import { promptMentionClipboardDataAttributes } from "@bb/client-core";
+import type { PromptMentionLinkResolver } from "@bb/client-core";
+import { useThreadRoutePath } from "@/components/thread/ThreadTitleMentions";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 interface PromptMentionPillProps {
-  /** Render visual mention styling without allowing navigation or activation. */
   interactive?: boolean;
   resource: PromptMentionResource;
   resolveMentionLink?: PromptMentionLinkResolver;
   serializedText: string;
-  /**
-   * Explicit href for a thread mention, used by the markdown body renderer to
-   * route through the timeline's `resolveSegmentLinkHref` (consistent with the
-   * title links). When absent, a thread mention falls back to its
-   * `resource.projectId` react-router link; a non-thread mention ignores this.
-   */
-  linkHref?: string;
-  /** Activates a mention that opens an in-place surface instead of a route. */
   onActivate?: () => void;
-}
-
-interface NormalizeMentionsArgs {
-  mentions: readonly PromptTextMention[];
-  textLength: number;
 }
 
 interface ShiftMentionsToTextRangeArgs {
@@ -52,20 +37,6 @@ interface ClipMentionTextToVisibleRangeArgs {
 interface ClipMentionTextToVisibleRangeResult {
   mentions: PromptTextMention[];
   text: string;
-}
-
-export function normalizePromptTextMentions({
-  mentions,
-  textLength,
-}: NormalizeMentionsArgs): PromptTextMention[] {
-  return mentions
-    .filter(
-      (mention) =>
-        mention.start >= 0 &&
-        mention.end > mention.start &&
-        mention.end <= textLength,
-    )
-    .sort((left, right) => left.start - right.start || left.end - right.end);
 }
 
 export function shiftMentionsToTextRange({
@@ -119,14 +90,49 @@ function mentionPillClassName(interactive: boolean): string {
   );
 }
 
+interface MessageMentionPillProps {
+  messageSeq: number;
+  resource: PromptMentionResource;
+  threadId: string;
+}
+
+export function MessageMentionPill({
+  messageSeq,
+  resource,
+  threadId,
+}: MessageMentionPillProps) {
+  const threadRoutePath = useThreadRoutePath();
+  const projectId = resource.kind === "thread" ? resource.projectId : undefined;
+  const title = `${promptMentionTooltipLabel(resource)} · message`;
+  const labelNode = (
+    <>
+      <PromptMentionIcon
+        resource={resource}
+        className="size-3.5 shrink-0 self-center text-muted-foreground"
+      />
+      <span className="truncate">{resource.label}</span>
+      <span className="shrink-0 text-muted-foreground">· message</span>
+    </>
+  );
+  return (
+    <RouteAnchor
+      className={mentionPillClassName(true)}
+      href={threadRoutePath(threadId, projectId, messageSeq)}
+      title={title}
+    >
+      {labelNode}
+    </RouteAnchor>
+  );
+}
+
 export function PromptMentionPill({
   interactive = true,
   resource,
   resolveMentionLink,
   serializedText,
-  linkHref,
   onActivate,
 }: PromptMentionPillProps) {
+  const threadRoutePath = useThreadRoutePath();
   const title = promptMentionTooltipLabel(resource);
   const clipboardAttributes = promptMentionClipboardDataAttributes({
     resource,
@@ -164,7 +170,7 @@ export function PromptMentionPill({
           onActivate();
         }}
         onKeyDown={(event: KeyboardEvent<HTMLSpanElement>) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (isNonImeKey(event, "Enter") || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
             onActivate();
@@ -177,35 +183,16 @@ export function PromptMentionPill({
     );
   }
 
-  // Markdown bodies route thread mentions through `resolveSegmentLinkHref`
-  // (same resolver the title links use); the plain-text path passes no
-  // `linkHref` and keeps the `resource.projectId` react-router link below.
-  if (resource.kind === "thread" && linkHref) {
+  if (resource.kind === "thread") {
     return (
       <RouteAnchor
         className={mentionPillClassName(true)}
         {...clipboardAttributes}
-        href={linkHref}
+        href={threadRoutePath(resource.threadId, resource.projectId, null)}
         title={title}
       >
         {labelNode}
       </RouteAnchor>
-    );
-  }
-
-  if (resource.kind === "thread" && resource.projectId) {
-    return (
-      <Link
-        className={mentionPillClassName(true)}
-        {...clipboardAttributes}
-        to={getThreadRoutePath({
-          projectId: resource.projectId,
-          threadId: resource.threadId,
-        })}
-        title={title}
-      >
-        {labelNode}
-      </Link>
     );
   }
 
@@ -222,7 +209,7 @@ export function PromptMentionPill({
     );
   }
 
-  if (resource.kind === "path") {
+  if (resource.kind === "path" || resource.kind === "attachment") {
     const activate = resolveMentionLink?.(resource) ?? null;
     if (activate) {
       return (
@@ -239,11 +226,6 @@ export function PromptMentionPill({
     }
   }
 
-  // Timeline path mentions are workspace/thread-storage-relative resources.
-  // Opening them needs environment and thread-storage context from the page
-  // owner; without a resolver, they stay display-only.
-  // Thread mentions without project context are also display-only; linking
-  // through the current page project can misroute cross-project mentions.
   return (
     <span
       className={mentionPillClassName(false)}
@@ -255,12 +237,6 @@ export function PromptMentionPill({
   );
 }
 
-/**
- * Resolves a thread mention's display resource for the markdown body renderer:
- * the `@thread:<id>` token carries only the id, so the label/projectId are
- * recovered from the body `mentions` array (matched by `threadId`). Falls back
- * to a display-only resource labelled with the id when no mention matches.
- */
 export function resolveThreadMentionResource(
   mentions: readonly PromptTextMention[],
   threadId: string,

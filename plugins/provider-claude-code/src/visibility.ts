@@ -8,6 +8,7 @@ import {
   type ProviderRawEventDescription,
   type ProviderVisibilityMetadata,
 } from "@get-bb/plugin-sdk/provider-bridge";
+import { claudeBlockingInformationalSystemMessageSchema } from "./schemas.js";
 
 function getMessageContentTypes(message: Record<string, unknown>): string[] {
   const messagePayload = getRecordProperty(message, "message");
@@ -41,13 +42,16 @@ type ClaudeMessageContentType =
   | "unknown";
 
 type ClaudeSystemSubtype =
+  | "background_tasks_changed"
   | "commands_changed"
   | "compact_boundary"
+  | "dev_intent"
   | "elicitation_complete"
   | "files_persisted"
   | "hook_progress"
   | "hook_response"
   | "hook_started"
+  | "informational"
   | "init"
   | "local_command_output"
   | "memory_recall"
@@ -56,15 +60,25 @@ type ClaudeSystemSubtype =
   | "model_refusal_fallback"
   | "model_refusal_no_fallback"
   | "notification"
+  | "permission_check_status"
   | "permission_denied"
   | "plugin_install"
   | "session_state_changed"
+  | "session_title_changed"
   | "status"
   | "task_notification"
   | "task_progress"
   | "task_started"
   | "task_updated"
   | "thinking_tokens"
+  | "ui_focus"
+  | "ui_invalidate"
+  | "ui_log"
+  | "ui_panes"
+  | "ui_scroll"
+  | "ui_status"
+  | "ui_toast"
+  | "vcs_state_changed"
   | "unknown";
 
 type ClaudeStreamContentType = "text" | "thinking" | "tool_use" | "unknown";
@@ -129,6 +143,7 @@ interface ClaudeUserRawEvent {
 interface ClaudeSystemRawEvent {
   kind: "sdk/system";
   subtype: ClaudeSystemSubtype;
+  blocksContinuation: boolean;
 }
 
 interface ClaudeResultRawEvent {
@@ -213,13 +228,16 @@ function toClaudeSystemSubtype(
   subtype: string | undefined,
 ): ClaudeSystemSubtype {
   switch (subtype) {
+    case "background_tasks_changed":
     case "commands_changed":
     case "compact_boundary":
+    case "dev_intent":
     case "elicitation_complete":
     case "files_persisted":
     case "hook_progress":
     case "hook_response":
     case "hook_started":
+    case "informational":
     case "init":
     case "local_command_output":
     case "memory_recall":
@@ -228,15 +246,25 @@ function toClaudeSystemSubtype(
     case "model_refusal_fallback":
     case "model_refusal_no_fallback":
     case "notification":
+    case "permission_check_status":
     case "permission_denied":
     case "plugin_install":
     case "session_state_changed":
+    case "session_title_changed":
     case "status":
     case "task_notification":
     case "task_progress":
     case "task_started":
     case "task_updated":
     case "thinking_tokens":
+    case "ui_focus":
+    case "ui_invalidate":
+    case "ui_log":
+    case "ui_panes":
+    case "ui_scroll":
+    case "ui_status":
+    case "ui_toast":
+    case "vcs_state_changed":
       return subtype;
     default:
       return "unknown";
@@ -381,6 +409,9 @@ function parseClaudeRawEvent(event: JsonRpcMessage): ClaudeRawEvent {
       return {
         kind: "sdk/system",
         subtype: toClaudeSystemSubtype(getStringProperty(message, "subtype")),
+        blocksContinuation:
+          claudeBlockingInformationalSystemMessageSchema.safeParse(message)
+            .success,
       };
 
     case "user":
@@ -453,8 +484,6 @@ function describeParsedClaudeRawEvent(
       return { kind, coverage: "unknown" };
     }
 
-    // Internal command queue telemetry used by remote Claude surfaces for
-    // lifecycle acknowledgements. It has no transcript or turn semantics.
     case "sdk/command_lifecycle":
       return { kind: "sdk/command_lifecycle", coverage: "noise" };
 
@@ -474,6 +503,11 @@ function describeParsedClaudeRawEvent(
 
     case "sdk/system":
       switch (event.subtype) {
+        case "informational":
+          return {
+            kind: "sdk/system:informational",
+            coverage: event.blocksContinuation ? "normalized" : "unknown",
+          };
         case "compact_boundary":
           return {
             kind: "sdk/system:compact_boundary",
@@ -488,23 +522,18 @@ function describeParsedClaudeRawEvent(
             kind: `sdk/system:${event.subtype}`,
             coverage: "normalized",
           };
-        // Supported task types translate into backgroundTask item events.
-        // Unsupported task types remain normalized noise.
         case "task_notification":
         case "task_progress":
         case "task_started":
         case "task_updated":
+        case "background_tasks_changed":
           return {
             kind: `sdk/system:${event.subtype}`,
             coverage: "normalized",
           };
         case "init":
-        // Known SDK system signals bb intentionally does not render — async
-        // hook lifecycle (hook_started/progress/response), slash-command list
-        // changes, the bg-agent turn-over signal, the live thinking-token
-        // estimate, and assorted control-channel notices. Classified as noise
-        // so they never surface as provider/unhandled debug rows.
         case "commands_changed":
+        case "dev_intent":
         case "elicitation_complete":
         case "files_persisted":
         case "hook_progress":
@@ -514,9 +543,19 @@ function describeParsedClaudeRawEvent(
         case "memory_recall":
         case "mirror_error":
         case "notification":
+        case "permission_check_status":
         case "plugin_install":
         case "session_state_changed":
+        case "session_title_changed":
         case "thinking_tokens":
+        case "ui_focus":
+        case "ui_invalidate":
+        case "ui_log":
+        case "ui_panes":
+        case "ui_scroll":
+        case "ui_status":
+        case "ui_toast":
+        case "vcs_state_changed":
           return { kind: `sdk/system:${event.subtype}`, coverage: "noise" };
         case "permission_denied":
           return {
@@ -535,9 +574,6 @@ function describeParsedClaudeRawEvent(
     case "sdk/rate_limit_event":
       return { kind: "sdk/rate_limit_event", coverage: "noise" };
 
-    // Heartbeat/summary streams; intentionally unrendered (the projection
-    // would append noise output lines), classified so they never surface as
-    // provider/unhandled debug rows.
     case "sdk/tool_progress":
       return { kind: "sdk/tool_progress", coverage: "noise" };
 

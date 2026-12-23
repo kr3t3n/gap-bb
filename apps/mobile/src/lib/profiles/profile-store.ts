@@ -30,18 +30,14 @@ export interface ProfileStoreState {
   status: ProfileStoreStatus;
   profiles: readonly ServerProfile[];
   activeProfileId: string | null;
-  /** Non-null when a persisted profile could not be read; the rest still load. */
   loadError: string | null;
 }
 
 export interface ProfileStore {
-  /** Read persisted profiles. Idempotent; concurrent calls share one load. */
   load(): Promise<ProfileStoreState>;
   getSnapshot(): ProfileStoreState;
   subscribe(listener: () => void): () => void;
   listProfiles(): readonly ServerProfile[];
-  getActiveProfile(): ServerProfile | null;
-  /** Adds and, when it is the first profile, activates it. */
   addProfile(input: NewServerProfile): Promise<ServerProfile>;
   updateProfile(id: string, patch: ServerProfilePatch): Promise<ServerProfile>;
   removeProfile(id: string): Promise<void>;
@@ -61,7 +57,6 @@ function defaultGenerateId(): string {
 }
 
 function withoutUndefined<T extends object>(value: T): T {
-  // Explicit `undefined` in a patch means "leave alone", not "clear".
   return Object.fromEntries(
     Object.entries(value).filter(([, v]) => v !== undefined),
   ) as T;
@@ -83,17 +78,29 @@ function parseIndex(raw: string | null): ProfileIndex {
   try {
     const parsed = profileIndexSchema.safeParse(JSON.parse(raw));
     if (parsed.success) return parsed.data;
-  } catch {
-    // fall through: a corrupt index is treated as empty; profiles keyed by
-    // id are unreachable without it, but a crash loop would be worse.
-  }
+  } catch {}
   return { ids: [], activeProfileId: null };
+}
+
+function upgradeStoredProfile(value: unknown): unknown {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "mode" in value &&
+    value.mode === "direct" &&
+    !("access" in value)
+  ) {
+    return { ...value, access: null };
+  }
+  return value;
 }
 
 function parseProfile(raw: string | null): ServerProfile | null {
   if (raw === null) return null;
   try {
-    const parsed = serverProfileSchema.safeParse(JSON.parse(raw));
+    const parsed = serverProfileSchema.safeParse(
+      upgradeStoredProfile(JSON.parse(raw)),
+    );
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -112,7 +119,6 @@ export function createProfileStore(deps: CreateProfileStoreDeps): ProfileStore {
     loadError: null,
   };
   let loadPromise: Promise<ProfileStoreState> | null = null;
-  // Serialize mutations so two rapid writes cannot interleave index updates.
   let mutationChain: Promise<unknown> = Promise.resolve();
 
   function setState(next: ProfileStoreState): void {
@@ -152,7 +158,6 @@ export function createProfileStore(deps: CreateProfileStoreDeps): ProfileStore {
         ? index.activeProfileId
         : (profiles[0]?.id ?? null);
     setState({ status: "ready", profiles, activeProfileId, loadError });
-    // Heal the index when a profile was dropped or the active id was stale.
     if (
       profiles.length !== index.ids.length ||
       activeProfileId !== index.activeProfileId
@@ -188,9 +193,6 @@ export function createProfileStore(deps: CreateProfileStoreDeps): ProfileStore {
       };
     },
     listProfiles: () => state.profiles,
-    getActiveProfile: () =>
-      state.profiles.find((p) => p.id === state.activeProfileId) ?? null,
-
     addProfile(input) {
       return mutate(async () => {
         const profile = serverProfileSchema.parse({
@@ -218,6 +220,9 @@ export function createProfileStore(deps: CreateProfileStoreDeps): ProfileStore {
         ) {
           throw new Error("Direct profiles have no connect handle/credential");
         }
+        if (existing.mode === "connect" && patch.access !== undefined) {
+          throw new Error("Connect profiles have no direct sign-in");
+        }
         const merged = { ...existing, ...withoutUndefined(patch) };
         const profile = serverProfileSchema.parse(merged);
         await storage.setItem(profileStorageKey(id), serializeProfile(profile));
@@ -237,8 +242,6 @@ export function createProfileStore(deps: CreateProfileStoreDeps): ProfileStore {
           state.activeProfileId === id
             ? (profiles[0]?.id ?? null)
             : state.activeProfileId;
-        // Index first: if the delete below fails, the orphaned value is
-        // unreachable rather than resurrected on next load.
         await writeIndex({ ids: profiles.map((p) => p.id), activeProfileId });
         setState({ ...state, profiles, activeProfileId });
         await storage.deleteItem(profileStorageKey(id));

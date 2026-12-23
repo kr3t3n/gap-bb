@@ -1,12 +1,29 @@
-import type { Hono } from "hono";
-import { hc } from "hono/client";
+import {
+  hostDaemonContributedEnvEntrySchema,
+  type HostDaemonOnlineRpcCommandType,
+  type HostDaemonSettledCommandType,
+  hostDaemonConnectTunnelIdentitySchema,
+  hostDaemonOnlineRpcResultSchemaByType,
+  hostDaemonCommandResultSchemaByType,
+  hostDaemonSettledCommandTypeSchema,
+  hostDaemonRpcCommandSchema,
+  hostDaemonRpcCommandTypeSchema,
+  workspaceContextSchema,
+} from "./commands.js";
+import { desktopBrowserChangedSchema } from "./desktop-browser.js";
+import {
+  serverMovedMessageSchema,
+  serverMoveProgressMessageSchema,
+} from "./server-move.js";
 import {
   discoveredWorkspacePropertiesSchema,
+  hostMachineFactsSchema,
+  idleProviderSessionTimeoutMinutesSchema,
   ENVIRONMENT_CHANGE_KINDS,
-  hostTypeSchema,
   jsonValueSchema,
   pendingInteractionCreateSchema,
   pendingInteractionStatusSchema,
+  serverRouteKindSchema,
   terminalColsSchema,
   terminalDataBase64Schema,
   terminalRowsSchema,
@@ -16,19 +33,6 @@ import {
 } from "@bb/domain";
 import { z } from "zod";
 import type { Endpoint } from "@bb/hono-typed-routes";
-import type {
-  HostDaemonOnlineRpcCommandType,
-  HostDaemonSettledCommandType,
-} from "./commands.js";
-import {
-  hostDaemonConnectTunnelIdentitySchema,
-  hostDaemonOnlineRpcResultSchemaByType,
-  hostDaemonCommandResultSchemaByType,
-  hostDaemonSettledCommandTypeSchema,
-  hostDaemonRpcCommandSchema,
-  hostDaemonRpcCommandTypeSchema,
-  workspaceContextSchema,
-} from "./commands.js";
 import { hostPlatformSchema } from "./local.js";
 
 const HOST_DAEMON_WEBSOCKET_PROTOCOL = "bb-host-daemon.v1";
@@ -40,6 +44,29 @@ export type HostDaemonActiveThread = z.infer<
   typeof hostDaemonActiveThreadSchema
 >;
 
+export const hostDaemonInteractiveRequestKeySchema = z
+  .object({
+    threadId: z.string().min(1),
+    providerId: z.string().min(1),
+    providerThreadId: z.string().min(1),
+    providerRequestId: z.string().min(1),
+  })
+  .strict();
+export type HostDaemonInteractiveRequestKey = z.infer<
+  typeof hostDaemonInteractiveRequestKeySchema
+>;
+
+export const hostDaemonOpenThreadWorkSchema = z
+  .object({
+    threadId: z.string().min(1),
+    backgroundItemIds: z.array(z.string().min(1)),
+    interactiveRequests: z.array(hostDaemonInteractiveRequestKeySchema),
+  })
+  .strict();
+export type HostDaemonOpenThreadWork = z.infer<
+  typeof hostDaemonOpenThreadWorkSchema
+>;
+
 const hostDaemonLoadedEnvironmentSchema = z.object({
   environmentId: z.string().min(1),
 });
@@ -47,19 +74,11 @@ export type HostDaemonLoadedEnvironment = z.infer<
   typeof hostDaemonLoadedEnvironmentSchema
 >;
 
-export const hostDaemonRuntimePolicySchema = z
-  .object({
-    providerSessionReaping: z.boolean(),
-  })
-  .strict();
-export type HostDaemonRuntimePolicy = z.infer<
-  typeof hostDaemonRuntimePolicySchema
->;
-
 const hostDaemonWatchSetWorkspaceTargetSchema = z
   .object({
     environmentId: z.string().min(1),
     workspaceContext: workspaceContextSchema,
+    mergeBaseBranch: z.string().min(1).nullable(),
   })
   .strict();
 export type HostDaemonWatchSetWorkspaceTarget = z.infer<
@@ -68,7 +87,6 @@ export type HostDaemonWatchSetWorkspaceTarget = z.infer<
 
 const hostDaemonWatchSetThreadStorageTargetSchema = z
   .object({
-    environmentId: z.string().min(1),
     threadId: z.string().min(1),
   })
   .strict();
@@ -102,29 +120,55 @@ const hostDaemonPluginHostGenerationSchema = z
   })
   .strict();
 
-export const hostDaemonSessionOpenRequestSchema = z.object({
-  hostId: z.string().min(1),
-  instanceId: z.string().min(1),
-  hostName: z.string().min(1),
-  hostType: hostTypeSchema,
-  connectMachineId: z.string().min(1).optional(),
-  hasMachineCredential: z.boolean(),
-  platform: hostPlatformSchema,
-  dataDir: z.string().min(1),
-  /**
-   * Loopback editor-helper port, or null when this daemon exposes no full
-   * local API. The default preserves the protocol-mismatch response for
-   * daemons from before this field existed, so they can reach self-update.
-   */
-  localApiPort: z.number().int().min(1).max(65_535).nullable().default(null),
-  // Accept any version at the schema boundary so the server can return an
-  // actionable protocol mismatch instead of an opaque validation failure.
-  protocolVersion: z.number().int().positive(),
-  activeThreads: z.array(hostDaemonActiveThreadSchema),
-  loadedEnvironments: z.array(hostDaemonLoadedEnvironmentSchema).default([]),
-});
-// Current daemon code must send every server-defaulted field explicitly. The
-// schema's wider input remains a compatibility boundary for older daemons.
+export const hostDaemonServerRouteSchema = z
+  .object({
+    providerId: z.string().min(1),
+    kind: serverRouteKindSchema,
+    url: z.string().url(),
+    headers: z.record(z.string(), z.string()),
+  })
+  .strict();
+export type HostDaemonServerRoute = z.infer<typeof hostDaemonServerRouteSchema>;
+
+export const hostDaemonServerRoutesSchema = z
+  .object({
+    serverId: z.string().min(1),
+    routes: z.array(hostDaemonServerRouteSchema),
+  })
+  .strict();
+export type HostDaemonServerRoutes = z.infer<
+  typeof hostDaemonServerRoutesSchema
+>;
+
+export const hostDaemonSessionRouteSchema = z
+  .object({
+    providerId: z.string().min(1),
+    kind: serverRouteKindSchema,
+  })
+  .strict();
+export type HostDaemonSessionRoute = z.infer<
+  typeof hostDaemonSessionRouteSchema
+>;
+
+export const hostDaemonSessionOpenRequestSchema = z
+  .object({
+    hostId: z.string().min(1),
+    instanceId: z.string().min(1),
+    hostName: z.string().min(1),
+    hasMachineCredential: z.boolean(),
+    platform: hostPlatformSchema,
+    machine: hostMachineFactsSchema.nullable().default(null),
+    dataDir: z.string().min(1),
+    localApiPort: z.number().int().min(1).max(65_535).nullable().default(null),
+    protocolVersion: z.number().int().positive(),
+    turnCommandThreadIds: z.array(z.string().min(1)).default([]),
+    activeThreads: z.array(hostDaemonActiveThreadSchema),
+    openThreadWork: z.array(hostDaemonOpenThreadWorkSchema),
+    undeliveredEventThreadIds: z.array(z.string().min(1)).default([]),
+    loadedEnvironments: z.array(hostDaemonLoadedEnvironmentSchema).default([]),
+    route: hostDaemonSessionRouteSchema.nullable().default(null),
+  })
+  .strict();
 export type HostDaemonSessionOpenRequest = z.output<
   typeof hostDaemonSessionOpenRequestSchema
 >;
@@ -133,8 +177,6 @@ export const hostDaemonEnrollRequestSchema = z
   .object({
     hostId: z.string().min(1),
     hostName: z.string().min(1),
-    hostType: hostTypeSchema,
-    connectMachineId: z.string().min(1).optional(),
   })
   .strict();
 export type HostDaemonEnrollRequest = z.infer<
@@ -169,11 +211,21 @@ export type HostDaemonEnrollKeyResponse = z.infer<
   typeof hostDaemonEnrollKeyResponseSchema
 >;
 
+const machineEnvironmentSchema = z
+  .object({
+    revision: z.number().int().nonnegative(),
+    entries: z.array(hostDaemonContributedEnvEntrySchema),
+  })
+  .strict();
+
 export const hostDaemonSessionOpenResponseSchema = z
   .object({
     sessionId: z.string().min(1),
+    machineEnvironment: machineEnvironmentSchema,
+    idleProviderSessionTimeoutMinutes: idleProviderSessionTimeoutMinutesSchema,
     heartbeatIntervalMs: z.number().int().positive(),
     leaseTimeoutMs: z.number().int().positive(),
+    reconnectGraceMs: z.number().int().nonnegative(),
     watchSet: hostDaemonWatchSetSchema.default({
       generation: 0,
       workspaceTargets: [],
@@ -187,6 +239,8 @@ export const hostDaemonSessionOpenResponseSchema = z
       .array(hostDaemonPluginHostGenerationSchema)
       .default([]),
     retiredEnvironmentIds: z.array(z.string().min(1)).default([]),
+    endedInteractiveRequests: z.array(hostDaemonInteractiveRequestKeySchema),
+    serverRoutes: hostDaemonServerRoutesSchema,
   })
   .strict();
 export type HostDaemonSessionOpenResponse = z.infer<
@@ -224,22 +278,6 @@ const hostDaemonWireEventSchema = z
         path: ["sequence"],
       });
     }
-    // Plugin status labels are server-owned presentation metadata, snapshotted
-    // during ingest. Without this guard a daemon could set them directly on
-    // MCP, unknown, and unlabeled tool calls, which the enrichment step leaves
-    // untouched.
-    const item: unknown = (value as { item?: unknown }).item;
-    if (
-      typeof item === "object" &&
-      item !== null &&
-      Object.hasOwn(item, "statusLabels")
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "Daemon events must not provide server-owned status labels",
-        path: ["item", "statusLabels"],
-      });
-    }
   })
   .pipe(threadEventSchema);
 
@@ -261,11 +299,6 @@ export type HostDaemonEventBatchRequest = z.infer<
   typeof hostDaemonEventBatchRequestSchema
 >;
 
-/**
- * Compact consecutive events for the same thread without changing global
- * event ordering. Keeping separate groups when a thread recurs later preserves
- * response event indexes exactly.
- */
 export function groupHostDaemonEvents(
   envelopes: readonly HostDaemonEventEnvelope[],
 ): HostDaemonEventGroup[] {
@@ -324,11 +357,7 @@ export type HostDaemonEventBatchResponse = z.infer<
 
 const hostDaemonEnvironmentChangeSchema = z
   .enum(ENVIRONMENT_CHANGE_KINDS)
-  .extract([
-    "work-status-changed",
-    "git-refs-changed",
-    "thread-storage-changed",
-  ]);
+  .extract(["work-status-changed", "git-refs-changed", "git-branches-changed"]);
 export type HostDaemonEnvironmentChange = z.infer<
   typeof hostDaemonEnvironmentChangeSchema
 >;
@@ -378,6 +407,13 @@ const hostDaemonOnlineRpcRequestMessageSchema = z
     type: z.literal("host-rpc.request"),
     requestId: hostDaemonOnlineRpcRequestIdSchema,
     command: hostDaemonRpcCommandSchema,
+  })
+  .strict();
+
+const hostDaemonOnlineRpcCancelMessageSchema = z
+  .object({
+    type: z.literal("host-rpc.cancel"),
+    requestId: hostDaemonOnlineRpcRequestIdSchema,
   })
   .strict();
 
@@ -432,6 +468,18 @@ function commandRpcResponseSuccessSchemaFor<
 const hostDaemonOnlineRpcResponseSuccessSchema = z.discriminatedUnion(
   "commandType",
   [
+    onlineRpcResponseSuccessSchemaFor("desktop.broker.prove"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.list_instances"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.list_tabs"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.create_tab"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.reveal_tab"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.close_tab"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.capture_tab"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.acquire_control"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.open_connection"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.release_control"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.list_import_sources"),
+    onlineRpcResponseSuccessSchemaFor("desktop.browser.import_cookies"),
     onlineRpcResponseSuccessSchemaFor("host.list_files"),
     onlineRpcResponseSuccessSchemaFor("host.list_paths"),
     onlineRpcResponseSuccessSchemaFor("host.mkdir"),
@@ -439,55 +487,60 @@ const hostDaemonOnlineRpcResponseSuccessSchema = z.discriminatedUnion(
     onlineRpcResponseSuccessSchemaFor("host.remove_path"),
     onlineRpcResponseSuccessSchemaFor("host.browse_directory"),
     onlineRpcResponseSuccessSchemaFor("host.paths_exist"),
+    onlineRpcResponseSuccessSchemaFor("host.find_git_repos"),
     onlineRpcResponseSuccessSchemaFor("project.inspect"),
     onlineRpcResponseSuccessSchemaFor("project.clone_default_path"),
     onlineRpcResponseSuccessSchemaFor("host.pick_folder"),
+    onlineRpcResponseSuccessSchemaFor("environment.hook.run"),
+    onlineRpcResponseSuccessSchemaFor("environment.hook.cancel"),
+    onlineRpcResponseSuccessSchemaFor("environment.inspect_cleanup"),
     onlineRpcResponseSuccessSchemaFor("plugin.host.call"),
     onlineRpcResponseSuccessSchemaFor("plugin.host.cancel"),
     onlineRpcResponseSuccessSchemaFor("plugin.host.dispose"),
     onlineRpcResponseSuccessSchemaFor("connect-tunnel.ensure-identity"),
     onlineRpcResponseSuccessSchemaFor("host.list_commands"),
+    onlineRpcResponseSuccessSchemaFor("host.read_workspace_agent_context"),
     onlineRpcResponseSuccessSchemaFor("host.list_skills"),
     onlineRpcResponseSuccessSchemaFor("host.delete_skill"),
     onlineRpcResponseSuccessSchemaFor("host.write_skill"),
     onlineRpcResponseSuccessSchemaFor("host.install_global_skills"),
     onlineRpcResponseSuccessSchemaFor("host.global_skills_status"),
-    onlineRpcResponseSuccessSchemaFor("host.file_metadata"),
     onlineRpcResponseSuccessSchemaFor("host.list_branch_options"),
-    onlineRpcResponseSuccessSchemaFor("host.list_branches"),
+    onlineRpcResponseSuccessSchemaFor("host.inspect_git_source"),
+    onlineRpcResponseSuccessSchemaFor("host.inspect_git_checkout"),
     onlineRpcResponseSuccessSchemaFor("host.read_file"),
-    onlineRpcResponseSuccessSchemaFor("host.read_file_relative"),
+    onlineRpcResponseSuccessSchemaFor("host.read_file_chunk"),
     onlineRpcResponseSuccessSchemaFor("host.write_file"),
     onlineRpcResponseSuccessSchemaFor("provider.list_models"),
+    onlineRpcResponseSuccessSchemaFor("provider.list_commands"),
     onlineRpcResponseSuccessSchemaFor("provider.health"),
     onlineRpcResponseSuccessSchemaFor("provider.installation.status"),
     onlineRpcResponseSuccessSchemaFor("provider.installation.run"),
     onlineRpcResponseSuccessSchemaFor("provider.usage"),
-    onlineRpcResponseSuccessSchemaFor("workspace.status"),
-    onlineRpcResponseSuccessSchemaFor("workspace.diff"),
-    onlineRpcResponseSuccessSchemaFor("workspace.diffFiles"),
-    onlineRpcResponseSuccessSchemaFor("workspace.diffPatch"),
-    onlineRpcResponseSuccessSchemaFor("workspace.pull_request"),
+    onlineRpcResponseSuccessSchemaFor("host.discover_repos"),
+    onlineRpcResponseSuccessSchemaFor("server_move.inspect"),
+    onlineRpcResponseSuccessSchemaFor("server_move.probe"),
+    onlineRpcResponseSuccessSchemaFor("server_move.prepare"),
+    onlineRpcResponseSuccessSchemaFor("server_move.activate"),
+    onlineRpcResponseSuccessSchemaFor("server_move.abort"),
+    onlineRpcResponseSuccessSchemaFor("server_move.delete_old_copy"),
     commandRpcResponseSuccessSchemaFor("thread.rewind.discard"),
     commandRpcResponseSuccessSchemaFor("thread.rewind.prepare"),
     commandRpcResponseSuccessSchemaFor("thread.start"),
     commandRpcResponseSuccessSchemaFor("turn.submit"),
     commandRpcResponseSuccessSchemaFor("thread.stop"),
+    commandRpcResponseSuccessSchemaFor("thread.storage.delete"),
     commandRpcResponseSuccessSchemaFor("thread.goal.clear"),
     commandRpcResponseSuccessSchemaFor("thread.plan.cancel"),
+    commandRpcResponseSuccessSchemaFor("thread.background_task.stop"),
     commandRpcResponseSuccessSchemaFor("thread.rename"),
     commandRpcResponseSuccessSchemaFor("thread.archive"),
     commandRpcResponseSuccessSchemaFor("thread.unarchive"),
     commandRpcResponseSuccessSchemaFor("interactive.resolve"),
-    commandRpcResponseSuccessSchemaFor("codex.inference.complete"),
-    commandRpcResponseSuccessSchemaFor("codex.voice.transcribe"),
-    commandRpcResponseSuccessSchemaFor("environment.provision"),
+    commandRpcResponseSuccessSchemaFor("environment.attach"),
     commandRpcResponseSuccessSchemaFor("project.clone"),
-    commandRpcResponseSuccessSchemaFor("environment.provision.cancel"),
-    commandRpcResponseSuccessSchemaFor("environment.destroy"),
+    commandRpcResponseSuccessSchemaFor("environment.attach.cancel"),
     commandRpcResponseSuccessSchemaFor("workspace.commit"),
-    commandRpcResponseSuccessSchemaFor("workspace.squash_merge"),
-    commandRpcResponseSuccessSchemaFor("workspace.pull_request_action"),
   ],
 );
 
@@ -502,16 +555,23 @@ const hostDaemonOnlineRpcResponseFailureSchema = z
   })
   .strict();
 
-export const hostDaemonOnlineRpcResponseMessageSchema = z.union([
-  hostDaemonOnlineRpcResponseSuccessSchema,
-  hostDaemonOnlineRpcResponseFailureSchema,
-]);
+export const hostDaemonOnlineRpcResponseMessageSchema = z.discriminatedUnion(
+  "ok",
+  [
+    hostDaemonOnlineRpcResponseSuccessSchema,
+    hostDaemonOnlineRpcResponseFailureSchema,
+  ],
+);
 export type HostDaemonOnlineRpcResponseMessage = z.infer<
   typeof hostDaemonOnlineRpcResponseMessageSchema
 >;
 
 export type HostDaemonOnlineRpcRequestMessage = z.infer<
   typeof hostDaemonOnlineRpcRequestMessageSchema
+>;
+
+export type HostDaemonOnlineRpcCancelMessage = z.infer<
+  typeof hostDaemonOnlineRpcCancelMessageSchema
 >;
 
 export const hostDaemonTerminalOutputChunkSchema = z
@@ -540,6 +600,7 @@ const hostDaemonTerminalOpenTargetSchema = z.discriminatedUnion("kind", [
 const hostDaemonTerminalOpenMessageSchema = z
   .object({
     type: z.literal("terminal.open"),
+    contributedEnv: z.array(hostDaemonContributedEnvEntrySchema).default([]),
     requestId: terminalRequestIdSchema,
     terminalId: terminalIdSchema,
     threadId: z.string().min(1).optional(),
@@ -557,6 +618,12 @@ const hostDaemonTerminalOpenMessageSchema = z
           .object({
             mode: z.literal("command"),
             command: z.string().min(1),
+          })
+          .strict(),
+        z
+          .object({
+            mode: z.literal("argv"),
+            argv: z.array(z.string().max(10_000)).min(1).max(256),
           })
           .strict(),
       ])
@@ -603,14 +670,68 @@ const hostDaemonTerminalCloseMessageSchema = z
   })
   .strict();
 
+const hostDaemonTerminalStreamMessageSchema = z
+  .object({
+    type: z.literal("terminal.stream"),
+    terminalId: terminalIdSchema,
+    enabled: z.boolean(),
+  })
+  .strict();
+
+const hostDaemonTerminalAckMessageSchema = z
+  .object({
+    type: z.literal("terminal.ack"),
+    terminalId: terminalIdSchema,
+    nextSeq: z.number().int().nonnegative(),
+  })
+  .strict();
+
 export const hostDaemonServerWsMessageSchema = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("server-routes.replace"),
+      serverRoutes: hostDaemonServerRoutesSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("provider-session-policy.replace"),
+      idleProviderSessionTimeoutMinutes:
+        idleProviderSessionTimeoutMinutesSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("machine-environment.replace"),
+      environment: machineEnvironmentSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("machine.shutdown"),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("interactive-requests.end"),
+      requests: z.array(hostDaemonInteractiveRequestKeySchema).min(1),
+      reason: z.string().min(1),
+    })
+    .strict(),
+  serverMovedMessageSchema,
   z
     .object({
       type: z.literal("session-close"),
       reason: hostDaemonSessionCloseReasonSchema,
     })
     .strict(),
+  z
+    .object({
+      type: z.literal("heartbeat-ack"),
+    })
+    .strict(),
   hostDaemonOnlineRpcRequestMessageSchema,
+  hostDaemonOnlineRpcCancelMessageSchema,
   hostDaemonWatchSetReplaceMessageSchema,
   hostDaemonConnectSharesReplaceMessageSchema,
   hostDaemonTerminalOpenMessageSchema,
@@ -618,6 +739,8 @@ export const hostDaemonServerWsMessageSchema = z.discriminatedUnion("type", [
   hostDaemonTerminalInputMessageSchema,
   hostDaemonTerminalResizeMessageSchema,
   hostDaemonTerminalCloseMessageSchema,
+  hostDaemonTerminalStreamMessageSchema,
+  hostDaemonTerminalAckMessageSchema,
 ]);
 export type HostDaemonServerWsMessage = z.infer<
   typeof hostDaemonServerWsMessageSchema
@@ -629,12 +752,25 @@ const hostDaemonHeartbeatMessageSchema = z
   })
   .strict();
 
+const hostDaemonMachineShutdownAckMessageSchema = z
+  .object({
+    type: z.literal("machine.shutdown-ack"),
+  })
+  .strict();
+
 const hostDaemonEnvironmentChangeMessageSchema =
   hostDaemonEnvironmentChangePayloadSchema
     .extend({
       type: z.literal("environment-change"),
     })
     .strict();
+
+const hostDaemonThreadStorageChangeMessageSchema = z
+  .object({
+    type: z.literal("thread-storage-change"),
+    threadId: z.string().min(1),
+  })
+  .strict();
 
 const hostDaemonEnvironmentMetadataChangeMessageSchema =
   hostDaemonEnvironmentMetadataChangePayloadSchema
@@ -650,13 +786,52 @@ const hostDaemonConnectTunnelIdentityMessageSchema = z
   })
   .strict();
 
+const hostDaemonSessionRouteMessageSchema = z
+  .object({
+    type: z.literal("session.route"),
+    route: hostDaemonSessionRouteSchema.nullable(),
+  })
+  .strict();
+
 const pluginHostWorkerExitedMessageSchema = z
   .object({
     type: z.literal("plugin-host.worker-exited"),
     pluginId: z.string().min(1),
     generation: z.string().min(1),
+    reason: z.string(),
   })
   .strict();
+
+const pluginHostWorkerOutputMessageSchema = z
+  .object({
+    type: z.literal("plugin-host.worker-output"),
+    pluginId: z.string().min(1),
+    generation: z.string().min(1),
+    stream: z.enum(["stdout", "stderr"]),
+    line: z.string(),
+  })
+  .strict();
+
+export const environmentHookProgressMessageSchema = z
+  .object({
+    type: z.literal("environment.hook.progress"),
+    operationId: z.string().min(1),
+    entry: z
+      .object({
+        type: z.enum(["step", "output"]),
+        key: z.string().min(1),
+        text: z.string(),
+        status: z.enum(["started", "completed", "failed"]).nullable(),
+        startedAt: z.number().nullable(),
+        metadata: z.record(z.string(), z.unknown()).nullable(),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type EnvironmentHookProgressMessage = z.infer<
+  typeof environmentHookProgressMessageSchema
+>;
 
 const pluginHostSignalMessageSchema = z
   .object({
@@ -719,13 +894,20 @@ const hostDaemonTerminalErrorMessageSchema = z
   })
   .strict();
 
-export const hostDaemonDaemonWsMessageSchema = z.union([
+export const hostDaemonDaemonWsMessageSchema = z.discriminatedUnion("type", [
+  desktopBrowserChangedSchema,
+  hostDaemonMachineShutdownAckMessageSchema,
   hostDaemonHeartbeatMessageSchema,
   hostDaemonEnvironmentChangeMessageSchema,
+  hostDaemonThreadStorageChangeMessageSchema,
   hostDaemonEnvironmentMetadataChangeMessageSchema,
   hostDaemonConnectTunnelIdentityMessageSchema,
+  hostDaemonSessionRouteMessageSchema,
   pluginHostWorkerExitedMessageSchema,
+  pluginHostWorkerOutputMessageSchema,
   pluginHostSignalMessageSchema,
+  environmentHookProgressMessageSchema,
+  serverMoveProgressMessageSchema,
   hostDaemonTerminalOpenedMessageSchema,
   hostDaemonTerminalOutputMessageSchema,
   hostDaemonTerminalReplayMessageSchema,
@@ -736,6 +918,57 @@ export const hostDaemonDaemonWsMessageSchema = z.union([
 export type HostDaemonDaemonWsMessage = z.infer<
   typeof hostDaemonDaemonWsMessageSchema
 >;
+
+export interface EncodedHostDaemonDaemonWsMessage {
+  json: string;
+  attachment: Uint8Array | null;
+}
+
+export function encodeHostDaemonDaemonWsMessage(
+  message: HostDaemonDaemonWsMessage,
+): EncodedHostDaemonDaemonWsMessage {
+  if (
+    message.type === "host-rpc.response" &&
+    message.ok &&
+    message.commandType === "host.read_file_chunk"
+  ) {
+    const { content, ...result } = message.result;
+    return {
+      json: JSON.stringify({ ...message, result }),
+      attachment: content,
+    };
+  }
+  return { json: JSON.stringify(message), attachment: null };
+}
+
+const binaryAttachmentCarrierSchema = z
+  .object({
+    type: z.literal("host-rpc.response"),
+    ok: z.literal(true),
+    commandType: z.literal("host.read_file_chunk"),
+    result: z.object({}).passthrough(),
+  })
+  .passthrough();
+
+export function decodeHostDaemonDaemonWsMessage(
+  message: unknown,
+  attachment: Uint8Array | null,
+): { ok: true; message: unknown } | { ok: false } {
+  if (attachment === null) {
+    return { ok: true, message };
+  }
+  const carrier = binaryAttachmentCarrierSchema.safeParse(message);
+  if (!carrier.success) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    message: {
+      ...carrier.data,
+      result: { ...carrier.data.result, content: attachment },
+    },
+  };
+}
 
 export const hostDaemonToolCallRequestSchema = toolCallRequestSchema
   .pick({
@@ -807,42 +1040,69 @@ export type HostDaemonInteractiveInterruptResponse = z.infer<
   typeof hostDaemonInteractiveInterruptResponseSchema
 >;
 
-const hostDaemonSkillTreeEntrySchema = z
+export const hostDaemonInteractiveWithdrawRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  request: hostDaemonInteractiveRequestKeySchema,
+  reason: z.string().min(1),
+});
+export type HostDaemonInteractiveWithdrawRequest = z.infer<
+  typeof hostDaemonInteractiveWithdrawRequestSchema
+>;
+
+export const hostDaemonInteractiveWithdrawResponseSchema = z.object({
+  ok: z.literal(true),
+  interactionId: z.string().min(1).nullable(),
+});
+export type HostDaemonInteractiveWithdrawResponse = z.infer<
+  typeof hostDaemonInteractiveWithdrawResponseSchema
+>;
+
+const sha256HexSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const hostDaemonSkillTreeFileSchema = z
   .object({
     path: z.string().min(1),
     mode: z.number().int().min(0).max(0o777),
-    contentBase64: z.string(),
+    sizeBytes: z.number().int().min(0),
+    sha256: sha256HexSchema,
   })
   .strict();
-export const hostDaemonSkillTreeSchema = z
+export type HostDaemonSkillTreeFile = z.infer<
+  typeof hostDaemonSkillTreeFileSchema
+>;
+export const hostDaemonSkillTreeManifestSchema = z
   .object({
-    treeHash: z.string().regex(/^[a-f0-9]{64}$/u),
-    entries: z.array(hostDaemonSkillTreeEntrySchema),
+    treeHash: sha256HexSchema,
+    files: z.array(hostDaemonSkillTreeFileSchema),
   })
   .strict();
-export type HostDaemonSkillTree = z.infer<typeof hostDaemonSkillTreeSchema>;
+export type HostDaemonSkillTreeManifest = z.infer<
+  typeof hostDaemonSkillTreeManifestSchema
+>;
+export const hostDaemonSkillTreeContentRequestSchema = z
+  .object({
+    paths: z.array(z.string().min(1)).min(1),
+  })
+  .strict();
+export type HostDaemonSkillTreeContentRequest = z.infer<
+  typeof hostDaemonSkillTreeContentRequestSchema
+>;
 
 export type HostDaemonInternalSchema = {
-  "/runtime-policy": {
-    /** Returns current server-owned runtime policy before a daemon maintenance sweep. */
-    $get: Endpoint<Record<never, never>, HostDaemonRuntimePolicy, 200>;
-  };
   "/skills/tree/:hash": {
-    /** Used by the daemon to pull a missing server-owned injected skill tree. */
-    $get: Endpoint<Record<never, never>, HostDaemonSkillTree, 200>;
+    $get: Endpoint<Record<never, never>, HostDaemonSkillTreeManifest, 200>;
+  };
+  "/skills/tree/:hash/content": {
+    $post: Endpoint<
+      { json: HostDaemonSkillTreeContentRequest },
+      Uint8Array,
+      200,
+      "binary"
+    >;
   };
   "/plugins/:pluginId/host/:digest": {
-    /** Pull the active immutable host bundle for one plugin generation. */
-    $get: Endpoint<Record<never, never>, Uint8Array, 200, "binary">;
-  };
-  "/provider-bridges/:sha256": {
-    /** Used by the daemon to pull a plugin provider's bridge bundle by content
-     *  hash. The daemon verifies the sha256 over the received bytes before
-     *  caching or executing them. Additive route: old daemons never call it. */
     $get: Endpoint<Record<never, never>, Uint8Array, 200, "binary">;
   };
   "/hosts/enroll-key": {
-    /** Used by the local launcher to request one-time bootstrap material for the primary host daemon. */
     $post: Endpoint<
       { json: HostDaemonEnrollKeyRequest },
       HostDaemonEnrollKeyResponse,
@@ -850,7 +1110,6 @@ export type HostDaemonInternalSchema = {
     >;
   };
   "/hosts/enroll": {
-    /** Used by the daemon to exchange bootstrap material for its long-lived host credential. */
     $post: Endpoint<
       { json: HostDaemonEnrollRequest },
       HostDaemonEnrollResponse,
@@ -858,7 +1117,6 @@ export type HostDaemonInternalSchema = {
     >;
   };
   "/session/open": {
-    /** Used by the daemon to establish a session with the server. Replaces any prior session for the same host. */
     $post: Endpoint<
       { json: HostDaemonSessionOpenRequest },
       HostDaemonSessionOpenResponse,
@@ -866,7 +1124,6 @@ export type HostDaemonInternalSchema = {
     >;
   };
   "/session/project-attachment-content": {
-    /** Used by the daemon to fetch uploaded prompt attachment bytes for a specific thread. */
     $get: Endpoint<
       { query: HostDaemonProjectAttachmentContentQuery },
       Uint8Array,
@@ -875,36 +1132,36 @@ export type HostDaemonInternalSchema = {
     >;
   };
   "/session/events": {
-    /** Used by the daemon to stream provider events (turn progress, completions, errors) back to the server. */
     $post: Endpoint<
       { json: HostDaemonEventBatchRequest },
       HostDaemonEventBatchResponse
     >;
   };
   "/session/tool-call": {
-    /** Used by the daemon to execute server-side tool calls requested by a provider. */
     $post: Endpoint<
       { json: HostDaemonToolCallRequest },
       HostDaemonToolCallResponse
     >;
   };
   "/session/interactive-request": {
-    /** Used by the daemon to persist an interactive provider request before awaiting an interactive.resolve command. */
     $post: Endpoint<
       { json: HostDaemonInteractiveRequest },
       HostDaemonInteractiveRequestResponse
     >;
   };
   "/session/interactive-request/interrupt": {
-    /** Used by the daemon to mark blocked interactive requests interrupted when the provider or session dies. */
     $post: Endpoint<
       { json: HostDaemonInteractiveInterruptRequest },
       HostDaemonInteractiveInterruptResponse
     >;
   };
+  "/session/interactive-request/withdraw": {
+    $post: Endpoint<
+      { json: HostDaemonInteractiveWithdrawRequest },
+      HostDaemonInteractiveWithdrawResponse
+    >;
+  };
 };
-
-type HostDaemonInternalRoutes = Hono<{}, HostDaemonInternalSchema, "/">;
 
 function parseProtocolHeader(protocolHeader: string | undefined): string[] {
   if (!protocolHeader) {
@@ -933,16 +1190,4 @@ export function hasHostDaemonWebSocketProtocol(
   return parseProtocolHeader(protocolHeader).includes(
     HOST_DAEMON_WEBSOCKET_PROTOCOL,
   );
-}
-
-export function createHostDaemonClient(baseUrl: string, hostKey: string) {
-  const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
-  const internalBaseUrl = normalizedBaseUrl.endsWith("/internal")
-    ? normalizedBaseUrl
-    : `${normalizedBaseUrl}/internal`;
-  return hc<HostDaemonInternalRoutes>(internalBaseUrl, {
-    headers: {
-      authorization: `Bearer ${hostKey}`,
-    },
-  });
 }

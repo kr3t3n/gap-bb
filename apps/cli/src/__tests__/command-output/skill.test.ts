@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import type { Host } from "@bb/domain";
 import {
   collectLogLines,
-  getHelpOutput,
   runCommand,
   setupCommandOutputTestEnvironment,
   stubServerApi,
@@ -19,55 +19,45 @@ describe("bb skill commands", () => {
       () => ({ projectId: "project-context", serverUrl: "http://server" }),
     );
 
-  it("lists installed skills through the public SDK", async () => {
-    const get = vi.fn(async () => ({
-      skills: [
-        {
-          id: `skill_${"a".repeat(64)}`,
-          name: "review",
-          description: "Review the current diff",
-          provider: "codex",
-          scope: "codex-user",
-          filePath: "/home/user/.agents/skills/review/SKILL.md",
-          manageable: true,
-          registrySkillId: null,
-        },
-      ],
-    }));
-    stubServerApi({ "v1.projects.:id.skills.$get": get });
+  it("labels a skill that several providers read as shared, not bb", async () => {
+    const skill = {
+      description: null,
+      pluginId: null,
+      manageable: true,
+      registrySkillId: null,
+    };
+    stubServerApi({
+      "v1.projects.:id.skills.$get": vi.fn(async () => ({
+        skills: [
+          {
+            ...skill,
+            id: `skill_${"a".repeat(64)}`,
+            name: "multi-provider",
+            providers: ["claude-code", "codex"],
+            scope: "provider-user",
+            filePath: "/home/user/.agents/skills/multi-provider/SKILL.md",
+          },
+          {
+            ...skill,
+            id: `skill_${"b".repeat(64)}`,
+            name: "bb-owned",
+            providers: [],
+            scope: "bb-user",
+            filePath: "/home/user/.bb/skills/bb-owned/SKILL.md",
+          },
+        ],
+      })),
+    });
 
     await runCommand(["skill", "list"], register);
 
-    expect(get).toHaveBeenCalledWith({
-      param: { id: "project-context" },
-      query: { environmentId: "" },
-    });
-    expect(collectLogLines(vi.mocked(console.log)).join("\n")).toContain(
-      "review",
+    const rows = collectLogLines(vi.mocked(console.log)).join("\n").split("\n");
+    expect(rows.find((row) => row.includes("multi-provider"))).toMatch(
+      /provider-user\s+shared\s/u,
     );
-  });
-
-  it("installs only by canonical registry identity", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          ok: true,
-          filePath: "/home/user/.bb/skills/review/SKILL.md",
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
+    expect(rows.find((row) => row.includes("bb-owned"))).toMatch(
+      /bb-user\s+bb\s/u,
     );
-
-    await runCommand(
-      ["skill", "install", "owner/repo/review", "--json"],
-      register,
-    );
-
-    const [input, init] = vi.mocked(globalThis.fetch).mock.calls[0] ?? [];
-    expect(String(input)).toBe("http://server/api/v1/skills-registry/install");
-    expect(JSON.parse(String(init?.body))).toEqual({
-      registrySkillId: "owner/repo/review",
-    });
   });
 
   it("deduplicates repository stars while printing registry search results", async () => {
@@ -83,9 +73,6 @@ describe("bb skill commands", () => {
       topic: null,
       summary: "Review a change",
     };
-    // Routed by URL rather than call order: the trending ranking makes the CLI
-    // resolve a lifetime install count per skill, so the entry requests land
-    // interleaved with the shared repository-stars lookup.
     vi.mocked(globalThis.fetch).mockImplementation(async (input) => {
       const url = String(input);
       if (url.startsWith("http://server/api/v1/skills-registry?")) {
@@ -118,8 +105,6 @@ describe("bb skill commands", () => {
 
     const output = collectLogLines(vi.mocked(console.log)).join("\n");
     expect(output).toContain("27053");
-    // The trending list's own number is a 24h window count; the table reports
-    // the lifetime total the browse page shows, resolved per skill.
     expect(output).toContain("INSTALLS");
     expect(output).not.toContain("INSTALLS/24H");
     expect(output).toContain("881234");
@@ -130,7 +115,6 @@ describe("bb skill commands", () => {
     expect(requested).toContain(
       "http://server/api/v1/skills-registry?page=0&perPage=24",
     );
-    // Still one stars lookup for the two skills sharing a repository.
     expect(
       requested.filter((url) => url.includes("/repository-stars?")),
     ).toEqual([
@@ -175,9 +159,6 @@ describe("bb skill commands", () => {
       skills: { id: string; installs: number; lifetimeInstalls: number }[];
     };
     expect(payload.ranking).toBe("trending");
-    // `installs` keeps the ranking window's meaning — a 24h count on
-    // trending — and never gets overwritten with the lifetime total, which
-    // rides in its own field. One meaning per field.
     expect(payload.skills).toEqual([
       expect.objectContaining({
         id: "owner/repo/review",
@@ -188,9 +169,6 @@ describe("bb skill commands", () => {
   });
 
   it("keeps the list's own count on the all-time ranking", async () => {
-    // Searching returns lifetime counts already, and the list is the
-    // authoritative source there. Overriding with the scraped detail-page
-    // figure would mix two sources across one table.
     const skill = {
       id: "owner/repo/review",
       source: "owner/repo",
@@ -227,7 +205,6 @@ describe("bb skill commands", () => {
     const output = collectLogLines(vi.mocked(console.log)).join("\n");
     expect(output).toContain("42");
     expect(output).not.toContain("881234");
-    // The summary is still adopted from the same entry.
     expect(output).toContain("Review a change");
   });
 
@@ -253,7 +230,6 @@ describe("bb skill commands", () => {
           ranking: "trending",
         });
       }
-      // A dead detail page — the skill's source was renamed.
       if (url.startsWith("http://server/api/v1/skills-registry/entry?")) {
         return new Response(null, { status: 404 });
       }
@@ -265,11 +241,12 @@ describe("bb skill commands", () => {
     const payload = JSON.parse(
       collectLogLines(vi.mocked(console.log)).join("\n"),
     ) as {
-      skills: { id: string; installs: number; lifetimeInstalls: number | null }[];
+      skills: {
+        id: string;
+        installs: number;
+        lifetimeInstalls: number | null;
+      }[];
     };
-    // 42 stays in `installs` where it means the 24h window count; the
-    // unresolved lifetime total is null rather than silently reusing the
-    // window figure under a lifetime meaning.
     expect(payload.skills).toEqual([
       expect.objectContaining({
         id: "owner/repo/review",
@@ -378,19 +355,62 @@ describe("bb skill commands", () => {
     );
   });
 
-  it("documents the installed and registry lifecycle", async () => {
-    const help = await getHelpOutput(["skill"], register);
-    for (const command of [
-      "list",
-      "show",
-      "files",
-      "update",
-      "delete",
-      "search",
-      "registry",
-      "install",
-    ]) {
-      expect(help).toContain(command);
-    }
+  it("bb skill install-cli-skills --json exits non-zero when a machine fails", async () => {
+    const result = {
+      results: [
+        {
+          ok: false,
+          hostId: "host-1",
+          hostName: "laptop",
+          errorMessage: "disk full",
+        },
+      ],
+    };
+    const host: Host = {
+      id: "host-1",
+      name: "laptop",
+      type: "persistent",
+      status: "connected",
+      machineProviderId: null,
+      ownerThreadId: null,
+      kind: null,
+      os: null,
+      model: null,
+      detectedKind: null,
+      kindOverride: null,
+      notifyWhenOffline: null,
+      warnWhenOffline: true,
+      lifecycle: {
+        phase: "active",
+        suspendedAt: null,
+        message: null,
+        pendingLog: "",
+        teardown: null,
+      },
+      maxPermissionMode: "full",
+      lastSeenAt: 1,
+      route: null,
+      lastRejectedProtocolVersion: null,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => [host]),
+      "v1.system.cli-skills.install.$post": vi.fn(async () => result),
+    });
+
+    await expect(
+      runCommand(
+        ["skill", "install-cli-skills", "--machine", "host-1", "--json"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toEqual(result);
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: The install failed on at least one machine.\nlaptop: disk full",
+    );
   });
 });

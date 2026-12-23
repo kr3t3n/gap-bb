@@ -1,40 +1,46 @@
-import type {
-  HostDaemonCommand,
-  HostDaemonOnlineRpcRequestMessage,
-  HostDaemonOnlineRpcResponseMessage,
+import {
+  parseHostDaemonCommandResultForCommand,
+  type HostDaemonCommand,
+  type HostDaemonOnlineRpcRequestMessage,
+  type HostDaemonOnlineRpcResponseMessage,
 } from "@bb/host-daemon-contract";
-import { WorkspaceError } from "@bb/host-workspace";
 import {
   encodeClientTurnRequestIdNumber,
   type ClientTurnRequestId,
   type PromptInput,
 } from "@bb/domain";
 import { createDeferredPromise } from "@bb/test-helpers";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   CommandRouter,
   type CommandRouterOptions,
 } from "../../src/command-router.js";
-import { noopEventSink } from "../../src/command-dispatch-support.js";
 import {
   createHarness,
   createFakeRuntime,
   createFakeWorkspace,
+  noopEventSink,
   unexpectedProjectAttachmentFetch,
+  unexpectedProviderMaintenance,
   DISPATCH_TEST_BRIDGE_LAUNCH,
+  fetchDispatchTestArtifact,
 } from "./dispatch-helpers.js";
 import { RuntimeManager } from "../../src/runtime-manager.js";
+import { WorkspaceError } from "bb-environment-provider-host/workspace-git";
 
-type EnvironmentDestroyCommand = Extract<
-  HostDaemonCommand,
-  { type: "environment.destroy" }
->;
 type EnvironmentProvisionCommand = Extract<
   HostDaemonCommand,
-  { type: "environment.provision" }
+  { type: "environment.attach" }
 >;
 type RouterHarness = ReturnType<typeof createHarness>;
 type TextPromptInput = Extract<PromptInput, { type: "text" }>;
+type InteractiveResolveCommand = Extract<
+  HostDaemonCommand,
+  { type: "interactive.resolve" }
+>;
 type ThreadStartCommand = Extract<HostDaemonCommand, { type: "thread.start" }>;
 type TurnSubmitCommand = Extract<HostDaemonCommand, { type: "turn.submit" }>;
 
@@ -55,6 +61,7 @@ interface CreateTurnSubmitCommandArgs {
 
 interface CreateRouterArgs {
   logger?: CommandRouterOptions["logger"];
+  resolveInteractiveRequest?: CommandRouterOptions["resolveInteractiveRequest"];
   runtimeManager?: RuntimeManager;
 }
 
@@ -76,11 +83,14 @@ function createRouter(
     dataDir: "/tmp/bb-router-test-data",
     eventSink: noopEventSink,
     fetchProjectAttachment: unexpectedProjectAttachmentFetch,
+    fetchPluginHostArtifact: fetchDispatchTestArtifact,
+    ...unexpectedProviderMaintenance,
     logger: {
       debug: () => undefined,
       warn: () => undefined,
       ...args.logger,
     },
+    resolveInteractiveRequest: args.resolveInteractiveRequest,
     runtimeManager: args.runtimeManager ?? harness.manager,
     threadStorageRootPath: "/tmp/bb-router-test-thread-storage",
   });
@@ -111,13 +121,16 @@ function createTurnSubmitCommand(
       bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
       workspaceContext: {
         workspacePath,
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "project-router",
       providerId: args.providerId ?? "fake",
       providerThreadId: args.providerThreadId ?? "provider-thread-router",
+      providerThreadPrompted: true,
       instructions: "Be a helpful coding agent.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
+      contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
     },
@@ -133,7 +146,6 @@ function createThreadStartCommand(): ThreadStartCommand {
     threadId: "thread-router-start",
     workspaceContext: {
       workspacePath: "/tmp/env-router",
-      workspaceProvisionType: "unmanaged",
     },
     projectId: "project-router",
     providerId: "fake",
@@ -150,9 +162,25 @@ function createThreadStartCommand(): ThreadStartCommand {
       permissionEscalation: null,
     },
     instructions: "Be a helpful coding agent.",
+    additionalWorkspaceFolders: [],
     dynamicTools: [],
+    mcpServers: [],
+    contributedEnv: [],
     injectedSkillSources: [],
     instructionMode: "append",
+  };
+}
+
+function createInteractiveResolveCommand(): InteractiveResolveCommand {
+  return {
+    type: "interactive.resolve",
+    environmentId: "env-router",
+    threadId: "thread-router",
+    interactionId: "interaction-router",
+    providerId: "fake",
+    providerThreadId: "provider-thread-router",
+    providerRequestId: "provider-request-router",
+    resolution: { decision: "allow_once", grantedPermissions: null },
   };
 }
 
@@ -160,23 +188,11 @@ function textPromptInput(text: string): TextPromptInput {
   return { type: "text", text, mentions: [] };
 }
 
-function createEnvironmentDestroyCommand(): EnvironmentDestroyCommand {
-  return {
-    type: "environment.destroy",
-    environmentId: "env-router",
-    workspaceContext: {
-      workspacePath: "/tmp/env-router",
-      workspaceProvisionType: "unmanaged",
-    },
-  };
-}
-
 function createEnvironmentProvisionCommand(): EnvironmentProvisionCommand {
   return {
-    type: "environment.provision",
+    type: "environment.attach",
     environmentId: "env-router",
     initiator: null,
-    workspaceProvisionType: "unmanaged",
     path: "/tmp/env-router",
   };
 }
@@ -212,7 +228,7 @@ describe("CommandRouter", () => {
       provisionWorkspace: async () => {
         throw new WorkspaceError(
           "provision_cancelled",
-          "Workspace provisioning was cancelled",
+          "Environment setup was cancelled",
         );
       },
     });
@@ -227,31 +243,112 @@ describe("CommandRouter", () => {
     expect(response).toMatchObject({
       ok: false,
       errorCode: "provision_cancelled",
-      errorMessage: "Workspace provisioning was cancelled",
+      errorMessage: "Environment setup was cancelled",
     });
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
-  it("orders turn.submit after an in-flight environment destroy", async () => {
+  it("cancels an in-flight path search when the server cancels its request", async () => {
     const harness = createHarness({ workspacePath: "/tmp/env-router" });
-    await harness.manager.ensureEnvironment({
-      environmentId: "env-router",
-      workspacePath: "/tmp/env-router",
-    });
-    const destroyStarted = createDeferredPromise<void>();
-    const releaseDestroy = createDeferredPromise<void>();
-    harness.workspace.destroy = async () => {
-      destroyStarted.resolve();
-      await releaseDestroy.promise;
+    const logger = {
+      debug: vi.fn(),
+      warn: vi.fn(),
     };
+    const router = createRouter(harness, { logger });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-router-paths-"));
+    try {
+      await fs.writeFile(path.join(root, "alpha.md"), "");
 
+      const response = router.handleOnlineRpcRequest({
+        type: "host-rpc.request",
+        requestId: "paths-cancelled",
+        command: {
+          type: "host.list_paths",
+          rootPaths: [root],
+          followRootSymlink: false,
+          query: "alpha",
+          limit: 5,
+          includeFiles: true,
+          includeDirectories: false,
+          includeHidden: true,
+          respectGitIgnore: false,
+          excludeNames: [],
+        },
+      });
+      router.cancelOnlineRpcRequest({
+        type: "host-rpc.cancel",
+        requestId: "paths-cancelled",
+      });
+
+      await expect(response).resolves.toMatchObject({
+        requestId: "paths-cancelled",
+        ok: false,
+        errorCode: "cancelled",
+      });
+      expect(logger.warn).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores cancellation for a different path search request", async () => {
+    const harness = createHarness({ workspacePath: "/tmp/env-router" });
     const router = createRouter(harness);
-    const destroyTask = runRouterCommand({
-      command: createEnvironmentDestroyCommand(),
-      requestId: "destroy-env-router",
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-router-paths-"));
+    try {
+      await fs.writeFile(path.join(root, "alpha.md"), "");
+
+      const response = router.handleOnlineRpcRequest({
+        type: "host-rpc.request",
+        requestId: "paths-kept",
+        command: {
+          type: "host.list_paths",
+          rootPaths: [root],
+          followRootSymlink: false,
+          query: "alpha",
+          limit: 5,
+          includeFiles: true,
+          includeDirectories: false,
+          includeHidden: true,
+          respectGitIgnore: false,
+          excludeNames: [],
+        },
+      });
+      router.cancelOnlineRpcRequest({
+        type: "host-rpc.cancel",
+        requestId: "paths-other",
+      });
+
+      await expect(response).resolves.toMatchObject({
+        requestId: "paths-kept",
+        ok: true,
+        result: { paths: [{ path: "alpha.md" }], truncated: false },
+      });
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("orders turn.submit after an in-flight environment provision", async () => {
+    const harness = createHarness({ workspacePath: "/tmp/env-router" });
+    const provisionStarted = createDeferredPromise<void>();
+    const releaseProvision = createDeferredPromise<void>();
+    const runtimeManager = new RuntimeManager({
+      createRuntime: () => harness.runtime,
+      provisionWorkspace: async () => {
+        provisionStarted.resolve();
+        await releaseProvision.promise;
+        return harness.workspace;
+      },
+    });
+
+    const router = createRouter(harness, { runtimeManager });
+    const provisionTask = runRouterCommand({
+      command: createEnvironmentProvisionCommand(),
+      requestId: "provision-env-router",
       router,
     });
-    await destroyStarted.promise;
+    await provisionStarted.promise;
 
     const turnTask = runRouterCommand({
       command: createTurnSubmitCommand(),
@@ -262,12 +359,42 @@ describe("CommandRouter", () => {
 
     expect(harness.runtimeState.ranTurnText).toBeUndefined();
 
-    releaseDestroy.resolve();
-    const destroyResponse = await destroyTask;
-    expect(destroyResponse.ok).toBe(true);
+    releaseProvision.resolve();
+    const provisionResponse = await provisionTask;
+    expect(provisionResponse.ok).toBe(true);
     const turnResponse = await turnTask;
     expect(turnResponse.ok).toBe(true);
     expect(harness.runtimeState.ranTurnText).toBe("after destroy");
+  });
+
+  it("returns turn.submit spans recorded across the execution lanes", async () => {
+    const harness = createHarness({ workspacePath: "/tmp/env-router" });
+    const router = createRouter(harness);
+
+    const command = createTurnSubmitCommand();
+    const response = await runRouterCommand({
+      command,
+      requestId: "turn-trace-env-router",
+      router,
+    });
+
+    if (!response.ok) {
+      throw new Error("Expected a successful turn.submit response");
+    }
+    const { spans } = parseHostDaemonCommandResultForCommand(
+      command,
+      response.result,
+    ).trace;
+    expect(spans.map((span) => span.name)).toEqual([
+      "lanes.entered",
+      "skills.staged",
+      "runtime.ready",
+      "input.staged",
+      "bridge.turnStarted",
+      "events.flushed",
+    ]);
+    const offsets = spans.map((span) => span.atMs);
+    expect(offsets).toEqual([...offsets].sort((left, right) => left - right));
   });
 
   it("orders thread.stop after an in-flight thread.start handoff", async () => {
@@ -297,6 +424,7 @@ describe("CommandRouter", () => {
     const stopTask = runRouterCommand({
       command: {
         type: "thread.stop",
+        aimedAt: null,
         intent: "interrupt",
         environmentId: "env-router",
         threadId: "thread-router-start",
@@ -309,8 +437,6 @@ describe("CommandRouter", () => {
     });
     await flushAsyncWork();
 
-    // The stop routes into the in-flight start's provider lane and must not
-    // reach the runtime before the start handoff completes.
     expect(harness.runtimeState.stoppedThreadId).toBeUndefined();
     expect(stopResolved).toBe(false);
 
@@ -322,6 +448,94 @@ describe("CommandRouter", () => {
     expect(stopResponse.ok).toBe(true);
     expect(harness.runtimeState.stoppedThreadId).toBe("thread-router-start");
     expect(harness.runtime.hasThread("thread-router-start")).toBe(false);
+  });
+
+  it.each([
+    ["succeeds", true],
+    ["fails", false],
+  ] as const)(
+    "reports a thread while its turn.submit runs, until the submit %s",
+    async (_outcome, succeeds) => {
+      const harness = createHarness({ workspacePath: "/tmp/env-router" });
+      await harness.manager.ensureEnvironment({
+        environmentId: "env-router",
+        workspacePath: "/tmp/env-router",
+      });
+      const turnEntered = createDeferredPromise<void>();
+      const releaseTurn = createDeferredPromise<void>();
+      const originalRunTurn = harness.runtime.runTurn;
+      harness.runtime.runTurn = async (args) => {
+        turnEntered.resolve();
+        await releaseTurn.promise;
+        if (!succeeds) {
+          throw new Error("The provider refused the turn");
+        }
+        return originalRunTurn(args);
+      };
+      const router = createRouter(harness);
+
+      const turnTask = runRouterCommand({
+        command: createTurnSubmitCommand({ text: "still staging" }),
+        requestId: "turn-in-flight",
+        router,
+      });
+      await turnEntered.promise;
+      expect(router.listThreadIdsHandlingTurnCommands()).toEqual([
+        "thread-router",
+      ]);
+
+      releaseTurn.resolve();
+      expect((await turnTask).ok).toBe(succeeds);
+      await flushAsyncWork();
+      expect(router.listThreadIdsHandlingTurnCommands()).toEqual([]);
+    },
+  );
+
+  it("orders interactive.resolve after an in-flight turn.submit on the same thread", async () => {
+    const harness = createHarness({ workspacePath: "/tmp/env-router" });
+    await harness.manager.ensureEnvironment({
+      environmentId: "env-router",
+      workspacePath: "/tmp/env-router",
+    });
+    const turnEntered = createDeferredPromise<void>();
+    const releaseTurn = createDeferredPromise<void>();
+    const originalRunTurn = harness.runtime.runTurn;
+    harness.runtime.runTurn = async (args) => {
+      turnEntered.resolve();
+      await releaseTurn.promise;
+      return originalRunTurn(args);
+    };
+    const resolveInteractiveRequest = vi.fn(async () => undefined);
+
+    const router = createRouter(harness, { resolveInteractiveRequest });
+    const turnTask = runRouterCommand({
+      command: createTurnSubmitCommand({ text: "hold the lane" }),
+      requestId: "turn-before-resolve",
+      router,
+    });
+    await turnEntered.promise;
+
+    const resolveTask = runRouterCommand({
+      command: createInteractiveResolveCommand(),
+      requestId: "resolve-behind-turn",
+      router,
+    });
+    await flushAsyncWork();
+
+    expect(resolveInteractiveRequest).not.toHaveBeenCalled();
+
+    releaseTurn.resolve();
+    const turnResponse = await turnTask;
+    expect(turnResponse.ok).toBe(true);
+    const resolveResponse = await resolveTask;
+    expect(resolveResponse.ok).toBe(true);
+    expect(resolveInteractiveRequest).toHaveBeenCalledTimes(1);
+    expect(resolveInteractiveRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        interactionId: "interaction-router",
+        threadId: "thread-router",
+      }),
+    );
   });
 
   it("waits for an old-environment turn before resuming the moved thread", async () => {
@@ -340,16 +554,12 @@ describe("CommandRouter", () => {
         return runtime;
       },
       provisionWorkspace: async (options) =>
-        createFakeWorkspace(
-          "path" in options ? options.path : options.targetPath,
-        ).workspace,
+        createFakeWorkspace(options.path).workspace,
     });
     await runtimeManager.ensureEnvironment({
       environmentId: "env-router-old",
       workspacePath: "/tmp/env-router-old",
     });
-    // The old environment still owns the provider session while its in-flight
-    // turn settles, which is the handoff race this barrier protects.
     oldHarness.threadControls.setProviderSession("thread-moved", {
       providerId: "fake",
       providerThreadId: "provider-moved",
@@ -428,19 +638,20 @@ describe("CommandRouter", () => {
     await runtimeManager.shutdownAll();
   });
 
-  it("does not route separate codex threads through one provider process lane", async () => {
+  it("does not route separate threads through one lane", async () => {
+    const providerId = "codex";
     const harness = createHarness({ workspacePath: "/tmp/env-router" });
     await harness.manager.ensureEnvironment({
       environmentId: "env-router",
       workspacePath: "/tmp/env-router",
     });
-    harness.threadControls.setProviderSession("thread-codex-stop", {
-      providerId: "codex",
-      providerThreadId: "provider-codex-stop",
+    harness.threadControls.setProviderSession("thread-stop", {
+      providerId,
+      providerThreadId: "provider-stop",
     });
-    harness.threadControls.setProviderSession("thread-codex-turn", {
-      providerId: "codex",
-      providerThreadId: "provider-codex-turn",
+    harness.threadControls.setProviderSession("thread-turn", {
+      providerId,
+      providerThreadId: "provider-turn",
     });
 
     const stopEntered = createDeferredPromise<void>();
@@ -456,28 +667,29 @@ describe("CommandRouter", () => {
     const stopTask = runRouterCommand({
       command: {
         type: "thread.stop",
+        aimedAt: null,
         intent: "interrupt",
         environmentId: "env-router",
-        threadId: "thread-codex-stop",
+        threadId: "thread-stop",
       },
-      requestId: "stop-codex-thread",
+      requestId: "stop-thread",
       router,
     });
     await stopEntered.promise;
 
     const turnTask = runRouterCommand({
       command: createTurnSubmitCommand({
-        providerId: "codex",
-        providerThreadId: "provider-codex-turn",
-        text: "codex other thread",
-        threadId: "thread-codex-turn",
+        providerId,
+        providerThreadId: "provider-turn",
+        text: "other thread",
+        threadId: "thread-turn",
       }),
-      requestId: "turn-codex-other-thread",
+      requestId: "turn-other-thread",
       router,
     });
     await flushAsyncWork();
 
-    expect(harness.runtimeState.ranTurnText).toBe("codex other thread");
+    expect(harness.runtimeState.ranTurnText).toBe("other thread");
     const turnResponse = await turnTask;
     expect(turnResponse.ok).toBe(true);
 

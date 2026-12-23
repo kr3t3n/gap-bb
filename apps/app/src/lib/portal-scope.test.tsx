@@ -24,15 +24,7 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@bb/shared-ui/context-menu";
-
-/**
- * Portaled overlay content renders into document.body — outside every
- * `[data-bb-plugin-root]` slot mount — so plugin-scoped utilities
- * (prefixed with `:where([data-bb-plugin-root])`, see buildPluginApp) would not style it.
- * usePortalScopeProps re-attaches the scope iff the component rendered from a
- * plugin slot (PluginContext present). Regression for the Phase-3 bug where a
- * plugin's `className` on DialogContent silently didn't apply.
- */
+import { ImageLightbox } from "@/components/ui/image-lightbox";
 
 function inPluginScope(children: ReactNode) {
   return (
@@ -61,16 +53,44 @@ describe("usePortalScopeProps", () => {
     const content = baseElement.querySelector('[role="dialog"]');
     expect(content).not.toBeNull();
     expect(content!.getAttribute("data-bb-portaled-overlay")).toBe("");
-    // Portaled out of the plugin mount subtree, so it must carry its own
-    // scope root for the plugin stylesheet to reach it.
     expect(content!.getAttribute("data-bb-plugin-root")).toBe("");
 
     const scoped = baseElement.querySelectorAll("[data-bb-plugin-root]");
-    // Overlay + content (both portaled top-level elements).
     expect(scoped.length).toBe(2);
+    for (const root of scoped) {
+      expect(root.getAttribute("data-bb-plugin")).toBe("test-plugin");
+      expect(root.getAttribute("data-bb-plugin-scope-test-plugin")).toBe("");
+    }
     expect(
       baseElement.querySelectorAll("[data-bb-portaled-overlay]").length,
     ).toBe(2);
+  });
+
+  it("keeps a nested plugin portal owned by its nearest React context", () => {
+    const { baseElement } = render(
+      <PluginContext.Provider value="outer-plugin">
+        <div data-bb-plugin="outer-plugin" data-bb-plugin-root="">
+          <PluginContext.Provider value="inner-plugin">
+            {openDialog()}
+          </PluginContext.Provider>
+        </div>
+      </PluginContext.Provider>,
+    );
+
+    const dialog = baseElement.querySelector('[role="dialog"]');
+    expect(dialog?.getAttribute("data-bb-plugin")).toBe("inner-plugin");
+    expect(dialog?.closest('[data-bb-plugin="outer-plugin"]')).toBeNull();
+    const portals = baseElement.querySelectorAll("[data-bb-portaled-overlay]");
+    expect(portals).toHaveLength(2);
+    for (const portal of portals) {
+      expect(portal.getAttribute("data-bb-plugin")).toBe("inner-plugin");
+      expect(portal.hasAttribute("data-bb-plugin-scope-inner-plugin")).toBe(
+        true,
+      );
+      expect(portal.hasAttribute("data-bb-plugin-scope-outer-plugin")).toBe(
+        false,
+      );
+    }
   });
 
   it("leaves host-tree dialogs unscoped so plugin CSS cannot match them", () => {
@@ -103,6 +123,7 @@ describe("usePortalScopeProps", () => {
     expect(tip).not.toBeNull();
     const scopedTip = baseElement.querySelector("[data-bb-plugin-root]");
     expect(scopedTip).not.toBeNull();
+    expect(scopedTip!.getAttribute("data-bb-plugin")).toBe("test-plugin");
     expect(scopedTip!.getAttribute("data-bb-portaled-overlay")).toBe("");
   });
 
@@ -140,5 +161,27 @@ describe("usePortalScopeProps", () => {
     const menu = baseElement.querySelector('[role="menu"]');
     expect(menu?.getAttribute("data-bb-portaled-overlay")).toBe("");
     expect(menu?.classList.contains("z-[70]")).toBe(true);
+  });
+
+  it.each([
+    ["inside a plugin slot", true],
+    ["in the host tree", false],
+  ])("scopes the image lightbox portal %s by plugin id", (_case, inPlugin) => {
+    const lightbox = (
+      <ImageLightbox
+        imageSrc="/image.png"
+        imageAlt="Image"
+        title="Image preview"
+        onClose={() => {}}
+      />
+    );
+    render(inPlugin ? inPluginScope(lightbox) : lightbox);
+
+    const dialog = screen.getByRole("dialog", { name: "Image preview" });
+    expect(dialog.getAttribute("data-bb-portaled-overlay")).toBe("");
+    expect(dialog.getAttribute("data-bb-plugin")).toBe(
+      inPlugin ? "test-plugin" : null,
+    );
+    expect(dialog.hasAttribute("data-bb-plugin-root")).toBe(inPlugin);
   });
 });

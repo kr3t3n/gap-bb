@@ -1,9 +1,10 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { attachSonnerToast } from "@/components/ui/app-toast-runtime";
 import { HttpError } from "./api";
 import {
   getMutationErrorMessage,
-  getMutationErrorMeta,
   shouldShowMutationErrorToast,
   showMutationErrorToast,
 } from "./mutation-errors";
@@ -72,6 +73,10 @@ function readLatestToastProps(): CapturedToastProps {
   return element.props;
 }
 
+beforeAll(() => {
+  attachSonnerToast(toast);
+});
+
 afterEach(() => {
   mutationToastState.invocations.splice(0);
   mutationToastState.custom.mockClear();
@@ -79,31 +84,6 @@ afterEach(() => {
 });
 
 describe("getMutationErrorMeta", () => {
-  it("reads supported fields from mutation meta", () => {
-    expect(
-      getMutationErrorMeta({
-        errorMessage: " Failed to update thread. ",
-        lifecycleOperation: "send_message",
-        showErrorToast: false,
-      }),
-    ).toEqual({
-      errorMessage: "Failed to update thread.",
-      lifecycleOperation: "send_message",
-      showErrorToast: false,
-    });
-  });
-
-  it("ignores unsupported meta shapes", () => {
-    expect(
-      getMutationErrorMeta({
-        errorMessage: 123,
-        lifecycleOperation: "nope",
-        showErrorToast: "nope",
-      }),
-    ).toEqual({});
-    expect(getMutationErrorMeta(undefined)).toEqual({});
-  });
-
   it("uses lifecycle error descriptions before raw server messages", () => {
     const lifecycleError = new HttpError({
       body: {
@@ -159,7 +139,7 @@ describe("getMutationErrorMessage", () => {
 
     const fallbackHttpError = new HttpError({
       code: "invalid_request",
-      message: "Squash merge failed",
+      message: "Commit failed",
       status: 409,
     });
 
@@ -168,7 +148,7 @@ describe("getMutationErrorMessage", () => {
         error: fallbackHttpError,
         fallbackMessage: "Request failed.",
       }),
-    ).toBe("Squash merge failed");
+    ).toBe("Commit failed");
   });
 });
 
@@ -196,15 +176,43 @@ describe("showMutationErrorToast", () => {
     expect(props.description).toBe("Please try again");
   });
 
-  it("strips trailing periods from fallback toast titles", () => {
+  it("keeps the submission context in the title and the server explanation in the body", () => {
     showMutationErrorToast({
-      error: {},
-      fallbackMessage: "Failed to update thread.",
+      error: new Error(
+        "The selected workspace is unavailable. Choose another workspace and try again.",
+      ),
+      fallbackMessage: "Failed to create thread.",
+      lifecycleOperation: "create_thread",
     });
+    expect(readLatestToastProps()).toMatchObject({
+      title: "Failed to create thread",
+      description:
+        "The selected workspace is unavailable. Choose another workspace and try again",
+    });
+  });
 
-    const props = readLatestToastProps();
-    expect(props.tone).toBe("error");
-    expect(props.title).toBe("Failed to update thread");
-    expect(props.description).toBeUndefined();
+  it("keeps structured lifecycle titles separate from their explanation", () => {
+    showMutationErrorToast({
+      error: new HttpError({
+        body: {
+          code: "thread_not_writable",
+          message: "Thread is not active",
+          details: {
+            archivedAt: null,
+            reason: "not_started",
+            threadStatus: "starting",
+          },
+        },
+        code: "thread_not_writable",
+        message: "Thread is not active",
+        status: 409,
+      }),
+      fallbackMessage: "Failed to send message.",
+      lifecycleOperation: "send_message",
+    });
+    expect(readLatestToastProps()).toMatchObject({
+      title: "Failed to send message",
+      description: "The thread is still starting.",
+    });
   });
 });

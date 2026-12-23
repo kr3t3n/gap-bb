@@ -1,8 +1,7 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { pluginMarketplaceIcons, pluginMarketplaces } from "../schema.js";
 
-/** How bb reads a marketplace manifest. */
 export type PluginMarketplaceSourceKind = "https" | "git" | "path";
 
 export interface PluginMarketplaceRow {
@@ -10,30 +9,24 @@ export interface PluginMarketplaceRow {
   sourceKind: PluginMarketplaceSourceKind;
   manifestUrl: string;
   sourceGitRef: string | null;
+  sourceGitSubdirectory: string | null;
   sourceGitCommit: string | null;
   manifestJson: string;
+  statsJson: string | null;
   etag: string | null;
   lastModified: string | null;
   lastSuccessfulRefreshAt: number | null;
   lastAttemptedRefreshAt: number | null;
   lastError: string | null;
+  enabled: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface UpsertPluginMarketplaceInput {
-  name: string;
-  sourceKind: PluginMarketplaceSourceKind;
-  manifestUrl: string;
-  sourceGitRef: string | null;
-  sourceGitCommit: string | null;
-  manifestJson: string;
-  etag: string | null;
-  lastModified: string | null;
-  lastSuccessfulRefreshAt: number | null;
-  lastAttemptedRefreshAt: number | null;
-  lastError: string | null;
-}
+export type UpsertPluginMarketplaceInput = Omit<
+  PluginMarketplaceRow,
+  "enabled" | "createdAt" | "updatedAt"
+>;
 
 export interface PluginMarketplaceIconRow {
   marketplaceName: string;
@@ -62,7 +55,6 @@ export function getPluginMarketplace(
     .get();
 }
 
-/** Every registered marketplace, ordered by name for stable listings. */
 export function listPluginMarketplaces(
   db: DbQueryConnection,
 ): PluginMarketplaceRow[] {
@@ -73,11 +65,6 @@ export function listPluginMarketplaces(
     .all();
 }
 
-/**
- * Delete a marketplace and its cached icons. Installed plugins are untouched:
- * the caller converts their provenance first, so removal never disturbs
- * running code.
- */
 export function deletePluginMarketplace(
   db: DbQueryConnection,
   name: string,
@@ -111,10 +98,18 @@ export function upsertPluginMarketplace(
   return row;
 }
 
-/**
- * Record a failed refresh attempt. The stored manifest is deliberately
- * untouched: a failure keeps the last-known-good catalog serving.
- */
+export function setPluginMarketplaceEnabled(
+  db: DbQueryConnection,
+  name: string,
+  enabled: boolean,
+): PluginMarketplaceRow | undefined {
+  db.update(pluginMarketplaces)
+    .set({ enabled, updatedAt: Date.now() })
+    .where(eq(pluginMarketplaces.name, name))
+    .run();
+  return getPluginMarketplace(db, name);
+}
+
 export function recordPluginMarketplaceRefreshFailure(
   db: DbConnection,
   name: string,
@@ -140,6 +135,22 @@ export function listPluginMarketplaceIcons(
     .select()
     .from(pluginMarketplaceIcons)
     .where(eq(pluginMarketplaceIcons.marketplaceName, marketplaceName))
+    .all();
+}
+
+export function listPluginMarketplaceIconMetadata(
+  db: DbQueryConnection,
+  marketplaces: readonly string[],
+) {
+  return db
+    .select({
+      marketplaceName: pluginMarketplaceIcons.marketplaceName,
+      entryId: pluginMarketplaceIcons.entryId,
+      contentHash: pluginMarketplaceIcons.contentHash,
+      contentType: pluginMarketplaceIcons.contentType,
+    })
+    .from(pluginMarketplaceIcons)
+    .where(inArray(pluginMarketplaceIcons.marketplaceName, marketplaces))
     .all();
 }
 
@@ -184,7 +195,6 @@ function upsertPluginMarketplaceIcon(
     .run();
 }
 
-/** Replace one marketplace's complete icon set inside the caller's commit. */
 export function replacePluginMarketplaceIcons(
   db: DbQueryConnection,
   marketplaceName: string,

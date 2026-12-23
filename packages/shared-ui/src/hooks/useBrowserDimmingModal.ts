@@ -1,16 +1,32 @@
-/**
- * Plugin/registry flavor of the app's `hooks/useBrowserDimmingModal.ts`: a
- * no-op. In the host app this hook hides the native in-app browser
- * `WebContentsView` while a modal is open (a DOM backdrop cannot dim an
- * OS-level overlay); that coordination lives in host state a plugin bundle
- * deliberately does not share. The app injects its real jotai-backed flavor
- * over this file at build time (see apps/app/vite.config.ts's shared-ui env
- * seam); plugins and the vendored registry keep this no-op so `dialog.tsx`
- * stays byte-identical across every consumer without stripping the call.
- */
-export function useBrowserDimmingModal(_active: boolean): void {}
+import { useLayoutEffect, useSyncExternalStore } from "react";
 
-/** Host flavor reports live modal state; plugins have none. */
+const countKey = Symbol.for("bb.browser-dimming-modal-count.v1");
+const changeEvent = "bb:browser-dimming-modal-change";
+
+function changeCount(delta: number): void {
+  const owner: Window & { [countKey]?: number } = window;
+  owner[countKey] = (owner[countKey] ?? 0) + delta;
+  window.dispatchEvent(new Event(changeEvent));
+}
+
+function isOpen(): boolean {
+  const owner: Window & { [countKey]?: number } = window;
+  return (owner[countKey] ?? 0) > 0;
+}
+
+function subscribe(listener: () => void): () => void {
+  window.addEventListener(changeEvent, listener);
+  return () => window.removeEventListener(changeEvent, listener);
+}
+
+export function useBrowserDimmingModal(active: boolean): void {
+  useLayoutEffect(() => {
+    if (!active) return;
+    changeCount(1);
+    return () => changeCount(-1);
+  }, [active]);
+}
+
 export function useIsBrowserDimmingModalOpen(): boolean {
-  return false;
+  return useSyncExternalStore(subscribe, isOpen, () => false);
 }

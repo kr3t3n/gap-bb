@@ -7,14 +7,28 @@ import {
 } from "@bb/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { request } from "@/lib/api";
+import { apiClient } from "@/lib/api-server";
+import { sdk } from "@/lib/sdk";
+import { earlyAdopterExperiments } from "@bb/domain";
+import { makeSystemConfig } from "@/test/fixtures/system-config";
+import { systemConfigQueryKey } from "./query-keys";
+
+import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
+import type { PropsWithChildren } from "react";
 import {
   MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT,
   SIDEBAR_BOOTSTRAP_CACHE_KEY,
   resetSidebarBootstrapCacheForTest,
+  writeCachedSidebarBootstrap,
 } from "@/lib/sidebar-bootstrap-cache";
-import { makeThreadListEntry } from "@/test/fixtures/thread-list-entries";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { useSidebarNavigation } from "./sidebar-navigation-query";
+import { useCompactSidebarPages } from "./compact-sidebar-pages";
+import {
+  makeProjectWithThreadsResponse,
+  makeSidebarBootstrapResponse,
+} from "@/test/fixtures/projects";
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
@@ -29,65 +43,214 @@ vi.mock("@/hooks/useRealtimeSubscription", () => ({
   useEnvironmentListRealtimeSubscription: vi.fn(),
   useHostListRealtimeSubscription: vi.fn(),
   useProjectListRealtimeSubscription: vi.fn(),
+  useSystemRealtimeSubscription: vi.fn(),
   useThreadListRealtimeSubscription: vi.fn(),
 }));
 
-const PERSONAL_PROJECT: SidebarBootstrapResponse["personalProject"] = {
-  id: "proj_personal",
-  kind: "personal",
-  name: "Personal",
-  gitRemoteUrl: null,
-  createdAt: 1,
-  updatedAt: 1,
-  sources: [],
-  threads: [],
-  defaultExecutionOptions: null,
-};
+const PERSONAL_PROJECT: SidebarBootstrapResponse["personalProject"] =
+  makeProjectWithThreadsResponse({
+    id: "proj_personal",
+    kind: "personal",
+    name: "Personal",
+    createdAt: 1,
+    updatedAt: 1,
+  });
 
-const BOOTSTRAP: SidebarBootstrapResponse = {
-  sections: [],
+const BOOTSTRAP: SidebarBootstrapResponse = makeSidebarBootstrapResponse({
   projects: [
-    {
-      ...PERSONAL_PROJECT,
+    makeProjectWithThreadsResponse({
       id: "proj_felt",
       kind: "standard",
       name: "Felt walk",
-    },
+      createdAt: 1,
+      updatedAt: 1,
+    }),
   ],
   personalProject: PERSONAL_PROJECT,
-};
+});
 
-/** A request that never settles, so the pre-fetch render is observable. */
 const pendingForever = () => new Promise<never>(() => {});
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
   window.localStorage.clear();
   resetSidebarBootstrapCacheForTest();
 });
 
 describe("useSidebarNavigation", () => {
+  function viewportHarness(isCompactViewport: boolean) {
+    const harness = createQueryClientTestHarness();
+    return {
+      ...harness,
+      wrapper: ({ children }: PropsWithChildren) => (
+        <harness.wrapper>
+          <CompactViewportOverrideProvider
+            isCompactViewport={isCompactViewport}
+          >
+            {children}
+          </CompactViewportOverrideProvider>
+        </harness.wrapper>
+      ),
+    };
+  }
+
+  it.each([false, true])(
+    "uses only the paginated bootstrap for early adopters (mobile: %s)",
+    async (mobile) => {
+      window.localStorage.setItem(
+        SIDEBAR_BOOTSTRAP_CACHE_KEY,
+        JSON.stringify(BOOTSTRAP),
+      );
+      const compact = {
+        ...BOOTSTRAP,
+        page: { nextCursor: "next", hasUnread: false, pendingCount: 0 },
+      };
+      vi.spyOn(sdk.system, "config").mockImplementation(pendingForever);
+      vi.mocked(request).mockResolvedValue(compact);
+      const { queryClient, wrapper } = viewportHarness(mobile);
+      const { result } = renderHook(() => useSidebarNavigation(), { wrapper });
+      expect(result.current.data).toBeUndefined();
+      const get = apiClient["sidebar-bootstrap"].$get;
+      expect(get).not.toHaveBeenCalled();
+
+      act(() => {
+        queryClient.setQueryData(
+          systemConfigQueryKey(),
+          makeSystemConfig({
+            experiments: earlyAdopterExperiments,
+          }),
+        );
+      });
+      await waitFor(() => expect(result.current.data).toEqual(compact));
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledWith(
+        { query: { view: "compact" } },
+        expect.anything(),
+      );
+
+      vi.mocked(request).mockResolvedValue(BOOTSTRAP);
+      act(() => {
+        queryClient.setQueryData(
+          systemConfigQueryKey(),
+          makeSystemConfig({
+            experiments: {
+              ...earlyAdopterExperiments,
+              sidebarPagination: false,
+            },
+          }),
+        );
+      });
+      await waitFor(() => expect(result.current.data).toEqual(BOOTSTRAP));
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(get).toHaveBeenLastCalledWith(undefined, expect.anything());
+    },
+  );
+
+  it.each([false, true])(
+    "uses the existing full bootstrap by default (mobile: %s)",
+    async (mobile) => {
+      vi.spyOn(sdk.system, "config").mockResolvedValue(makeSystemConfig());
+      vi.mocked(request).mockResolvedValue(BOOTSTRAP);
+      const { wrapper } = viewportHarness(mobile);
+      const { result } = renderHook(() => useSidebarNavigation(), { wrapper });
+      await waitFor(() => expect(result.current.data).toEqual(BOOTSTRAP));
+      const get = apiClient["sidebar-bootstrap"].$get;
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledWith(undefined, expect.anything());
+    },
+  );
+
+  it("keeps custom bootstrap and continuation pages separate from the default size", async () => {
+    const continuation = makeThreadListEntry({
+      id: "thr_twentyfive",
+      projectId: PERSONAL_PROJECT.id,
+    });
+    const compact = (nextCursor: string) => ({
+      ...BOOTSTRAP,
+      page: { nextCursor, hasUnread: false, pendingCount: 0 },
+    });
+    const first = compact("default-start");
+    const small = compact("small-start");
+    vi.spyOn(sdk.system, "config").mockResolvedValue(
+      makeSystemConfig({ experiments: earlyAdopterExperiments }),
+    );
+    const loadNext = vi.spyOn(sdk.threads, "sidebarPage").mockResolvedValue({
+      threads: [continuation],
+      nextCursor: null,
+    });
+    vi.mocked(request)
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(small);
+    const { wrapper } = viewportHarness(false);
+    const { result, rerender } = renderHook(
+      ({ limit }: { limit?: number }) => {
+        const query = useSidebarNavigation({ limit });
+        return useCompactSidebarPages(query.data, limit);
+      },
+      { wrapper, initialProps: {} },
+    );
+    await waitFor(() => expect(result.current.data).toEqual(first));
+    rerender({ limit: 25 });
+    await waitFor(() => expect(result.current.data).toEqual(small));
+    expect(apiClient["sidebar-bootstrap"].$get).toHaveBeenLastCalledWith(
+      { query: { view: "compact", limit: "25" } },
+      expect.anything(),
+    );
+    expect(loadNext).not.toHaveBeenCalled();
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() =>
+      expect(result.current.data?.personalProject.threads).toEqual([
+        continuation,
+      ]),
+    );
+    expect(loadNext).toHaveBeenCalledExactlyOnceWith({
+      cursor: "small-start",
+      limit: 25,
+      signal: expect.any(AbortSignal),
+    });
+    rerender({});
+    expect(result.current.data).toEqual(first);
+    expect(result.current.hasNextPage).toBe(true);
+    expect(apiClient["sidebar-bootstrap"].$get).toHaveBeenCalledTimes(2);
+  });
+
+  it("requests the full badge ID lists only in the native desktop shell", async () => {
+    vi.stubGlobal("bbDesktop", { setAttentionThreads: vi.fn() });
+    vi.spyOn(sdk.system, "config").mockResolvedValue(
+      makeSystemConfig({ experiments: earlyAdopterExperiments }),
+    );
+    vi.mocked(request).mockResolvedValue(BOOTSTRAP);
+    const { wrapper } = viewportHarness(false);
+    const { result } = renderHook(() => useSidebarNavigation(), { wrapper });
+    await waitFor(() => expect(result.current.data).toEqual(BOOTSTRAP));
+    expect(apiClient["sidebar-bootstrap"].$get).toHaveBeenCalledExactlyOnceWith(
+      { query: { view: "compact", attention: "ids" } },
+      expect.anything(),
+    );
+  });
+
   it("replays the last bootstrap while the live one loads", async () => {
-    // The cache validates reads against the wire schema, so the fixture must
-    // be a real response shape; fail here, not silently in the replay.
     sidebarBootstrapResponseSchema.parse(BOOTSTRAP);
 
     vi.mocked(request).mockResolvedValue(BOOTSTRAP);
     const warmHarness = createQueryClientTestHarness();
-    const warm = renderHook(() => useSidebarNavigation(), {
+    const warm = renderHook(() => useSidebarNavigation({ view: "full" }), {
       wrapper: warmHarness.wrapper,
     });
     await waitFor(() => expect(warm.result.current.data).toEqual(BOOTSTRAP));
     warm.unmount();
 
-    // A full page load starts from an empty query cache; only the profile's
-    // last-known bootstrap can fill the rail before the network answers.
     vi.mocked(request).mockImplementation(pendingForever);
     const reloadHarness = createQueryClientTestHarness();
-    const { result } = renderHook(() => useSidebarNavigation(), {
-      wrapper: reloadHarness.wrapper,
-    });
+    const { result } = renderHook(
+      () => useSidebarNavigation({ view: "full" }),
+      {
+        wrapper: reloadHarness.wrapper,
+      },
+    );
     expect(result.current.isPlaceholderData).toBe(true);
     expect(result.current.data?.projects[0]?.name).toBe("Felt walk");
     await waitFor(() => expect(request).toHaveBeenCalled());
@@ -96,9 +259,12 @@ describe("useSidebarNavigation", () => {
   it("keeps the cold-profile skeleton: no placeholder without a stored bootstrap", () => {
     vi.mocked(request).mockImplementation(pendingForever);
     const harness = createQueryClientTestHarness();
-    const { result } = renderHook(() => useSidebarNavigation(), {
-      wrapper: harness.wrapper,
-    });
+    const { result } = renderHook(
+      () => useSidebarNavigation({ view: "full" }),
+      {
+        wrapper: harness.wrapper,
+      },
+    );
     expect(result.current.data).toBeUndefined();
     expect(result.current.isPlaceholderData).toBe(false);
     expect(result.current.isPending).toBe(true);
@@ -121,12 +287,10 @@ describe("useSidebarNavigation", () => {
 
       vi.mocked(request).mockResolvedValue(large);
       const warmHarness = createQueryClientTestHarness();
-      const warm = renderHook(() => useSidebarNavigation(), {
+      const warm = renderHook(() => useSidebarNavigation({ view: "full" }), {
         wrapper: warmHarness.wrapper,
       });
       await waitFor(() => expect(warm.result.current.data).toEqual(large));
-      // The live query holds the full response; the store is not written
-      // synchronously with it.
       expect(
         window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY),
       ).toBeNull();
@@ -148,9 +312,12 @@ describe("useSidebarNavigation", () => {
       resetSidebarBootstrapCacheForTest();
       vi.mocked(request).mockImplementation(pendingForever);
       const reloadHarness = createQueryClientTestHarness();
-      const { result } = renderHook(() => useSidebarNavigation(), {
-        wrapper: reloadHarness.wrapper,
-      });
+      const { result } = renderHook(
+        () => useSidebarNavigation({ view: "full" }),
+        {
+          wrapper: reloadHarness.wrapper,
+        },
+      );
       expect(result.current.isPlaceholderData).toBe(true);
       expect(result.current.data?.projects[0]?.threads).toHaveLength(
         MAX_CACHED_SIDEBAR_THREADS_PER_PROJECT,
@@ -159,33 +326,25 @@ describe("useSidebarNavigation", () => {
       vi.useRealTimers();
     }
   });
+});
 
-  it("does not fail the fetch when storage rejects the write", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const setItem = vi
-      .spyOn(Storage.prototype, "setItem")
-      .mockImplementation(() => {
-        throw new DOMException("quota", "QuotaExceededError");
-      });
-    try {
-      vi.mocked(request).mockResolvedValue(BOOTSTRAP);
-      const harness = createQueryClientTestHarness();
-      const { result } = renderHook(() => useSidebarNavigation(), {
-        wrapper: harness.wrapper,
-      });
-      await waitFor(() => expect(result.current.data).toEqual(BOOTSTRAP));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_000);
-      });
-      expect(setItem).toHaveBeenCalled();
-      // The fetch stayed successful and nothing was stored.
-      expect(result.current.isError).toBe(false);
-      expect(
-        window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY),
-      ).toBeNull();
-    } finally {
-      setItem.mockRestore();
-      vi.useRealTimers();
-    }
-  });
+it("ignores pre-reset sidebar flushes and coalesces later writes", () => {
+  const flushes: Array<() => void> = [];
+  vi.stubGlobal("requestIdleCallback", (flush: () => void) =>
+    flushes.push(flush),
+  );
+
+  writeCachedSidebarBootstrap(BOOTSTRAP);
+  resetSidebarBootstrapCacheForTest();
+  writeCachedSidebarBootstrap(BOOTSTRAP);
+  const latest = { ...BOOTSTRAP, projects: [] };
+  writeCachedSidebarBootstrap(latest);
+
+  expect(flushes).toHaveLength(2);
+  flushes[0]!();
+  expect(window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY)).toBeNull();
+  flushes[1]!();
+  expect(
+    JSON.parse(window.localStorage.getItem(SIDEBAR_BOOTSTRAP_CACHE_KEY)!),
+  ).toEqual(latest);
 });

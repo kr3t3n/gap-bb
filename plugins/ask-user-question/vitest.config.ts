@@ -1,5 +1,9 @@
-import { defineWorkspaceTestConfig } from "../../vitest.shared.js";
+import { defineConfig } from "vitest/config";
 
-export default defineWorkspaceTestConfig({
-  test: { environment: "node" },
+export default defineConfig({
+  resolve: { tsconfigPaths: true },
+  test: {
+    environment: "node",
+    globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"],
+  },
 });

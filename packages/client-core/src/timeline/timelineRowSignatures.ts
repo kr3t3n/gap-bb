@@ -1,4 +1,7 @@
-import type { TimelineActivityIntent } from "@bb/server-contract";
+import type {
+  TimelineActivityIntent,
+  TimelineRowPresentation,
+} from "@bb/server-contract";
 import {
   assertNever,
   type ThreadTimelineViewRow,
@@ -50,12 +53,6 @@ function activityIntentsSignature(
   return intents.map(activityIntentSignature).join("\u001e");
 }
 
-// View rows are immutable — `useTimelineViewRowsCache` preserves row identity
-// across renders for unchanged data — so signature computation is safe to
-// memoize by row reference. A miss is the streaming-update path (new row);
-// a hit covers all cross-render reuse, including duplicate invocations from
-// `areTimelineRowViewPropsEqual`, `useTimelineRowTitleRenderState`, and
-// `TimelineExpandableBody`'s `contentKey`.
 const rowSignatureCache = new WeakMap<ThreadTimelineViewRow, string>();
 const rowsSignatureCache = new WeakMap<
   readonly ThreadTimelineViewRow[],
@@ -73,9 +70,6 @@ export function timelineRowsSignature(
 }
 
 function timelineRowBaseSignature(row: ThreadTimelineViewRow): string {
-  // sourceSeqEnd guards high-mutation fields omitted from signatures below,
-  // including output, text, and diffs. In-place row content mutations must
-  // advance the source sequence to avoid stale memoized UI.
   return joinSignatureParts([
     row.kind,
     row.id,
@@ -88,12 +82,31 @@ function timelineRowBaseSignature(row: ThreadTimelineViewRow): string {
   ]);
 }
 
+function presentationSignature(
+  presentation: TimelineRowPresentation | undefined,
+): string | null {
+  if (!presentation) return null;
+  return joinSignatureParts([
+    presentation.label.pending,
+    presentation.label.completed,
+    presentation.icon.glyph,
+    presentation.title ?? null,
+    presentation.detail ?? null,
+    presentation.suppress ?? null,
+    presentation.tint?.light ?? null,
+    presentation.tint?.dark ?? null,
+  ]);
+}
+
 function timelineWorkRowRenderSignature(row: TimelineViewWorkRow): string {
   const baseParts: TimelineRowSignaturePart[] = [
     timelineRowBaseSignature(row),
     row.status,
     row.workKind,
     row.inClosedStep,
+    row.workKind === "approval" || row.workKind === "question"
+      ? null
+      : presentationSignature(row.presentation),
   ];
 
   switch (row.workKind) {
@@ -115,7 +128,6 @@ function timelineWorkRowRenderSignature(row: TimelineViewWorkRow): string {
         row.toolName,
         row.completedAt,
         row.approvalStatus,
-        activityIntentsSignature(row.activityIntents),
       ]);
     case "file-change":
       return joinSignatureParts([
@@ -151,15 +163,65 @@ function timelineWorkRowRenderSignature(row: TimelineViewWorkRow): string {
         row.path,
         row.completedAt,
       ]);
+    case "image-generation":
+      return joinSignatureParts([
+        ...baseParts,
+        row.callId,
+        row.prompt,
+        row.path,
+        row.error,
+        row.transparentBackground,
+        row.completedAt,
+      ]);
+    case "file-read":
+      return joinSignatureParts([
+        ...baseParts,
+        row.callId,
+        row.path,
+        row.cmd,
+        row.completedAt,
+      ]);
+    case "search":
+      return joinSignatureParts([
+        ...baseParts,
+        row.callId,
+        row.mode,
+        row.query,
+        row.path,
+        row.cmd,
+        row.completedAt,
+      ]);
+    case "plan-steps":
+      return joinSignatureParts([
+        ...baseParts,
+        row.callId,
+        row.explanation,
+        row.completedAt,
+        row.steps
+          .map((step) => joinSignatureParts([step.step, step.status ?? null]))
+          .join("\u001e"),
+      ]);
+    case "extension":
+      return joinSignatureParts([
+        ...baseParts,
+        row.callId,
+        row.extensionKind,
+        row.completedAt,
+        JSON.stringify(row.payload),
+      ]);
     case "delegation":
       return joinSignatureParts([
         ...baseParts,
         row.callId,
         row.toolName,
+        row.childRef,
+        row.background,
         row.subagentType,
         row.description,
         row.completedAt,
-        timelineRowsSignature(row.childRows),
+        row.childRows === null
+          ? "deferred"
+          : timelineRowsSignature(row.childRows),
       ]);
     case "workflow":
       return joinSignatureParts([
@@ -173,7 +235,6 @@ function timelineWorkRowRenderSignature(row: TimelineViewWorkRow): string {
         row.summary,
         row.error,
         row.usage?.totalTokens ?? null,
-        // Every progress-mutated agent field must break memo equality.
         row.workflow
           ? row.workflow.agents
               .map((agent) =>
@@ -213,6 +274,15 @@ function timelineWorkRowRenderSignature(row: TimelineViewWorkRow): string {
         row.approvalKind === "permission-grant" ? row.statusReason : null,
         row.target.itemId,
         row.target.toolName,
+      ]);
+    case "form":
+      return joinSignatureParts([
+        ...baseParts,
+        row.interactionId,
+        row.lifecycle,
+        row.title,
+        row.statusReason,
+        JSON.stringify(row.payload),
       ]);
     case "question":
       return joinSignatureParts([

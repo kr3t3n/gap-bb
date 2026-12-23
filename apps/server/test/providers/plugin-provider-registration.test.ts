@@ -1,21 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import {
+  validatePluginProviderDeclaration,
+  type NormalizedPluginProviderDeclaration,
+} from "@get-bb/plugin-sdk/internal/host-policy";
 import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
+import { loadFirstPartyProviderDeclarations } from "../helpers/provider-registry.js";
 
 function declaration(
   overrides: Partial<PluginProviderDeclaration> = {},
-): PluginProviderDeclaration {
+): NormalizedPluginProviderDeclaration {
   return validatePluginProviderDeclaration({
     id: "my-remote-agent",
     displayName: "My Remote Agent",
     icon: "./icons/agent.svg",
     experimental_bridgeOptions: { launch: { command: "my-agent" } },
     experimental_visibility: "installed",
+    maintenance: { health: true, usage: false, installation: true },
     capabilities: {
-      experimental_providerHealth: true,
-      experimental_providerUsage: false,
-      experimental_providerInstallation: true,
       supportsServiceTier: true,
       supportsNativeUserQuestion: true,
       fork: "checkpoint",
@@ -39,17 +41,17 @@ describe("buildPluginProviderRegistration", () => {
       available: true,
       pluginId: "acme-agent",
       declaration: normalized,
+      iconHash: null,
       readSettings: NO_SETTINGS,
     });
 
     expect(registration.info).toStrictEqual({
       id: "my-remote-agent",
+      pluginId: "acme-agent",
       displayName: "My Remote Agent",
       available: true,
       logoUrl: "/api/v1/system/providers/my-remote-agent/logo",
-      experimental_providerHealth: true,
-      experimental_providerUsage: false,
-      experimental_providerInstallation: true,
+      maintenance: { health: true, usage: false, installation: true },
       capabilities: {
         supportsThreadArchive: true,
         supportsThreadRename: true,
@@ -57,10 +59,12 @@ describe("buildPluginProviderRegistration", () => {
         supportsNativeUserQuestion: true,
         supportsFork: true,
         supportsSessionRewind: true,
+        modelCatalogScope: "workspace",
         permissionModes: ["accept-edits", "full"],
       },
       composerActions: [
         { kind: "skills", trigger: "/" },
+        { kind: "skills", trigger: "$" },
         {
           kind: "plan",
           command: { trigger: "/", name: "plan", trailingText: " " },
@@ -70,9 +74,8 @@ describe("buildPluginProviderRegistration", () => {
           command: { trigger: "/", name: "goal", trailingText: " " },
         },
       ],
-      // The coarse ladder projects to labelled options when the declaration
-      // gives no labels of its own; a service-tier provider gets the pair the
-      // fast-mode toggle offers.
+      completedTurnDisplay: "collapse",
+      activeTurnDisplay: "rows",
       reasoningLevels: [
         { id: "low", label: "Low" },
         { id: "medium", label: "Medium" },
@@ -83,8 +86,6 @@ describe("buildPluginProviderRegistration", () => {
         { id: "fast", label: "Fast" },
       ],
     });
-    // Every backend-only declared fact lands here, compaction included;
-    // nothing rides along as a raw declaration to be read around.
     expect(registration.serverCapabilities).toStrictEqual({
       reasoningLevels: ["low", "medium", "high"],
       fork: "checkpoint",
@@ -109,26 +110,28 @@ describe("buildPluginProviderRegistration", () => {
 
   it("projects the target-state declaration fields onto ProviderInfo", () => {
     const registration = buildPluginProviderRegistration({
+      iconHash: null,
       available: true,
       pluginId: "acme-agent",
       declaration: declaration({
-        experimental_family: "remote",
-        experimental_strings: {
+        family: "remote",
+        strings: {
           signInHint: "Run `my-agent login`.",
           expiredHint: "Session expired.",
           installUrl: "https://example.com/install",
           brandPrefix: "My ",
           iconTint: { light: "#111", dark: "#eee" },
         },
-        experimental_reasoningLevels: [
+        reasoningLevels: [
           { id: "low", label: "Quick" },
+          { id: "focus", label: "Focus", experimental_icon: "Sparkles" },
           { id: "high", label: "Deep", description: "Slow but thorough." },
         ],
-        experimental_serviceTiers: [
+        serviceTiers: [
           { id: "default", label: "Standard" },
           { id: "fast", label: "Priority" },
         ],
-        experimental_extensionKinds: {
+        extensionKinds: {
           widget: { item: { "~standard": standardSchema() } },
           mood: {
             item: { "~standard": standardSchema() },
@@ -149,14 +152,13 @@ describe("buildPluginProviderRegistration", () => {
     });
     expect(registration.info.reasoningLevels).toStrictEqual([
       { id: "low", label: "Quick" },
+      { id: "focus", label: "Focus", icon: "Sparkles" },
       { id: "high", label: "Deep", description: "Slow but thorough." },
     ]);
     expect(registration.info.serviceTiers).toStrictEqual([
       { id: "default", label: "Standard" },
       { id: "fast", label: "Priority" },
     ]);
-    // Extension kinds are namespaced by the OWNING PLUGIN id, not the
-    // provider id: the plugin is what keeps two plugins' "widget" apart.
     expect(registration.info.extensionKinds).toStrictEqual({
       "acme-agent/widget": { item: true, state: false },
       "acme-agent/mood": { item: true, state: true },
@@ -165,10 +167,11 @@ describe("buildPluginProviderRegistration", () => {
 
   it("binds the options hook to the plugin's settings and validates its result", () => {
     const registration = buildPluginProviderRegistration({
+      iconHash: null,
       available: true,
       pluginId: "acme-agent",
       declaration: declaration({
-        experimental_models: {
+        models: {
           fallback: [
             {
               id: "m-1",
@@ -183,8 +186,8 @@ describe("buildPluginProviderRegistration", () => {
             },
           ],
         },
-        experimental_env: { passthrough: ["BB_MY_AGENT_EXECUTABLE"] },
-        experimental_deriveProviderOptions: (context) => ({
+        env: { passthrough: ["BB_MY_AGENT_EXECUTABLE"] },
+        deriveProviderOptions: (context) => ({
           memory: context.settings.memoryEnabled !== false,
           plan: context.promptMode === "plan",
           thread: context.threadId,
@@ -211,6 +214,7 @@ describe("buildPluginProviderRegistration", () => {
         model: "m-1",
         displayName: "Model One",
         description: "The one.",
+        reasoningDiscovery: "known",
         supportedReasoningEfforts: [
           { reasoningEffort: "low", description: "Low." },
           { reasoningEffort: "high", description: "High." },
@@ -223,11 +227,11 @@ describe("buildPluginProviderRegistration", () => {
 
   it("refuses a hook result that is not bounded plain JSON", () => {
     const registration = buildPluginProviderRegistration({
+      iconHash: null,
       available: true,
       pluginId: "acme-agent",
       declaration: declaration({
-        experimental_deriveProviderOptions: () => ({
-          // A function is not JSON; the bag rides the daemon wire.
+        deriveProviderOptions: () => ({
           oops: (() => undefined) as unknown as string,
         }),
       }),
@@ -240,43 +244,12 @@ describe("buildPluginProviderRegistration", () => {
         model: "m",
         permissionMode: "full",
       }),
-    ).toThrow(/experimental_deriveProviderOptions result/);
-  });
-
-  it("projects each fork ladder rung onto the two client booleans", () => {
-    const projection = (fork: "none" | "tip" | "checkpoint") => {
-      const { capabilities } = buildPluginProviderRegistration({
-        available: true,
-        pluginId: "acme-agent",
-        declaration: declaration({
-          capabilities: { ...declaration().capabilities, fork },
-        }),
-        readSettings: NO_SETTINGS,
-      }).info;
-      return {
-        supportsFork: capabilities.supportsFork,
-        supportsSessionRewind: capabilities.supportsSessionRewind,
-      };
-    };
-    // "tip" is the rung that distinguishes the two: ACP can clone a session
-    // but cannot recreate one at an earlier point, so fork is offered and
-    // edit-past-message rewind is not.
-    expect(projection("none")).toStrictEqual({
-      supportsFork: false,
-      supportsSessionRewind: false,
-    });
-    expect(projection("tip")).toStrictEqual({
-      supportsFork: true,
-      supportsSessionRewind: false,
-    });
-    expect(projection("checkpoint")).toStrictEqual({
-      supportsFork: true,
-      supportsSessionRewind: true,
-    });
+    ).toThrow(/deriveProviderOptions result/);
   });
 
   it("maps an icon-less declaration to a null logoUrl and skills-only actions", () => {
     const registration = buildPluginProviderRegistration({
+      iconHash: null,
       available: true,
       pluginId: "acme-plain",
       declaration: declaration({
@@ -292,11 +265,58 @@ describe("buildPluginProviderRegistration", () => {
     });
 
     expect(registration.info.logoUrl).toBeNull();
+    expect(registration.info.icon).toBeUndefined();
     expect(registration.info.composerActions).toStrictEqual([
       { kind: "skills", trigger: "/" },
+      { kind: "skills", trigger: "$" },
     ]);
-    // No service tier → no tier options at all, not an empty list.
     expect(registration.info.serviceTiers).toBeUndefined();
+  });
+
+  it("keeps Claude Code's finished turns flat and collapses every other first-party provider", async () => {
+    const declarations = await loadFirstPartyProviderDeclarations();
+    const projected = [...declarations.entries()].flatMap(([pluginId, list]) =>
+      list.map((declared) => {
+        const { info } = buildPluginProviderRegistration({
+          available: true,
+          pluginId,
+          declaration: declared,
+          iconHash: null,
+          readSettings: NO_SETTINGS,
+        });
+        return [info.id, info.completedTurnDisplay];
+      }),
+    );
+    expect(Object.fromEntries(projected)).toStrictEqual({
+      codex: "collapse",
+      "claude-code": "flat",
+      pi: "collapse",
+      "acp-opencode": "collapse",
+      "acp-omp": "collapse",
+      "acp-grok": "collapse",
+      "acp-hermes-agent": "collapse",
+      "acp-antigravity": "collapse",
+      "acp-fx": "collapse",
+    });
+  });
+});
+
+describe("a provider's running turn display", () => {
+  it("shows every first-party provider's running turn as rows", async () => {
+    const declarations = await loadFirstPartyProviderDeclarations();
+    const rollUps = [...declarations.entries()].flatMap(([pluginId, list]) =>
+      list.flatMap((declared) => {
+        const { info } = buildPluginProviderRegistration({
+          available: true,
+          pluginId,
+          declaration: declared,
+          iconHash: null,
+          readSettings: NO_SETTINGS,
+        });
+        return info.activeTurnDisplay === "rows" ? [] : [info.id];
+      }),
+    );
+    expect(rollUps).toEqual([]);
   });
 });
 

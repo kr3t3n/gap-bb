@@ -1,4 +1,5 @@
 import type { ThreadEvent } from "@bb/domain";
+import { TEXT_DELTA_FLUSH_MS } from "@bb/provider-bridge-protocol/assembler";
 import type {
   HostDaemonEventBatchResponse,
   HostDaemonEventEnvelope,
@@ -8,11 +9,11 @@ import { normalizeCaughtError, runtimeErrorLogFields } from "./error-utils.js";
 import type { HostDaemonLogger } from "./logger.js";
 import { ServerResponseError } from "./server-client.js";
 
-const DEFAULT_DEBOUNCE_MS = 100;
+const STREAM_TICK_MS = TEXT_DELTA_FLUSH_MS;
+const INITIAL_RETRY_DELAY_MS = 1_000;
+const MAX_RETRY_DELAY_MS = 30_000;
+export const MAX_EVENTS_PER_POST = 500;
 
-// Tripwires for noticing that delivery has stalled and the in-memory queue is
-// growing. These only warn — they never drop, fault, or bound the queue. If
-// they fire in practice, that is the signal to add real backpressure.
 const QUEUE_DEPTH_WARN_THRESHOLD = 512;
 const QUEUE_DEPTH_WARN_MIN_AGE_MS = 5_000;
 const QUEUE_AGE_WARN_THRESHOLD_MS = 30_000;
@@ -30,7 +31,6 @@ export interface EventPostResult {
 export interface CreateEventSinkOptions {
   isSessionOpen: () => boolean;
   logger: Pick<HostDaemonLogger, "debug" | "error" | "warn">;
-  /** Injectable wall clock for queue-age tests. */
   now?: () => number;
   postEvents: (events: HostDaemonEventEnvelope[]) => Promise<EventPostResult>;
 }
@@ -38,7 +38,14 @@ export interface CreateEventSinkOptions {
 export interface EventSink {
   emit(event: EventSinkInput): void;
   flush(): Promise<void>;
+  listUndeliveredThreadIds(): string[];
   dispose(): Promise<void>;
+}
+
+interface QueuedEvent {
+  envelope: HostDaemonEventEnvelope;
+  immediate: boolean;
+  queuedAt: number;
 }
 
 interface RejectedEventSummary {
@@ -89,20 +96,11 @@ function shouldFlushThreadEventImmediately(event: ThreadEvent): boolean {
   return isWaitingForApprovalItemEvent(event);
 }
 
-// True when the server refused these events for what they *are*, so reposting
-// them unchanged can only produce the same refusal: a malformed batch (400) or
-// one carrying an event the store will never accept (409). Both answer with
-// `invalid_request`.
-//
-// The code check is what keeps this narrow. `/session/events` also fails
-// non-retryably with `unauthorized` and `inactive_session` (401), and those say
-// nothing about the events themselves — the daemon must keep them queued for
-// the session it is about to reopen, not discard them.
 function isPermanentPostRejection(error: Error): boolean {
   return (
     error instanceof ServerResponseError &&
     !error.retryable &&
-    error.code === "invalid_request"
+    (error.code === "invalid_request" || error.status === 413)
   );
 }
 
@@ -118,14 +116,19 @@ function summarizeRejectedEvents(
 
 export function createEventSink(options: CreateEventSinkOptions): EventSink {
   const now = options.now ?? (() => Date.now());
-  const queue: HostDaemonEventEnvelope[] = [];
-  let flushTimer: ReturnType<typeof setTimeout> | null = null;
-  let flushPromise: Promise<void> | null = null;
+  const queue: QueuedEvent[] = [];
+  const inFlightByThreadId = new Map<string, number>();
+  const inFlightPosts = new Set<Promise<void>>();
+  let lastPostAt: number | null = null;
+  let lastBatchStartedAt = Number.NEGATIVE_INFINITY;
+  let tickTimer: ReturnType<typeof setTimeout> | null = null;
+  let tickDueAt = Number.POSITIVE_INFINITY;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let failedPosts = 0;
   let disposed = false;
-  // When the queue first became non-empty in the current backed-up episode, or
-  // null while the queue is empty. Used only for the debug tripwire below.
   let backedUpSinceMs: number | null = null;
   let backpressureLogged = false;
+  let retryDelayMs = INITIAL_RETRY_DELAY_MS;
 
   function maybeLogQueuePressure(): void {
     if (backpressureLogged || backedUpSinceMs === null) {
@@ -141,70 +144,116 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       return;
     }
     backpressureLogged = true;
-    // A stalled queue means every thread on this host is silently falling
-    // behind in the UI, so this needs to be visible at the default log level.
     options.logger.warn(
       { queueDepth, queueAgeMs },
       "Daemon event queue is backing up; delivery may be stalled",
     );
   }
 
-  function clearScheduledFlush(): void {
-    if (flushTimer === null) {
-      return;
+  function clearTick(): void {
+    if (tickTimer !== null) {
+      clearTimeout(tickTimer);
+      tickTimer = null;
+      tickDueAt = Number.POSITIVE_INFINITY;
     }
-    clearTimeout(flushTimer);
-    flushTimer = null;
   }
 
-  function scheduleFlush(delayMs: number): void {
-    if (disposed || flushPromise !== null) {
+  function clearRetry(): void {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function logFlushFailure(error: unknown): void {
+    options.logger.error(
+      runtimeErrorLogFields(normalizeCaughtError(error)),
+      "Daemon event delivery failed",
+    );
+  }
+
+  function scheduleTick(immediate: boolean): void {
+    if (disposed || retryTimer !== null || queue.length === 0) {
       return;
     }
-    if (flushTimer !== null) {
-      if (delayMs > 0) {
+    const delayMs = immediate
+      ? 0
+      : Math.max(0, lastBatchStartedAt + STREAM_TICK_MS - now());
+    const dueAt = now() + delayMs;
+    if (tickTimer !== null) {
+      if (tickDueAt <= dueAt) {
         return;
       }
-      clearScheduledFlush();
+      clearTick();
     }
-    flushTimer = setTimeout(() => {
-      flushTimer = null;
-      void flush().catch((error) => {
-        options.logger.error(
-          runtimeErrorLogFields(normalizeCaughtError(error)),
-          "Daemon event delivery failed",
-        );
-      });
+    tickDueAt = dueAt;
+    tickTimer = setTimeout(() => {
+      tickTimer = null;
+      tickDueAt = Number.POSITIVE_INFINITY;
+      startEligibleBatch();
     }, delayMs);
   }
 
-  // Delivers `batch` and reports how many of its leading events no longer need
-  // sending — either the server took them or they were undeliverable by
-  // construction and were dropped. A count below `batch.length` means delivery
-  // stopped early and the remainder must be retried by a later flush.
-  //
-  // The server marks a rejection non-retryable when reposting the identical
-  // payload can only produce the identical rejection (a turn-scoped event whose
-  // turn/started it never saw, for instance, which it answers with 409). Such a
-  // batch must never be retried as-is: the queue is host-wide, so one
-  // undeliverable event at its head would stall every thread on the machine
-  // until the daemon restarted. Bisect instead — the server appends a batch in
-  // a single transaction and rolls the whole thing back when it refuses one
-  // event, so nothing was committed and re-posting the halves cannot duplicate.
-  // That isolates the offending events in O(log n) posts and lets the healthy
-  // ones through.
-  async function deliverBatch(
-    batch: readonly HostDaemonEventEnvelope[],
-  ): Promise<number> {
+  function scheduleRetry(): void {
+    if (disposed || retryTimer !== null || !options.isSessionOpen()) {
+      return;
+    }
+    clearTick();
+    const delayMs = Math.floor(retryDelayMs * (0.5 + Math.random() * 0.5));
+    retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_DELAY_MS);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void flush().catch(logFlushFailure);
+    }, delayMs);
+  }
+
+  function logPostedBatch(
+    batch: readonly QueuedEvent[],
+    postedAt: number,
+  ): void {
+    let textChars = 0;
+    let oldestQueuedAt = postedAt;
+    for (const { envelope, queuedAt } of batch) {
+      oldestQueuedAt = Math.min(oldestQueuedAt, queuedAt);
+      if (
+        envelope.event.type === "item/agentMessage/delta" ||
+        envelope.event.type === "item/reasoning/summaryTextDelta" ||
+        envelope.event.type === "item/reasoning/textDelta" ||
+        envelope.event.type === "item/plan/delta"
+      ) {
+        textChars += envelope.event.delta.length;
+      }
+    }
+    options.logger.debug(
+      {
+        eventBatch: {
+          events: batch.length,
+          textChars,
+          oldestQueuedMs: postedAt - oldestQueuedAt,
+          sincePreviousPostMs:
+            lastPostAt === null ? null : postedAt - lastPostAt,
+          postMs: now() - postedAt,
+          postedAt,
+        },
+      },
+      "Posted daemon event batch",
+    );
+    lastPostAt = postedAt;
+  }
+
+  async function deliverBatch(batch: readonly QueuedEvent[]): Promise<number> {
     let response: EventPostResult;
+    const postedAt = now();
     try {
-      response = await options.postEvents([...batch]);
+      response = await options.postEvents(
+        batch.map((queued) => queued.envelope),
+      );
     } catch (error) {
       const normalized = normalizeCaughtError(error);
       if (!isPermanentPostRejection(normalized)) {
         options.logger.error(
           runtimeErrorLogFields(normalized),
-          "Failed to post daemon events; will retry on the next flush",
+          "Failed to post daemon events; keeping events queued for retry",
         );
         return 0;
       }
@@ -214,8 +263,8 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
         options.logger.error(
           {
             ...runtimeErrorLogFields(normalized),
-            eventType: offending.event.type,
-            threadId: offending.threadId,
+            eventType: offending.envelope.event.type,
+            threadId: offending.envelope.threadId,
           },
           "Dropped a daemon event the server will never accept",
         );
@@ -232,6 +281,7 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       return midpoint + (await deliverBatch(batch.slice(midpoint)));
     }
 
+    logPostedBatch(batch, postedAt);
     if (response.rejectedEvents.length > 0) {
       options.logger.warn(
         {
@@ -243,38 +293,102 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
     return batch.length;
   }
 
-  // Posts queued events while the session is open. Events that cannot be
-  // delivered right now — because the session is closed or the post failed —
-  // stay queued and are retried by the next flush (the next emit, or the
-  // reconnect that reopens the session). The queue lives only in memory, so a
-  // daemon crash drops anything still pending; that is an accepted tradeoff.
-  async function drainQueue(): Promise<void> {
-    while (queue.length > 0 && !disposed && options.isSessionOpen()) {
-      const batch = queue.slice();
-      const delivered = await deliverBatch(batch);
-      queue.splice(0, delivered);
-      if (queue.length === 0) {
-        backedUpSinceMs = null;
-        backpressureLogged = false;
+  function takeEligibleBatch(): QueuedEvent[] {
+    const batch: QueuedEvent[] = [];
+    let kept = 0;
+    for (const queued of queue) {
+      if (
+        batch.length < MAX_EVENTS_PER_POST &&
+        !inFlightByThreadId.has(queued.envelope.threadId)
+      ) {
+        batch.push(queued);
+      } else {
+        queue[kept] = queued;
+        kept += 1;
       }
-      if (delivered < batch.length) {
-        return;
+    }
+    queue.length = kept;
+    return batch;
+  }
+
+  function settleBatch(batch: readonly QueuedEvent[], delivered: number): void {
+    for (const queued of batch) {
+      const remaining =
+        (inFlightByThreadId.get(queued.envelope.threadId) ?? 1) - 1;
+      if (remaining === 0) {
+        inFlightByThreadId.delete(queued.envelope.threadId);
+      } else {
+        inFlightByThreadId.set(queued.envelope.threadId, remaining);
       }
+    }
+    if (delivered < batch.length) {
+      failedPosts += 1;
+      if (!disposed) {
+        queue.unshift(...batch.slice(delivered));
+      }
+      return;
+    }
+    if (queue.length === 0 && inFlightByThreadId.size === 0) {
+      backedUpSinceMs = null;
+      backpressureLogged = false;
+      retryDelayMs = INITIAL_RETRY_DELAY_MS;
     }
   }
 
-  async function flush(): Promise<void> {
-    clearScheduledFlush();
-    if (flushPromise !== null) {
-      await flushPromise;
+  function startEligibleBatch(): void {
+    if (disposed || !options.isSessionOpen()) {
       return;
     }
+    const batch = takeEligibleBatch();
+    if (batch.length === 0) {
+      return;
+    }
+    lastBatchStartedAt = now();
+    for (const queued of batch) {
+      inFlightByThreadId.set(
+        queued.envelope.threadId,
+        (inFlightByThreadId.get(queued.envelope.threadId) ?? 0) + 1,
+      );
+    }
+    const failuresBefore = failedPosts;
+    const post: Promise<void> = deliverBatch(batch)
+      .catch((error: unknown) => {
+        logFlushFailure(error);
+        return 0;
+      })
+      .then((delivered) => {
+        settleBatch(batch, delivered);
+      })
+      .finally(() => {
+        inFlightPosts.delete(post);
+        if (failedPosts !== failuresBefore) {
+          scheduleRetry();
+        } else {
+          scheduleTick(
+            queue.some(
+              (queued) =>
+                queued.immediate &&
+                !inFlightByThreadId.has(queued.envelope.threadId),
+            ),
+          );
+        }
+      });
+    inFlightPosts.add(post);
+  }
 
-    flushPromise = drainQueue();
-    try {
-      await flushPromise;
-    } finally {
-      flushPromise = null;
+  async function flush(): Promise<void> {
+    clearTick();
+    clearRetry();
+    for (;;) {
+      const failuresBefore = failedPosts;
+      startEligibleBatch();
+      if (inFlightPosts.size === 0) {
+        return;
+      }
+      await Promise.all(inFlightPosts);
+      if (failedPosts !== failuresBefore) {
+        return;
+      }
     }
   }
 
@@ -286,22 +400,29 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       if (backedUpSinceMs === null) {
         backedUpSinceMs = now();
       }
+      const immediate = shouldFlushThreadEventImmediately(input.event);
       queue.push({
-        threadId: input.threadId,
-        event: input.event,
+        envelope: { threadId: input.threadId, event: input.event },
+        immediate,
+        queuedAt: now(),
       });
       maybeLogQueuePressure();
-      scheduleFlush(
-        shouldFlushThreadEventImmediately(input.event) ? 0 : DEFAULT_DEBOUNCE_MS,
-      );
+      scheduleTick(immediate);
     },
     flush,
+    listUndeliveredThreadIds(): string[] {
+      return [
+        ...new Set([
+          ...inFlightByThreadId.keys(),
+          ...queue.map((queued) => queued.envelope.threadId),
+        ]),
+      ];
+    },
     async dispose(): Promise<void> {
       disposed = true;
-      clearScheduledFlush();
-      if (flushPromise !== null) {
-        await flushPromise.catch(() => undefined);
-      }
+      clearTick();
+      clearRetry();
+      await Promise.all(inFlightPosts);
       queue.length = 0;
     },
   };

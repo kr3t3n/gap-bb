@@ -1,12 +1,13 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import type { PromptTextMention } from "@bb/domain";
 import type { PromptDraftAttachment, PromptDraftState } from "@bb/client-core";
 import {
-  appendQuoteAndAttachmentsToDraft,
   arePromptDraftStatesEqual,
   emptyPromptDraftState,
   isPromptDraftEmpty,
+  mergeUnsentPromptDraft,
   parsePromptDraftStorage,
+  promptDraftToInput,
   serializePromptDraftStorage,
 } from "@bb/client-core";
 
@@ -17,9 +18,8 @@ const PROMPT_DRAFT_PERSIST_DEBOUNCE_MS = 250;
 export type PromptDraftScope =
   | { kind: "automation-edit"; automationId: string }
   | { kind: "new-thread" }
-  // A plugin-rendered new-thread composer. `key` keeps its draft out of the
-  // root composer's, and lets one plugin run several independent composers.
   | { kind: "plugin-new-thread"; key: string }
+  | { kind: "plugin-follow-up"; key: string }
   | { kind: "thread"; projectId: string; threadId: string };
 
 interface PromptDraftCacheEntry {
@@ -53,8 +53,11 @@ function readPromptDraft(storageKey: string | null): PromptDraftState {
     return promptDraftCache.get(storageKey)?.draft ?? EMPTY_PROMPT_DRAFT;
   }
 
-  const rawValue = window.localStorage.getItem(storageKey);
   const cachedEntry = promptDraftCache.get(storageKey);
+  const rawValue = readStoredPromptDraftValue(
+    storageKey,
+    cachedEntry?.rawValue,
+  );
   if (cachedEntry && cachedEntry.rawValue === rawValue) {
     return cachedEntry.draft;
   }
@@ -84,48 +87,43 @@ function clearPromptDraftPersistTimer(storageKey: string): void {
   promptDraftPersistTimers.delete(storageKey);
 }
 
-function persistPromptDraftCache(storageKey: string): void {
-  if (typeof window === "undefined") return;
+function persistPromptDraftCache(storageKey: string): boolean {
+  if (typeof window === "undefined") return false;
 
   clearPromptDraftPersistTimer(storageKey);
-  pendingPromptDraftStorageKeys.delete(storageKey);
-
   const cachedEntry = promptDraftCache.get(storageKey);
-  if (!cachedEntry) {
-    window.localStorage.removeItem(storageKey);
-    return;
-  }
-
-  // Serialization happens here, at persist time, not on every write: a write
-  // per keystroke with a large draft (e.g. a pasted 1 MB minified bundle)
-  // would otherwise JSON.stringify the full text on each character typed.
-  const serialized = serializePromptDraftStorage(cachedEntry.draft);
-  cachedEntry.rawValue = serialized;
-  if (serialized === null) {
-    window.localStorage.removeItem(storageKey);
-    return;
-  }
-
+  const serialized = serializePromptDraftStorage(
+    cachedEntry?.draft ?? EMPTY_PROMPT_DRAFT,
+  );
   try {
-    window.localStorage.setItem(storageKey, serialized);
+    if (serialized === null) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      window.localStorage.setItem(storageKey, serialized);
+    }
+    if (cachedEntry) cachedEntry.rawValue = serialized;
+    pendingPromptDraftStorageKeys.delete(storageKey);
+    return true;
   } catch (error) {
-    // Quota exceeded (a multi-megabyte paste) or storage disabled. Keep the
-    // in-memory draft authoritative: point rawValue at what storage actually
-    // holds so readPromptDraft keeps returning the cached draft instead of
-    // re-parsing the stale stored value and silently reverting the composer.
-    cachedEntry.rawValue = readStoredPromptDraftValue(storageKey);
+    pendingPromptDraftStorageKeys.add(storageKey);
+    if (cachedEntry)
+      cachedEntry.rawValue = readStoredPromptDraftValue(storageKey);
     console.warn(
       `[prompt-draft] could not persist draft for ${storageKey}; keeping it in memory only`,
       error,
     );
+    return false;
   }
 }
 
-function readStoredPromptDraftValue(storageKey: string): string | null {
+function readStoredPromptDraftValue(
+  storageKey: string,
+  fallback: string | null = null,
+): string | null {
   try {
     return window.localStorage.getItem(storageKey);
   } catch {
-    return null;
+    return fallback;
   }
 }
 
@@ -140,10 +138,12 @@ function schedulePromptDraftPersist(storageKey: string): void {
   promptDraftPersistTimers.set(storageKey, timerId);
 }
 
-function flushPendingPromptDraftPersists(): void {
+export function flushPendingPromptDraftPersists(): boolean {
+  let persisted = true;
   for (const storageKey of Array.from(pendingPromptDraftStorageKeys)) {
-    persistPromptDraftCache(storageKey);
+    if (!persistPromptDraftCache(storageKey)) persisted = false;
   }
+  return persisted;
 }
 
 function ensurePromptDraftStorageObserver(): void {
@@ -154,7 +154,6 @@ function ensurePromptDraftStorageObserver(): void {
   promptDraftStorageObserverInitialized = true;
   window.addEventListener("storage", (event) => {
     if (!event.key) return;
-    // While a local deferred write is pending, ignore stale cross-tab storage for this key so it cannot clobber the in-progress draft.
     if (pendingPromptDraftStorageKeys.has(event.key)) return;
     promptDraftCache.delete(event.key);
     emitPromptDraftChange(event.key);
@@ -202,11 +201,6 @@ function writePromptDraft(
 ): void {
   if (!storageKey || typeof window === "undefined") return;
 
-  // Keep all prompt composer mounts in sync, including late async completions from
-  // a previously unmounted thread view. `rawValue` stays unset until
-  // persistPromptDraftCache serializes the draft; while a write is pending the
-  // cached draft object is authoritative (readPromptDraft short-circuits on
-  // pendingPromptDraftStorageKeys), so no reader observes the placeholder.
   promptDraftCache.set(storageKey, {
     rawValue: null,
     draft: isPromptDraftEmpty(value) ? EMPTY_PROMPT_DRAFT : value,
@@ -219,7 +213,7 @@ function writePromptDraft(
   emitPromptDraftChange(storageKey);
 }
 
-function restorePromptDraftIfEmpty(
+function seedPromptDraftIfEmpty(
   storageKey: string | null,
   value: PromptDraftState,
 ): boolean {
@@ -239,26 +233,6 @@ function restorePromptDraftIfEmpty(
   return true;
 }
 
-function addQuoteToPromptDraft(
-  storageKey: string,
-  text: string,
-  attachments: readonly PromptDraftAttachment[] = [],
-): void {
-  const currentDraft = readPromptDraft(storageKey);
-  const nextDraft = appendQuoteAndAttachmentsToDraft(
-    currentDraft,
-    text,
-    attachments,
-  );
-  // Whitespace-only text with no new attachments is a no-op; skip the write
-  // so an empty selection can't mark an otherwise-empty draft dirty.
-  if (nextDraft === currentDraft) {
-    return;
-  }
-
-  writePromptDraft(storageKey, nextDraft);
-}
-
 function getPromptDraftStorageKey(scope: PromptDraftScope): string {
   if (scope.kind === "automation-edit") {
     const normalizedAutomationId = normalizeStorageSegment(scope.automationId);
@@ -271,73 +245,83 @@ function getPromptDraftStorageKey(scope: PromptDraftScope): string {
     const normalizedKey = normalizeStorageSegment(scope.key);
     return `${PROMPT_DRAFT_STORAGE_PREFIX}-plugin-draft-${normalizedKey}-${PROMPT_DRAFT_STORAGE_VERSION}`;
   }
+  if (scope.kind === "plugin-follow-up") {
+    const normalizedKey = normalizeStorageSegment(scope.key);
+    return `${PROMPT_DRAFT_STORAGE_PREFIX}-plugin-follow-up-${normalizedKey}-${PROMPT_DRAFT_STORAGE_VERSION}`;
+  }
   const normalizedProjectId = normalizeStorageSegment(scope.projectId);
   const normalizedThreadId = normalizeStorageSegment(scope.threadId);
   return `${PROMPT_DRAFT_STORAGE_PREFIX}-${normalizedProjectId}-${normalizedThreadId}-${PROMPT_DRAFT_STORAGE_VERSION}`;
 }
 
-/**
- * Imperative access to a scope's stored draft without subscribing to it.
- *
- * For components that only need to read or replace the draft at event time
- * (e.g. the browse hero seeding the composer, or a thread view's "Add to
- * chat" quote action): `usePromptDraftStorage` is a `useSyncExternalStore`
- * subscription, so it re-renders its caller on every keystroke a mounted
- * composer writes — pure waste when the caller never renders the draft, and
- * actively harmful when the caller is a large tree like the thread timeline.
- */
-export function getPromptDraftAccessor(scope: PromptDraftScope): {
+export function insertDraftAttachment(
+  draft: PromptDraftState,
+  attachment: PromptDraftAttachment,
+  followingPaths?: readonly string[],
+): PromptDraftState {
+  if (draft.attachments.some((item) => item.path === attachment.path))
+    return draft;
+  const attachments = [...draft.attachments];
+  const index = attachments.findIndex((item) =>
+    followingPaths?.includes(item.path),
+  );
+  attachments.splice(index < 0 ? attachments.length : index, 0, attachment);
+  return { ...draft, attachments };
+}
+
+export interface PromptDraftController {
   storageKey: string;
   getCurrent: () => PromptDraftState;
   subscribe: (listener: () => void) => () => void;
   setDraft: (draft: PromptDraftState) => void;
-  addQuote: (
-    text: string,
-    attachments?: readonly PromptDraftAttachment[],
+  setTextAndMentions: (
+    nextText: string,
+    nextMentions: PromptTextMention[],
   ) => void;
-} {
-  const storageKey = getPromptDraftStorageKey(scope);
+  setAttachments: (attachments: PromptDraftAttachment[]) => void;
+  addAttachment: (
+    attachment: PromptDraftAttachment,
+    followingPaths?: readonly string[],
+  ) => void;
+  updateAttachments: (
+    update: (attachments: PromptDraftAttachment[]) => PromptDraftAttachment[],
+  ) => void;
+  clear: () => void;
+  clearIfCurrentMatches: (expectedDraft: PromptDraftState) => boolean;
+  seedIfEmpty: (nextDraft: PromptDraftState) => void;
+  restoreUnsent: (unsentDraft: PromptDraftState) => void;
+}
+
+type PromptDraftSendTarget = Pick<
+  PromptDraftController,
+  "clearIfCurrentMatches" | "restoreUnsent"
+>;
+
+export async function sendPromptDraft<Result>(
+  target: PromptDraftSendTarget,
+  submittedDraft: PromptDraftState,
+  send: () => Promise<Result>,
+): Promise<Result> {
+  const cleared = target.clearIfCurrentMatches(submittedDraft);
+  try {
+    return await send();
+  } catch (error) {
+    if (cleared) {
+      target.restoreUnsent(submittedDraft);
+    }
+    throw error;
+  }
+}
+
+function createPromptDraftController(
+  storageKey: string,
+): PromptDraftController {
   return {
     storageKey,
     getCurrent: () => readPromptDraft(storageKey),
     subscribe: (listener) => subscribePromptDraft(storageKey, listener),
     setDraft: (draft) => writePromptDraft(storageKey, draft),
-    addQuote: (text, attachments) =>
-      addQuoteToPromptDraft(storageKey, text, attachments),
-  };
-}
-
-export function usePromptDraftStorage(scope: PromptDraftScope) {
-  const storageKey = getPromptDraftStorageKey(scope);
-  const draft = useSyncExternalStore(
-    useCallback(
-      (listener) => subscribePromptDraft(storageKey, listener),
-      [storageKey],
-    ),
-    useCallback(() => readPromptDraft(storageKey), [storageKey]),
-    () => EMPTY_PROMPT_DRAFT,
-  );
-
-  const setDraftAndPersist = useCallback(
-    (nextDraft: PromptDraftState) => {
-      writePromptDraft(storageKey, nextDraft);
-    },
-    [storageKey],
-  );
-
-  const getCurrent = useCallback((): PromptDraftState => {
-    return readPromptDraft(storageKey);
-  }, [storageKey]);
-
-  // Stable per storage key, so a plugin composer host built over this draft
-  // can expose the store subscription without re-creating the host per write.
-  const subscribe = useCallback(
-    (listener: () => void) => subscribePromptDraft(storageKey, listener),
-    [storageKey],
-  );
-
-  const setTextAndMentions = useCallback(
-    (nextText: string, nextMentions: PromptTextMention[]) => {
+    setTextAndMentions: (nextText, nextMentions) => {
       writePromptDraft(
         storageKey,
         {
@@ -348,120 +332,100 @@ export function usePromptDraftStorage(scope: PromptDraftScope) {
         { persist: "deferred" },
       );
     },
-    [storageKey],
-  );
-
-  const addAttachment = useCallback(
-    (attachment: PromptDraftAttachment) => {
-      const currentDraft = readPromptDraft(storageKey);
-      const alreadyExists = currentDraft.attachments.some(
-        (existingAttachment) => existingAttachment.path === attachment.path,
-      );
-      if (alreadyExists) return;
-
+    setAttachments: (attachments) => {
       writePromptDraft(storageKey, {
-        ...currentDraft,
-        attachments: [...currentDraft.attachments, attachment],
+        ...readPromptDraft(storageKey),
+        attachments,
       });
     },
-    [storageKey],
-  );
-
-  const removeAttachment = useCallback(
-    (path: string) => {
+    addAttachment: (attachment, followingPaths) => {
       const currentDraft = readPromptDraft(storageKey);
-      const nextAttachments = currentDraft.attachments.filter(
-        (attachment) => attachment.path !== path,
+      const next = insertDraftAttachment(
+        currentDraft,
+        attachment,
+        followingPaths,
       );
-      if (nextAttachments.length === currentDraft.attachments.length) {
-        return;
-      }
-
+      if (next !== currentDraft) writePromptDraft(storageKey, next);
+    },
+    updateAttachments: (update) => {
+      const currentDraft = readPromptDraft(storageKey);
       writePromptDraft(storageKey, {
         ...currentDraft,
-        attachments: nextAttachments,
+        attachments: update(currentDraft.attachments),
       });
     },
-    [storageKey],
-  );
-
-  const addQuote = useCallback(
-    (text: string, attachments?: readonly PromptDraftAttachment[]) =>
-      addQuoteToPromptDraft(storageKey, text, attachments),
-    [storageKey],
-  );
-
-  const clear = useCallback(() => {
-    setDraftAndPersist(EMPTY_PROMPT_DRAFT);
-  }, [setDraftAndPersist]);
-
-  const clearIfCurrentMatches = useCallback(
-    (expectedDraft: PromptDraftState): boolean => {
+    clear: () => writePromptDraft(storageKey, EMPTY_PROMPT_DRAFT),
+    clearIfCurrentMatches: (expectedDraft) => {
       if (
         !arePromptDraftStatesEqual(readPromptDraft(storageKey), expectedDraft)
       ) {
         return false;
       }
 
-      setDraftAndPersist(EMPTY_PROMPT_DRAFT);
+      writePromptDraft(storageKey, EMPTY_PROMPT_DRAFT);
       return true;
     },
-    [setDraftAndPersist, storageKey],
-  );
-
-  const setAttachments = useCallback(
-    (attachments: PromptDraftAttachment[]) => {
-      writePromptDraft(storageKey, {
-        ...readPromptDraft(storageKey),
-        attachments,
-      });
+    seedIfEmpty: (nextDraft) => {
+      seedPromptDraftIfEmpty(storageKey, nextDraft);
     },
-    [storageKey],
-  );
-
-  const restoreIfEmpty = useCallback(
-    (nextDraft: PromptDraftState) => {
-      restorePromptDraftIfEmpty(storageKey, nextDraft);
+    restoreUnsent: (unsentDraft) => {
+      writePromptDraft(
+        storageKey,
+        mergeUnsentPromptDraft(unsentDraft, readPromptDraft(storageKey)),
+      );
     },
-    [storageKey],
+  };
+}
+
+export function getPromptDraftAccessor(
+  scope: PromptDraftScope,
+): PromptDraftController {
+  return createPromptDraftController(getPromptDraftStorageKey(scope));
+}
+
+export function usePromptDraftController(
+  scope: PromptDraftScope,
+): PromptDraftController {
+  const storageKey = getPromptDraftStorageKey(scope);
+  return useMemo(() => createPromptDraftController(storageKey), [storageKey]);
+}
+
+type PromptDraftSource = Pick<
+  PromptDraftController,
+  "getCurrent" | "subscribe"
+>;
+
+export function usePromptDraftSnapshot(
+  source: PromptDraftSource,
+): PromptDraftState {
+  return useSyncExternalStore(
+    source.subscribe,
+    source.getCurrent,
+    () => EMPTY_PROMPT_DRAFT,
   );
+}
+
+export function usePromptDraftInputEmpty(source: PromptDraftSource): boolean {
+  return useSyncExternalStore(
+    source.subscribe,
+    () => promptDraftToInput(source.getCurrent()).length === 0,
+    () => true,
+  );
+}
+
+export function usePromptDraftStorage(scope: PromptDraftScope) {
+  const controller = usePromptDraftController(scope);
+  const draft = usePromptDraftSnapshot(controller);
 
   return useMemo(
     () => ({
-      storageKey,
-      getCurrent,
-      subscribe,
+      ...controller,
       value: draft.text,
       text: draft.text,
       mentions: draft.mentions,
       attachments: draft.attachments,
-      setDraft: setDraftAndPersist,
-      setTextAndMentions,
-      setAttachments,
-      addAttachment,
-      removeAttachment,
-      addQuote,
-      clear,
-      clearIfCurrentMatches,
-      restoreIfEmpty,
     }),
-    [
-      addAttachment,
-      addQuote,
-      clear,
-      clearIfCurrentMatches,
-      draft.attachments,
-      draft.mentions,
-      draft.text,
-      getCurrent,
-      removeAttachment,
-      restoreIfEmpty,
-      setAttachments,
-      setDraftAndPersist,
-      setTextAndMentions,
-      storageKey,
-      subscribe,
-    ],
+    [controller, draft.attachments, draft.mentions, draft.text],
   );
 }
 
@@ -499,14 +463,6 @@ function readPromptDraftPresenceBit(storageKey: string): "0" | "1" {
   return isPromptDraftEmpty(readPromptDraft(storageKey)) ? "0" : "1";
 }
 
-/**
- * Presence bit-string store for one subscription set. `getSnapshot` runs on
- * every render of the subscribing component (the sidebar), and a change to
- * one draft notifies once per keystroke; reading localStorage for every
- * sidebar thread on each of those was N `getItem` calls per keystroke and per
- * sidebar render. The store caches the joined bits, re-reads only the key
- * that changed, and stays silent when that key's presence did not flip.
- */
 function createPromptDraftPresenceStore(
   subscriptions: readonly PromptDraftThreadSubscription[],
 ): {
@@ -525,9 +481,6 @@ function createPromptDraftPresenceStore(
   return {
     getSnapshot: () => snapshot ?? refresh(),
     subscribe: (listener) => {
-      // A draft may have flipped between the render that computed `snapshot`
-      // and this subscription; drop the cache so the post-subscribe
-      // `getSnapshot` re-reads instead of returning the stale string.
       snapshot = null;
       bits = null;
       const unsubscribe = subscriptions.map(({ storageKey }, index) =>
@@ -552,16 +505,10 @@ function createPromptDraftPresenceStore(
   };
 }
 
-/**
- * Subscribes to draft presence for a collection of threads without mounting a
- * hook per row. The primitive bit-string snapshot stays referentially stable
- * for `useSyncExternalStore`; the returned set changes only when draft presence
- * changes or the supplied thread collection changes.
- */
 export function usePromptDraftInputThreadIds(
   threads: readonly PromptDraftThreadRef[],
 ): ReadonlySet<string> {
-  const subscriptions = useMemo<PromptDraftThreadSubscription[]>(() => {
+  const nextSubscriptions = useMemo<PromptDraftThreadSubscription[]>(() => {
     const seenStorageKeys = new Set<string>();
     const next: PromptDraftThreadSubscription[] = [];
     for (const thread of threads) {
@@ -577,6 +524,17 @@ export function usePromptDraftInputThreadIds(
     }
     return next;
   }, [threads]);
+  const [subscriptions, setSubscriptions] = useState(nextSubscriptions);
+  if (
+    subscriptions.length !== nextSubscriptions.length ||
+    subscriptions.some(
+      (subscription, index) =>
+        subscription.storageKey !== nextSubscriptions[index]?.storageKey ||
+        subscription.threadId !== nextSubscriptions[index]?.threadId,
+    )
+  ) {
+    setSubscriptions(nextSubscriptions);
+  }
 
   const presenceStore = useMemo(
     () => createPromptDraftPresenceStore(subscriptions),

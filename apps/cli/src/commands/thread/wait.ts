@@ -1,18 +1,18 @@
+import { outputJson } from "../../command-result.js";
 import { Command } from "commander";
 import { threadStatusSchema, threadStatusValues } from "@bb/domain";
 import {
-  DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS,
   type ThreadWaitTarget,
   ThreadWaitTimeoutError,
   ThreadWaitUnreachableError,
 } from "@bb/sdk";
 import { action, CliExitError } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
-import { outputJson, requireThreadId } from "../helpers.js";
+import { durationHelp } from "../../duration.js";
+import { requireThreadId } from "../helpers.js";
 import {
   DEFAULT_THREAD_WAIT_TIMEOUT_SECONDS,
-  parseThreadWaitPollIntervalMs,
-  parseThreadWaitTimeoutSeconds,
+  parseThreadWaitTimeoutMs,
   THREAD_WAIT_EXIT_CODE_INVALID_REQUEST,
   THREAD_WAIT_EXIT_CODE_TIMEOUT,
   THREAD_WAIT_EXIT_CODE_UNREACHABLE,
@@ -22,7 +22,6 @@ interface ThreadWaitCommandOptions {
   status?: string;
   event?: string;
   timeout?: string;
-  pollInterval?: string;
   json?: boolean;
 }
 
@@ -41,12 +40,8 @@ export function registerWaitCommand(
       "Wait until the thread log includes this event type",
     )
     .option(
-      "--timeout <seconds>",
-      `Timeout in seconds (default: ${DEFAULT_THREAD_WAIT_TIMEOUT_SECONDS})`,
-    )
-    .option(
-      "--poll-interval <ms>",
-      `Polling interval in milliseconds (default: ${DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS})`,
+      "--timeout <duration>",
+      `Timeout as ${durationHelp("s")} (default: ${DEFAULT_THREAD_WAIT_TIMEOUT_SECONDS}s)`,
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
@@ -54,12 +49,10 @@ export function registerWaitCommand(
         const sdk = createCliBbSdk(getUrl());
         const threadId = requireThreadId(id);
         const target = parseThreadWaitTarget(opts);
-        const timeoutSeconds = parseThreadWaitTimeoutSeconds(opts.timeout);
-        const pollIntervalMs = parseThreadWaitPollIntervalMs(opts.pollInterval);
+        const timeoutMs = parseThreadWaitTimeoutMs(opts.timeout);
         const waitArgs = {
           threadId,
-          timeoutMs: timeoutSeconds * 1000,
-          pollIntervalMs,
+          timeoutMs,
           ...(target.kind === "status"
             ? { status: target.status }
             : { event: target.eventType }),

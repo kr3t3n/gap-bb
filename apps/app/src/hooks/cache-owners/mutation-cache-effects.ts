@@ -13,8 +13,11 @@ import {
   threadStoragePathsForThreadQueryKeyPrefix,
   threadTimelineQueryKeyPrefix,
   threadTimelineTurnSummaryDetailsQueryKeyPrefix,
+  threadPendingInteractionsQueryKey,
 } from "../queries/query-keys";
 import { threadDefaultExecutionOptionsQueryKey } from "../queries/thread-default-execution-options-query";
+import type { PendingInteraction } from "@bb/domain";
+import type { ThreadPendingInteractionsResponse } from "@bb/server-contract";
 import type {
   ProjectArg,
   QueryClientArg,
@@ -32,16 +35,16 @@ import {
   getThreadQueueContentInvalidationQueryKeys,
   getThreadTimelineInvalidationQueryKeys,
 } from "./cache-invalidation-groups";
+import { forgetThreadOpenCache } from "./thread-open-cache-owner";
 
 interface ProjectSourceInvalidationArg extends QueryClientArg {
   projectId: string | undefined;
 }
 
-/** Host rename/remove: refresh the live host list ahead of the realtime echo. */
 export function invalidateHostListQueries({
   queryClient,
 }: QueryClientArg): void {
-  queryClient.invalidateQueries({ queryKey: hostsQueryKey() });
+  void queryClient.invalidateQueries({ queryKey: hostsQueryKey() });
 }
 
 export function invalidateProjectListQueries({
@@ -58,17 +61,17 @@ export function invalidateProjectUpdateQueries({
   queryClient,
 }: ProjectArg): void {
   invalidateProjectListQueries({ queryClient });
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: projectPathsQueryKeyPrefix(projectId),
   });
-  queryClient.invalidateQueries({ queryKey: threadsQueryKey() });
+  void queryClient.invalidateQueries({ queryKey: threadsQueryKey() });
 }
 
 export function invalidateProjectDeleteQueries({
   queryClient,
 }: QueryClientArg): void {
   invalidateProjectListQueries({ queryClient });
-  queryClient.invalidateQueries({ queryKey: threadsQueryKey() });
+  void queryClient.invalidateQueries({ queryKey: threadsQueryKey() });
 }
 
 export function invalidateProjectSourceQueries({
@@ -181,27 +184,16 @@ export function invalidateThreadQueuedMessageSendQueries({
   });
 }
 
-/**
- * After a send is accepted the sender already holds the new prompt-history
- * entry (prepended locally) and the composer keeps the execution options it
- * just sent, so neither needs a network round-trip. Default execution options
- * are marked stale for the next mount only: consumers read them as initial
- * values, and a live refetch would only race the realtime turn events.
- */
 export function markThreadAcceptedMessageQueriesStale({
   queryClient,
   threadId,
 }: ThreadArg): void {
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: threadDefaultExecutionOptionsQueryKey(threadId),
     refetchType: "none",
   });
 }
 
-/**
- * Same as {@link markThreadAcceptedMessageQueriesStale}, plus the refetches
- * that realtime `events-appended`/`status-changed` would otherwise deliver.
- */
 export function invalidateThreadAcceptedMessageQueriesWithoutRealtime({
   queryClient,
   threadId,
@@ -220,17 +212,11 @@ export function invalidateThreadAcceptedMessageQueriesWithoutRealtime({
   });
 }
 
-/**
- * A queued send only inserts a queue row; the thread record itself is not
- * written, and while realtime is connected the server's `queue-changed`
- * notification refreshes prompt history, so only the queue list itself is
- * refetched here.
- */
 export function invalidateThreadQueuedMessageListQuery({
   queryClient,
   threadId,
 }: ThreadArg): void {
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: threadQueuedMessagesQueryKey(threadId),
   });
 }
@@ -243,30 +229,15 @@ export function invalidateThreadHistoryRewriteQueries({
     queryClient,
     threadId,
   });
-  queryClient.invalidateQueries({ queryKey: threadSearchQueryKeyPrefix() });
+  void queryClient.invalidateQueries({
+    queryKey: threadSearchQueryKeyPrefix(),
+  });
   invalidateQueryKeys({
     queryClient,
     queryKeys: [
-      // A rewrite can drop or reorder prompts, which no local prepend covers.
       ...getThreadPromptHistoryInvalidationQueryKeys({ threadId }),
       ...getProjectPromptHistoryInvalidationQueryKeys({
         projectId: undefined,
-      }),
-    ],
-  });
-}
-
-export function invalidateThreadStopQueries({
-  queryClient,
-  threadId,
-}: ThreadArg): void {
-  invalidateQueryKeys({
-    queryClient,
-    queryKeys: [
-      ...getThreadDetailInvalidationQueryKeys({ threadId }),
-      ...getThreadListInvalidationQueryKeys({
-        projectId: undefined,
-        queryClient,
       }),
     ],
   });
@@ -287,6 +258,23 @@ export function invalidateThreadBannerQueries({
       }),
     ],
   });
+}
+
+export function applyResolvedThreadPendingInteraction({
+  interaction,
+  queryClient,
+}: QueryClientArg & { interaction: PendingInteraction }): void {
+  queryClient.setQueryData<ThreadPendingInteractionsResponse>(
+    threadPendingInteractionsQueryKey(interaction.threadId),
+    (current) =>
+      current?.flatMap((entry) => {
+        if (entry.id !== interaction.id) return [entry];
+        return interaction.status === "pending" ||
+          interaction.status === "resolving"
+          ? [interaction]
+          : [];
+      }),
+  );
 }
 
 export function invalidateThreadPendingInteractionResolutionQueries({
@@ -311,6 +299,7 @@ export function removeThreadScopedQueries({
   queryClient,
   threadId,
 }: ThreadArg): void {
+  forgetThreadOpenCache(queryClient, threadId);
   queryClient.removeQueries({ queryKey: threadQueryKey(threadId) });
   queryClient.removeQueries({
     queryKey: threadTimelineQueryKeyPrefix(threadId),

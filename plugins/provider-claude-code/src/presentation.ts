@@ -1,73 +1,25 @@
-/**
- * Declarative presentation for every item the claude-code bridge opens or
- * closes (grammar v3, docs/provider-plugin-api.md §3).
- *
- * This module is where Claude Code's tool-name knowledge lives: which
- * built-in is a shell command, a file read, a search, a file edit, a
- * sub-agent, a plan update, a low-value housekeeping call, and how each reads
- * as a timeline row (label while pending, label once settled, a host glyph,
- * an optional headline, and whether clients may collapse the row). Core keeps
- * no table of Claude tool names; the persisted event carries this snapshot,
- * so a row renders the same way after the plugin is upgraded or removed.
- *
- * Icons are host glyph names from the shared icon registry
- * (`@bb/shared-ui/icon`); the persisted form is glyph-only by design.
- */
-import type { DeltaPresentation } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  type DeltaPresentation,
+  experimental_presentationDetail as presentationDetail,
+  experimental_presentationFileName as presentationFileName,
+  experimental_presentationTitle as presentationTitle,
+  experimental_toolPresentation as toolPresentation,
+  experimental_withTitle as withTitle,
+} from "@get-bb/plugin-sdk/provider-bridge";
 
-/** Row headlines stay one line and short; the item carries the full text. */
-const TITLE_MAX_LENGTH = 160;
+const SANDBOX_ESCAPED_BADGE = {
+  glyph: "SquareUnlock02",
+  label: "Outside of sandbox",
+  hint: "Outside of sandbox",
+  tone: "destructive",
+} as const;
 
-/** Row details are capped by the persisted presentation schema. */
-const DETAIL_MAX_LENGTH = 280;
-
-export function presentationTitle(text: string): string | undefined {
-  const firstLine = text.trim().split("\n", 1)[0]?.trim() ?? "";
-  if (firstLine.length === 0) {
-    return undefined;
-  }
-  return firstLine.length > TITLE_MAX_LENGTH
-    ? `${firstLine.slice(0, TITLE_MAX_LENGTH - 1)}…`
-    : firstLine;
-}
-
-export function presentationDetail(text: string): string {
-  return text.length > DETAIL_MAX_LENGTH
-    ? `${text.slice(0, DETAIL_MAX_LENGTH - 1)}…`
-    : text;
-}
-
-function withTitle(
-  presentation: DeltaPresentation,
-  title: string | undefined,
-): DeltaPresentation {
-  return title === undefined ? presentation : { ...presentation, title };
-}
-
-function fileName(path: string): string {
-  const segments = path.split("/").filter((segment) => segment.length > 0);
-  return segments[segments.length - 1] ?? path;
-}
-
-// ---------------------------------------------------------------------------
-// Core-kind items
-// ---------------------------------------------------------------------------
-
-export const COMPACTION_PRESENTATION: DeltaPresentation = {
-  label: { pending: "Compacting context", completed: "Compacted context" },
-  icon: { glyph: "Archive" },
-};
-
-/**
- * A `Bash` call. A backgrounded command's item settles when Claude
- * acknowledges the launch, so its settled label says so; the running work is
- * the `local_bash` background task that follows.
- */
 export function commandPresentation(args: {
   command: string;
   background: boolean;
+  sandboxEscaped: boolean;
 }): DeltaPresentation {
-  return withTitle(
+  const presentation = withTitle(
     {
       label: args.background
         ? {
@@ -79,35 +31,9 @@ export function commandPresentation(args: {
     },
     presentationTitle(args.command),
   );
-}
-
-export function fileReadPresentation(path: string): DeltaPresentation {
-  return withTitle(
-    {
-      label: { pending: "Reading file", completed: "Read file" },
-      icon: { glyph: "FileText" },
-    },
-    presentationTitle(fileName(path)),
-  );
-}
-
-/** `Grep` searches file contents; `Glob` matches file names. */
-export function searchPresentation(args: {
-  mode: "content" | "path";
-  query: string;
-}): DeltaPresentation {
-  return withTitle(
-    args.mode === "content"
-      ? {
-          label: { pending: "Searching files", completed: "Searched files" },
-          icon: { glyph: "Search" },
-        }
-      : {
-          label: { pending: "Finding files", completed: "Found files" },
-          icon: { glyph: "FolderOpen" },
-        },
-    presentationTitle(args.query),
-  );
+  return args.sandboxEscaped
+    ? { ...presentation, badge: SANDBOX_ESCAPED_BADGE }
+    : presentation;
 }
 
 export type ClaudeFileChangeVerb = "edit" | "write" | "notebook";
@@ -124,35 +50,12 @@ export function fileChangePresentation(args: {
         : { pending: "Editing file", completed: "Edited file" };
   return withTitle(
     { label, icon: { glyph: "EditFile" } },
-    args.path === null ? undefined : presentationTitle(fileName(args.path)),
+    args.path === null
+      ? undefined
+      : presentationTitle(presentationFileName(args.path)),
   );
 }
 
-export function webSearchPresentation(query: string): DeltaPresentation {
-  return withTitle(
-    {
-      label: { pending: "Searching the web", completed: "Searched the web" },
-      icon: { glyph: "Globe" },
-    },
-    presentationTitle(query),
-  );
-}
-
-export function webFetchPresentation(url: string): DeltaPresentation {
-  return withTitle(
-    {
-      label: { pending: "Fetching page", completed: "Fetched page" },
-      icon: { glyph: "Browser" },
-    },
-    presentationTitle(url),
-  );
-}
-
-/**
- * An `Agent`/`Task` call. The headline is the call's description; the detail
- * names the sub-agent type and requested model, which the delegation shape
- * does not carry. A backgrounded call settles at the launch acknowledgement.
- */
 export function delegationPresentation(args: {
   description: string;
   subagentType: string | null;
@@ -177,48 +80,16 @@ export function delegationPresentation(args: {
     : { ...presentation, detail: presentationDetail(detailParts.join(" · ")) };
 }
 
-/**
- * A plan-steps snapshot (TodoWrite, or the folded TaskCreate/TaskUpdate/
- * TaskList/TaskGet list). The headline is the step in progress — what the
- * agent is doing now. Collapsed by default: the todo banner reads the
- * snapshot; the row is bookkeeping.
- */
-export function planStepsPresentation(
-  steps: readonly { step: string; status?: string }[],
-): DeltaPresentation {
-  const active = steps.find((step) => step.status === "active");
-  return withTitle(
-    {
-      label: { pending: "Updating plan", completed: "Updated plan" },
-      icon: { glyph: "ListTodo" },
-      suppress: true,
-    },
-    active === undefined ? undefined : presentationTitle(active.step),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Generic tools
-// ---------------------------------------------------------------------------
-
 interface ToolPresentationSpec {
   label: DeltaPresentation["label"];
   glyph: string;
-  /** Low-value housekeeping rows clients collapse by default. */
   suppress?: boolean;
-  /** Argument field whose first line is the row headline. */
   titleField?: string;
 }
 
-/**
- * Claude Code built-ins with no core kind of their own. Unknown tools (new
- * built-ins, plugin tools) fall back to `Running <tool>` / `Ran <tool>`.
- */
 const BUILTIN_TOOL_PRESENTATIONS: Readonly<
   Record<string, ToolPresentationSpec>
 > = {
-  // The plan-list family: the planSteps snapshot carries the plan, the raw
-  // call row is bookkeeping.
   TodoWrite: {
     label: { pending: "Updating todos", completed: "Updated todos" },
     glyph: "ListTodo",
@@ -251,8 +122,6 @@ const BUILTIN_TOOL_PRESENTATIONS: Readonly<
     glyph: "ListTodo",
     suppress: true,
   },
-  // Low-value housekeeping (ToolSearch 219, TaskOutput 162 and Monitor 94
-  // calls in the production corpus, all opaque rows today).
   ToolSearch: {
     label: { pending: "Searching tools", completed: "Searched tools" },
     glyph: "Toolbox",
@@ -282,14 +151,11 @@ const BUILTIN_TOOL_PRESENTATIONS: Readonly<
     suppress: true,
     titleField: "to",
   },
-  // The question itself is the user-question interaction row; the call row
-  // would duplicate it.
   AskUserQuestion: {
     label: { pending: "Asking a question", completed: "Asked a question" },
     glyph: "MessageQuestion",
     suppress: true,
   },
-  // Plan mode.
   EnterPlanMode: {
     label: { pending: "Entering plan mode", completed: "Entered plan mode" },
     glyph: "ListTodo",
@@ -298,7 +164,6 @@ const BUILTIN_TOOL_PRESENTATIONS: Readonly<
     label: { pending: "Presenting plan", completed: "Presented plan" },
     glyph: "FileText",
   },
-  // Background work control (the work itself is a background task row).
   Workflow: {
     label: { pending: "Starting workflow", completed: "Started workflow" },
     glyph: "Workflow",
@@ -313,7 +178,7 @@ const BUILTIN_TOOL_PRESENTATIONS: Readonly<
   },
   Skill: {
     label: { pending: "Loading skill", completed: "Loaded skill" },
-    glyph: "Puzzle",
+    glyph: "Zap",
     titleField: "skill",
   },
   StructuredOutput: {
@@ -358,17 +223,13 @@ function titleFromArgs(
   return typeof value === "string" ? presentationTitle(value) : undefined;
 }
 
-/** A Claude built-in or plugin tool with no core kind. */
 export function builtinToolPresentation(
   tool: string,
   args: unknown,
 ): DeltaPresentation {
   const spec = BUILTIN_TOOL_PRESENTATIONS[tool];
   if (spec === undefined) {
-    return {
-      label: { pending: `Running ${tool}`, completed: `Ran ${tool}` },
-      icon: { glyph: "Toolbox" },
-    };
+    return toolPresentation(tool);
   }
   return withTitle(
     {
@@ -380,41 +241,22 @@ export function builtinToolPresentation(
   );
 }
 
-/**
- * A bb-injected tool whose definition carries no presentation (a server from
- * before the field existed): a generic label under bb's own glyph.
- */
-export function bbToolPresentation(tool: string): DeltaPresentation {
+export function forkedSkillPresentation(
+  presentation: DeltaPresentation,
+): DeltaPresentation {
   return {
-    label: { pending: `Running ${tool}`, completed: `Ran ${tool}` },
-    icon: { glyph: "Toolbox" },
+    ...presentation,
+    label: { pending: "Running skill", completed: "Ran skill" },
   };
 }
 
-/** A tool served by an MCP server other than bb's own (`mcp__<server>__<tool>`). */
 export function mcpToolPresentation(args: {
   server: string;
   tool: string;
 }): DeltaPresentation {
-  return withTitle(
-    {
-      label: { pending: `Running ${args.tool}`, completed: `Ran ${args.tool}` },
-      icon: { glyph: "Toolbox" },
-    },
-    args.server,
-  );
+  return withTitle(toolPresentation(args.tool), args.server);
 }
 
-// ---------------------------------------------------------------------------
-// Background tasks (the SDK task family)
-// ---------------------------------------------------------------------------
-
-/**
- * A provider background task row — a dynamic workflow (the Workflow tool), a
- * backgrounded shell command, or a backgrounded sub-agent — stays the core
- * `backgroundTask` kind (the genericity rule) and says how it reads. The
- * label names the work; the task's own status carries how it ended.
- */
 export function backgroundTaskPresentation(args: {
   taskType: string;
   description: string;

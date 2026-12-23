@@ -1,26 +1,29 @@
-import { spawn } from "node:child_process";
+import { spawnHostProcess as spawn, hostToolchain } from "@bb/process-utils";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { mapFilesConcurrently } from "@bb/file-transfer";
 import { resolveDataDirSkillsRootPath } from "@bb/config/skill-storage-paths";
+import {
+  isSkillTreeFilePath,
+  MAX_SKILL_TREE_DEPTH,
+  MAX_SKILL_TREE_FILES,
+} from "@bb/host-daemon-contract/skill-tree";
 import matter from "gray-matter";
 import { ApiError } from "../../errors.js";
+import { REGISTRY_SKILL_NAME_PATTERN } from "./registry-parse.js";
 import {
   REGISTRY_SKILL_PROVENANCE_FILE_NAME,
   writeRegistrySkillProvenance,
 } from "./registry-skill-provenance.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 const SKILL_FILE_NAME = "SKILL.md";
 const SKILLS_INSTALL_TIMEOUT_MS = 120_000;
 const MAX_INSTALL_OUTPUT_BYTES = 1_000_000;
-const MAX_SKILL_FILES = 1_000;
 const MAX_SKILL_DIRECTORIES = 1_000;
-const MAX_SKILL_BYTES = 10 * 1024 * 1024;
-const MAX_SKILL_DEPTH = 24;
 const REGISTRY_SKILLS_CLI_VERSION = "1.5.19";
-const REGISTRY_SKILL_NAME_PATTERN =
-  /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
 
 interface InstallCommandResult {
   ok: boolean;
@@ -30,7 +33,7 @@ interface InstallCommandResult {
 
 function appendBounded(current: string, chunk: unknown): string {
   if (current.length >= MAX_INSTALL_OUTPUT_BYTES) return current;
-  return `${current}${String(chunk)}`.slice(0, MAX_INSTALL_OUTPUT_BYTES);
+  return sliceUtf16Head(`${current}${String(chunk)}`, MAX_INSTALL_OUTPUT_BYTES);
 }
 
 function registrySkillsCliInvocation(args: {
@@ -57,16 +60,18 @@ function registrySkillsCliInvocation(args: {
           "USERPROFILE",
           "APPDATA",
           "LOCALAPPDATA",
+          "ELECTRON_RUN_AS_NODE",
         ]
-      : ["PATH", "HOME", "TMPDIR"];
+      : ["PATH", "HOME", "TMPDIR", "ELECTRON_RUN_AS_NODE"];
   const env: NodeJS.ProcessEnv = { DISABLE_TELEMETRY: "1" };
   for (const key of allowedKeys) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
   return {
-    command: process.platform === "win32" ? "npx.cmd" : "npx",
+    command: process.execPath,
     args: [
+      hostToolchain.bundledNpmCli("npx"),
       "-y",
       `skills@${REGISTRY_SKILLS_CLI_VERSION}`,
       "add",
@@ -175,14 +180,21 @@ async function copyBoundedSkillTree(args: {
   const entries = await collectBoundedSkillTree(args.sourcePath);
   await fs.mkdir(args.destinationPath, { recursive: true });
   for (const entry of entries) {
-    const destinationPath = path.join(args.destinationPath, entry.path);
     if (entry.kind === "directory") {
-      await fs.mkdir(destinationPath);
-      continue;
+      await fs.mkdir(path.join(args.destinationPath, entry.path));
     }
-    await fs.copyFile(path.join(args.sourcePath, entry.path), destinationPath);
-    await fs.chmod(destinationPath, entry.mode);
   }
+  await mapFilesConcurrently(
+    entries.filter((entry) => entry.kind === "file"),
+    async (entry) => {
+      const destinationPath = path.join(args.destinationPath, entry.path);
+      await fs.copyFile(
+        path.join(args.sourcePath, entry.path),
+        destinationPath,
+      );
+      await fs.chmod(destinationPath, entry.mode);
+    },
+  );
 }
 
 type SkillTreeEntry =
@@ -199,18 +211,22 @@ async function collectBoundedSkillTree(
   const entries: SkillTreeEntry[] = [];
   let fileCount = 0;
   let directoryCount = 0;
-  let totalBytes = 0;
 
   async function walk(currentPath: string, depth: number): Promise<void> {
-    if (depth > MAX_SKILL_DEPTH) {
-      throw new Error(`Skill tree exceeds max depth ${MAX_SKILL_DEPTH}`);
+    if (depth > MAX_SKILL_TREE_DEPTH) {
+      throw new Error(`Skill tree exceeds max depth ${MAX_SKILL_TREE_DEPTH}`);
     }
     const children = await fs.readdir(currentPath, { withFileTypes: true });
     children.sort((left, right) => left.name.localeCompare(right.name));
-    for (const child of children) {
-      const childPath = path.join(currentPath, child.name);
+    const childPaths = children.map((child) =>
+      path.join(currentPath, child.name),
+    );
+    const stats = await mapFilesConcurrently(childPaths, (childPath) =>
+      fs.lstat(childPath),
+    );
+    for (const [index, childPath] of childPaths.entries()) {
       const relativePath = path.relative(rootPath, childPath);
-      const stat = await fs.lstat(childPath);
+      const stat = stats[index]!;
       if (stat.isSymbolicLink()) {
         throw new Error("Skill tree contains a symlink");
       }
@@ -226,9 +242,11 @@ async function collectBoundedSkillTree(
       if (!stat.isFile()) {
         throw new Error("Skill tree contains a special file");
       }
+      if (!isSkillTreeFilePath(relativePath.split(path.sep).join("/"))) {
+        throw new Error(`Skill tree entry has unsafe path: ${relativePath}`);
+      }
       fileCount += 1;
-      totalBytes += stat.size;
-      if (fileCount > MAX_SKILL_FILES || totalBytes > MAX_SKILL_BYTES) {
+      if (fileCount > MAX_SKILL_TREE_FILES) {
         throw new Error("Skill tree exceeds installation limits");
       }
       entries.push({
@@ -254,6 +272,7 @@ async function boundedSkillTreesMatch(
       collectBoundedSkillTree(rightRootPath),
     ]);
     if (leftEntries.length !== rightEntries.length) return false;
+    const files: string[] = [];
     for (const [index, left] of leftEntries.entries()) {
       const right = rightEntries[index];
       if (
@@ -270,12 +289,17 @@ async function boundedSkillTreesMatch(
       ) {
         return false;
       }
-      const [leftBytes, rightBytes] = await Promise.all([
-        fs.readFile(path.join(leftRootPath, left.path)),
-        fs.readFile(path.join(rightRootPath, right.path)),
-      ]);
-      if (!leftBytes.equals(rightBytes)) return false;
+      files.push(left.path);
     }
+    await mapFilesConcurrently(files, async (filePath) => {
+      const [leftBytes, rightBytes] = await Promise.all([
+        fs.readFile(path.join(leftRootPath, filePath)),
+        fs.readFile(path.join(rightRootPath, filePath)),
+      ]);
+      if (!leftBytes.equals(rightBytes)) {
+        throw new Error(`Skill file differs: ${filePath}`);
+      }
+    });
     return true;
   } catch {
     return false;
@@ -290,7 +314,6 @@ function installConflict(skillId: string): ApiError {
   );
 }
 
-/** Download and atomically adopt one registry skill into server-owned user storage. */
 export async function installServerRegistrySkill(args: {
   dataDir: string;
   packageRef: string;
@@ -372,8 +395,6 @@ export async function installServerRegistrySkill(args: {
       );
     }
     if (existingTarget !== null) {
-      // Pre-provenance builds wrote registry skills to this same directory.
-      // A path/name match is not ownership: adopt only an exact safe snapshot.
       if (!(await boundedSkillTreesMatch(temporarySkillPath, finalSkillPath))) {
         throw installConflict(args.skillId);
       }

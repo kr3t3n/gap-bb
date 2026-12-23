@@ -1,14 +1,30 @@
-import type { PluginCommandPaletteActionContext } from "@get-bb/plugin-sdk";
-import type { PluginThreadPanelOpenHandler } from "@/components/plugin/plugin-thread-panel-navigation";
+import { pluginCommandId, type PluginCommandId } from "@bb/domain";
+import type {
+  ExperimentalPluginActionContext,
+  PluginCommandContext,
+} from "@get-bb/plugin-sdk";
+import type { ResolvedAppNavigationHostCapabilities } from "@/lib/app-navigation-host";
+import type { BindPluginActionContext } from "@/lib/plugin-navigation-hooks";
+import { bindFocusedSurfaceActionContext } from "@/lib/plugin-action-context-provider";
+import { createRetiredOpenPanel } from "@/lib/plugin-panel-controller";
 import type { PluginCommandPaletteActionSlot } from "@/lib/plugin-slots";
+import { getPluginDisplayName } from "@/lib/plugin-logos";
 import type { PaletteAction } from "./palette-action";
 
+type AppCommandSlot = Extract<
+  PluginCommandPaletteActionSlot,
+  { target: "app" }
+>;
+type ComposerCommandSlot = Extract<
+  PluginCommandPaletteActionSlot,
+  { target: "composer" }
+>;
+
 export interface BuildPluginPaletteActionsArgs {
-  slots: readonly PluginCommandPaletteActionSlot[];
+  slots: readonly AppCommandSlot[];
   threadId: string | null;
   projectId: string | null;
-  /** The focused thread view's opener, or null when no thread is on screen. */
-  openThreadPanel: PluginThreadPanelOpenHandler | null;
+  actionContext: (pluginId: string) => ExperimentalPluginActionContext;
 }
 
 function describeError(error: unknown): string {
@@ -16,31 +32,21 @@ function describeError(error: unknown): string {
 }
 
 function actionContext(
-  slot: PluginCommandPaletteActionSlot,
+  slot: AppCommandSlot,
   args: BuildPluginPaletteActionsArgs,
-): PluginCommandPaletteActionContext {
-  return {
+): PluginCommandContext {
+  const shared = args.actionContext(slot.pluginId);
+  const context: PluginCommandContext & {
+    openPanel: ReturnType<typeof createRetiredOpenPanel>;
+  } = {
+    ...shared,
     threadId: args.threadId,
     projectId: args.projectId,
-    openPanel: (options) => {
-      if (args.openThreadPanel === null) {
-        console.warn(
-          `[plugin:${slot.pluginId}] commandPaletteAction "${slot.id}" openPanel declined: no thread side panel on this surface`,
-        );
-        return false;
-      }
-      return args.openThreadPanel({ ...options, pluginId: slot.pluginId });
-    },
+    openPanel: createRetiredOpenPanel(shared.panel),
   };
+  return context;
 }
 
-/**
- * Plugin `commandPaletteAction` rows for the surface the palette opened on.
- *
- * `isAvailable` and `run` are plugin code running inside host chrome, so both
- * are contained: a row whose `isAvailable` throws is treated as unavailable
- * rather than taking the palette down with it.
- */
 export function buildPluginPaletteActions(
   args: BuildPluginPaletteActionsArgs,
 ): PaletteAction[] {
@@ -61,7 +67,8 @@ export function buildPluginPaletteActions(
     }
     actions.push({
       id: `plugin:${slot.pluginId}/${slot.id}`,
-      group: "Plugins",
+      bucket: "Plugins",
+      group: getPluginDisplayName(slot.pluginId),
       title: slot.title,
       shortcut: null,
       run: () => {
@@ -80,4 +87,47 @@ export function buildPluginPaletteActions(
     });
   }
   return actions;
+}
+
+export interface BuildPluginComposerCommandActionsArgs {
+  slots: readonly ComposerCommandSlot[];
+  target: EventTarget | null;
+  isCommandAvailable: (
+    command: PluginCommandId,
+    target: EventTarget | null,
+  ) => boolean;
+  dispatch: (command: PluginCommandId, target: EventTarget | null) => void;
+}
+
+export function buildFocusedSurfacePaletteActions({
+  bind,
+  host,
+  ...args
+}: Omit<BuildPluginPaletteActionsArgs, "actionContext"> & {
+  bind: BindPluginActionContext;
+  host: ResolvedAppNavigationHostCapabilities;
+}): PaletteAction[] {
+  return buildPluginPaletteActions({
+    ...args,
+    actionContext: bindFocusedSurfaceActionContext(bind, host),
+  });
+}
+
+export function buildPluginComposerCommandActions(
+  args: BuildPluginComposerCommandActionsArgs,
+): PaletteAction[] {
+  return args.slots.flatMap((slot) => {
+    const command = pluginCommandId(slot.pluginId, slot.id);
+    if (!args.isCommandAvailable(command, args.target)) return [];
+    return [
+      {
+        id: command,
+        bucket: "Plugins",
+        group: getPluginDisplayName(slot.pluginId),
+        title: slot.title,
+        shortcut: null,
+        run: () => args.dispatch(command, args.target),
+      },
+    ];
+  });
 }

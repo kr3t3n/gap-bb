@@ -1,9 +1,12 @@
+import type {
+  ExperimentalFileLocation,
+  ExperimentalFileOpenOptions,
+} from "@get-bb/plugin-sdk";
 import type { ThreadTimelineLocalFileLink } from "@/components/thread/timeline";
 import type { FilePreviewLineRange } from "@bb/client-core";
-import {
-  isAbsoluteFilePathWithinRoot,
-  normalizeAbsoluteFilePath,
-} from "./absolute-file-path";
+import { areHostPathsEqual, getRelativeHostPath } from "@bb/domain";
+import type { WorkspaceOpenTargetId } from "@bb/host-daemon-contract";
+import { normalizeAbsoluteFilePath } from "@bb/shared-ui/lib/absolute-file-path";
 import { isRoutePath } from "./route-paths";
 
 const THREAD_LOCAL_FILE_LINK_UNAVAILABLE_DESCRIPTION =
@@ -12,166 +15,141 @@ const THREAD_LOCAL_FILE_LINK_INVALID_PATH_DESCRIPTION =
   "Thread file links must use absolute file paths.";
 
 interface ResolveThreadLocalFileLinkArgs {
-  hostFileLinksAvailable: boolean;
+  fileOpenTargetIds: readonly WorkspaceOpenTargetId[];
+  hostId: string | null;
   link: ThreadTimelineLocalFileLink;
-  threadStorageRootPath: string | null;
-  workspaceRootPath: string | null;
-}
-
-interface ThreadWorkspaceFileLinkOpenRequest {
-  lineRange: FilePreviewLineRange | null;
-  path: string;
-  relativePath: string;
-  workspaceRootPath: string;
-}
-
-interface ThreadHostFileLinkOpenRequest {
-  lineRange: FilePreviewLineRange | null;
-  path: string;
-}
-
-interface ThreadStorageFileLinkOpenRequest {
-  lineRange: FilePreviewLineRange | null;
-  path: string;
-  relativePath: string;
-  threadStorageRootPath: string;
-}
-
-interface ThreadLocalFileLinkAppRouteResolution {
-  kind: "app-route";
-}
-
-interface ThreadLocalFileLinkErrorResolution {
-  description: string;
-  kind: "error";
-}
-
-interface ThreadWorkspaceFileLinkOpenResolution {
-  kind: "open-workspace-path";
-  request: ThreadWorkspaceFileLinkOpenRequest;
-}
-
-interface ThreadHostFileLinkOpenResolution {
-  kind: "open-host-path";
-  request: ThreadHostFileLinkOpenRequest;
-}
-
-interface ThreadStorageFileLinkOpenResolution {
-  kind: "open-thread-storage-path";
-  request: ThreadStorageFileLinkOpenRequest;
-}
-
-interface NormalizeLocalFilePathWithinRootArgs {
-  linkPath: string;
-  rootPath: string;
-}
-
-interface NormalizedLocalFilePathWithinRoot {
-  path: string;
-  relativePath: string;
-  rootPath: string;
+  threadStorage: { rootPath: string; threadId: string } | null;
+  workspace: {
+    environmentId: string;
+    experimental_ref?: string;
+    rootPath: string;
+  } | null;
 }
 
 export type ThreadLocalFileLinkResolution =
-  | ThreadLocalFileLinkAppRouteResolution
-  | ThreadLocalFileLinkErrorResolution
-  | ThreadWorkspaceFileLinkOpenResolution
-  | ThreadHostFileLinkOpenResolution
-  | ThreadStorageFileLinkOpenResolution;
+  | { kind: "app-route" }
+  | { kind: "error"; description: string }
+  | {
+      kind: "open-in-target";
+      lineRange: FilePreviewLineRange | null;
+      path: string;
+      targetId: WorkspaceOpenTargetId;
+    }
+  | { kind: "preview"; options: ExperimentalFileOpenOptions };
 
-function normalizeLocalFilePathWithinRoot(
-  args: NormalizeLocalFilePathWithinRootArgs,
-): NormalizedLocalFilePathWithinRoot | null {
-  const normalizedRootPath = normalizeAbsoluteFilePath({ path: args.rootPath });
-  if (!normalizedRootPath) {
-    return null;
-  }
-
-  const normalizedPath = normalizeAbsoluteFilePath({ path: args.linkPath });
-  if (!normalizedPath) {
-    return null;
-  }
-
-  if (
-    !isAbsoluteFilePathWithinRoot({
-      candidatePath: normalizedPath,
-      rootPath: normalizedRootPath,
-    }) ||
-    normalizedPath === normalizedRootPath
-  ) {
-    return null;
-  }
-
-  const relativePath =
-    normalizedRootPath === "/"
-      ? normalizedPath.slice(1)
-      : normalizedPath.slice(normalizedRootPath.length + 1);
-
-  return {
-    path: normalizedPath,
-    relativePath,
-    rootPath: normalizedRootPath,
-  };
+export function toFileOpenLocation(
+  lineRange: FilePreviewLineRange | null,
+): ExperimentalFileLocation | null {
+  return lineRange === null
+    ? null
+    : {
+        kind: "range",
+        startLine: lineRange.startLineNumber,
+        endLine: lineRange.endLineNumber,
+      };
 }
 
-export function resolveThreadLocalFileLink(
-  args: ResolveThreadLocalFileLinkArgs,
-): ThreadLocalFileLinkResolution {
-  if (isRoutePath({ path: args.link.path })) {
-    return {
-      kind: "app-route",
-    };
+function relativePathWithinRoot(path: string, rootPath: string): string | null {
+  if (areHostPathsEqual(path, rootPath)) return null;
+  const relativePath = getRelativeHostPath({ rootPath, candidatePath: path });
+  return relativePath === null || relativePath === "" ? null : relativePath;
+}
+
+export type ThreadLocalFilePath =
+  | { source: "workspace"; path: string }
+  | { source: "thread-storage"; path: string }
+  | { source: "host"; path: string };
+
+export function resolveThreadLocalFilePath({
+  path,
+  threadStorage,
+  workspace,
+}: {
+  path: string;
+  threadStorage: { rootPath: string } | null;
+  workspace: { rootPath: string } | null;
+}): ThreadLocalFilePath {
+  const workspacePath =
+    workspace === null
+      ? null
+      : relativePathWithinRoot(path, workspace.rootPath);
+  if (workspacePath !== null) {
+    return { source: "workspace", path: workspacePath };
+  }
+  const storagePath =
+    threadStorage === null
+      ? null
+      : relativePathWithinRoot(path, threadStorage.rootPath);
+  if (storagePath !== null) {
+    return { source: "thread-storage", path: storagePath };
+  }
+  return { source: "host", path };
+}
+
+export function resolveThreadLocalFileLink({
+  fileOpenTargetIds,
+  hostId,
+  link,
+  threadStorage,
+  workspace,
+}: ResolveThreadLocalFileLinkArgs): ThreadLocalFileLinkResolution {
+  if (isRoutePath({ path: link.path })) {
+    return { kind: "app-route" };
   }
 
-  const normalizedPath = normalizeAbsoluteFilePath({ path: args.link.path });
-  if (!normalizedPath) {
+  const path = normalizeAbsoluteFilePath({ path: link.path });
+  if (!path) {
     return {
       description: THREAD_LOCAL_FILE_LINK_INVALID_PATH_DESCRIPTION,
       kind: "error",
     };
   }
 
-  const openRequest =
-    args.workspaceRootPath === null
-      ? null
-      : normalizeLocalFilePathWithinRoot({
-          linkPath: normalizedPath,
-          rootPath: args.workspaceRootPath,
-        });
-
-  if (openRequest) {
+  if (
+    link.openTargetId !== null &&
+    fileOpenTargetIds.includes(link.openTargetId)
+  ) {
     return {
-      kind: "open-workspace-path",
-      request: {
-        lineRange: args.link.lineRange,
-        path: openRequest.path,
-        relativePath: openRequest.relativePath,
-        workspaceRootPath: openRequest.rootPath,
+      kind: "open-in-target",
+      lineRange: link.lineRange,
+      path,
+      targetId: link.openTargetId,
+    };
+  }
+
+  const location = toFileOpenLocation(link.lineRange);
+  const local = resolveThreadLocalFilePath({ path, threadStorage, workspace });
+  if (local.source === "workspace" && workspace !== null) {
+    return {
+      kind: "preview",
+      options: {
+        target: {
+          kind: "workspace",
+          environmentId: workspace.environmentId,
+          path: local.path,
+          ...(workspace.experimental_ref === undefined
+            ? {}
+            : { experimental_ref: workspace.experimental_ref }),
+        },
+        location,
+      },
+    };
+  }
+  if (local.source === "thread-storage" && threadStorage !== null) {
+    return {
+      kind: "preview",
+      options: {
+        target: {
+          kind: "thread-storage",
+          threadId: threadStorage.threadId,
+          path: local.path,
+        },
+        location,
       },
     };
   }
 
-  const storageOpenRequest =
-    args.threadStorageRootPath === null
-      ? null
-      : normalizeLocalFilePathWithinRoot({
-          linkPath: normalizedPath,
-          rootPath: args.threadStorageRootPath,
-        });
-
-  if (storageOpenRequest) {
-    return {
-      kind: "open-thread-storage-path",
-      request: {
-        lineRange: args.link.lineRange,
-        path: storageOpenRequest.path,
-        relativePath: storageOpenRequest.relativePath,
-        threadStorageRootPath: storageOpenRequest.rootPath,
-      },
-    };
-  }
-
-  if (!args.hostFileLinksAvailable) {
+  if (hostId === null) {
     return {
       description: THREAD_LOCAL_FILE_LINK_UNAVAILABLE_DESCRIPTION,
       kind: "error",
@@ -179,10 +157,7 @@ export function resolveThreadLocalFileLink(
   }
 
   return {
-    kind: "open-host-path",
-    request: {
-      lineRange: args.link.lineRange,
-      path: normalizedPath,
-    },
+    kind: "preview",
+    options: { target: { kind: "host", hostId, path }, location },
   };
 }

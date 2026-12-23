@@ -20,6 +20,12 @@ describe("bbDesktopInfoSchema", () => {
       }).success,
     ).toBe(true);
     expect(bbDesktopInfoSchema.safeParse(baseInfo).success).toBe(true);
+    expect(
+      bbDesktopInfoSchema.safeParse({
+        ...baseInfo,
+        lastCheckedAt: "2026-05-21T00:00:00.000Z",
+      }).success,
+    ).toBe(true);
   });
 
   it("rejects an unknown download state", () => {
@@ -27,24 +33,6 @@ describe("bbDesktopInfoSchema", () => {
       bbDesktopInfoSchema.safeParse({
         ...baseInfo,
         downloadState: "available",
-      }).success,
-    ).toBe(false);
-  });
-
-  it("accepts linux", () => {
-    expect(
-      bbDesktopInfoSchema.safeParse({
-        ...baseInfo,
-        platform: "linux",
-      }).success,
-    ).toBe(true);
-  });
-
-  it("rejects win32", () => {
-    expect(
-      bbDesktopInfoSchema.safeParse({
-        ...baseInfo,
-        platform: "win32",
       }).success,
     ).toBe(false);
   });

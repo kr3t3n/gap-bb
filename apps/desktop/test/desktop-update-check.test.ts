@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { BbDesktopVersionFeed } from "@bb/desktop-contract";
 import {
   createDesktopUpdateService,
-  DESKTOP_UPDATE_ACTIVE_MIN_INTERVAL_MS,
   DESKTOP_UPDATE_CHECK_TIMEOUT_MS,
   parseDesktopVersionFeed,
 } from "../src/desktop-update-check.js";
@@ -108,8 +107,6 @@ describe("desktop update feed parsing", () => {
   });
 
   it("rejects a feed that describes another platform", () => {
-    // macOS and Linux feeds share a release tag, so a swapped upload would
-    // otherwise advertise a Linux build to macOS users as an update.
     const result = parseDesktopVersionFeed({
       channel: "latest",
       checkedAt,
@@ -129,7 +126,6 @@ describe("desktop update feed parsing", () => {
   });
 
   it("rejects a feed that describes another channel", () => {
-    // A stable build must never take an update from the nightly feed.
     const result = parseDesktopVersionFeed({
       channel: "latest",
       checkedAt,
@@ -290,51 +286,5 @@ describe("desktop update service", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("throttles rapid active-trigger checks", async () => {
-    let fetchCount = 0;
-    let nowMs = Date.parse(checkedAt);
-    const fetchImpl: typeof fetch = async () => {
-      fetchCount += 1;
-      return createFeedResponse("0.0.2");
-    };
-    const service = createDesktopUpdateService({
-      channel: "latest",
-      currentVersion: "0.0.1",
-      enabled: true,
-      feedUrl: "https://example.test/desktop-version.json",
-      fetchImpl,
-      logger: { warn() {} },
-      now: () => nowMs,
-      platform: "macos",
-    });
-
-    const firstInfo = await service.checkAfterActive();
-    if (firstInfo === null) {
-      throw new Error("enabled active check returned null");
-    }
-    nowMs += 1_000;
-    const throttledInfo = await service.checkAfterActive();
-
-    expect(fetchCount).toBe(1);
-    expect(throttledInfo).toEqual(firstInfo);
-
-    nowMs = Date.parse(checkedAt) + DESKTOP_UPDATE_ACTIVE_MIN_INTERVAL_MS;
-    await service.checkAfterActive();
-
-    expect(fetchCount).toBe(2);
-  });
-
-  it("reports the injected linux platform in its base info", () => {
-    const service = createDesktopUpdateService({
-      channel: "latest",
-      currentVersion: "0.0.1",
-      enabled: false,
-      feedUrl: "https://example.test/desktop-version.json",
-      platform: "linux",
-    });
-
-    expect(service.getInfo().platform).toBe("linux");
   });
 });

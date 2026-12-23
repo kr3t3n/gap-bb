@@ -1,64 +1,59 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { normalizeProjectPathInput } from "@bb/domain";
+import {
+  getHostPathBasename,
+  getHostPathDirname,
+  joinHostPath,
+  normalizeHostPath,
+  normalizeProjectPathInput,
+} from "@bb/domain";
 import type { HostDirectoryListing } from "@bb/server-contract";
 import { Button } from "@bb/shared-ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@bb/shared-ui/dropdown-menu";
 import { EmptyState } from "@bb/shared-ui/empty-state";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@bb/shared-ui/input";
 import { invalidateHostDirectoryListing } from "@/hooks/cache-owners/host-directory-cache-owner";
-import { useHostDirectory } from "@/hooks/queries/host-queries";
+import { useHostDirectory } from "@/hooks/queries/host-browse-queries";
+import { useCompilerSafeVirtualizer } from "@/hooks/useCompilerSafeVirtualizer";
 import { sdk } from "@/lib/sdk";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 interface Crumb {
   label: string;
   path: string;
 }
 
-/**
- * Splits an absolute directory into navigable ancestor crumbs. The host's
- * separator is inferred from the path string (the client can't know a remote
- * host's platform), so this handles both POSIX and Windows roots.
- */
 export function toBreadcrumb(directory: string): Crumb[] {
-  const isWindows = /^[A-Za-z]:/.test(directory);
-  if (!isWindows) {
-    const crumbs: Crumb[] = [{ label: "/", path: "/" }];
-    let accumulated = "";
-    for (const segment of directory.split("/").filter(Boolean)) {
-      accumulated = `${accumulated}/${segment}`;
-      crumbs.push({ label: segment, path: accumulated });
-    }
-    return crumbs;
-  }
-
-  const segments = directory.replace(/\//g, "\\").split("\\").filter(Boolean);
-  const drive = segments[0] ?? "";
-  const crumbs: Crumb[] = [{ label: drive, path: `${drive}\\` }];
-  let accumulated = drive;
-  for (const segment of segments.slice(1)) {
-    accumulated = `${accumulated}\\${segment}`;
-    crumbs.push({ label: segment, path: accumulated });
+  const crumbs: Crumb[] = [];
+  let path = normalizeHostPath(directory);
+  while (path !== null) {
+    crumbs.unshift({
+      label: getHostPathBasename(path) || path.replace(/\\$/u, ""),
+      path,
+    });
+    const parent = getHostPathDirname(path);
+    if (parent === path) break;
+    path = parent;
   }
   return crumbs;
 }
 
-/**
- * Appends a child name to a host directory using that host's separator, which
- * is inferred from the path string the same way {@link toBreadcrumb} does.
- */
-export function joinHostPath(directory: string, name: string): string {
-  if (/^[A-Za-z]:/.test(directory)) {
-    return `${directory.replace(/[\\/]+$/, "")}\\${name}`;
-  }
-  return `${directory.replace(/\/+$/, "")}/${name}`;
-}
-
-/** Rejects names that would silently create somewhere other than here. */
 export function getFolderNameValidationMessage(name: string): string | null {
   if (!name) return "Enter a folder name.";
   if (name === "." || name === "..") return "Enter a folder name.";
@@ -66,31 +61,16 @@ export function getFolderNameValidationMessage(name: string): string | null {
   return null;
 }
 
-/**
- * Every entry row is one truncated `text-sm` line with `py-1`, so this
- * estimate is exact; `measureElement` still corrects it for zoom or font
- * changes.
- */
 const DIRECTORY_ENTRY_ROW_HEIGHT_PX = 28;
-/**
- * Also covers the "new folder" form that sits above the list inside the same
- * scroll box (at most ~3 rows tall), so the virtualizer can treat the list as
- * starting at scroll offset 0 without a `scrollMargin` measurement.
- */
 const DIRECTORY_ENTRY_OVERSCAN_ROWS = 10;
 
 const NO_ENTRIES: HostDirectoryListing["entries"] = [];
+const NO_ROOTS: HostDirectoryListing["roots"] = [];
 
 interface RemotePathBrowserProps {
   hostId: string;
-  /** Directory to open at; null starts at the host's home directory. */
   initialPath?: string | null;
-  /** Whether this picker may create and select a new child directory. */
   allowCreateFolder: boolean;
-  /**
-   * Reports the resolved directory currently shown (the folder that would be
-   * picked). Null while the first listing loads or a manual path fails to read.
-   */
   onDirectoryChange: (directory: string | null) => void;
   disabled?: boolean;
 }
@@ -120,19 +100,41 @@ export function RemotePathBrowser({
   const directory = data?.directory ?? null;
   const crumbs = directory ? toBreadcrumb(directory) : [];
 
-  // The daemon lists the whole directory, so a build output or home folder
-  // can hold thousands of entries. The list box shows ~8 rows; mounting every
-  // entry made that box cost one DOM row per file (#1615). Mount only the rows
-  // near the viewport instead.
   const entries = data?.entries ?? NO_ENTRIES;
+  const roots = data?.roots ?? NO_ROOTS;
   const scrollRef = useRef<HTMLDivElement>(null);
-  const entryVirtualizer = useVirtualizer({
+  const getScrollElement = useCallback(() => scrollRef.current, []);
+  const estimateEntrySize = useCallback(
+    () => DIRECTORY_ENTRY_ROW_HEIGHT_PX,
+    [],
+  );
+  const getEntryKey = useCallback(
+    (index: number) => entries[index]?.path ?? index,
+    [entries],
+  );
+  const {
+    virtualItems: entryVirtualItems,
+    totalSize: entriesTotalSize,
+    measureElement: measureEntryElement,
+    scrollToOffset: scrollEntriesToOffset,
+  } = useCompilerSafeVirtualizer({
     count: entries.length,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => DIRECTORY_ENTRY_ROW_HEIGHT_PX,
-    getItemKey: (index) => entries[index]?.path ?? index,
+    getScrollElement,
+    estimateSize: estimateEntrySize,
+    getItemKey: getEntryKey,
     overscan: DIRECTORY_ENTRY_OVERSCAN_ROWS,
   });
+
+  const cancelCreatingFolder = () => {
+    setIsCreatingFolder(false);
+    setNewFolderError(null);
+  };
+
+  const navigateTo = (path: string) => {
+    cancelCreatingFolder();
+    scrollEntriesToOffset(0);
+    setCurrentPath(path);
+  };
 
   const startCreatingFolder = () => {
     if (
@@ -150,28 +152,15 @@ export function RemotePathBrowser({
     setIsCreatingFolder(true);
   };
 
-  const cancelCreatingFolder = () => {
-    setIsCreatingFolder(false);
-    setNewFolderError(null);
-  };
-
-  // A pending name belongs to the folder it was started in, so leaving that
-  // folder (including after a successful create) abandons it.
-  const navigateTo = (path: string) => {
-    cancelCreatingFolder();
-    setCurrentPath(path);
-  };
-
   const createFolder = useMutation({
     mutationFn: async ({ parent, name }: { parent: string; name: string }) => {
-      const path = joinHostPath(parent, name);
+      const path = joinHostPath({ rootPath: parent, relativePath: name });
+      if (path === null) throw new Error("Invalid parent directory.");
       await sdk.files.mkdir({ hostId, path });
       return path;
     },
     onSuccess: async (path, { parent }) => {
       setNewFolderName("");
-      // The new folder becomes the picked directory; refresh the parent so it
-      // is listed too when the user navigates back up.
       navigateTo(path);
       await invalidateHostDirectoryListing({
         queryClient,
@@ -209,7 +198,6 @@ export function RemotePathBrowser({
     createFolder.mutate({ parent: directory, name });
   };
 
-  // Keep the dialog's pick target in sync with the resolved directory.
   useEffect(() => {
     onDirectoryChange(directory);
   }, [directory, onDirectoryChange]);
@@ -260,7 +248,7 @@ export function RemotePathBrowser({
     body = (
       <EmptyState
         icon="Spinner"
-        iconClassName="animate-spin"
+        iconMotion="spin"
         message="Loading…"
         className="px-2 py-3"
       />
@@ -269,11 +257,8 @@ export function RemotePathBrowser({
     body = <EmptyState message="This folder is empty." className="px-2 py-3" />;
   } else {
     body = (
-      <ul
-        className="relative"
-        style={{ height: entryVirtualizer.getTotalSize() }}
-      >
-        {entryVirtualizer.getVirtualItems().map((virtualItem) => {
+      <ul className="relative" style={{ height: entriesTotalSize }}>
+        {entryVirtualItems.map((virtualItem) => {
           const entry = entries[virtualItem.index];
           if (!entry) return null;
           if (entry.kind === "file") {
@@ -281,7 +266,7 @@ export function RemotePathBrowser({
               <li
                 key={entry.path}
                 data-index={virtualItem.index}
-                ref={entryVirtualizer.measureElement}
+                ref={measureEntryElement}
                 className="absolute left-0 flex w-full items-center gap-2 px-2 py-1 text-sm text-muted-foreground"
                 style={{ top: virtualItem.start }}
               >
@@ -296,7 +281,7 @@ export function RemotePathBrowser({
             <li
               key={entry.path}
               data-index={virtualItem.index}
-              ref={entryVirtualizer.measureElement}
+              ref={measureEntryElement}
               className="absolute left-0 w-full"
               style={{ top: virtualItem.start }}
             >
@@ -339,10 +324,10 @@ export function RemotePathBrowser({
               placeholder="/path/to/project"
               onChange={(event) => setEditValue(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") {
+                if (isNonImeKey(event, "Enter")) {
                   event.preventDefault();
                   commitEditor();
-                } else if (event.key === "Escape") {
+                } else if (isNonImeKey(event, "Escape")) {
                   event.preventDefault();
                   setIsEditing(false);
                 }
@@ -384,18 +369,56 @@ export function RemotePathBrowser({
                       className="size-3 shrink-0 opacity-50"
                     />
                   ) : null}
-                  <button
-                    type="button"
-                    disabled={interactionDisabled}
-                    className={cn(
-                      "rounded px-1 py-0.5 hover:bg-muted hover:text-foreground",
-                      index === crumbs.length - 1 &&
-                        "font-medium text-foreground",
-                    )}
-                    onClick={() => navigateTo(crumb.path)}
-                  >
-                    {crumb.label}
-                  </button>
+                  {index === 0 && roots.length > 1 ? (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        asChild
+                        disabled={interactionDisabled}
+                      >
+                        <button
+                          type="button"
+                          className={cn(
+                            "flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-muted hover:text-foreground",
+                            crumbs.length === 1 &&
+                              "font-medium text-foreground",
+                          )}
+                        >
+                          {crumb.label}
+                          <Icon
+                            name="ChevronDown"
+                            className="size-3 shrink-0 opacity-50"
+                          />
+                        </button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent
+                        align="start"
+                        mobileTitle="Drive"
+                        className="max-h-72 overflow-y-auto"
+                      >
+                        {roots.map((root) => (
+                          <DropdownMenuItem
+                            key={root}
+                            onSelect={() => navigateTo(root)}
+                          >
+                            {root}
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={interactionDisabled}
+                      className={cn(
+                        "rounded px-1 py-0.5 hover:bg-muted hover:text-foreground",
+                        index === crumbs.length - 1 &&
+                          "font-medium text-foreground",
+                      )}
+                      onClick={() => navigateTo(crumb.path)}
+                    >
+                      {crumb.label}
+                    </button>
+                  )}
                 </span>
               ))}
             </div>
@@ -440,8 +463,6 @@ export function RemotePathBrowser({
             aria-label="Create new folder"
             className="mb-1 flex flex-col gap-1"
           >
-            {/* Mirrors an entry row's px-2 + size-4 icon + gap-2 so the name
-                being typed lines up with the folder names below it. */}
             <div className="flex items-center gap-2 px-2">
               <Icon
                 name="Folder"
@@ -459,10 +480,10 @@ export function RemotePathBrowser({
                   setNewFolderError(null);
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") {
+                  if (isNonImeKey(event, "Enter")) {
                     event.preventDefault();
                     commitNewFolder();
-                  } else if (event.key === "Escape") {
+                  } else if (isNonImeKey(event, "Escape")) {
                     event.preventDefault();
                     cancelCreatingFolder();
                   }
@@ -478,9 +499,10 @@ export function RemotePathBrowser({
                   disabled={interactionDisabled}
                   onClick={commitNewFolder}
                 >
-                  <Icon
-                    name={createFolder.isPending ? "Spinner" : "Check"}
-                    className={cn(createFolder.isPending && "animate-spin")}
+                  <ActivityMotion
+                    motion="spin"
+                    active={createFolder.isPending}
+                    icon={createFolder.isPending ? "Spinner" : "Check"}
                   />
                 </Button>
                 <Button

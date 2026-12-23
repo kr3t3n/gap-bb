@@ -1,7 +1,14 @@
-import { jsonValueSchema } from "@bb/domain";
+import {
+  jsonValueSchema,
+  pluginCatalogCategoryIdSchema,
+  pluginMarketplaceCategorySchema,
+  pluginMarketplaceCollectionIdSchema,
+  pluginMarketplaceCollectionPluginIdSchema,
+} from "@bb/domain";
 import { z } from "zod";
 
 export const pluginRuntimeStatusSchema = z.enum([
+  "starting",
   "running",
   "error",
   "incompatible",
@@ -22,9 +29,19 @@ export const pluginUpdateOutcomeSchema = z.enum([
 
 export const pluginResolvedVersionSchema = z.object({
   version: z.string(),
+  label: z.string(),
   display: z.string(),
 });
-export type PluginResolvedVersion = z.infer<typeof pluginResolvedVersionSchema>;
+
+export const pluginRangeUpgradeSchema = z.object({
+  currentRange: z.string(),
+  range: z.string(),
+  basis: z.enum(["catalog", "release"]),
+  candidate: pluginResolvedVersionSchema,
+  breaking: z.boolean(),
+  reasons: z.array(z.string()),
+});
+export type PluginRangeUpgrade = z.infer<typeof pluginRangeUpgradeSchema>;
 
 export const pluginUpdateCheckEntrySchema = z.object({
   id: z.string(),
@@ -33,8 +50,13 @@ export const pluginUpdateCheckEntrySchema = z.object({
   installed: pluginResolvedVersionSchema,
   candidate: pluginResolvedVersionSchema.optional(),
   blocked: z
-    .object({ version: z.string(), reasons: z.array(z.string()) })
+    .object({
+      version: z.string(),
+      label: z.string(),
+      reasons: z.array(z.string()),
+    })
     .optional(),
+  rangeUpgrade: pluginRangeUpgradeSchema.optional(),
   detail: z.string().optional(),
 });
 export type PluginUpdateCheckEntry = z.infer<
@@ -49,7 +71,15 @@ export const pluginUpdateCheckResponseSchema = z.object({
   results: z.array(pluginUpdateCheckEntrySchema),
 });
 
-export const pluginApplyUpdateRequestSchema = z.object({}).strict();
+export const pluginApplyUpdateRequestSchema = z
+  .object({
+    range: z.string().min(1).optional(),
+    expectedVersion: z.string().min(1).optional(),
+  })
+  .strict();
+export type PluginApplyUpdateRequest = z.infer<
+  typeof pluginApplyUpdateRequestSchema
+>;
 
 export const pluginApplyUpdateResultSchema = z.object({
   applied: z.boolean(),
@@ -62,6 +92,46 @@ export type PluginApplyUpdateResult = z.infer<
   typeof pluginApplyUpdateResultSchema
 >;
 
+export const pluginUpdatePhaseSchema = z.enum([
+  "preparing",
+  "activating",
+  "checking",
+  "rolling-back",
+]);
+export type PluginUpdatePhase = z.infer<typeof pluginUpdatePhaseSchema>;
+
+const pluginUpdateJobFields = {
+  id: z.string().min(1),
+  pluginId: z.string().min(1),
+  displayName: z.string().min(1),
+};
+
+export const pluginUpdateJobSchema = z.discriminatedUnion("state", [
+  z.object({ ...pluginUpdateJobFields, state: z.literal("queued") }),
+  z.object({
+    ...pluginUpdateJobFields,
+    state: z.literal("running"),
+    phase: pluginUpdatePhaseSchema,
+  }),
+  z.object({
+    ...pluginUpdateJobFields,
+    state: z.literal("completed"),
+    result: pluginApplyUpdateResultSchema,
+  }),
+  z.object({
+    ...pluginUpdateJobFields,
+    state: z.literal("failed"),
+    error: z.string(),
+  }),
+]);
+export type PluginUpdateJob = z.infer<typeof pluginUpdateJobSchema>;
+export const pluginUpdateJobResponseSchema = z.object({
+  job: pluginUpdateJobSchema,
+});
+export const pluginUpdateJobListResponseSchema = z.object({
+  jobs: z.array(pluginUpdateJobSchema),
+});
+
 export const pluginSourceHistoryEntrySchema = z.object({
   version: z.string(),
   activatedAt: z.number(),
@@ -70,13 +140,9 @@ export const pluginSourceHistoryEntrySchema = z.object({
 export const pluginSourceDetailSchema = z.object({
   requested: z.string(),
   resolved: z.string(),
-  /** Repository-relative plugin directory; absent for a root install. */
   subdirectory: z.string().optional(),
-  /** Semver range over git tags; absent when the source names one ref. */
   range: z.string().optional(),
-  /** Tag prefix the range matches; absent for repository-wide `vX.Y.Z` tags. */
   tagPrefix: z.string().optional(),
-  /** Git tag the range resolved to; absent when the source names one ref. */
   resolvedTag: z.string().optional(),
   integrity: z.string().optional(),
   registry: z.string().optional(),
@@ -91,17 +157,23 @@ export type PluginSourceDetail = z.infer<typeof pluginSourceDetailSchema>;
 
 export const pluginUpdateStateSchema = z.object({
   outcome: pluginUpdateOutcomeSchema.optional(),
-  /** Actionable reason when bb could not verify the update source. */
   detail: z.string().optional(),
   availableVersion: z.string().optional(),
+  availableLabel: z.string().optional(),
   blockedVersion: z.string().optional(),
+  blockedLabel: z.string().optional(),
   blockedReasons: z.array(z.string()).optional(),
+  rangeUpgrade: pluginRangeUpgradeSchema.optional(),
   lastCheckAt: z.number().optional(),
   lastFailure: z
-    .object({ version: z.string(), at: z.number(), detail: z.string() })
+    .object({
+      version: z.string(),
+      label: z.string(),
+      at: z.number(),
+      detail: z.string(),
+    })
     .optional(),
 });
-export type PluginUpdateState = z.infer<typeof pluginUpdateStateSchema>;
 
 export const pluginHandlerStatsSchema = z.object({
   count: z.number(),
@@ -135,21 +207,14 @@ export const pluginAppStateSchema = z.object({
       sdkMajor: z.number(),
       sdkVersion: z.string(),
       compatible: z.boolean(),
+      runtimeSlots: z.array(z.string()),
+      staticChunkUrls: z.array(z.string()),
+      lazyChunkUrls: z.array(z.string()),
+      lazyRuntimeSlots: z.array(z.string()),
     })
     .nullable(),
 });
 
-/**
- * A user-recognizable thing a plugin contributes to bb, as shown in the plugin
- * detail "Includes" section. These are product facts, not server internals:
- * RPC methods, HTTP routes, event handlers, and databases are deliberately
- * absent.
- *
- * `skill` and `theme` are manifest-declared, so they stay accurate while the
- * plugin is disabled. `agent-tool` and `thread-integration` are only observable
- * on a loaded plugin, so a disabled plugin reports none of them and the detail
- * page says so rather than implying it has none.
- */
 export const pluginCapabilitySchema = z.object({
   kind: z.enum(["skill", "theme", "agent-tool", "thread-integration"]),
   id: z.string(),
@@ -158,11 +223,16 @@ export const pluginCapabilitySchema = z.object({
 });
 export type PluginCapability = z.infer<typeof pluginCapabilitySchema>;
 
-/** Every capability a plugin contributes, used to render plugin Includes. */
 export const pluginCapabilitySummarySchema = z.array(pluginCapabilitySchema);
 export type PluginCapabilitySummary = z.infer<
   typeof pluginCapabilitySummarySchema
 >;
+
+export const installedPluginOfferedBySchema = z.object({
+  sourceId: z.string(),
+  sourceName: z.string(),
+  installedBy: z.enum(["source", "user"]),
+});
 
 export const installedPluginSchema = z.object({
   id: z.string(),
@@ -172,28 +242,39 @@ export const installedPluginSchema = z.object({
   provenance: z.enum(["builtin", "direct", "catalog"]),
   isOrphanedBuiltin: z.boolean(),
   catalogEntryId: z.string().optional(),
-  /** Marketplace that listed the entry; present only on catalog installs. */
   catalogMarketplaceName: z.string().optional(),
-  /**
-   * Publisher badge: `BB Official` for a bundled plugin, the listing
-   * marketplace's display name for a catalog install, and null for a plugin
-   * the user added from a source, which has no publisher bb can vouch for.
-   * Servers before bb-app 0.38.0 do not send it; a client that reads such a
-   * response treats the plugin as unlabeled instead of failing after the
-   * server already applied the change.
-   */
+  offeredBy: installedPluginOfferedBySchema.nullable().default(null),
   publisherLabel: z.string().nullable().default(null),
   sourceDisplay: z.string(),
+  sourceNotice: z.string().nullable().default(null),
   updateState: pluginUpdateStateSchema,
   enabled: z.boolean(),
   description: z.string().nullable(),
   name: z.string().nullable(),
+  categoryId: pluginCatalogCategoryIdSchema.optional(),
+  category: z.string().optional(),
+  screenshots: z.array(z.string()),
+  collections: z.array(
+    z.object({
+      id: pluginMarketplaceCollectionIdSchema,
+      rank: z.number().int().nonnegative(),
+    }),
+  ),
+  publishedAt: z.iso.datetime({ offset: true }).optional(),
+  updatedAt: z.iso.datetime({ offset: true }).optional(),
   icon: z.string().nullable(),
-  /** Hashed URL when branding.icon declares a plugin-owned compact SVG. */
   iconUrl: z.string().nullable(),
   status: pluginRuntimeStatusSchema,
   statusDetail: z.string().nullable(),
   handlerStats: pluginHandlerStatsSchema,
+  context: z
+    .object({
+      state: z.enum(["active", "waiting"]),
+      provides: z.array(z.string()),
+      requires: z.array(z.string()),
+      missing: z.array(z.string()),
+    })
+    .optional(),
   services: z.array(pluginServiceEntrySchema),
   schedules: z.array(pluginScheduleEntrySchema),
   cliCommand: z.object({ name: z.string(), summary: z.string() }).nullable(),
@@ -202,6 +283,18 @@ export const installedPluginSchema = z.object({
   app: pluginAppStateSchema,
   logoUrl: z.string().nullable(),
   logoDarkUrl: z.string().nullable(),
+  providerIds: z.array(z.string()),
+  /**
+   * The plugin's declared icons (`bb.branding.experimental_icons`): declared
+   * name → hashed asset URL (`/api/v1/plugins/<id>/assets/icons/<name>.svg?h=…`).
+   * A timeline row or provider whose glyph is `"<pluginId>/<name>"` resolves
+   * here; a name that is absent (the plugin changed its map, or is gone)
+   * renders the per-kind fallback glyph. Identity-backed like `iconUrl`, so a
+   * disabled plugin's icons still resolve. Empty for a plugin that declares
+   * none; the server fills it for every plugin, with the same response-side
+   * tolerance as `providerIds` in @bb/sdk for servers older than the field.
+   */
+  icons: z.record(z.string(), z.string()),
 });
 export type InstalledPlugin = z.infer<typeof installedPluginSchema>;
 
@@ -210,12 +303,112 @@ export const pluginListResponseSchema = z.object({
 });
 export type PluginListResponse = z.infer<typeof pluginListResponseSchema>;
 
-/**
- * Which plugin of a source an install selects. A repository can hold several
- * plugins, indexed by a `.bb/plugins.json` collection manifest: "subdirectory"
- * is the primitive, "entry" resolves a manifest entry name, and "root" installs
- * the source directory itself.
- */
+export const pluginShellUpdateSchema = z.object({
+  tracked: z.boolean(),
+  availableLabel: z.string().optional(),
+  blockedLabel: z.string().optional(),
+  blockedReasons: z.array(z.string()).optional(),
+  lastFailure: pluginUpdateStateSchema.shape.lastFailure,
+});
+export type PluginShellUpdate = z.infer<typeof pluginShellUpdateSchema>;
+
+const pluginShellSummaryFields = {
+  id: true,
+  name: true,
+  version: true,
+  provenance: true,
+  catalogMarketplaceName: true,
+  enabled: true,
+  status: true,
+  statusDetail: true,
+  icon: true,
+  iconUrl: true,
+  logoUrl: true,
+  logoDarkUrl: true,
+  icons: true,
+  hasSettings: true,
+  app: true,
+} as const;
+
+export const pluginShellSummarySchema = installedPluginSchema
+  .pick(pluginShellSummaryFields)
+  .extend({ update: pluginShellUpdateSchema });
+export type PluginShellSummary = z.infer<typeof pluginShellSummarySchema>;
+
+export const PLUGIN_SHELL_SUMMARY_VERSION = 1;
+
+export const pluginShellSummaryResponseSchema = z.object({
+  version: z.literal(PLUGIN_SHELL_SUMMARY_VERSION),
+  plugins: z.array(pluginShellSummarySchema),
+});
+export type PluginShellSummaryResponse = z.infer<
+  typeof pluginShellSummaryResponseSchema
+>;
+
+export type PluginShellSource = Pick<
+  InstalledPlugin,
+  keyof typeof pluginShellSummaryFields | "source" | "updateState"
+>;
+
+export function pluginHasUpdateSurfaces(
+  plugin: Pick<InstalledPlugin, "source" | "provenance">,
+): boolean {
+  if (plugin.source.startsWith("builtin:") || plugin.source.startsWith("path:"))
+    return false;
+  return plugin.provenance === "direct" || plugin.provenance === "catalog";
+}
+
+export function pluginShellUpdate(
+  plugin: Pick<InstalledPlugin, "source" | "provenance" | "updateState">,
+): PluginShellUpdate {
+  const state = plugin.updateState;
+  if (!pluginHasUpdateSurfaces(plugin) || state.outcome === "pinned") {
+    return { tracked: false };
+  }
+  return {
+    tracked: true,
+    ...(state.availableLabel === undefined
+      ? {}
+      : { availableLabel: state.availableLabel }),
+    ...(state.blockedLabel === undefined
+      ? {}
+      : {
+          blockedLabel: state.blockedLabel,
+          blockedReasons: state.blockedReasons ?? [],
+        }),
+    ...(state.lastFailure === undefined
+      ? {}
+      : { lastFailure: state.lastFailure }),
+  };
+}
+
+export function toPluginShellSummary(
+  plugin: PluginShellSource,
+): PluginShellSummary {
+  return {
+    id: plugin.id,
+    name: plugin.name,
+    version: plugin.version,
+    provenance: plugin.provenance,
+    ...(plugin.catalogMarketplaceName === undefined
+      ? {}
+      : { catalogMarketplaceName: plugin.catalogMarketplaceName }),
+    enabled: plugin.enabled,
+    status: plugin.status,
+    statusDetail: plugin.statusDetail,
+    icon: plugin.icon,
+    iconUrl: plugin.iconUrl,
+    logoUrl: plugin.logoUrl,
+    logoDarkUrl: plugin.logoDarkUrl,
+    icons: plugin.icons,
+    hasSettings: plugin.hasSettings,
+    app: plugin.app,
+    update: pluginShellUpdate(plugin),
+  };
+}
+
+export const APP_SHELL_PLUGIN_LIST_ELEMENT_ID = "bb-plugin-list";
+
 export const pluginSourceSelectionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("root") }).strict(),
   z
@@ -229,7 +422,7 @@ export const ROOT_PLUGIN_SOURCE_SELECTION: PluginSourceSelection = {
   kind: "root",
 };
 
-export const pluginInstallSourceRequestSchema = z
+export const pluginInstallRequestSchema = z
   .object({
     source: z.string().min(1),
     selection: pluginSourceSelectionSchema.default(
@@ -238,13 +431,8 @@ export const pluginInstallSourceRequestSchema = z
   })
   .strict();
 
-/** Marketplace names and entry ids share one shape: lowercase kebab-case. */
 export const PLUGIN_MARKETPLACE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
 
-/**
- * Reserved name of the marketplace BB curates. It cannot be added, cannot be
- * removed, and is the only marketplace whose listings BB reviews.
- */
 export const CURATED_PLUGIN_MARKETPLACE_NAME = "bb-community";
 
 export const pluginMarketplaceNameSchema = z
@@ -256,25 +444,68 @@ export const pluginMarketplaceNameSchema = z
 export const pluginCatalogInstallRequestSchema = z
   .object({
     entryId: z.string().min(1),
-    /**
-     * Which marketplace lists the entry. Omitted resolves across every
-     * marketplace: exactly one match installs, none falls back to the bundled
-     * official plugin of that name, and several are refused as ambiguous.
-     */
     marketplace: pluginMarketplaceNameSchema.optional(),
-    /** Source facts the user confirmed for a third-party marketplace entry. */
     confirmedSource: z.lazy(() => pluginCatalogResolvedSourceSchema).optional(),
   })
   .strict();
 
-export const pluginInstallRequestSchema = pluginInstallSourceRequestSchema;
+export const pluginInstallJobTargetSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("catalog"),
+      entryId: z.string().min(1),
+      marketplace: pluginMarketplaceNameSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("source"),
+      source: z.string().min(1),
+      selection: pluginSourceSelectionSchema,
+    })
+    .strict(),
+]);
+export type PluginInstallJobTarget = z.infer<
+  typeof pluginInstallJobTargetSchema
+>;
 
-export const pluginMutationResponseSchema = z.object({
+const pluginInstallJobFields = {
+  id: z.string().min(1),
+  target: pluginInstallJobTargetSchema,
+  displayName: z.string().min(1),
+};
+
+export const pluginInstallJobSchema = z.discriminatedUnion("state", [
+  z.object({ ...pluginInstallJobFields, state: z.literal("queued") }),
+  z.object({ ...pluginInstallJobFields, state: z.literal("running") }),
+  z.object({ ...pluginInstallJobFields, state: z.literal("cancelling") }),
+  z.object({
+    ...pluginInstallJobFields,
+    state: z.literal("succeeded"),
+    plugin: installedPluginSchema,
+  }),
+  z.object({
+    ...pluginInstallJobFields,
+    state: z.literal("failed"),
+    error: z.string(),
+  }),
+  z.object({ ...pluginInstallJobFields, state: z.literal("cancelled") }),
+]);
+export type PluginInstallJob = z.infer<typeof pluginInstallJobSchema>;
+export type PluginInstallJobState = PluginInstallJob["state"];
+
+export const pluginInstallJobStartResponseSchema = z.object({
   ok: z.literal(true),
-  plugin: installedPluginSchema,
+  job: pluginInstallJobSchema,
 });
 
-export const pluginInstallResponseSchema = pluginMutationResponseSchema;
+export const pluginInstallJobResponseSchema = z.object({
+  job: pluginInstallJobSchema,
+});
+
+export const pluginInstallJobListResponseSchema = z.object({
+  jobs: z.array(pluginInstallJobSchema),
+});
 
 export const pluginReloadResponseSchema = z.object({
   ok: z.literal(true),
@@ -296,6 +527,7 @@ export const pluginSettingDescriptorSchema = z.discriminatedUnion("type", [
       ...pluginSettingBaseSchema,
       type: z.literal("string"),
       secret: z.literal(true).optional(),
+      experimental_multiline: z.boolean().optional(),
       default: z.string().optional(),
     })
     .strict(),
@@ -309,8 +541,18 @@ export const pluginSettingDescriptorSchema = z.discriminatedUnion("type", [
   z
     .object({
       ...pluginSettingBaseSchema,
+      type: z.literal("number"),
+      default: z.number().finite().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...pluginSettingBaseSchema,
       type: z.literal("select"),
       options: z.array(z.string().min(1)).min(1),
+      experimental_optionLabels: z
+        .record(z.string().min(1), z.string().min(1))
+        .optional(),
       default: z.string().optional(),
     })
     .strict(),
@@ -339,6 +581,46 @@ export const pluginSettingsUpdateRequestSchema = z
   .object({ values: z.record(z.string(), jsonValueSchema) })
   .strict();
 
+export const pluginSafeModeRequestSchema = z
+  .object({ enabled: z.boolean() })
+  .strict();
+
+export const pluginSafeModeResponseSchema = z.object({
+  enabled: z.boolean(),
+});
+export type PluginSafeModeResponse = z.infer<
+  typeof pluginSafeModeResponseSchema
+>;
+
+export const pluginSafeModeUpdateResponseSchema = z.object({
+  enabled: z.boolean(),
+  problems: z.array(z.string()),
+});
+export type PluginSafeModeUpdateResponse = z.infer<
+  typeof pluginSafeModeUpdateResponseSchema
+>;
+
+export const pluginCachePruneRequestSchema = z
+  .object({ dryRun: z.boolean().optional().default(false) })
+  .strict();
+
+export const pluginCachePruneEntrySchema = z.object({
+  pluginId: z.string().nullable(),
+  version: z.string(),
+  path: z.string(),
+  bytes: z.number().int().nonnegative(),
+});
+export type PluginCachePruneEntry = z.infer<typeof pluginCachePruneEntrySchema>;
+
+export const pluginCachePruneResponseSchema = z.object({
+  dryRun: z.boolean(),
+  removed: z.array(pluginCachePruneEntrySchema),
+  bytes: z.number().int().nonnegative(),
+});
+export type PluginCachePruneResponse = z.infer<
+  typeof pluginCachePruneResponseSchema
+>;
+
 export const pluginTokenRequestSchema = z
   .object({ rotate: z.boolean().optional().default(false) })
   .strict();
@@ -360,13 +642,39 @@ export const pluginCatalogStatusResponseSchema = z.object({
   catalog: pluginCatalogStatusSchema,
 });
 
-/** Display metadata of the person or organization behind a catalog entry. */
 export const pluginCatalogAuthorSchema = z.object({
   name: z.string(),
-  /** The author's own URL, or their GitHub profile; null when neither is listed. */
+  github: z.string().nullable().default(null),
   url: z.string().nullable(),
 });
 export type PluginCatalogAuthor = z.infer<typeof pluginCatalogAuthorSchema>;
+
+export const pluginCatalogCollectionMembershipSchema = z.object({
+  id: pluginMarketplaceCollectionIdSchema,
+  rank: z.number().int().nonnegative(),
+});
+export type PluginCatalogCollectionMembership = z.infer<
+  typeof pluginCatalogCollectionMembershipSchema
+>;
+
+export const pluginCatalogCollectionSchema = z.object({
+  id: pluginMarketplaceCollectionIdSchema,
+  displayName: z.string(),
+  pluginIds: z.array(pluginMarketplaceCollectionPluginIdSchema),
+});
+export type PluginCatalogCollection = z.infer<
+  typeof pluginCatalogCollectionSchema
+>;
+
+export const pluginCatalogListingSchema = z.object({
+  marketplace: z.string(),
+  marketplaceDisplayName: z.string(),
+  publisherLabel: z.string(),
+  entryId: z.string(),
+  official: z.boolean(),
+  source: z.string(),
+});
+export type PluginCatalogListing = z.infer<typeof pluginCatalogListingSchema>;
 
 export const pluginCatalogSearchResultSchema = z.object({
   entryId: z.string(),
@@ -374,51 +682,28 @@ export const pluginCatalogSearchResultSchema = z.object({
   displayName: z.string(),
   description: z.string(),
   icon: z.string().nullable(),
-  /**
-   * BB-hosted URL of a cached marketplace icon image, or null when the entry
-   * names a host icon. The app never requests the marketplace's own URL.
-   */
   iconUrl: z.string().nullable(),
-  /**
-   * Whether the app masks `iconUrl` with the surrounding text color, as it
-   * does a plugin's own compact `branding.icon`, instead of showing the
-   * image's own colors. True for bundled compact icons and for catalog SVGs;
-   * false for PNG and WebP. Servers before bb-app 0.40.0 do not send it;
-   * those icons render untinted.
-   */
   iconTinted: z.boolean().default(false),
-  category: z.string(),
+  categoryId: pluginCatalogCategoryIdSchema.optional(),
+  category: z.string().optional(),
+  screenshots: z.array(z.string()).default([]),
+  overview: z.string().optional(),
+  collections: z.array(pluginCatalogCollectionMembershipSchema).default([]),
+  publishedAt: z.iso.datetime({ offset: true }).optional(),
+  updatedAt: z.iso.datetime({ offset: true }).optional(),
   source: z.string(),
-  /**
-   * Where a person can read the plugin's code before an install: the git
-   * repository of a git-sourced entry, or the public npm package page of an
-   * npm-sourced entry on the default registry. Null for plugins bundled with
-   * the app and for packages on a private registry. Older servers do not
-   * send it; those entries show no link.
-   */
   repositoryUrl: z.string().nullable().default(null),
-  /** Marketplace that lists the entry; plugins bundled with the app use `bb-community`. */
   marketplace: z.string(),
   marketplaceDisplayName: z.string(),
-  /**
-   * Stable identity of the publisher, for grouping. A marketplace names itself,
-   * so grouping on the label alone let a third-party marketplace merge its
-   * entries into another publisher's group by copying its display name.
-   * `builtin` for plugins bundled with the app; otherwise the marketplace name.
-   */
   publisherKey: z.string(),
-  /**
-   * Publisher badge for the entry: the listing marketplace's display name, or
-   * `BB Official` for plugins bundled with the app. It is separate from
-   * `marketplaceDisplayName` because bundled plugins are grouped under the
-   * curated marketplace but are not published through it.
-   */
   publisherLabel: z.string(),
-  /** Whether the listing marketplace is the reserved `bb-community` one. */
   official: z.boolean(),
-  /** Null for plugins bundled with the app, which list no separate author. */
+  listings: z.array(pluginCatalogListingSchema).default([]),
   author: pluginCatalogAuthorSchema.nullable(),
   installed: z.boolean(),
+  installedByDefault: z.boolean().default(false),
+  conflictingInstallSource: z.string().nullable(),
+  installs: z.number().int().nonnegative().nullable().default(null),
   compatible: z.boolean(),
   incompatibleReason: z.string().nullable(),
 });
@@ -428,33 +713,23 @@ export type PluginCatalogSearchResult = z.infer<
 
 export const pluginCatalogSearchResponseSchema = z.object({
   results: z.array(pluginCatalogSearchResultSchema),
+  collections: z.array(pluginCatalogCollectionSchema),
+  categories: z.array(pluginMarketplaceCategorySchema).default([]),
 });
+export type PluginCatalogSearchResponse = z.infer<
+  typeof pluginCatalogSearchResponseSchema
+>;
 
-/**
- * The true source an install will run against, resolved before anything runs.
- * Both kinds report the exact artifact they resolve to right now — a commit
- * for git, a version and its integrity for npm — so a range or tag install is
- * confirmed against the exact code it will fetch.
- */
 export const pluginCatalogResolvedSourceSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("npm"),
       package: z.string(),
-      /** Version range the listing tracks; absent when it names a dist-tag. */
       range: z.string().optional(),
-      /** npm dist-tag the listing tracks; absent when it names a range. */
       tag: z.string().optional(),
-      /** Registry override the listing pins; absent uses bb's default. */
       registry: z.string().optional(),
-      /** Exact version the range or tag resolves to now; absent when unresolved. */
       resolvedVersion: z.string().optional(),
-      /**
-       * Subresource integrity the registry publishes for that version; absent
-       * when the registry omits it, which bb reports rather than invents.
-       */
       resolvedIntegrity: z.string().optional(),
-      /** Why bb could not resolve the version; absent once it resolved. */
       unresolvedReason: z.string().optional(),
     })
     .strict(),
@@ -462,19 +737,12 @@ export const pluginCatalogResolvedSourceSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("git"),
       url: z.string(),
-      /** Repository directory the entry lists; absent installs the root. */
       subdir: z.string().optional(),
-      /** The single ref the listing pins; absent when it lists a range. */
       ref: z.string().optional(),
-      /** Semver range over release tags; absent when the listing pins a ref. */
       range: z.string().optional(),
-      /** Tag prefix the range matches; absent for repository-wide `vX.Y.Z` tags. */
       tagPrefix: z.string().optional(),
-      /** Release tag the range resolves to now; absent when unresolved. */
       resolvedTag: z.string().optional(),
-      /** Commit the ref or resolved tag points at now; absent when unresolved. */
       resolvedCommit: z.string().optional(),
-      /** Why bb could not resolve the source; absent once it resolved. */
       unresolvedReason: z.string().optional(),
     })
     .strict(),
@@ -483,11 +751,6 @@ export type PluginCatalogResolvedSource = z.infer<
   typeof pluginCatalogResolvedSourceSchema
 >;
 
-/**
- * What `POST /plugin-catalog/install` would do with the same arguments, shown
- * to the user before anything runs. `bundled` entries install from the copy
- * inside the app; `marketplace` entries install from their listed source.
- */
 export const pluginCatalogInstallPlanSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("bundled"),
@@ -507,7 +770,6 @@ export const pluginCatalogInstallPlanSchema = z.discriminatedUnion("kind", [
     marketplaceDisplayName: z.string(),
     official: z.boolean(),
     author: pluginCatalogAuthorSchema,
-    /** Install-pipeline spec bb runs for this entry. */
     source: z.string(),
     resolvedSource: pluginCatalogResolvedSourceSchema,
     compatible: z.boolean(),
@@ -527,20 +789,17 @@ export const pluginMarketplaceSourceKindSchema = z.enum([
   "git",
   "path",
 ]);
-export type PluginMarketplaceSourceKind = z.infer<
-  typeof pluginMarketplaceSourceKindSchema
->;
 
 export const pluginMarketplaceSchema = z.object({
   name: z.string(),
   displayName: z.string(),
   description: z.string().nullable(),
-  /** The reserved `bb-community` marketplace, which cannot be removed. */
   official: z.boolean(),
+  enabled: z.boolean(),
+  canDisable: z.boolean(),
   sourceKind: pluginMarketplaceSourceKindSchema,
-  /** Canonical spec that re-adds this marketplace. */
   source: z.string(),
-  /** Commit the last successful git refresh read; null for other kinds. */
+  subdirectory: z.string().nullable().default(null),
   resolvedCommit: z.string().nullable(),
   entryCount: z.number(),
   lastRefreshAt: z.number().nullable(),
@@ -555,11 +814,8 @@ export const pluginMarketplaceListResponseSchema = z.object({
 
 export const pluginMarketplaceAddRequestSchema = z
   .object({
-    /**
-     * `https://<manifest-url>`, `git:<url>[@<ref>]`, or `path:<directory>`.
-     * The manifest's own `name` becomes the marketplace's identity.
-     */
     source: z.string().min(1),
+    subdirectory: z.string().min(1).optional(),
   })
   .strict();
 
@@ -570,13 +826,17 @@ export const pluginMarketplaceMutationResponseSchema = z.object({
 
 export const pluginMarketplaceRemoveResponseSchema = z.object({
   ok: z.literal(true),
-  /** Installs whose provenance became `direct`; they keep running as before. */
   convertedPluginIds: z.array(z.string()),
 });
 
+export const pluginMarketplaceSetEnabledRequestSchema = z
+  .object({
+    enabled: z.boolean(),
+  })
+  .strict();
+
 export const pluginMarketplaceRefreshRequestSchema = z
   .object({
-    /** One marketplace to refresh; omitted refreshes every one of them. */
     name: pluginMarketplaceNameSchema.optional(),
   })
   .strict();
@@ -585,7 +845,6 @@ export const pluginMarketplaceRefreshResultSchema = z.object({
   name: z.string(),
   ok: z.boolean(),
   error: z.string().nullable(),
-  /** State after the attempt; a failure keeps the last-known-good catalog. */
   marketplace: pluginMarketplaceSchema,
 });
 export type PluginMarketplaceRefreshResult = z.infer<
@@ -595,3 +854,27 @@ export type PluginMarketplaceRefreshResult = z.infer<
 export const pluginMarketplaceRefreshResponseSchema = z.object({
   results: z.array(pluginMarketplaceRefreshResultSchema),
 });
+
+export const pluginRpcDiscoveryQuerySchema = z.object({
+  pluginId: z.string().min(1).optional(),
+  method: z.string().min(1).optional(),
+});
+export type PluginRpcDiscoveryQuery = z.infer<
+  typeof pluginRpcDiscoveryQuerySchema
+>;
+
+export const publishedPluginRpcMethodSchema = z.object({
+  pluginId: z.string().min(1),
+  displayName: z.string().min(1),
+  method: z.string().min(1),
+  registrationDescription: z.string().nullable(),
+  methodDescription: z.string().nullable(),
+  inputSchema: z.record(z.string(), jsonValueSchema),
+  outputSchema: z.record(z.string(), jsonValueSchema),
+});
+export type PublishedPluginRpcMethod = z.infer<
+  typeof publishedPluginRpcMethodSchema
+>;
+export const pluginRpcDiscoveryResponseSchema = z.array(
+  publishedPluginRpcMethodSchema,
+);

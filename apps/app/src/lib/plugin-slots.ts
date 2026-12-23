@@ -1,73 +1,128 @@
-import { useSyncExternalStore } from "react";
+import coreThreadInfo from "@/core-contributions/thread-info";
+import coreMessageTime from "@/core-contributions/message-time";
+import { collectCoreContributionSlots } from "@/lib/core-contributions";
+import { setAppIcons } from "@bb/shared-ui/icon-registry";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { usePluginFrontendsSettled } from "@/lib/plugin-frontend-boot-state";
 import type {
+  ExperimentalTabRegistration,
   ComposerCustomization,
+  ExperimentalAppOverlayRegistration,
+  InternalDoNotUseSetupGuideSectionRegistration,
+  ExperimentalCodeFenceRendererRegistration,
   PluginDiffRendererRegistration,
+  ExperimentalComposerRegistration,
+  PluginEnvironmentProviderInputsRegistration,
+  PluginMachineProviderInputsRegistration,
   PluginPendingInteractionRegistration,
-  PluginFileOpenerRegistration,
   PluginHomepageSectionRegistration,
-  PluginCommandPaletteActionRegistration,
-  PluginMessageActionRegistration,
+  ExperimentalMessageMetadataRegistration,
   PluginMessageDirectiveRegistration,
   PluginNavPanelRegistration,
   PluginNewThreadPanelActionRegistration,
-  PluginProviderIconRegistration,
+  ExperimentalIconRegistration,
   PluginSettingsSectionRegistration,
   PluginSidebarFooterActionRegistration,
   PluginSourceCodeRendererRegistration,
-  PluginThreadHeaderActionRegistration,
+  ExperimentalThreadContextSegmentRegistration,
+  ExperimentalThreadInfoRowRegistration,
+  ExperimentalThreadRowMetadataRegistration,
+  ExperimentalThreadInfoSectionRegistration,
+  ExperimentalThreadHeaderRowRegistration,
+  ExperimentalThreadHeaderTitleRegistration,
+  ExperimentalThreadRailRegistration,
+  ExperimentalThreadRailOutlineRegistration,
+  ExperimentalThreadContextCardRowRegistration,
+  PluginThreadActionRegistration,
+  ExperimentalPluginBrowserToolbarActionRegistration,
   PluginThreadListRegistration,
-  PluginThreadPanelActionRegistration,
+  PluginTimelineRendererRegistration,
 } from "@get-bb/plugin-sdk";
+import {
+  type CollectedAppSlot,
+  type CollectedPluginCommandRegistration,
+  type CollectedPluginMessageActionRegistration,
+  type LegacyThreadPanelActionRegistration,
+  type LegacyThreadHeaderActionRegistration,
+  type LegacyNavPanelRegistration,
+  adaptSidebarFooterAction,
+  getCollectedSidebarFooterItems,
+  type CollectedPluginProviderIconRegistration,
+  type CollectedExperimentalSidebarFooterItem,
+  type CollectedManagedSidebarFooterItem,
+  type CollectedSidebarFooterItem,
+  type CollectedSidebarNavigationRegistration,
+  type CollectedFileOpenerRegistration,
+  type CollectedThreadContextCardSectionRegistration,
+  collectPluginAppRegistrations,
+  type CollectedThreadContextItemRegistration,
+} from "@get-bb/plugin-sdk/internal/plugin-app-collector";
 
-/**
- * Client-side slot store (plugin design §5.2): the interpreted `app.slots.*`
- * registrations of every loaded plugin frontend, keyed by plugin id and
- * replaced wholesale per plugin — never appended, so re-interpreting a
- * plugin after reload (P3.4) can never duplicate its sections. Mount sites
- * subscribe through {@link usePluginSlots}.
- */
+const coreMessageMetadata = collectCoreContributionSlots(
+  coreMessageTime,
+  "messageMetadata",
+);
+export const coreThreadInfoRegistrations =
+  collectPluginAppRegistrations(coreThreadInfo);
+const coreTabs = collectCoreContributionSlots(coreThreadInfo, "tabs");
+const coreThreadInfoRows = collectCoreContributionSlots(
+  coreThreadInfo,
+  "threadInfoRows",
+);
+const coreThreadInfoSections = collectCoreContributionSlots(
+  coreThreadInfo,
+  "threadInfoSections",
+);
 
 export interface PluginRegistrationSet {
+  appContext?: object;
+  appSlots?: readonly CollectedAppSlot[];
   homepageSections: readonly PluginHomepageSectionRegistration[];
   settingsSections: readonly PluginSettingsSectionRegistration[];
-  navPanels: readonly PluginNavPanelRegistration[];
-  threadPanelActions: readonly PluginThreadPanelActionRegistration[];
-  /** Optional for bundles built before this experimental slot existed. */
+  appOverlays?: readonly ExperimentalAppOverlayRegistration[];
+  setupGuideSections?: readonly InternalDoNotUseSetupGuideSectionRegistration[];
+  navPanels: readonly LegacyNavPanelRegistration[];
+  tabs?: readonly ExperimentalTabRegistration[];
+  threadPanelActions: readonly LegacyThreadPanelActionRegistration[];
   newThreadPanelActions?: readonly PluginNewThreadPanelActionRegistration[];
   composerCustomizations?: readonly ComposerCustomization[];
   pendingInteractions?: readonly PluginPendingInteractionRegistration[];
   sidebarFooterActions: readonly PluginSidebarFooterActionRegistration[];
-  /**
-   * Optional so a frontend bundle built against an older SDK — which never
-   * calls `experimental_threadList` — still satisfies the set.
-   */
+  experimentalSidebarFooterItems?: readonly CollectedExperimentalSidebarFooterItem[];
   threadLists?: readonly PluginThreadListRegistration[];
-  /** Optional for the same reason as `threadLists`: bundles built earlier. */
-  threadHeaderActions?: readonly PluginThreadHeaderActionRegistration[];
-  fileOpeners: readonly PluginFileOpenerRegistration[];
-  /**
-   * Optional for the same reason as `threadLists`: bundles built before the
-   * exclusive code-rendering slots existed never call them.
-   */
+  experimentalSidebarNavigations?: readonly CollectedSidebarNavigationRegistration[];
+  threadHeaderActions?: readonly LegacyThreadHeaderActionRegistration[];
+  threadContextItems?: readonly CollectedThreadContextItemRegistration[];
+  threadContextSegments?: readonly ExperimentalThreadContextSegmentRegistration[];
+  threadInfoRows?: readonly ExperimentalThreadInfoRowRegistration[];
+  threadRowMetadata?: readonly ExperimentalThreadRowMetadataRegistration<unknown>[];
+  threadInfoSections?: readonly ExperimentalThreadInfoSectionRegistration[];
+  threadHeaderRows?: readonly ExperimentalThreadHeaderRowRegistration[];
+  threadHeaderTitles?: readonly ExperimentalThreadHeaderTitleRegistration[];
+  threadRails?: readonly ExperimentalThreadRailRegistration[];
+  threadRailOutlines?: readonly ExperimentalThreadRailOutlineRegistration[];
+  threadContextCardRows?: readonly ExperimentalThreadContextCardRowRegistration[];
+  threadContextCardSections?: readonly CollectedThreadContextCardSectionRegistration[];
+  threadActions?: readonly PluginThreadActionRegistration<unknown>[];
+  browserToolbarActions?: readonly ExperimentalPluginBrowserToolbarActionRegistration[];
+  fileOpeners: readonly CollectedFileOpenerRegistration[];
   sourceCodeRenderers?: readonly PluginSourceCodeRendererRegistration[];
-  /** Optional for the same reason as `sourceCodeRenderers`. */
   diffRenderers?: readonly PluginDiffRendererRegistration[];
+  composers?: readonly ExperimentalComposerRegistration[];
   messageDirectives: readonly PluginMessageDirectiveRegistration[];
-  messageActions?: readonly PluginMessageActionRegistration[];
-  /** Optional for the same reason as `threadLists`: bundles built earlier. */
-  commandPaletteActions?: readonly PluginCommandPaletteActionRegistration[];
-  /** Optional for the same reason as `threadLists`: bundles built earlier. */
-  providerIcons?: readonly PluginProviderIconRegistration[];
+  codeFenceRenderers?: readonly ExperimentalCodeFenceRendererRegistration[];
+  messageActions?: readonly CollectedPluginMessageActionRegistration[];
+  messageMetadata?: readonly ExperimentalMessageMetadataRegistration[];
+  commandPaletteActions?: readonly CollectedPluginCommandRegistration[];
+  providerIcons?: readonly CollectedPluginProviderIconRegistration[];
+  icons?: readonly ExperimentalIconRegistration[];
+  timelineRenderers?: readonly PluginTimelineRendererRegistration[];
+  environmentProviderInputs?: readonly PluginEnvironmentProviderInputsRegistration[];
+  machineProviderInputs?: readonly PluginMachineProviderInputsRegistration[];
 }
 
 interface PluginSlotBase {
   pluginId: string;
-  /**
-   * Bumped every time the plugin's registrations are replaced. Mount sites
-   * fold it into React keys so a reload (P3.4) remounts slot components —
-   * fresh error-boundary state after resetCrashedPluginSlots — instead of
-   * reusing a boundary that latched a crash from the previous bundle.
-   */
   generation: number;
 }
 
@@ -75,76 +130,178 @@ export interface PluginHomepageSectionSlot
   extends PluginHomepageSectionRegistration, PluginSlotBase {}
 export interface PluginSettingsSectionSlot
   extends PluginSettingsSectionRegistration, PluginSlotBase {}
+export interface ExperimentalAppOverlaySlot
+  extends ExperimentalAppOverlayRegistration, PluginSlotBase {}
+export interface PluginSetupGuideSectionSlot
+  extends InternalDoNotUseSetupGuideSectionRegistration, PluginSlotBase {}
 export interface PluginNavPanelSlot
   extends PluginNavPanelRegistration, PluginSlotBase {}
+export type PluginTabSlot = ExperimentalTabRegistration & PluginSlotBase;
+export type PluginThreadTabSlot = Extract<
+  PluginTabSlot,
+  { context: { kind: "thread" } }
+>;
+export type PluginNavTabSlot = Extract<
+  PluginTabSlot,
+  { context: { kind: "nav-panel" } }
+>;
+export type PluginThreadFixedTabSlot = Extract<
+  PluginThreadTabSlot,
+  { availability: "fixed" }
+>;
+export function isThreadTab(tab: PluginTabSlot): tab is PluginThreadTabSlot {
+  return tab.context.kind === "thread";
+}
+export function isNavTab(tab: PluginTabSlot): tab is PluginNavTabSlot {
+  return tab.context.kind === "nav-panel";
+}
 export interface PluginThreadPanelActionSlot
-  extends PluginThreadPanelActionRegistration, PluginSlotBase {}
+  extends LegacyThreadPanelActionRegistration, PluginSlotBase {}
 export interface PluginNewThreadPanelActionSlot
   extends PluginNewThreadPanelActionRegistration, PluginSlotBase {}
 export interface PluginComposerCustomizationSlot
   extends ComposerCustomization, PluginSlotBase {}
 export interface PluginPendingInteractionSlot
   extends PluginPendingInteractionRegistration, PluginSlotBase {}
-export interface PluginSidebarFooterActionSlot
-  extends PluginSidebarFooterActionRegistration, PluginSlotBase {}
+export type PluginSidebarFooterItemSlot = CollectedSidebarFooterItem &
+  PluginSlotBase;
 export interface PluginThreadListSlot
   extends PluginThreadListRegistration, PluginSlotBase {}
+export interface ExperimentalSidebarNavigationSlot
+  extends CollectedSidebarNavigationRegistration, PluginSlotBase {}
 interface PluginThreadHeaderActionSlot
-  extends PluginThreadHeaderActionRegistration, PluginSlotBase {}
+  extends LegacyThreadHeaderActionRegistration, PluginSlotBase {}
+export type PluginThreadContextItemSlot =
+  CollectedThreadContextItemRegistration & PluginSlotBase;
+export interface PluginThreadInfoRowSlot
+  extends ExperimentalThreadInfoRowRegistration, PluginSlotBase {}
+export interface PluginThreadRowMetadataSlot
+  extends ExperimentalThreadRowMetadataRegistration<unknown>, PluginSlotBase {}
+export interface PluginThreadInfoSectionSlot
+  extends ExperimentalThreadInfoSectionRegistration, PluginSlotBase {}
+
+export interface PluginThreadHeaderRowSlot
+  extends ExperimentalThreadHeaderRowRegistration, PluginSlotBase {}
+export interface PluginThreadHeaderTitleSlot
+  extends ExperimentalThreadHeaderTitleRegistration, PluginSlotBase {}
+export interface PluginThreadRailSlot
+  extends ExperimentalThreadRailRegistration, PluginSlotBase {}
+export interface PluginThreadRailOutlineSlot
+  extends ExperimentalThreadRailOutlineRegistration, PluginSlotBase {}
+export interface PluginThreadActionSlot
+  extends PluginThreadActionRegistration<unknown>, PluginSlotBase {}
+export interface PluginBrowserToolbarActionSlot
+  extends ExperimentalPluginBrowserToolbarActionRegistration, PluginSlotBase {}
 export interface PluginFileOpenerSlot
-  extends PluginFileOpenerRegistration, PluginSlotBase {}
+  extends CollectedFileOpenerRegistration, PluginSlotBase {}
 export interface PluginSourceCodeRendererSlot
   extends PluginSourceCodeRendererRegistration, PluginSlotBase {}
 export interface PluginDiffRendererSlot
   extends PluginDiffRendererRegistration, PluginSlotBase {}
+export interface PluginComposerSlot
+  extends ExperimentalComposerRegistration, PluginSlotBase {}
 export interface PluginMessageDirectiveSlot
   extends PluginMessageDirectiveRegistration, PluginSlotBase {}
-export interface PluginMessageActionSlot
-  extends PluginMessageActionRegistration, PluginSlotBase {}
-export interface PluginCommandPaletteActionSlot
-  extends PluginCommandPaletteActionRegistration, PluginSlotBase {}
+export interface PluginCodeFenceRendererSlot
+  extends ExperimentalCodeFenceRendererRegistration, PluginSlotBase {}
+export type PluginMessageActionSlot = CollectedPluginMessageActionRegistration &
+  PluginSlotBase;
+export interface PluginMessageMetadataSlot
+  extends ExperimentalMessageMetadataRegistration, PluginSlotBase {}
+export type PluginCommandPaletteActionSlot =
+  CollectedPluginCommandRegistration & PluginSlotBase;
+interface PluginIconSlot extends ExperimentalIconRegistration, PluginSlotBase {}
 interface PluginProviderIconSlot
-  extends PluginProviderIconRegistration, PluginSlotBase {}
+  extends CollectedPluginProviderIconRegistration, PluginSlotBase {}
+export interface PluginTimelineRendererSlot
+  extends PluginTimelineRendererRegistration, PluginSlotBase {}
+export interface PluginEnvironmentProviderInputsSlot
+  extends PluginEnvironmentProviderInputsRegistration, PluginSlotBase {}
+export interface PluginMachineProviderInputsSlot
+  extends PluginMachineProviderInputsRegistration, PluginSlotBase {}
 
-/** Flattened view across plugins, ordered by plugin id (deterministic). */
 export interface PluginSlotSnapshot {
+  appSlots: readonly (CollectedAppSlot & PluginSlotBase)[];
   homepageSections: readonly PluginHomepageSectionSlot[];
   settingsSections: readonly PluginSettingsSectionSlot[];
+  appOverlays: readonly ExperimentalAppOverlaySlot[];
+  setupGuideSections: readonly PluginSetupGuideSectionSlot[];
   navPanels: readonly PluginNavPanelSlot[];
+  tabs: readonly PluginTabSlot[];
   threadPanelActions: readonly PluginThreadPanelActionSlot[];
   newThreadPanelActions: readonly PluginNewThreadPanelActionSlot[];
   composerCustomizations: readonly PluginComposerCustomizationSlot[];
   pendingInteractions: readonly PluginPendingInteractionSlot[];
-  sidebarFooterActions: readonly PluginSidebarFooterActionSlot[];
+  sidebarFooterItems: readonly PluginSidebarFooterItemSlot[];
   threadLists: readonly PluginThreadListSlot[];
+  experimentalSidebarNavigations: readonly ExperimentalSidebarNavigationSlot[];
   threadHeaderActions: readonly PluginThreadHeaderActionSlot[];
+  threadContextItems: readonly PluginThreadContextItemSlot[];
+  threadInfoRows: readonly PluginThreadInfoRowSlot[];
+  threadRowMetadata: readonly PluginThreadRowMetadataSlot[];
+  threadInfoSections: readonly PluginThreadInfoSectionSlot[];
+  threadHeaderRows: readonly PluginThreadHeaderRowSlot[];
+  threadHeaderTitles: readonly PluginThreadHeaderTitleSlot[];
+  threadRails: readonly PluginThreadRailSlot[];
+  threadRailOutlines: readonly PluginThreadRailOutlineSlot[];
+  threadActions: readonly PluginThreadActionSlot[];
+  browserToolbarActions: readonly PluginBrowserToolbarActionSlot[];
   fileOpeners: readonly PluginFileOpenerSlot[];
   sourceCodeRenderers: readonly PluginSourceCodeRendererSlot[];
   diffRenderers: readonly PluginDiffRendererSlot[];
+  composers: readonly PluginComposerSlot[];
   messageDirectives: readonly PluginMessageDirectiveSlot[];
+  codeFenceRenderers: readonly PluginCodeFenceRendererSlot[];
   messageActions: readonly PluginMessageActionSlot[];
+  messageMetadata: readonly PluginMessageMetadataSlot[];
   commandPaletteActions: readonly PluginCommandPaletteActionSlot[];
   providerIcons: readonly PluginProviderIconSlot[];
+  icons: readonly PluginIconSlot[];
+  timelineRenderers: readonly PluginTimelineRendererSlot[];
+  environmentProviderInputs: readonly PluginEnvironmentProviderInputsSlot[];
+  machineProviderInputs: readonly PluginMachineProviderInputsSlot[];
 }
 
 export const EMPTY_PLUGIN_SLOT_SNAPSHOT: PluginSlotSnapshot = {
+  appSlots: [],
   homepageSections: [],
   settingsSections: [],
+  appOverlays: [],
+  setupGuideSections: [],
   navPanels: [],
+  tabs: coreTabs,
   threadPanelActions: [],
   newThreadPanelActions: [],
   composerCustomizations: [],
   pendingInteractions: [],
-  sidebarFooterActions: [],
+  sidebarFooterItems: [],
   threadLists: [],
+  experimentalSidebarNavigations: [],
   threadHeaderActions: [],
+  threadContextItems: [],
+  threadInfoRows: coreThreadInfoRows,
+  threadRowMetadata: [],
+  threadInfoSections: coreThreadInfoSections,
+  threadHeaderRows: [],
+  threadHeaderTitles: [],
+  threadRails: [],
+  threadRailOutlines: [],
+  threadActions: [],
+  browserToolbarActions: [],
   fileOpeners: [],
   sourceCodeRenderers: [],
   diffRenderers: [],
+  composers: [],
   messageDirectives: [],
+  codeFenceRenderers: [],
   messageActions: [],
+  messageMetadata: coreMessageMetadata,
   commandPaletteActions: [],
   providerIcons: [],
+  icons: [],
+  timelineRenderers: [],
+  environmentProviderInputs: [],
+  machineProviderInputs: [],
 };
 
 const registrationsByPluginId = new Map<string, PluginRegistrationSet>();
@@ -152,42 +309,103 @@ const generationByPluginId = new Map<string, number>();
 const listeners = new Set<() => void>();
 let snapshot: PluginSlotSnapshot = EMPTY_PLUGIN_SLOT_SNAPSHOT;
 
-type SlotKind = keyof PluginSlotSnapshot;
+export type PluginSlotKind = keyof PluginSlotSnapshot;
+type SlotKind = PluginSlotKind;
 
 const SLOT_KINDS: readonly SlotKind[] = [
+  "appSlots",
   "homepageSections",
   "settingsSections",
+  "appOverlays",
+  "setupGuideSections",
   "navPanels",
+  "tabs",
   "threadPanelActions",
   "newThreadPanelActions",
   "composerCustomizations",
   "pendingInteractions",
-  "sidebarFooterActions",
+  "sidebarFooterItems",
   "threadLists",
+  "experimentalSidebarNavigations",
   "threadHeaderActions",
+  "threadContextItems",
+  "threadInfoRows",
+  "threadRowMetadata",
+  "threadInfoSections",
+  "threadHeaderRows",
+  "threadHeaderTitles",
+  "threadRails",
+  "threadRailOutlines",
+  "threadActions",
+  "browserToolbarActions",
   "fileOpeners",
   "sourceCodeRenderers",
   "diffRenderers",
+  "composers",
   "messageDirectives",
+  "codeFenceRenderers",
   "messageActions",
+  "messageMetadata",
   "commandPaletteActions",
   "providerIcons",
+  "icons",
+  "timelineRenderers",
+  "environmentProviderInputs",
+  "machineProviderInputs",
 ];
 
-/**
- * One plugin's registrations flattened into slot objects (`pluginId` +
- * `generation` baked in). Built once per `setPluginSlotRegistrations` call, so
- * slot objects keep their identity across later snapshot rebuilds. That is
- * what lets {@link buildSnapshot} hand back the previous per-kind array when
- * a different plugin's registrations change: consumers keyed on one kind
- * (`messageDirectives` -> markdown directive registry, `messageActions` ->
- * timeline static context) only re-render when their own kind changed.
- */
 type FlattenedPluginSlots = {
   readonly [K in SlotKind]: PluginSlotSnapshot[K];
 };
 
 const flattenedByPluginId = new Map<string, FlattenedPluginSlots>();
+
+function adaptExperimentalSidebarFooterItem(
+  item: CollectedExperimentalSidebarFooterItem,
+): CollectedManagedSidebarFooterItem {
+  return { ...item, source: "experimental_sidebarFooter" };
+}
+
+function threadContextItemsOf(
+  set: PluginRegistrationSet,
+): CollectedThreadContextItemRegistration[] {
+  return [
+    ...(set.threadContextItems ?? []),
+    ...(set.threadContextSegments ?? []).map(
+      ({ id, title, group, order, summary, action, details, useVisible }) => ({
+        id,
+        group,
+        ...(order === undefined ? {} : { order }),
+        banner: {
+          title,
+          summary,
+          ...(action === undefined ? {} : { action }),
+          ...(details === undefined ? {} : { details }),
+          ...(useVisible === undefined ? {} : { useVisible }),
+        },
+        card: null,
+      }),
+    ),
+    ...(set.threadContextCardRows ?? []).map(
+      ({ id, group, order, component }) => ({
+        id,
+        group,
+        ...(order === undefined ? {} : { order }),
+        banner: null,
+        card: { kind: "row" as const, component },
+      }),
+    ),
+    ...(set.threadContextCardSections ?? []).map(
+      ({ id, group, order, component, legacyTitle }) => ({
+        id,
+        group,
+        ...(order === undefined ? {} : { order }),
+        banner: null,
+        card: { kind: "section" as const, component, legacyTitle },
+      }),
+    ),
+  ];
+}
 
 function flattenRegistrations(
   pluginId: string,
@@ -202,24 +420,76 @@ function flattenRegistrations(
       pluginId,
       generation,
     }));
+  const sidebarFooterItems = getCollectedSidebarFooterItems(set) ?? [
+    ...set.sidebarFooterActions.map(adaptSidebarFooterAction),
+    ...(set.experimentalSidebarFooterItems ?? []).map(
+      adaptExperimentalSidebarFooterItem,
+    ),
+  ];
+  const tabs = set.tabs ?? [
+    ...set.threadPanelActions.map((action) => ({
+      ...action,
+      icon: action.icon ?? "",
+      context: { kind: "thread" as const },
+      availability: "action" as const,
+    })),
+    ...set.navPanels.flatMap((panel) =>
+      (panel.fixedTabs ?? []).map((tab) => ({
+        ...tab,
+        context: { kind: "nav-panel" as const, panelId: panel.id },
+        availability: "fixed" as const,
+      })),
+    ),
+  ];
   return {
+    appSlots: stamp(set.appSlots),
     homepageSections: stamp(set.homepageSections),
     settingsSections: stamp(set.settingsSections),
+    appOverlays: stamp(set.appOverlays),
+    setupGuideSections: stamp(set.setupGuideSections),
     navPanels: stamp(set.navPanels),
-    threadPanelActions: stamp(set.threadPanelActions),
+    tabs: stamp(tabs),
+    threadPanelActions: stamp(
+      tabs.filter(
+        (
+          tab,
+        ): tab is Extract<
+          ExperimentalTabRegistration,
+          { context: { kind: "thread" }; availability: "action" }
+        > => tab.context.kind === "thread" && tab.availability === "action",
+      ),
+    ),
     newThreadPanelActions: stamp(set.newThreadPanelActions),
     composerCustomizations: stamp(set.composerCustomizations),
     pendingInteractions: stamp(set.pendingInteractions),
-    sidebarFooterActions: stamp(set.sidebarFooterActions),
+    sidebarFooterItems: stamp<CollectedSidebarFooterItem>(sidebarFooterItems),
     threadLists: stamp(set.threadLists),
+    experimentalSidebarNavigations: stamp(set.experimentalSidebarNavigations),
     threadHeaderActions: stamp(set.threadHeaderActions),
+    threadContextItems: stamp(threadContextItemsOf(set)),
+    threadInfoRows: stamp(set.threadInfoRows),
+    threadRowMetadata: stamp(set.threadRowMetadata),
+    threadInfoSections: stamp(set.threadInfoSections),
+    threadHeaderRows: stamp(set.threadHeaderRows),
+    threadHeaderTitles: stamp(set.threadHeaderTitles),
+    threadRails: stamp(set.threadRails),
+    threadRailOutlines: stamp(set.threadRailOutlines),
+    threadActions: stamp(set.threadActions),
+    browserToolbarActions: stamp(set.browserToolbarActions),
     fileOpeners: stamp(set.fileOpeners),
     sourceCodeRenderers: stamp(set.sourceCodeRenderers),
     diffRenderers: stamp(set.diffRenderers),
+    composers: stamp(set.composers),
     messageDirectives: stamp(set.messageDirectives),
+    codeFenceRenderers: stamp(set.codeFenceRenderers),
     messageActions: stamp(set.messageActions),
+    messageMetadata: stamp(set.messageMetadata),
     commandPaletteActions: stamp(set.commandPaletteActions),
     providerIcons: stamp(set.providerIcons),
+    icons: stamp(set.icons),
+    timelineRenderers: stamp(set.timelineRenderers),
+    environmentProviderInputs: stamp(set.environmentProviderInputs),
+    machineProviderInputs: stamp(set.machineProviderInputs),
   };
 }
 
@@ -239,6 +509,18 @@ function collectKind<K extends SlotKind>(
   pluginIds: readonly string[],
 ): PluginSlotSnapshot[K][number][] {
   const collected: PluginSlotSnapshot[K][number][] = [];
+  if (kind === "tabs") {
+    for (const slot of coreTabs) collected.push(slot);
+  }
+  if (kind === "messageMetadata") {
+    for (const slot of coreMessageMetadata) collected.push(slot);
+  }
+  if (kind === "threadInfoRows") {
+    for (const slot of coreThreadInfoRows) collected.push(slot);
+  }
+  if (kind === "threadInfoSections") {
+    for (const slot of coreThreadInfoSections) collected.push(slot);
+  }
   for (const pluginId of pluginIds) {
     const flattened = flattenedByPluginId.get(pluginId);
     if (flattened === undefined) continue;
@@ -256,13 +538,11 @@ function collectProviderIcons(
     if (flattened === undefined) continue;
     for (const slot of flattened.providerIcons) {
       const claimed = collected.find(
-        (existing) => existing.providerId === slot.providerId,
+        (existing) =>
+          existing.providerKind === slot.providerKind &&
+          existing.providerId === slot.providerId,
       );
       if (claimed !== undefined) {
-        // Provider ids are a shared namespace: nothing stops a second plugin
-        // from claiming an id it does not own. Plugin ids are iterated in
-        // sorted order, so keeping the first claim makes the winner stable
-        // across reloads instead of depending on load timing.
         console.warn(
           `plugin ${pluginId}: provider icon for "${slot.providerId}" ignored — already registered by plugin ${claimed.pluginId}`,
         );
@@ -274,12 +554,26 @@ function collectProviderIcons(
   return collected;
 }
 
-/**
- * Rebuild the flattened snapshot with per-kind structural sharing: a kind
- * whose slot sequence equals the previous snapshot's keeps the previous
- * array, and a rebuild that changes no kind returns the previous snapshot
- * object so `useSyncExternalStore` readers bail out entirely.
- */
+function collectTimelineRenderers(
+  pluginIds: readonly string[],
+): PluginTimelineRendererSlot[] {
+  const collected: PluginTimelineRendererSlot[] = [];
+  for (const pluginId of pluginIds) {
+    const flattened = flattenedByPluginId.get(pluginId);
+    if (flattened === undefined) continue;
+    for (const slot of flattened.timelineRenderers) {
+      if (slot.kind !== "tool" && !slot.kind.startsWith(`${pluginId}/`)) {
+        console.warn(
+          `plugin ${pluginId}: timeline renderer for "${slot.kind}" ignored — a plugin renders only its own extension kinds ("${pluginId}/<name>") and "tool"`,
+        );
+        continue;
+      }
+      collected.push(slot);
+    }
+  }
+  return collected;
+}
+
 function buildSnapshot(previous: PluginSlotSnapshot): PluginSlotSnapshot {
   const pluginIds = [...registrationsByPluginId.keys()].sort();
   const next: { -readonly [K in SlotKind]: PluginSlotSnapshot[K] } = {
@@ -290,30 +584,24 @@ function buildSnapshot(previous: PluginSlotSnapshot): PluginSlotSnapshot {
     const collected =
       kind === "providerIcons"
         ? collectProviderIcons(pluginIds)
-        : collectKind(kind, pluginIds);
+        : kind === "timelineRenderers"
+          ? collectTimelineRenderers(pluginIds)
+          : collectKind(kind, pluginIds);
     if (sameSlotSequence(previous[kind], collected)) continue;
     changed = true;
-    // `collected` came from `collectKind(kind)`, so it has the element type
-    // of `next[kind]`; the loop variable erases that correlation for TS.
     Object.assign(next, { [kind]: collected });
   }
   return changed ? next : previous;
 }
 
-/**
- * Open batches hold listener notifications so a burst of registrations (every
- * plugin bundle resolving during boot, a multi-plugin reload) turns into a
- * few flushes instead of one app-wide re-render per plugin. Reads stay
- * consistent while a batch is open: the snapshot is rebuilt lazily on the
- * next `getPluginSlotSnapshot`. Batches nest (depth count).
- */
+let appliedIcons: PluginSlotSnapshot["icons"] = [];
 let openBatchDepth = 0;
 let batchMaxHoldMs = 0;
-/** Registrations changed since `snapshot` was last built. */
 let snapshotStale = false;
-/** `snapshot` changed since listeners were last notified. */
 let notifyPending = false;
 let batchFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let stagedLoadingPluginIds: ReadonlySet<string> | null = null;
+let loadingPluginIds: ReadonlySet<string> | null = null;
 
 function rebuildIfStale(): void {
   if (!snapshotStale) return;
@@ -329,6 +617,35 @@ function flushChange(): void {
     batchFlushTimer = null;
   }
   rebuildIfStale();
+  if (loadingPluginIds !== stagedLoadingPluginIds) {
+    loadingPluginIds = stagedLoadingPluginIds;
+    notifyPending = true;
+  }
+  if (snapshot.icons !== appliedIcons) {
+    appliedIcons = snapshot.icons;
+    const icons = new Map<string, PluginIconSlot>();
+    for (const icon of snapshot.icons) {
+      const previousIcon = icons.get(icon.name);
+      if (previousIcon !== undefined) {
+        console.warn(
+          `plugin ${icon.pluginId}: icon "${icon.name}" ignored; already registered by plugin ${previousIcon.pluginId}`,
+        );
+      } else {
+        icons.set(icon.name, icon);
+      }
+    }
+    setAppIcons(
+      new Map(
+        [...icons].map(([name, icon]) => [
+          name,
+          {
+            component: icon.component,
+            key: `${icon.pluginId}:${icon.generation}:${name}`,
+          },
+        ]),
+      ),
+    );
+  }
   if (!notifyPending) return;
   notifyPending = false;
   for (const listener of listeners) listener();
@@ -336,24 +653,21 @@ function flushChange(): void {
 
 function emitChange(): void {
   snapshotStale = true;
+  scheduleFlush();
+}
+
+function scheduleFlush(): void {
   if (openBatchDepth === 0) {
     flushChange();
     return;
   }
   if (batchFlushTimer !== null) return;
-  // Bound the hold: a slow plugin bundle must not keep every other plugin's
-  // UI off screen for the whole batch.
   batchFlushTimer = setTimeout(() => {
     batchFlushTimer = null;
     flushChange();
   }, batchMaxHoldMs);
 }
 
-/**
- * Hold notifications until the returned closer runs, or until `maxHoldMs`
- * passes since the first held change (whichever comes first, repeatedly).
- * The closer is idempotent.
- */
 export function beginPluginSlotBatch(options: {
   maxHoldMs: number;
 }): () => void {
@@ -366,13 +680,19 @@ export function beginPluginSlotBatch(options: {
   return () => {
     if (closed) return;
     closed = true;
-    // Never below zero: a test reset can zero the depth under an open batch.
     openBatchDepth = Math.max(0, openBatchDepth - 1);
     if (openBatchDepth === 0) flushChange();
   };
 }
 
-/** Replace one plugin's registrations wholesale (P3.4 reload reuses this). */
+export function flushPluginSlotChanges(): void {
+  flushChange();
+}
+
+export function getPluginAppContext(pluginId: string) {
+  return registrationsByPluginId.get(pluginId)?.appContext;
+}
+
 export function setPluginSlotRegistrations(
   pluginId: string,
   registrations: PluginRegistrationSet,
@@ -387,11 +707,53 @@ export function setPluginSlotRegistrations(
   emitChange();
 }
 
-/** Drop one plugin's registrations (uninstall/disable/failed re-interpret). */
 export function removePluginSlotRegistrations(pluginId: string): void {
   if (!registrationsByPluginId.delete(pluginId)) return;
   flattenedByPluginId.delete(pluginId);
   emitChange();
+}
+
+export function setLoadingPluginFrontends(pluginIds: readonly string[]): void {
+  const current = stagedLoadingPluginIds;
+  if (
+    current !== null &&
+    current.size === pluginIds.length &&
+    pluginIds.every((pluginId) => current.has(pluginId))
+  ) {
+    return;
+  }
+  stagedLoadingPluginIds = new Set(pluginIds);
+  scheduleFlush();
+}
+
+export function settleLoadingPluginFrontend(pluginId: string): void {
+  if (stagedLoadingPluginIds?.has(pluginId) !== true) return;
+  const next = new Set(stagedLoadingPluginIds);
+  next.delete(pluginId);
+  stagedLoadingPluginIds = next;
+  scheduleFlush();
+}
+
+function getLoadingPluginIds(): ReadonlySet<string> | null {
+  return loadingPluginIds;
+}
+
+export function useIsPluginFrontendSettled(): (pluginId: string) => boolean {
+  const allSettled = usePluginFrontendsSettled();
+  const loading = useSyncExternalStore(
+    subscribePluginSlots,
+    getLoadingPluginIds,
+    getLoadingPluginIds,
+  );
+  return useMemo(
+    () => (pluginId: string) =>
+      allSettled || (loading !== null && !loading.has(pluginId)),
+    [allSettled, loading],
+  );
+}
+
+export function usePluginFrontendSettled(pluginId: string): boolean {
+  return useIsPluginFrontendSettled()(pluginId);
 }
 
 export function subscribePluginSlots(listener: () => void): () => void {
@@ -402,22 +764,88 @@ export function subscribePluginSlots(listener: () => void): () => void {
 }
 
 export function getPluginSlotSnapshot(): PluginSlotSnapshot {
-  // A read inside an open batch must not observe stale registrations: the
-  // batch defers the notification, not the data.
   rebuildIfStale();
   return snapshot;
 }
 
-/** All plugin slot registrations, re-rendering on store changes. */
 export function usePluginSlots(): PluginSlotSnapshot {
   return useSyncExternalStore(subscribePluginSlots, getPluginSlotSnapshot);
 }
 
-/** Test-only: reset the store to empty without notifying semantics quirks. */
+export function usePluginSlotKind<K extends PluginSlotKind>(
+  kind: K,
+): PluginSlotSnapshot[K] {
+  const getKind = useCallback(() => getPluginSlotSnapshot()[kind], [kind]);
+  return useSyncExternalStore(subscribePluginSlots, getKind, getKind);
+}
+
+export function usePluginFrontendRegistered(pluginId: string): boolean {
+  return useSyncExternalStore(subscribePluginSlots, () =>
+    registrationsByPluginId.has(pluginId),
+  );
+}
+
+let builtinPluginIds: ReadonlySet<string> = new Set();
+const builtinPluginIdListeners = new Set<() => void>();
+
+let officialMarketplacePluginIds: ReadonlySet<string> = new Set();
+let bbPluginIds: ReadonlySet<string> = new Set();
+
+function sameIds(left: ReadonlySet<string>, right: ReadonlySet<string>) {
+  return left.size === right.size && [...left].every((id) => right.has(id));
+}
+
+function updateBbPluginIds(): void {
+  const next = new Set([...builtinPluginIds, ...officialMarketplacePluginIds]);
+  if (!sameIds(next, bbPluginIds)) bbPluginIds = next;
+}
+
+export function setBuiltinPluginIds(ids: Iterable<string>): void {
+  const next = new Set(ids);
+  if (sameIds(next, builtinPluginIds)) return;
+  builtinPluginIds = next;
+  updateBbPluginIds();
+  for (const listener of builtinPluginIdListeners) listener();
+}
+
+export function setOfficialMarketplacePluginIds(ids: Iterable<string>): void {
+  const next = new Set(ids);
+  if (sameIds(next, officialMarketplacePluginIds)) return;
+  officialMarketplacePluginIds = next;
+  updateBbPluginIds();
+  for (const listener of builtinPluginIdListeners) listener();
+}
+
+function subscribeBuiltinPluginIds(listener: () => void): () => void {
+  builtinPluginIdListeners.add(listener);
+  return () => {
+    builtinPluginIdListeners.delete(listener);
+  };
+}
+
+export function useBbPluginIds(): ReadonlySet<string> {
+  return useSyncExternalStore(
+    subscribeBuiltinPluginIds,
+    () => bbPluginIds,
+    () => bbPluginIds,
+  );
+}
+
+export function useBuiltinPluginIds(): ReadonlySet<string> {
+  return useSyncExternalStore(
+    subscribeBuiltinPluginIds,
+    () => builtinPluginIds,
+    () => builtinPluginIds,
+  );
+}
+
 export function resetPluginSlotStoreForTest(): void {
+  setBuiltinPluginIds([]);
+  setOfficialMarketplacePluginIds([]);
   registrationsByPluginId.clear();
   generationByPluginId.clear();
   flattenedByPluginId.clear();
+  stagedLoadingPluginIds = null;
   openBatchDepth = 0;
   emitChange();
 }

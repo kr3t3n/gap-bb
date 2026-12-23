@@ -8,7 +8,6 @@ interface StoredObject {
   contentType?: string;
 }
 
-/** Minimal stand-in for the R2 binding: get() plus conditional handling. */
 function bucketOf(objects: Record<string, StoredObject>) {
   const get = async (key: string, options?: { onlyIf?: Headers }) => {
     const stored = objects[key];
@@ -37,7 +36,13 @@ const bucket = bucketOf({
     etag: "v1",
     contentType: "application/json",
   },
+  "v2/marketplace.json": {
+    body: '{"schemaVersion":2}',
+    etag: "v2",
+    contentType: "application/json",
+  },
   "icons/widgets.svg": { body: "<svg/>", etag: "icon-1" },
+  "v2/screenshots/acme/1.jpg": { body: "jpeg", etag: "screenshot-1" },
 });
 
 function request(path: string, headers: Record<string, string> = {}): Request {
@@ -52,6 +57,12 @@ describe("marketplaceObjectKey", () => {
     expect(marketplaceObjectKey("/marketplace/v1/icons/a.svg")).toBe(
       "icons/a.svg",
     );
+    expect(marketplaceObjectKey("/marketplace/v2/marketplace.json")).toBe(
+      "v2/marketplace.json",
+    );
+    expect(marketplaceObjectKey("/marketplace/index/v1/report.json")).toBe(
+      "index/v1/report.json",
+    );
   });
 
   it("refuses traversal, empty segments, and other paths", () => {
@@ -59,6 +70,13 @@ describe("marketplaceObjectKey", () => {
     expect(marketplaceObjectKey("/marketplace/v1/../secrets")).toBe(null);
     expect(marketplaceObjectKey("/marketplace/v1/icons//a.svg")).toBe(null);
     expect(marketplaceObjectKey("/marketplace/v1/%2e%2e/secrets")).toBe(null);
+    expect(marketplaceObjectKey("/marketplace/v2/%2e%2e/secrets")).toBe(null);
+    expect(marketplaceObjectKey("/marketplace/index/v1/../v2/a.json")).toBe(
+      null,
+    );
+    expect(marketplaceObjectKey("/marketplace/index/v2/report.json")).toBe(
+      null,
+    );
     expect(marketplaceObjectKey("/marketplace/v1/icons/%broken.svg")).toBe(
       null,
     );

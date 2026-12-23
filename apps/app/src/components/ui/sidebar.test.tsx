@@ -7,28 +7,66 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { memo } from "react";
-import { renderToString } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { memo, startTransition, useState } from "react";
+import { flushSync } from "react-dom";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import {
+  preloadSidebarMobile,
   Sidebar,
+  SidebarCollapsibleBody,
+  SidebarContent,
   SidebarInset,
   SidebarProvider,
   SidebarTrigger,
   useIsSidebarShowing,
-  useOptionalIsSidebarShowing,
   useSidebar,
+  useSidebarKeepsCollapsedRail,
 } from "./sidebar";
+import { setCompactSecondaryPanelSwipeOpening } from "./secondary-panel-shelf-visibility";
+import { buildBridgeInjectionScript } from "@bb/mobile-bridge";
+import { resetNativeShellForTests } from "@/lib/native-shell/native-shell";
+
+function installNativeShell() {
+  Object.defineProperty(window, "ReactNativeWebView", {
+    configurable: true,
+    value: { postMessage: () => {} },
+  });
+  // eslint-disable-next-line no-new-func
+  new Function(
+    "window",
+    buildBridgeInjectionScript({
+      bridgeVersion: 2,
+      appVersion: "0.46.1",
+      platform: "ios",
+      profileMode: "direct",
+      secureContext: true,
+      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+      capabilities: [],
+      nativeDownloads: true,
+    }),
+  )(window);
+  resetNativeShellForTests();
+}
+
+function uninstallNativeShell() {
+  Reflect.deleteProperty(window, "ReactNativeWebView");
+  Reflect.deleteProperty(window, "bb");
+  resetNativeShellForTests();
+}
+
+beforeAll(async () => {
+  await preloadSidebarMobile();
+});
 
 afterEach(() => {
+  uninstallNativeShell();
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
-// Matches SIDEBAR_MOBILE_DRAG_SETTLE_MS: the deferred mobile open and close
-// flip React state only after the slide transition window has elapsed.
 const MOBILE_TOGGLE_SETTLE_MS = 220;
 
 function settleMobileToggle() {
@@ -37,8 +75,8 @@ function settleMobileToggle() {
   });
 }
 
-function createTouch(clientX: number, clientY: number): Touch {
-  return { identifier: 1, clientX, clientY } as Touch;
+function createTouch(clientX: number, clientY: number, identifier = 1): Touch {
+  return { identifier, clientX, clientY } as Touch;
 }
 
 function createTouchList(...touches: Touch[]): TouchList {
@@ -65,17 +103,28 @@ function fireTouch(
   fireEvent(target, event);
 }
 
+function fireTouchEnd(target: Element | Document | Window, touch: Touch) {
+  const event = new Event("touchend", { bubbles: true, cancelable: true });
+  Object.defineProperties(event, {
+    touches: { value: createTouchList() },
+    changedTouches: { value: createTouchList(touch) },
+  });
+  fireEvent(target, event);
+}
+
 function firePointer(
   target: Element | Document | Window,
-  type: "pointerdown" | "pointermove",
+  type: "pointerdown" | "pointermove" | "pointerup",
   clientX: number,
   clientY: number,
+  pointerId = 1,
+  isPrimary = true,
 ) {
   const event = new Event(type, { bubbles: true, cancelable: true });
   Object.defineProperties(event, {
-    pointerId: { value: 1 },
+    pointerId: { value: pointerId },
     pointerType: { value: "touch" },
-    isPrimary: { value: true },
+    isPrimary: { value: isPrimary },
     button: { value: 0 },
     buttons: { value: 1 },
     clientX: { value: clientX },
@@ -125,19 +174,6 @@ function renderSelectableSwipeHarness() {
   );
 }
 
-function OptionalSidebarProbe() {
-  const isShowing = useOptionalIsSidebarShowing();
-  return <div data-sidebar-showing={String(isShowing)} />;
-}
-
-describe("useOptionalIsSidebarShowing", () => {
-  it("returns null outside SidebarProvider instead of throwing", () => {
-    expect(renderToString(<OptionalSidebarProbe />)).toContain(
-      'data-sidebar-showing="null"',
-    );
-  });
-});
-
 describe("useIsSidebarShowing", () => {
   it("re-renders its reader only when the visible bit flips, not on every provider commit", () => {
     vi.useFakeTimers();
@@ -181,8 +217,6 @@ describe("useIsSidebarShowing", () => {
     expect(screen.getByTestId("showing").textContent).toBe("false");
     const settled = showingRenders.length;
 
-    // A provider commit that changes the full context object but not the
-    // visible bit (page header and retained secondary panel read only the bit).
     fireEvent.click(screen.getByRole("button", { name: "suppress" }));
     expect(showingRenders).toHaveLength(settled);
 
@@ -192,8 +226,6 @@ describe("useIsSidebarShowing", () => {
     const afterOpen = showingRenders.length;
     expect(afterOpen).toBe(settled + 1);
 
-    // Close: the closing-flag commit must not reach the reader; only the
-    // deferred openMobile flip does.
     fireEvent.click(screen.getByRole("button", { name: "close" }));
     expect(showingRenders).toHaveLength(afterOpen);
     settleMobileToggle();
@@ -202,18 +234,184 @@ describe("useIsSidebarShowing", () => {
   });
 });
 
-describe("SidebarTrigger", () => {
-  it("uses the shared sidebar icon on every viewport", () => {
-    const markup = renderToString(
-      <SidebarProvider>
-        <SidebarTrigger />
-      </SidebarProvider>,
+function CollapsedRailProbe() {
+  const keepsCollapsedRail = useSidebarKeepsCollapsedRail();
+  const isShowing = useIsSidebarShowing();
+  return (
+    <output
+      data-testid="collapsed-rail-probe"
+      data-keeps-rail={String(keepsCollapsedRail)}
+      data-showing={String(isShowing)}
+    />
+  );
+}
+
+function getDesktopSidebarParts(): {
+  root: HTMLElement;
+  gap: HTMLElement;
+  panel: HTMLElement;
+} {
+  const gap = document.querySelector('[data-sidebar="gap"]');
+  const panel = document.querySelector('[data-sidebar="panel"]');
+  const root = gap?.parentElement;
+  if (
+    !(gap instanceof HTMLElement) ||
+    !(panel instanceof HTMLElement) ||
+    !(root instanceof HTMLElement)
+  ) {
+    throw new Error("Expected the desktop sidebar root, gap, and panel");
+  }
+  return { root, gap, panel };
+}
+
+describe("desktop collapsed rail", () => {
+  it("collapses to the rail width instead of sliding off canvas", () => {
+    render(
+      <CompactViewportOverrideProvider isCompactViewport={false}>
+        <SidebarProvider collapsedRailWidth="52px" defaultOpen>
+          <Sidebar>Sidebar content</Sidebar>
+          <SidebarTrigger />
+          <CollapsedRailProbe />
+        </SidebarProvider>
+      </CompactViewportOverrideProvider>,
     );
 
-    expect(markup).toContain('data-icon="PanelLeft"');
-    expect(markup).not.toContain('data-icon="AlignLeft"');
-    expect(markup).toContain('aria-expanded="true"');
-    expect(markup).not.toContain('aria-pressed="');
+    const { root, gap, panel } = getDesktopSidebarParts();
+    const probe = screen.getByTestId("collapsed-rail-probe");
+    expect(root.dataset.collapsible).toBe("");
+    expect(probe.dataset.keepsRail).toBe("true");
+    expect(probe.dataset.showing).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+
+    expect(root.dataset.state).toBe("collapsed");
+    expect(root.dataset.collapsible).toBe("rail");
+    expect(probe.dataset.showing).toBe("false");
+    for (const part of [gap, panel]) {
+      expect(part.style.getPropertyValue("--sidebar-rail-width")).toBe("52px");
+      expect(part.className).toContain(
+        "group-data-[collapsible=rail]:w-(--sidebar-rail-width)",
+      );
+    }
+  });
+
+  it("parks the body beside the rail at its expanded width and takes it out of reach", () => {
+    render(
+      <CompactViewportOverrideProvider isCompactViewport={false}>
+        <SidebarProvider collapsedRailWidth="52px" width="333px" defaultOpen>
+          <Sidebar>
+            <SidebarCollapsibleBody data-testid="body">
+              <button type="button">Thread row</button>
+            </SidebarCollapsibleBody>
+          </Sidebar>
+          <SidebarTrigger />
+        </SidebarProvider>
+      </CompactViewportOverrideProvider>,
+    );
+
+    const body = screen.getByTestId("body");
+    const content = screen.getByRole("button", {
+      name: "Thread row",
+    }).parentElement;
+    expect(body.hasAttribute("inert")).toBe(false);
+    expect(content?.style.width).toBe("calc(281px)");
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+
+    expect(body.hasAttribute("inert")).toBe(true);
+    expect(content?.style.width).toBe("calc(281px)");
+    expect(body.className).toContain("group-data-[collapsible=rail]:invisible");
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+
+    expect(body.hasAttribute("inert")).toBe(false);
+  });
+
+  it("slides fully off canvas when no rail width is configured", () => {
+    render(
+      <CompactViewportOverrideProvider isCompactViewport={false}>
+        <SidebarProvider defaultOpen={false}>
+          <Sidebar>Sidebar content</Sidebar>
+          <CollapsedRailProbe />
+        </SidebarProvider>
+      </CompactViewportOverrideProvider>,
+    );
+
+    const { root, panel } = getDesktopSidebarParts();
+    expect(root.dataset.collapsible).toBe("offcanvas");
+    expect(panel.style.getPropertyValue("--sidebar-rail-width")).toBe("");
+    expect(screen.getByTestId("collapsed-rail-probe").dataset.keepsRail).toBe(
+      "false",
+    );
+  });
+
+  it("drops the rail on compact viewports, where the drawer hides entirely", () => {
+    render(
+      <CompactViewportOverrideProvider isCompactViewport>
+        <SidebarProvider collapsedRailWidth="52px">
+          <Sidebar>Sidebar content</Sidebar>
+          <CollapsedRailProbe />
+        </SidebarProvider>
+      </CompactViewportOverrideProvider>,
+    );
+
+    const probe = screen.getByTestId("collapsed-rail-probe");
+    expect(probe.dataset.keepsRail).toBe("false");
+    expect(probe.dataset.showing).toBe("false");
+    expect(document.querySelector('[data-sidebar="gap"]')).toBeNull();
+    expect(document.querySelector('[data-collapsible="rail"]')).toBeNull();
+  });
+});
+
+describe("SidebarContent", () => {
+  it("publishes its scrollbar lane and keeps it current when the scrollbar style changes", () => {
+    const observers: {
+      callback: ResizeObserverCallback;
+      instance: ResizeObserver;
+      targets: Set<Element>;
+    }[] = [];
+    class StubResizeObserver {
+      private readonly targets = new Set<Element>();
+      constructor(callback: ResizeObserverCallback) {
+        observers.push({
+          callback,
+          instance: this as unknown as ResizeObserver,
+          targets: this.targets,
+        });
+      }
+      observe(target: Element) {
+        this.targets.add(target);
+      }
+      unobserve(target: Element) {
+        this.targets.delete(target);
+      }
+      disconnect() {
+        this.targets.clear();
+      }
+    }
+    vi.stubGlobal("ResizeObserver", StubResizeObserver);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(256);
+    const clientWidth = vi
+      .spyOn(Element.prototype, "clientWidth", "get")
+      .mockReturnValue(246);
+
+    render(<SidebarContent data-testid="content">Rows</SidebarContent>);
+    const content = screen.getByTestId("content");
+    expect(content.style.getPropertyValue("--bb-sidebar-scrollbar-lane")).toBe(
+      "10px",
+    );
+
+    clientWidth.mockReturnValue(256);
+    act(() => {
+      for (const { callback, instance, targets } of observers) {
+        if (targets.has(content)) {
+          callback([], instance);
+        }
+      }
+    });
+    expect(content.style.getPropertyValue("--bb-sidebar-scrollbar-lane")).toBe(
+      "0px",
+    );
   });
 });
 
@@ -222,8 +420,19 @@ function getMobilePanel(): HTMLElement | null {
   return panel instanceof HTMLElement ? panel : null;
 }
 
-// Matches SIDEBAR_MOBILE_REALIZE_TIMEOUT_MS: the closed compact drawer
-// realizes its subtree at the latest this long after boot.
+const SHELF_OPEN_TRANSLATE = "360px";
+const SHELF_CLOSED_TRANSLATE = "0px";
+
+function getShelfRevealTranslate(): string {
+  const backdrop = document.querySelector("[data-sidebar-mobile-backdrop]");
+  return backdrop instanceof HTMLElement ? backdrop.style.translate : "";
+}
+
+function getShelfInsetTranslate(): string {
+  const inset = document.querySelector('[data-sidebar="inset"]');
+  return inset instanceof HTMLElement ? inset.style.translate : "";
+}
+
 const MOBILE_REALIZE_TIMEOUT_MS = 1000;
 
 function settleMobileRealization() {
@@ -247,66 +456,6 @@ function renderCompactSidebarHarness() {
 }
 
 describe("mobile sidebar deferred realization", () => {
-  it("mounts the closed panel empty at boot and realizes it after the settle window", () => {
-    vi.useFakeTimers();
-    renderCompactSidebarHarness();
-
-    // The panel element itself is mounted from the first commit (the swipe
-    // helpers select it), but its subtree stays out of the boot critical
-    // path while the drawer is closed.
-    const closedPanel = getMobilePanel();
-    expect(closedPanel).not.toBeNull();
-    expect(closedPanel?.dataset.state).toBe("closed");
-    expect(closedPanel?.hasAttribute("inert")).toBe(true);
-    expect(closedPanel?.textContent).not.toContain("Sidebar content");
-
-    settleMobileRealization();
-
-    // Same panel element; only the subtree was realized (no remount).
-    expect(getMobilePanel()).toBe(closedPanel);
-    expect(closedPanel?.dataset.state).toBe("closed");
-    expect(closedPanel?.textContent).toContain("Sidebar content");
-  });
-
-  it("prefers requestIdleCallback with a bounded timeout when available", () => {
-    vi.useFakeTimers();
-    let idleCallback: (() => void) | null = null;
-    let idleTimeout: number | undefined;
-    const cancelIdle = vi.fn();
-    Object.defineProperty(window, "requestIdleCallback", {
-      configurable: true,
-      value: (callback: () => void, options?: { timeout?: number }) => {
-        idleCallback = callback;
-        idleTimeout = options?.timeout;
-        return 1;
-      },
-    });
-    Object.defineProperty(window, "cancelIdleCallback", {
-      configurable: true,
-      value: cancelIdle,
-    });
-    try {
-      renderCompactSidebarHarness();
-      expect(idleCallback).not.toBeNull();
-      expect(idleTimeout).toBe(MOBILE_REALIZE_TIMEOUT_MS);
-      expect(getMobilePanel()?.textContent).not.toContain("Sidebar content");
-
-      // Frames alone must not realize: idle is the signal in this browser.
-      act(() => {
-        vi.advanceTimersByTime(100);
-      });
-      expect(getMobilePanel()?.textContent).not.toContain("Sidebar content");
-
-      act(() => {
-        idleCallback?.();
-      });
-      expect(getMobilePanel()?.textContent).toContain("Sidebar content");
-    } finally {
-      Reflect.deleteProperty(window, "requestIdleCallback");
-      Reflect.deleteProperty(window, "cancelIdleCallback");
-    }
-  });
-
   it("realizes the subtree at the start of a deferred open before idle", () => {
     vi.useFakeTimers();
     renderCompactSidebarHarness();
@@ -314,8 +463,6 @@ describe("mobile sidebar deferred realization", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
 
-    // The slide starts from inline styles while React state stays closed;
-    // the subtree must commit during that window, not after the settle.
     const openingPanel = getMobilePanel();
     expect(openingPanel?.dataset.state).toBe("closed");
     expect(openingPanel?.textContent).toContain("Sidebar content");
@@ -324,59 +471,134 @@ describe("mobile sidebar deferred realization", () => {
     expect(getMobilePanel()?.dataset.state).toBe("open");
     expect(getMobilePanel()?.textContent).toContain("Sidebar content");
 
-    // Retained across close: the latch never resets.
     fireEvent.click(screen.getByTestId("sidebar-mobile-backdrop"));
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("closed");
     expect(getMobilePanel()?.textContent).toContain("Sidebar content");
   });
 
-  // The width is an inherited custom property unless registered otherwise
-  // (theme.css registers it non-inherited). Either way it must be written on
-  // the elements that read it and never on the provider wrapper: the wrapper
-  // is the app root, and a per-frame change there restyles the whole app.
-  it("writes the desktop width on the gap and panel, not on the provider wrapper", () => {
-    render(
-      <CompactViewportOverrideProvider isCompactViewport={false}>
-        <SidebarProvider width="333px" data-testid="wrapper">
-          <Sidebar>Sidebar content</Sidebar>
-        </SidebarProvider>
-      </CompactViewportOverrideProvider>,
-    );
+  it("keeps the realize commit out of the open tap's synchronous flush", () => {
+    vi.useFakeTimers();
+    renderCompactSidebarHarness();
+    const trigger = screen.getByRole("button", { name: "Toggle Sidebar" });
 
-    const wrapper = screen.getByTestId("wrapper");
-    const gap = document.querySelector('[data-sidebar="gap"]');
-    const panel = document.querySelector('[data-sidebar="panel"]');
-    if (!(gap instanceof HTMLElement) || !(panel instanceof HTMLElement)) {
-      throw new Error("Expected desktop gap and panel");
-    }
-    expect(gap.style.getPropertyValue("--sidebar-width")).toBe("333px");
-    expect(panel.style.getPropertyValue("--sidebar-width")).toBe("333px");
-    expect(wrapper.style.getPropertyValue("--sidebar-width")).toBe("");
-  });
+    let panelStyledForSlideInTap = false;
+    let realizedInTapFlush = true;
+    act(() => {
+      flushSync(() => {
+        trigger.click();
+      });
+      const panel = getMobilePanel();
+      panelStyledForSlideInTap =
+        getShelfRevealTranslate() === SHELF_OPEN_TRANSLATE;
+      realizedInTapFlush =
+        panel?.textContent?.includes("Sidebar content") ?? false;
+    });
 
-  it("renders the desktop sidebar subtree synchronously", () => {
-    const markup = renderToString(
-      <CompactViewportOverrideProvider isCompactViewport={false}>
-        <SidebarProvider>
-          <Sidebar>Sidebar content</Sidebar>
-        </SidebarProvider>
-      </CompactViewportOverrideProvider>,
-    );
+    expect(panelStyledForSlideInTap).toBe(true);
+    expect(realizedInTapFlush).toBe(false);
+    expect(getMobilePanel()?.textContent).toContain("Sidebar content");
 
-    expect(markup).toContain("Sidebar content");
+    settleMobileToggle();
+    expect(getMobilePanel()?.dataset.state).toBe("open");
   });
 });
 
 describe("mobile sidebar persistence", () => {
+  it("closes from an exposed-content swipe after committing the closed state", () => {
+    vi.useFakeTimers();
+    renderCompactSidebarHarness();
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+    settleMobileToggle();
+
+    const panel = getMobilePanel();
+    const backdrop = screen.getByTestId("sidebar-mobile-backdrop");
+    const inset = document.querySelector('[data-sidebar="inset"]');
+    if (!(inset instanceof HTMLElement)) {
+      throw new Error("Expected a page inset");
+    }
+    const shelfStatesAtDragStyleClear: string[] = [];
+    const removeInsetAttribute = inset.removeAttribute.bind(inset);
+    vi.spyOn(inset, "removeAttribute").mockImplementation((name) => {
+      if (name === "data-vaul-animate") {
+        shelfStatesAtDragStyleClear.push(
+          inset.dataset.sidebarShelf ?? "missing",
+        );
+      }
+      removeInsetAttribute(name);
+    });
+    expect(panel?.dataset.state).toBe("open");
+
+    fireTouch(backdrop, "touchstart", createTouch(360, 160));
+    fireTouch(window, "touchmove", createTouch(180, 164));
+    fireTouchEnd(window, createTouch(180, 164));
+    expect(inset.getAttribute("data-vaul-animate")).toBe("false");
+    settleMobileToggle();
+
+    expect(panel?.dataset.state).toBe("closed");
+    expect(shelfStatesAtDragStyleClear).toEqual(["closed"]);
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+  });
+
+  it("stays open when a drawer row gesture claims the swipe's touchmoves", () => {
+    vi.useFakeTimers();
+    render(
+      <CompactViewportOverrideProvider isCompactViewport>
+        <SidebarProvider>
+          <Sidebar>
+            <div data-testid="claimed-row">Dragged row</div>
+          </Sidebar>
+          <SidebarInset>
+            <SidebarTrigger />
+          </SidebarInset>
+        </SidebarProvider>
+      </CompactViewportOverrideProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+    settleMobileToggle();
+    settleMobileRealization();
+
+    const panel = getMobilePanel();
+    const row = screen.getByTestId("claimed-row");
+    row.addEventListener("touchmove", (event) => event.preventDefault());
+
+    fireTouch(row, "touchstart", createTouch(220, 160));
+    fireTouch(row, "touchmove", createTouch(120, 164));
+    fireTouch(row, "touchmove", createTouch(40, 168));
+    fireTouchEnd(row, createTouch(40, 168));
+    settleMobileToggle();
+
+    expect(panel?.dataset.state).toBe("open");
+  });
+
+  it("ignores a closing swipe from the right browser edge", () => {
+    vi.useFakeTimers();
+    renderCompactSidebarHarness();
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+    settleMobileToggle();
+
+    const panel = getMobilePanel();
+    const backdrop = screen.getByTestId("sidebar-mobile-backdrop");
+    const startX = window.innerWidth - 12;
+
+    fireTouch(backdrop, "touchstart", createTouch(startX, 160));
+    fireTouch(window, "touchmove", createTouch(startX - 180, 164));
+    fireTouchEnd(window, createTouch(startX - 180, 164));
+    settleMobileToggle();
+
+    expect(panel?.dataset.state).toBe("open");
+  });
+
   it("keeps closed drawer content mounted, inert, and offscreen", () => {
     vi.useFakeTimers();
     renderCompactSidebarHarness();
     settleMobileRealization();
 
-    // The rows stay mounted while the drawer is closed, so reopening
-    // replays no mount cost (#1261) — but the closed panel must not be
-    // reachable by taps or focus.
     const closedPanel = getMobilePanel();
     expect(closedPanel).not.toBeNull();
     expect(closedPanel?.textContent).toContain("Sidebar content");
@@ -389,22 +611,15 @@ describe("mobile sidebar persistence", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
 
-    // The open is also deferred: the slide-in starts from inline styles
-    // while React state stays closed, then the commit lands after settle.
     const openingPanel = getMobilePanel();
     expect(openingPanel?.dataset.state).toBe("closed");
-    // jsdom normalizes the "-0%" the helper writes to "0%".
-    expect(openingPanel?.style.translate).toBe("0%");
+    expect(getShelfInsetTranslate()).toBe(SHELF_OPEN_TRANSLATE);
     settleMobileToggle();
 
     const openPanel = getMobilePanel();
     expect(openPanel?.dataset.state).toBe("open");
     expect(openPanel?.hasAttribute("inert")).toBe(false);
 
-    // The open drawer is modal WITHOUT marking siblings inert: an `inert`
-    // flip on the content inset forces a style re-resolution of that whole
-    // subtree (~hundreds of ms on a long timeline in WebKit). The backdrop
-    // blocks pointer input and the keydown trap owns Tab instead.
     const panelParent = openPanel?.parentElement;
     const backdrop = screen.getByTestId("sidebar-mobile-backdrop");
     for (const sibling of panelParent?.children ?? []) {
@@ -412,13 +627,10 @@ describe("mobile sidebar persistence", () => {
     }
     expect(inset?.hasAttribute("inert")).toBe(false);
 
-    // Backdrop dismissal starts the slide-out immediately (inline settle
-    // styles) and flips React state only after the settle window, so the
-    // exit animation never waits on the close commit's style recalc.
     fireEvent.click(backdrop);
     const closingPanel = getMobilePanel();
     expect(closingPanel?.dataset.state).toBe("open");
-    expect(closingPanel?.style.translate).toBe("-100%");
+    expect(getShelfInsetTranslate()).toBe(SHELF_CLOSED_TRANSLATE);
 
     settleMobileToggle();
 
@@ -445,26 +657,18 @@ describe("mobile sidebar persistence", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
 
-    // React state stays closed for the settle window, so the class-driven
-    // backdrop state still reads pointer-events-none while the panel is
-    // still `inert`. The inline override must intercept taps immediately,
-    // or a rapid second tap falls through onto the page below.
     const backdrop = screen.getByTestId("sidebar-mobile-backdrop");
     expect(getMobilePanel()?.dataset.state).toBe("closed");
     expect(backdrop.style.pointerEvents).toBe("auto");
 
-    // A tap the backdrop absorbs mid-slide must not cancel the open; the
-    // settle guard swallows the dismiss.
     fireEvent.click(backdrop);
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("open");
-    // The commit clears the override; the open-state class owns taps now.
     expect(backdrop.style.pointerEvents).toBe("");
 
     fireEvent.click(backdrop);
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("closed");
-    // No stale override may keep the closed backdrop interactive.
     expect(backdrop.style.pointerEvents).not.toBe("auto");
   });
 
@@ -475,8 +679,7 @@ describe("mobile sidebar persistence", () => {
         <SidebarProvider>
           <Sidebar>Sidebar content</Sidebar>
           <SidebarInset>Main content</SidebarInset>
-          {/* Mirrors AppLayout's SidebarTriggerOverlay: a sibling of the
-              panel, pinned above it. */}
+          {}
           <div data-testid="trigger-overlay">
             <SidebarTrigger />
           </div>
@@ -490,25 +693,86 @@ describe("mobile sidebar persistence", () => {
     fireEvent.click(trigger);
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("open");
-    // The overlay must stay interactive while the drawer is open so a
-    // second press can close it.
     expect(overlay.hasAttribute("inert")).toBe(false);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
 
     fireEvent.click(trigger);
-    // The state flip defers past the slide-out; the panel is already moving.
     expect(getMobilePanel()?.dataset.state).toBe("open");
-    expect(getMobilePanel()?.style.translate).toBe("-100%");
+    expect(getShelfRevealTranslate()).toBe(SHELF_CLOSED_TRANSLATE);
 
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("closed");
     expect(getMobilePanel()?.hasAttribute("inert")).toBe(true);
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
 
-    // A third press reopens (deferred like every open).
     fireEvent.click(trigger);
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("open");
+  });
+
+  it("slides closed in the commit that shows the destination of a pending navigation", async () => {
+    vi.useFakeTimers();
+    let isDestinationReady = false;
+    let resolveDestination = () => {};
+    const destinationReady = new Promise<void>((resolve) => {
+      resolveDestination = resolve;
+    });
+    function Destination() {
+      if (!isDestinationReady) throw destinationReady;
+      return <p>Destination</p>;
+    }
+    function NavigationHarness() {
+      const { closeMobileSidebar } = useSidebar();
+      const [route, setRoute] = useState<"origin" | "destination">("origin");
+      return (
+        <>
+          <Sidebar>
+            <button
+              type="button"
+              onClick={() => {
+                closeMobileSidebar();
+                startTransition(() => {
+                  setRoute("destination");
+                });
+              }}
+            >
+              Open destination
+            </button>
+          </Sidebar>
+          <SidebarInset>
+            <SidebarTrigger />
+            {route === "origin" ? <p>Origin</p> : <Destination />}
+          </SidebarInset>
+        </>
+      );
+    }
+    render(
+      <CompactViewportOverrideProvider isCompactViewport>
+        <SidebarProvider>
+          <NavigationHarness />
+        </SidebarProvider>
+      </CompactViewportOverrideProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Sidebar" }));
+    settleMobileToggle();
+    fireEvent.click(screen.getByRole("button", { name: "Open destination" }));
+
+    expect(screen.getByText("Origin")).toBeTruthy();
+    expect(getShelfRevealTranslate()).not.toBe(SHELF_CLOSED_TRANSLATE);
+    settleMobileToggle();
+    expect(getMobilePanel()?.dataset.state).toBe("open");
+
+    isDestinationReady = true;
+    await act(async () => {
+      resolveDestination();
+      await destinationReady;
+    });
+
+    expect(screen.getByText("Destination")).toBeTruthy();
+    expect(getShelfRevealTranslate()).toBe(SHELF_CLOSED_TRANSLATE);
+    settleMobileToggle();
+    expect(getMobilePanel()?.dataset.state).toBe("closed");
   });
 
   it("traps Tab between the trigger and the open drawer", () => {
@@ -535,7 +799,6 @@ describe("mobile sidebar persistence", () => {
     fireEvent.click(trigger);
     settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("open");
-    // The row exists only once the open realized the drawer subtree.
     const row = screen.getByRole("button", { name: "Sidebar row" });
 
     act(() => trigger.focus());
@@ -548,8 +811,6 @@ describe("mobile sidebar persistence", () => {
     fireEvent.keyDown(trigger, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(row);
 
-    // Focus that escaped into the (non-inert) inset is recaptured by the
-    // next Tab instead of walking the app behind the modal drawer.
     act(() => insetAction.focus());
     fireEvent.keyDown(insetAction, { key: "Tab" });
     expect(document.activeElement).toBe(trigger);
@@ -607,15 +868,12 @@ describe("mobile sidebar swipe-open touch listener scoping", () => {
     const prose = screen.getByText("Selectable message prose");
     const addSpy = vi.spyOn(window, "addEventListener");
 
-    // Deeper than the edge zone: this is a scroll far more often than a
-    // swipe, so it must never make the browser wait on the main thread.
     fireTouch(prose, "touchstart", createTouch(120, 160));
 
     const registrations = touchMoveRegistrations(addSpy);
     expect(registrations).toHaveLength(1);
     expect(registrations[0]?.[2]).toEqual({ passive: true });
 
-    // The passive session still recognizes and completes the swipe.
     const move = new Event("touchmove", { bubbles: true, cancelable: true });
     Object.defineProperties(move, {
       touches: { value: createTouchList(createTouch(260, 164)) },
@@ -623,7 +881,6 @@ describe("mobile sidebar swipe-open touch listener scoping", () => {
     });
     fireEvent(window, move);
     expect(getMobilePanel()?.dataset.state).toBe("open");
-    // ... without calling preventDefault from the passive listener.
     expect(move.defaultPrevented).toBe(false);
   });
 
@@ -649,18 +906,329 @@ describe("mobile sidebar swipe-open touch listener scoping", () => {
   });
 });
 
-describe("mobile sidebar text-selection arbitration", () => {
-  it("opens from a right swipe that starts over selectable message prose", () => {
+describe("mobile sidebar interrupted swipe sessions", () => {
+  it.each(["touch", "pointer"] as const)(
+    "finishes a %s swipe whose touched node remounts mid-drag",
+    (kind) => {
+      vi.useFakeTimers();
+      const harness = (version: number) => (
+        <CompactViewportOverrideProvider isCompactViewport>
+          <SidebarProvider>
+            <Sidebar>Sidebar content</Sidebar>
+            <SidebarInset>
+              <div key={version} data-sidebar-swipe-selectable>
+                Selectable message prose
+              </div>
+            </SidebarInset>
+          </SidebarProvider>
+        </CompactViewportOverrideProvider>
+      );
+      const { rerender } = render(harness(1));
+      const prose = screen.getByText("Selectable message prose");
+      const inset = document.querySelector('[data-sidebar="inset"]');
+      if (!(inset instanceof HTMLElement)) {
+        throw new Error("Expected a page inset");
+      }
+
+      if (kind === "touch") {
+        fireTouch(prose, "touchstart", createTouch(40, 160));
+        fireTouch(window, "touchmove", createTouch(60, 160));
+      } else {
+        firePointer(prose, "pointerdown", 40, 160);
+        firePointer(window, "pointermove", 60, 160);
+      }
+      rerender(harness(2));
+      expect(prose.isConnected).toBe(false);
+      if (kind === "touch") {
+        fireTouch(prose, "touchmove", createTouch(190, 160));
+        fireTouchEnd(prose, createTouch(190, 160));
+      } else {
+        firePointer(prose, "pointermove", 190, 160);
+        firePointer(prose, "pointerup", 190, 160);
+      }
+
+      settleMobileToggle();
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+      expect(inset.style.translate).toBe("");
+    },
+  );
+
+  it.each(["touch", "pointer"] as const)(
+    "recovers a %s swipe after an earlier drag loses its end event",
+    (kind) => {
+      vi.useFakeTimers();
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+      const inset = document.querySelector('[data-sidebar="inset"]');
+      if (!(inset instanceof HTMLElement)) {
+        throw new Error("Expected a page inset");
+      }
+
+      if (kind === "touch") {
+        fireTouch(prose, "touchstart", createTouch(40, 160));
+        fireTouch(window, "touchmove", createTouch(60, 160));
+        fireTouch(prose, "touchstart", createTouch(40, 160, 2));
+        fireTouch(window, "touchmove", createTouch(190, 160, 2));
+        fireTouchEnd(window, createTouch(190, 160, 2));
+      } else {
+        firePointer(prose, "pointerdown", 40, 160);
+        firePointer(window, "pointermove", 60, 160);
+        firePointer(prose, "pointerdown", 40, 160, 2);
+        firePointer(window, "pointermove", 190, 160, 2);
+        firePointer(window, "pointerup", 190, 160, 2);
+      }
+
+      settleMobileToggle();
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+      expect(inset.style.translate).toBe("");
+    },
+  );
+
+  it("recovers a dragged pointer session when the next iOS gesture emits pointer and touch starts", () => {
+    vi.useFakeTimers();
+    renderSelectableSwipeHarness();
+    const prose = screen.getByText("Selectable message prose");
+    const inset = document.querySelector('[data-sidebar="inset"]');
+    if (!(inset instanceof HTMLElement)) {
+      throw new Error("Expected a page inset");
+    }
+
+    firePointer(prose, "pointerdown", 40, 160);
+    fireTouch(prose, "touchstart", createTouch(40, 160));
+    fireTouch(window, "touchmove", createTouch(60, 160));
+
+    firePointer(prose, "pointerdown", 40, 160, 2);
+    fireTouch(prose, "touchstart", createTouch(40, 160, 2));
+    fireTouch(window, "touchmove", createTouch(190, 160, 2));
+    fireTouchEnd(window, createTouch(190, 160, 2));
+
+    settleMobileToggle();
+    expect(getMobilePanel()?.dataset.state).toBe("open");
+    expect(inset.style.translate).toBe("");
+  });
+
+  it.each(["touch", "pointer"] as const)(
+    "opens when a %s swipe travels most of its distance before release",
+    (kind) => {
+      vi.useFakeTimers();
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+
+      if (kind === "touch") {
+        fireTouch(prose, "touchstart", createTouch(40, 160));
+        fireTouch(window, "touchmove", createTouch(60, 160));
+        fireTouchEnd(window, createTouch(190, 160));
+      } else {
+        firePointer(prose, "pointerdown", 40, 160);
+        firePointer(window, "pointermove", 60, 160);
+        firePointer(window, "pointerup", 190, 160);
+      }
+
+      settleMobileToggle();
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+    },
+  );
+
+  it.each(["touch", "pointer"] as const)(
+    "opens from a short %s flick released without further movement",
+    (kind) => {
+      vi.useFakeTimers();
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+
+      if (kind === "touch") {
+        fireTouch(prose, "touchstart", createTouch(40, 160));
+        vi.advanceTimersByTime(16);
+        fireTouch(window, "touchmove", createTouch(60, 160));
+        vi.advanceTimersByTime(16);
+        fireTouch(window, "touchmove", createTouch(110, 160));
+        vi.advanceTimersByTime(8);
+        fireTouchEnd(window, createTouch(110, 160));
+      } else {
+        firePointer(prose, "pointerdown", 40, 160);
+        vi.advanceTimersByTime(16);
+        firePointer(window, "pointermove", 60, 160);
+        vi.advanceTimersByTime(16);
+        firePointer(window, "pointermove", 110, 160);
+        vi.advanceTimersByTime(8);
+        firePointer(window, "pointerup", 110, 160);
+      }
+
+      settleMobileToggle();
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+    },
+  );
+
+  it.each(["touch", "pointer"] as const)(
+    "ignores a %s swipe that starts in the browser edge strip",
+    (kind) => {
+      vi.useFakeTimers();
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+
+      if (kind === "touch") {
+        fireTouch(prose, "touchstart", createTouch(8, 160));
+        fireTouch(window, "touchmove", createTouch(60, 160));
+        fireTouchEnd(window, createTouch(190, 160));
+      } else {
+        firePointer(prose, "pointerdown", 8, 160);
+        firePointer(window, "pointermove", 60, 160);
+        firePointer(window, "pointerup", 190, 160);
+      }
+
+      settleMobileToggle();
+      expect(getMobilePanel()?.dataset.state).not.toBe("open");
+    },
+  );
+
+  it.each(["touch", "pointer"] as const)(
+    "opens from a %s swipe that starts at the screen edge inside the native shell",
+    (kind) => {
+      vi.useFakeTimers();
+      installNativeShell();
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+
+      if (kind === "touch") {
+        fireTouch(prose, "touchstart", createTouch(2, 160));
+        fireTouch(window, "touchmove", createTouch(60, 160));
+        fireTouchEnd(window, createTouch(190, 160));
+      } else {
+        firePointer(prose, "pointerdown", 2, 160);
+        firePointer(window, "pointermove", 60, 160);
+        firePointer(window, "pointerup", 190, 160);
+      }
+
+      settleMobileToggle();
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+    },
+  );
+
+  it("closes a short swipe that pauses before release", () => {
+    vi.useFakeTimers();
     renderSelectableSwipeHarness();
     const prose = screen.getByText("Selectable message prose");
 
-    fireTouch(prose, "touchstart", createTouch(120, 160));
-    fireTouch(window, "touchmove", createTouch(260, 164));
+    fireTouch(prose, "touchstart", createTouch(40, 160));
+    vi.advanceTimersByTime(16);
+    fireTouch(window, "touchmove", createTouch(60, 160));
+    vi.advanceTimersByTime(16);
+    fireTouch(window, "touchmove", createTouch(110, 160));
+    vi.advanceTimersByTime(300);
+    fireTouchEnd(window, createTouch(110, 160));
 
+    settleMobileToggle();
+    expect(getMobilePanel()?.dataset.state).toBe("closed");
+  });
+
+  it("keeps tracking when another finger ends during the swipe", () => {
+    vi.useFakeTimers();
+    renderSelectableSwipeHarness();
+    const prose = screen.getByText("Selectable message prose");
+    fireTouch(prose, "touchstart", createTouch(40, 160));
+    fireTouch(window, "touchmove", createTouch(80, 160));
+
+    const otherFingerEnd = new Event("touchend", {
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperties(otherFingerEnd, {
+      touches: { value: createTouchList(createTouch(80, 160)) },
+      changedTouches: { value: createTouchList(createTouch(200, 160, 2)) },
+    });
+    fireEvent(window, otherFingerEnd);
+
+    fireTouch(window, "touchmove", createTouch(190, 160));
+    fireTouchEnd(window, createTouch(190, 160));
+    settleMobileToggle();
     expect(getMobilePanel()?.dataset.state).toBe("open");
-    // The swipe path flips React state directly; the subtree must realize
-    // in that same commit so the dragged-in panel is not empty.
-    expect(getMobilePanel()?.textContent).toContain("Sidebar content");
+  });
+
+  it.each([1, 2])(
+    "opens after Send detaches the touch target with next identifier %s",
+    (identifier) => {
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+      const send = document.createElement("button");
+      prose.parentElement?.append(send);
+      send.addEventListener("pointerdown", (event) => event.preventDefault());
+      send.addEventListener("pointerup", () => send.remove());
+
+      firePointer(send, "pointerdown", 320, 600);
+      fireTouch(send, "touchstart", createTouch(320, 600));
+      firePointer(send, "pointerup", 320, 600);
+      fireTouchEnd(send, createTouch(320, 600));
+      expect(send.isConnected).toBe(false);
+
+      firePointer(prose, "pointerdown", 120, 160, identifier);
+      fireTouch(prose, "touchstart", createTouch(120, 160, identifier));
+      fireTouch(window, "touchmove", createTouch(260, 164, identifier));
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+      fireTouchEnd(window, createTouch(260, 164, identifier));
+    },
+  );
+
+  it.each(["pointer", "touch"] as const)(
+    "replaces a %s session when its terminal event never arrives",
+    (kind) => {
+      renderSelectableSwipeHarness();
+      const prose = screen.getByText("Selectable message prose");
+      if (kind === "pointer") {
+        firePointer(prose, "pointerdown", 320, 600);
+        firePointer(prose, "pointerdown", 120, 160, 2);
+        firePointer(window, "pointermove", 260, 164, 2);
+        firePointer(window, "pointerup", 260, 164, 2);
+      } else {
+        fireTouch(prose, "touchstart", createTouch(320, 600));
+        fireTouch(prose, "touchstart", createTouch(120, 160, 2));
+        fireTouch(window, "touchmove", createTouch(260, 164, 2));
+        fireTouchEnd(window, createTouch(260, 164, 2));
+      }
+      expect(getMobilePanel()?.dataset.state).toBe("open");
+    },
+  );
+
+  it("allows vertical scrolling after replacing an interrupted touch", () => {
+    renderSelectableSwipeHarness();
+    const prose = screen.getByText("Selectable message prose");
+    fireTouch(prose, "touchstart", createTouch(320, 600));
+    fireTouch(prose, "touchstart", createTouch(120, 160, 2));
+    const move = new Event("touchmove", { bubbles: true, cancelable: true });
+    Object.defineProperties(move, {
+      touches: { value: createTouchList(createTouch(124, 240, 2)) },
+      changedTouches: { value: createTouchList(createTouch(124, 240, 2)) },
+    });
+    fireEvent(window, move);
+    expect(move.defaultPrevented).toBe(false);
+    expect(getMobilePanel()?.dataset.state).toBe("closed");
+    fireTouch(prose, "touchstart", createTouch(120, 160, 3));
+    fireTouch(window, "touchmove", createTouch(260, 164, 3));
+    expect(getMobilePanel()?.dataset.state).toBe("open");
+  });
+
+  it("keeps the primary pointer session when a second finger lands", () => {
+    renderSelectableSwipeHarness();
+    const prose = screen.getByText("Selectable message prose");
+    firePointer(prose, "pointerdown", 120, 160);
+    firePointer(prose, "pointerdown", 320, 600, 2, false);
+    firePointer(window, "pointermove", 260, 164);
+    expect(getMobilePanel()?.dataset.state).toBe("open");
+  });
+});
+
+describe("mobile sidebar text-selection arbitration", () => {
+  it("yields a right swipe while the right panel is being swiped open", () => {
+    renderSelectableSwipeHarness();
+    const prose = screen.getByText("Selectable message prose");
+
+    setCompactSecondaryPanelSwipeOpening(true);
+    try {
+      fireTouch(prose, "touchstart", createTouch(120, 160));
+      fireTouch(window, "touchmove", createTouch(260, 164));
+      expect(getMobilePanel()?.dataset.state).toBe("closed");
+    } finally {
+      setCompactSecondaryPanelSwipeOpening(false);
+    }
   });
 
   it("defers the horizontal-scroll-region probe until horizontal intent", () => {
@@ -668,13 +1236,11 @@ describe("mobile sidebar text-selection arbitration", () => {
 
     fireTouch(prose, "touchstart", createTouch(120, 160));
 
-    // The tap path must stay free of forced layout reads (#1269).
     expect(getScrollWidthReads()).toBe(0);
 
     fireTouch(window, "touchmove", createTouch(260, 164));
     fireTouch(window, "touchmove", createTouch(280, 164));
 
-    // Exactly one probe per gesture, then the swipe cancels.
     expect(getScrollWidthReads()).toBe(1);
     expect(getMobilePanel()?.dataset.state).toBe("closed");
   });
@@ -700,7 +1266,6 @@ describe("mobile sidebar text-selection arbitration", () => {
     prose.remove();
     fireTouch(window, "touchmove", createTouch(260, 164));
 
-    // A detached target reports empty computed style; never probe or open.
     expect(getScrollWidthReads()).toBe(0);
     expect(getMobilePanel()?.dataset.state).toBe("closed");
   });
@@ -727,5 +1292,42 @@ describe("mobile sidebar text-selection arbitration", () => {
     fireTouch(window, "touchmove", createTouch(260, 164));
 
     expect(getMobilePanel()?.dataset.state).toBe("closed");
+  });
+
+  it("clears an active drag when native text selection begins", () => {
+    vi.useFakeTimers();
+    let hasSelection = false;
+    let selectionNode: Node | null = null;
+    vi.spyOn(document, "getSelection").mockImplementation(() =>
+      hasSelection
+        ? ({
+            anchorNode: selectionNode,
+            focusNode: selectionNode,
+            isCollapsed: false,
+          } as Selection)
+        : null,
+    );
+    renderSelectableSwipeHarness();
+    const prose = screen.getByText("Selectable message prose");
+    const inset = document.querySelector('[data-sidebar="inset"]');
+    if (!(inset instanceof HTMLElement)) {
+      throw new Error("Expected a page inset");
+    }
+    selectionNode = prose.firstChild;
+
+    fireTouch(prose, "touchstart", createTouch(40, 160));
+    fireTouch(window, "touchmove", createTouch(60, 160));
+    hasSelection = true;
+    fireEvent(document, new Event("selectionchange"));
+
+    expect(getMobilePanel()?.dataset.state).toBe("closed");
+    expect(inset.style.translate).toBe("");
+
+    hasSelection = false;
+    fireTouch(prose, "touchstart", createTouch(40, 160, 2));
+    fireTouch(window, "touchmove", createTouch(190, 160, 2));
+    fireTouchEnd(window, createTouch(190, 160, 2));
+    settleMobileToggle();
+    expect(getMobilePanel()?.dataset.state).toBe("open");
   });
 });

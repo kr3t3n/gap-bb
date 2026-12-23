@@ -1,5 +1,3 @@
-// Backend tests for the slack-bot hero plugin, written against the official
-// harness (`@get-bb/plugin-sdk/testing`) — no bb server, no Slack.
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -140,7 +138,7 @@ describe("slack-bot webhook", () => {
         {
           threadId: "th_1",
           mode: "auto",
-          input: [{ type: "text", text: "and lint too" }],
+          input: [{ type: "text", text: "and lint too", mentions: [] }],
         },
       ],
     ]);

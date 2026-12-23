@@ -33,16 +33,19 @@ threads, reports cache and result state, and can stop an active run. It may also
 be opened directly from the thread panel action, in which case it shows that
 thread's latest run.
 
-Both surfaces are implemented by the plugin app with `@bb/shared-ui` controls
+Both surfaces are implemented by the plugin app with bb's registry components
 and BB theme tokens. Directive attributes and restored panel parameters are
 treated as untrusted input. The backend additionally binds every requested run
 to the directive message or panel thread, so a run ID from another thread
-cannot be inspected or stopped through these UI RPCs. The service publishes a
-`workflow-runs` realtime signal for the origin thread when a run starts, is
-claimed, settles, or is cancelled, so the composer status surface learns about
-new runs without a standing poll; it and the active message cards poll once
-per second only while a run is active and the page is visible, refresh once
-when the page or the realtime connection comes back, and stop when terminal.
+cannot be inspected or stopped through these UI RPCs. Both reads carry the
+origin thread's `runs:<threadId>` tag, and the service invalidates it when a run
+starts, is claimed, settles, or is cancelled, and whenever its phase or one of
+its agent calls changes. Stopping a run invalidates the same tag. bb's shared
+live-read lifecycle refreshes the composer status surface, message cards, and
+panel after those invalidations, a realtime reconnect, or a page resume; the
+plugin has no poll or retry timer of its own. A failed refresh keeps the loaded
+run visible with a warning until the next refresh succeeds. Elapsed labels tick
+locally once per second while a run is active.
 
 The security boundary is the QuickJS context: workflow code has JSON data and
 explicit orchestration capabilities, but no Node, filesystem, shell, network,
@@ -69,15 +72,15 @@ An agent-level `phase` applies only to that call and does not change the current
 phase.
 
 Workflow input follows the native Claude source modes: provide exactly one of
-an inline `script`, a workspace `scriptPath`, or a workflow `name`. The older
+an inline `script`, a folder `scriptPath`, or a workflow `name`. The older
 `source` field remains an explicit alias for inline `script`; `script` and
 `source` cannot be supplied together. Name lookup is project-local at
 `.bb/workflows/<name>.js`. There is no plugin-bundled workflow discovery.
 
 File and name sources are resolved on the workflow origin environment's host,
 not on the bb server machine. BB reads them through the environment `hostId`
-with `rootPath` confinement to its workspace. Traversal and outside absolute or
-UNC paths, missing workspace roots, non-UTF-8 content, and sources larger than
+with `rootPath` confinement to its folder. Traversal and outside absolute or
+UNC paths, missing folder roots, non-UTF-8 content, and sources larger than
 512 KiB are rejected. QuickJS receives only the resolved source text and never
 receives a filesystem capability.
 
@@ -90,7 +93,7 @@ invocation order, so concurrency does not stop replay. The first edited, new,
 failed, cancelled, incomplete, or null-result call and the entire suffix run
 live. Successful calls are reusable regardless of which tools they used,
 including file edits and other writes, because resume is restricted to the same
-environment workspace where those effects remain. Runs created before
+environment where those effects remain. Runs created before
 replay-safety metadata existed replay nothing.
 
 Agent calls retry transient provider failures twice with bounded backoff before
@@ -98,7 +101,10 @@ the failure reaches the workflow script. Retryability comes from an explicit
 SDK `retryable` marker when available or conservative overload, rate-limit,
 provider 5xx, and network-error signatures. Authentication, configuration,
 schema, and other deterministic failures are not retried. Retry attempts are
-persisted on the call so a plugin restart cannot reset the retry budget.
+persisted on the call so a plugin restart cannot reset the retry budget. A
+failure the provider retry plugin declined as `attempts-exhausted`,
+`beyond-maximum-wait`, or `pool-unavailable` is not retried, because a
+replacement worker would hit the same limit.
 
 Worker output is either the final assistant text or an Ajv-validated value
 submitted through `bb_workflow_result`. Structured workers receive two
@@ -106,7 +112,9 @@ corrective retries after their initial invalid attempt.
 
 Workflow workers use BB's generic hidden-thread visibility. They remain
 out of sidebar organization without contributing unread/pending favicon
-attention. Ordinary search, prompt history,
+attention. Retention archives them when it deletes their run, because a
+stopped worker keeps its thread row and no server cascade reaches a root
+hidden thread. Ordinary search, prompt history,
 lifecycle, and direct operations remain available. Workers are root threads,
 so no parent notification applies; a hidden thread that does have a parent
 still reports its turns and blockers to it. Workflows does not create a
@@ -114,7 +122,7 @@ temporary Workflow folder.
 
 Workflows may invoke one child workflow level with
 `workflow(nameOrRef, args)`. A string and `{ name }` resolve under
-`.bb/workflows`, `{ scriptPath }` uses the same origin-workspace confinement as
+`.bb/workflows`, `{ scriptPath }` uses the same origin-folder confinement as
 top-level runs, and `{ script }` is inline source. Each child is parsed,
 schema-validated, and evaluated in a separate QuickJS VM. Parent and child VMs
 share one FIFO agent scheduler, call budget, cancellation signal, replay order,
@@ -130,7 +138,9 @@ Workflows declares six plugin settings:
 - `maxAgentCalls` bounds the shared parent/child call count.
 - `totalRunTimeoutMs` fails a run independently of explicit cancellation.
 - `retentionDays` controls terminal-run cleanup while preserving active runs
-  and retained resume ancestors.
+  and retained resume ancestors. The sweep archives each expired run's worker
+  threads before it deletes the run, and keeps the run for a later sweep when a
+  worker does not archive.
 - `maxNotificationBytes` bounds completion messages by UTF-8 byte length.
 
 `maxActiveRuns` is live plugin-global dispatch policy: changing it immediately
@@ -173,6 +183,11 @@ bb workflows stop <run-id>
 bb provider list --environment "$BB_ENVIRONMENT_ID" --json
 bb provider models <provider-id> --environment "$BB_ENVIRONMENT_ID" --json
 ```
+
+Every command accepts `--help` (printed from the declarative CLI spec, exit 0)
+and `--json`. Output is JSON either way; `--json` additionally reports failures
+as `{"ok":false,"error":{code,message,hint?}}` on stdout while stderr keeps the
+readable message.
 
 `status` is deliberately bounded: it returns run state, phase, call counts,
 notification state, and only a small final result. It omits source, arguments,
@@ -221,8 +236,8 @@ mismatches, and unsupported reasoning levels.
 
 For the CLI, a relative `--file` is resolved from the invoking CLI's current
 directory. That directory and the final path must both remain inside the
-origin environment workspace; absolute and traversal escapes are rejected.
-Relative agent-tool `scriptPath` values remain rooted at the workspace root.
+origin environment's folder; absolute and traversal escapes are rejected.
+Relative agent-tool `scriptPath` values remain rooted at the folder root.
 
 Agent options accept native `label`, `phase`, and `schema` alongside BB's
 existing `title` and `outputSchema`. `label` resolves to canonical `title`, and
@@ -234,7 +249,41 @@ are display-only and do not participate in resume cache identity. The canonical
 output schema does participate, regardless of which accepted spelling supplied
 it.
 
-Resume requires a terminal prior run from the same project and environment
-workspace. Another origin thread may resume it only when that thread uses the
+Resume requires a terminal prior run from the same project and environment.
+Another origin thread may resume it only when that thread uses the
 same environment. Successful writer calls are cached just like read-only calls;
-their effects are not copied into another workspace.
+their effects are not copied into another environment.
+
+## Worker lifecycle and upgrades
+
+Each worker attempt has durable workflow ownership, including attempts replaced
+by provider retries. New workers also carry ownership metadata in their core
+thread record so maintenance can recover a successful creation whose response
+was lost. Workers stay hidden and reuse the origin environment without a core
+parent-thread relationship; this avoids core child routing and completion
+notifications in addition to the workflow's own notification.
+
+Maintenance stops and archives finished, replaced, cancelled, and unattached
+workers independently of workflow history retention. Cleanup retries after
+stop/archive failures and server restarts, with persisted exponential delays
+from one second up to one minute. Recovery discovery scans every 30 seconds
+(one page per second during a scan), and checks outstanding spawn attempts
+promptly. Completed notification retries do not cause extra origin polling.
+Transient origin lookups retry within the run timeout instead of failing the
+run immediately. Pending worker cleanup survives
+expiry of the run's history. Archiving or deleting an origin cancels its
+outstanding runs and retires all owned attempts; retained history remains
+available until its usual expiry. Missed origin events are reconciled from
+current thread state. A worker being spawned when cancellation occurs is
+recorded and retired when it returns or is rediscovered.
+
+Notifications to archived or deleted origins are settled as abandoned. Other
+send failures remain retryable, including unrelated HTTP 409 conflicts.
+
+The upgrade backfills workers still referenced by `workflow_calls`. Older
+replaced or unattached workers whose IDs were already lost have no ownership
+metadata and cannot be safely attributed automatically. Recovering those
+requires a separate evidence-based audit of historical records; this migration
+does not guess ownership from titles or modify those threads. Discovery and
+cleanup require a running plugin and available thread APIs; unavailable hosts
+leave durable cleanup pending.

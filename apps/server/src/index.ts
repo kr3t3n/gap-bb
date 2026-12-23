@@ -1,9 +1,11 @@
-import { join } from "node:path";
-import { loadServerConfig } from "@bb/config/server";
 import {
+  hostToolchain,
   installSafeProcessDiagnostics,
+  installSocketTypeOfServiceGuard,
   writeSafeProcessDiagnosticReport,
 } from "@bb/process-utils";
+import { join } from "node:path";
+import { loadServerConfig } from "@bb/config/server";
 
 const serverConfig = loadServerConfig();
 const diagnosticsLogsDir = join(serverConfig.BB_DATA_DIR, "logs");
@@ -12,6 +14,7 @@ installSafeProcessDiagnostics({
   logsDir: diagnosticsLogsDir,
   processName: "server",
 });
+installSocketTypeOfServiceGuard();
 
 function reportStartupFailure(error: unknown): void {
   try {
@@ -21,9 +24,7 @@ function reportStartupFailure(error: unknown): void {
       processName: "server",
       error,
     });
-  } catch {
-    // Keep the original startup failure visible even if diagnostic logging fails.
-  }
+  } catch {}
 
   const message =
     error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -32,7 +33,7 @@ function reportStartupFailure(error: unknown): void {
 }
 
 async function main(): Promise<void> {
-  // Keep this import after diagnostics so ESM evaluation failures are reported.
+  void hostToolchain.refresh();
   const serverModule = await import("./start-server.js");
   await serverModule.runServer(serverConfig);
 }

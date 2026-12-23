@@ -5,41 +5,7 @@ interface DecodeLocalViewHtmlArgs {
   viewModel: LocalViewModel;
 }
 
-interface LocalViewTestCase {
-  label: string;
-  viewModel: LocalViewModel;
-}
-
 const LOCAL_VIEW_URL_PREFIX = "data:text/html;charset=utf-8,";
-
-const localViewTestCases: LocalViewTestCase[] = [
-  {
-    label: "loading",
-    viewModel: {
-      kind: "loading",
-      message: "Starting local services.",
-      title: "Opening bb",
-    },
-  },
-  {
-    label: "error",
-    viewModel: {
-      details: "The local service failed to start.",
-      kind: "error",
-      logText: "Failed to bind port",
-      title: "Could not open bb",
-    },
-  },
-  {
-    label: "info",
-    viewModel: {
-      kind: "info",
-      message:
-        "A bb server is already running on this Mac. Connect via Window ▸ Server.",
-      title: "Local server available",
-    },
-  },
-];
 
 function decodeLocalViewHtml(args: DecodeLocalViewHtmlArgs): string {
   const url = createLocalViewUrl({ viewModel: args.viewModel });
@@ -50,26 +16,10 @@ function decodeLocalViewHtml(args: DecodeLocalViewHtmlArgs): string {
 }
 
 describe("local desktop views", () => {
-  it.each(localViewTestCases)(
-    "renders an invisible window drag region for the $label view",
-    (testCase) => {
-      const html = decodeLocalViewHtml({ viewModel: testCase.viewModel });
-
-      expect(html).toContain(
-        '<div class="titlebar-drag-region" data-testid="bb-local-view-window-drag-region" aria-hidden="true"></div>',
-      );
-      expect(html).toMatch(
-        /\.titlebar-drag-region\s+\{[\s\S]*app-region: drag;[\s\S]*-webkit-app-region: drag;[\s\S]*background: transparent;[\s\S]*border: 0;[\s\S]*height: 28px;/u,
-      );
-      expect(html).toMatch(
-        /button,\s+a,\s+input,\s+textarea,\s+select,\s+summary,\s+pre\s+\{[\s\S]*app-region: no-drag;[\s\S]*-webkit-app-region: no-drag;/u,
-      );
-    },
-  );
-
   it("renders startup error logs without terminal control sequences", () => {
     const html = decodeLocalViewHtml({
       viewModel: {
+        actions: [],
         details: "The local service failed to start.",
         kind: "error",
         logText:

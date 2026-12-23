@@ -6,7 +6,6 @@ import {
   useProjects,
   useSidebarSummary,
 } from "./data.js";
-import { TasksRefreshProvider } from "./refresh.js";
 import { parseTasksRoute, useTasksNavigation } from "./routes.js";
 import { TasksSidebar } from "./sidebar.js";
 import { NewProjectDialog } from "../views/manage/new-project-dialog.js";
@@ -38,11 +37,6 @@ function TasksNavigationPanelContent({ subPath }: PluginNavPanelProps) {
         summaries={summaries.data}
         presets={presets.data}
         activeTasks={activeTasks.data}
-        // Skeleton only while there is nothing to draw and a first answer is
-        // still pending: a refetch (manual refresh, invalidation) keeps the
-        // last-known rows on screen, a snapshot-hydrated mount never shows
-        // the placeholder at all, and a failed companion request (folders,
-        // counts) settles the gate so loaded projects stay reachable.
         isLoading={
           isAwaitingFirstResult(folders) ||
           isAwaitingFirstResult(projects) ||
@@ -59,9 +53,5 @@ function TasksNavigationPanelContent({ subPath }: PluginNavPanelProps) {
 }
 
 export function TasksNavigationPanel(props: PluginNavPanelProps) {
-  return (
-    <TasksRefreshProvider>
-      <TasksNavigationPanelContent {...props} />
-    </TasksRefreshProvider>
-  );
+  return <TasksNavigationPanelContent {...props} />;
 }

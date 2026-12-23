@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
-import { POINTER_COARSE_QUERY } from "@bb/shared-ui/hooks/use-pointer-coarse";
+import { POINTER_COARSE_QUERY } from "@/components/ui/hooks/use-pointer-coarse";
 import { createEditorExtensions } from "./extensions.js";
 import { TasksEditor } from "./tasks-editor.js";
 
 afterEach(cleanup);
+
+function renderEditor(ui: ReactElement) {
+  return renderSlot({ component: () => ui }, {});
+}
 
 function mockPointerCoarse(matches: boolean): () => void {
   const original = window.matchMedia;
@@ -57,6 +63,8 @@ describe("markdown round-trip", () => {
     ["code block", "```ts\nconst answer = 42;\n```"],
     ["blockquote", "> quoted wisdom"],
     ["link", "Read the [bb guide](https://example.com/guide)."],
+    ["folder link", "Follow [setup](docs/setup.md) first."],
+    ["link without a scheme", "See [the repo](github.com/get-bb/bb)."],
     ["image", "![diagram](https://example.com/diagram.png)"],
     ["mention", "Blocked on [TSK-42](bbtask://TSK-42) for review."],
     [
@@ -71,6 +79,251 @@ describe("markdown round-trip", () => {
   it.each(cases)("preserves %s", (_name, markdown) => {
     expect(roundTrip(markdown)).toBe(markdown);
   });
+
+  it("preserves table rows and cells", () => {
+    const markdown =
+      "| Item | Owner |\n| --- | --- |\n| Parser | Ada |\n| Styles | Lin |";
+
+    expect(roundTrip(markdown).trimEnd()).toBe(markdown);
+  });
+
+  it.each([
+    ["plain text", "left \\| right"],
+    ["inline code", "`left\\|right`"],
+  ])("preserves a pipe inside table-cell %s", (_name, cell) => {
+    const markdown = `| Value |\n| --- |\n| ${cell} |`;
+
+    expect(roundTrip(markdown).trimEnd()).toBe(markdown);
+  });
+
+  it("preserves a pipe inside a table-cell link destination", () => {
+    const markdown =
+      "| Value |\n| --- |\n| [destination](https://example.com/a\\|b) |";
+
+    expect(roundTrip(markdown).trimEnd()).toBe(
+      "| Value |\n| --- |\n| [destination](https://example.com/a%7Cb) |",
+    );
+  });
+
+  it("preserves atom-only cells when another block is edited", async () => {
+    const value = [
+      "| Image | Task | Thread |",
+      "| --- | --- | --- |",
+      "| ![diagram](https://example.com/diagram.png) | [TSK-42](bbtask://TSK-42) | [Fix login](bbthread://thr_test) |",
+      "",
+      "Edit here",
+    ].join("\n");
+    const onChange = vi.fn();
+    let editor: Editor | null = null;
+    renderEditor(
+      <TasksEditor
+        value={value}
+        onChange={onChange}
+        onEditorReady={(ready) => (editor = ready)}
+      />,
+    );
+
+    editor!.chain().focus("end").insertContent(" elsewhere").run();
+
+    await waitFor(() =>
+      expect(onChange).toHaveBeenLastCalledWith(`${value} elsewhere`),
+    );
+  });
+});
+
+describe("markdown save and reopen", () => {
+  function withEditor<T>(markdown: string, run: (editor: Editor) => T): T {
+    const editor = new Editor({
+      extensions: createEditorExtensions(),
+      content: markdown,
+    });
+    try {
+      return run(editor);
+    } finally {
+      editor.destroy();
+    }
+  }
+
+  function save(editor: Editor): string {
+    return editor.storage.markdown.getMarkdown() as string;
+  }
+
+  function reopen(markdown: string) {
+    return withEditor(markdown, (editor) => editor.getJSON());
+  }
+
+  function textEnd(editor: Editor, text: string): number {
+    let position = -1;
+    editor.state.doc.descendants((node, pos) => {
+      if (position < 0 && node.isText && node.text === text)
+        position = pos + text.length;
+    });
+    return position;
+  }
+
+  it("keeps a lone tilde and a plain URL as written", () => {
+    const markdown = "- all ~1,300 records\n\nVisit https://example.com/docs";
+
+    expect(roundTrip(markdown)).toBe(markdown);
+  });
+
+  it("keeps a typed URL plain", () => {
+    const markdown = withEditor("Visit", (editor) => {
+      editor
+        .chain()
+        .setTextSelection(textEnd(editor, "Visit"))
+        .insertContent(" https://example.com/docs")
+        .run();
+      return save(editor);
+    });
+
+    expect(markdown).toBe("Visit https://example.com/docs");
+    expect(reopen(markdown)).toMatchObject({
+      content: [
+        {
+          content: [
+            { text: "Visit " },
+            {
+              text: "https://example.com/docs",
+              marks: [{ type: "link" }],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("saves consecutive hard breaks without backslash lines", () => {
+    const markdown = withEditor("Thanks.", (editor) => {
+      editor
+        .chain()
+        .setTextSelection(textEnd(editor, "Thanks."))
+        .setHardBreak()
+        .setHardBreak()
+        .insertContent("Goodbye.")
+        .run();
+      return save(editor);
+    });
+
+    expect(markdown).toBe("Thanks.<br><br>Goodbye.");
+    expect(reopen(markdown)).toEqual({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Thanks." },
+            { type: "hardBreak" },
+            { type: "hardBreak" },
+            { type: "text", text: "Goodbye." },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["paragraph", "Text", "<br>"],
+    ["list item", "- Text", "- <br>"],
+    ["blockquote", "> Text", "> <br>"],
+  ])("keeps a %s that holds only a hard break", (_name, source, expected) => {
+    const markdown = withEditor(source, (editor) => {
+      const end = textEnd(editor, "Text");
+      editor.commands.setTextSelection({ from: end - 4, to: end });
+      editor.commands.setHardBreak();
+      return save(editor);
+    });
+
+    expect(markdown).toBe(expected);
+    let breaks = 0;
+    withEditor(markdown, (editor) =>
+      editor.state.doc.descendants((node) => {
+        if (node.type.name === "hardBreak") breaks++;
+        return !node.isText;
+      }),
+    );
+    expect(breaks).toBe(1);
+  });
+
+  it("escapes literal entity text so it reopens unchanged", () => {
+    const markdown = withEditor("Note", (editor) => {
+      editor
+        .chain()
+        .setTextSelection(textEnd(editor, "Note"))
+        .insertContent({ type: "text", text: " &copy; sign" })
+        .run();
+      return save(editor);
+    });
+
+    expect(markdown).toBe("Note &amp;copy; sign");
+    expect(withEditor(markdown, (editor) => editor.getText())).toBe(
+      "Note &copy; sign",
+    );
+  });
+});
+
+describe("editor extensions", () => {
+  it("drops link titles like the Markdown it saves", () => {
+    expect(roundTrip('[docs](https://example.com "Docs title")')).toBe(
+      "[docs](https://example.com)",
+    );
+  });
+});
+
+describe("links", () => {
+  it.each([
+    "[run](javascript:alert(1))",
+    '<a href="java\nscript:alert(1)">run</a>',
+    '<a href=" javascript:alert(1)">run</a>',
+  ])("never renders a script link: %s", (markdown) => {
+    const editor = new Editor({
+      extensions: createEditorExtensions(),
+      content: markdown,
+    });
+    try {
+      expect(editor.getHTML()).not.toContain("href");
+    } finally {
+      editor.destroy();
+    }
+  });
+
+  it.each([false, true])(
+    "opens web links through the bb URL handler (read-only: %s)",
+    async (readOnly) => {
+      const slot = renderSlot(
+        { component: TasksEditor },
+        {
+          value: "Read [the guide](https://example.com/guide).",
+          onChange: () => undefined,
+          readOnly,
+        },
+        { openUrl: () => true },
+      );
+      fireEvent.click(await slot.findByRole("link", { name: "the guide" }));
+      expect(slot.navigateCalls).toEqual([
+        { method: "openUrl", url: "https://example.com/guide" },
+      ]);
+    },
+  );
+
+  it.each([{ shiftKey: true }, { button: 2 }])(
+    "leaves selection gestures on a link alone (%o)",
+    async (init) => {
+      const slot = renderSlot(
+        { component: TasksEditor },
+        {
+          value: "Read [the guide](https://example.com/guide).",
+          onChange: () => undefined,
+        },
+        { openUrl: () => true },
+      );
+      fireEvent.click(
+        await slot.findByRole("link", { name: "the guide" }),
+        init,
+      );
+      expect(slot.navigateCalls).toEqual([]);
+    },
+  );
 });
 
 describe("mention extension", () => {
@@ -94,7 +347,6 @@ describe("mention extension", () => {
       );
       expect(pill?.classList.contains("bb-tasks-mention")).toBe(true);
       expect(pill?.textContent).toBe("TSK-42");
-      // A regular link must still parse as a link mark, not a mention.
       editor.commands.setContent("[docs](https://example.com)");
       expect(findMentions()).toEqual([]);
       expect(editor.storage.markdown.getMarkdown()).toBe(
@@ -108,7 +360,7 @@ describe("mention extension", () => {
   it("suggests and inserts mentions from the mentionItems prop", async () => {
     let instance: Editor | null = null;
     const onChange = vi.fn();
-    const screen = render(
+    const screen = renderEditor(
       <TasksEditor
         value=""
         onChange={onChange}
@@ -127,7 +379,9 @@ describe("mention extension", () => {
                 key: "TSK-7",
                 title: "Detail panel",
               },
-            ].filter((item) => item.key.toLowerCase().includes(query.toLowerCase())),
+            ].filter((item) =>
+              item.key.toLowerCase().includes(query.toLowerCase()),
+            ),
           )
         }
         onEditorReady={(editor) => {
@@ -139,7 +393,6 @@ describe("mention extension", () => {
     instance!.chain().focus().insertContent("@").run();
     const option = await screen.findByText("Round-trip review");
     fireEvent.click(option.closest("button")!);
-    // The command inserts the pill plus a trailing space to keep typing.
     await waitFor(() =>
       expect(onChange).toHaveBeenCalledWith("[TSK-42](bbtask://TSK-42) "),
     );
@@ -148,26 +401,10 @@ describe("mention extension", () => {
     ).toBeTruthy();
   });
 
-  it("stays inert without a mentionItems prop", async () => {
-    let instance: Editor | null = null;
-    const screen = render(
-      <TasksEditor
-        value=""
-        onChange={() => undefined}
-        onEditorReady={(editor) => {
-          instance = editor;
-        }}
-      />,
-    );
-    instance!.chain().focus().insertContent("@").run();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(screen.queryByRole("listbox")).toBeNull();
-  });
-
   it("offers a Threads section and inserts a thread pill", async () => {
     let instance: Editor | null = null;
     const onChange = vi.fn();
-    const screen = render(
+    const screen = renderEditor(
       <TasksEditor
         value=""
         onChange={onChange}
@@ -193,7 +430,6 @@ describe("mention extension", () => {
     );
     instance!.chain().focus().insertContent("@").run();
     await screen.findByText("Threads");
-    // Tasks stay first in the popover.
     expect(screen.getByText("Tasks")).toBeTruthy();
     fireEvent.click(screen.getByText("Fix login flow").closest("button")!);
     await waitFor(() =>
@@ -202,9 +438,7 @@ describe("mention extension", () => {
       ),
     );
     expect(
-      screen.container.querySelector(
-        '[data-thread-mention="thr_a82u8wp8qq"]',
-      ),
+      screen.container.querySelector('[data-thread-mention="thr_a82u8wp8qq"]'),
     ).toBeTruthy();
   });
 });
@@ -221,105 +455,9 @@ describe("thread mention extension", () => {
       );
       expect(pill?.classList.contains("bb-tasks-thread-mention")).toBe(true);
       expect(pill?.textContent).toBe("Fix login flow");
-      // The pill carries the distinguishing chat glyph.
       expect(pill?.querySelector("svg.bb-tasks-mention-icon")).toBeTruthy();
       expect(editor.storage.markdown.getMarkdown()).toBe(
         "See [Fix login flow](bbthread://thr_a82u8wp8qq).",
-      );
-    } finally {
-      editor.destroy();
-    }
-  });
-
-  it("opens the thread when a pill is clicked, including read-only", () => {
-    const onOpenThread = vi.fn();
-    const screen = render(
-      <TasksEditor
-        value="See [Fix login flow](bbthread://thr_a82u8wp8qq)."
-        onChange={() => undefined}
-        readOnly
-        variant="comment"
-        onOpenThread={onOpenThread}
-      />,
-    );
-    const pill = screen.container.querySelector(
-      '[data-thread-mention="thr_a82u8wp8qq"]',
-    );
-    fireEvent.click(pill!);
-    expect(onOpenThread).toHaveBeenCalledWith("thr_a82u8wp8qq");
-  });
-});
-
-describe("heading toggle", () => {
-  // Heading is block-level, so the toggle converts whole blocks — but only
-  // the block(s) the selection actually touches, and toggling again returns
-  // them to paragraphs. These pin down the bubble-menu H2 action.
-  function editorWith(markdown: string): Editor {
-    return new Editor({
-      extensions: createEditorExtensions(),
-      content: markdown,
-    });
-  }
-
-  /** Puts a text selection inside the (1-based) nth block, or across two. */
-  function selectBlocks(editor: Editor, fromBlock: number, toBlock = fromBlock) {
-    const positions: number[] = [];
-    editor.state.doc.forEach((_node, offset) => {
-      positions.push(offset + 2); // one char into the block's text
-    });
-    editor.commands.setTextSelection({
-      from: positions[fromBlock - 1]!,
-      to: positions[toBlock - 1]!,
-    });
-  }
-
-  it("converts only the block under a within-block selection", () => {
-    const editor = editorWith("First\n\nSecond\n\nThird");
-    try {
-      selectBlocks(editor, 2);
-      editor.chain().toggleHeading({ level: 2 }).run();
-      expect(editor.storage.markdown.getMarkdown()).toBe(
-        "First\n\n## Second\n\nThird",
-      );
-    } finally {
-      editor.destroy();
-    }
-  });
-
-  it("converts only intersecting blocks for a multi-block selection", () => {
-    const editor = editorWith("First\n\nSecond\n\nThird");
-    try {
-      selectBlocks(editor, 2, 3);
-      editor.chain().toggleHeading({ level: 2 }).run();
-      expect(editor.storage.markdown.getMarkdown()).toBe(
-        "First\n\n## Second\n\n## Third",
-      );
-    } finally {
-      editor.destroy();
-    }
-  });
-
-  it("toggles a heading back to a paragraph", () => {
-    const editor = editorWith("First\n\n## Second\n\nThird");
-    try {
-      selectBlocks(editor, 2);
-      editor.chain().toggleHeading({ level: 2 }).run();
-      expect(editor.storage.markdown.getMarkdown()).toBe(
-        "First\n\nSecond\n\nThird",
-      );
-    } finally {
-      editor.destroy();
-    }
-  });
-
-  it("converts only the caret's block with no selection", () => {
-    const editor = editorWith("First\n\nSecond\n\nThird");
-    try {
-      selectBlocks(editor, 3);
-      editor.commands.setTextSelection(editor.state.selection.from);
-      editor.chain().toggleHeading({ level: 2 }).run();
-      expect(editor.storage.markdown.getMarkdown()).toBe(
-        "First\n\nSecond\n\n## Third",
       );
     } finally {
       editor.destroy();
@@ -330,7 +468,7 @@ describe("heading toggle", () => {
 describe("TasksEditor component", () => {
   it("renders checklists and reports checkbox toggles as markdown", async () => {
     const onChange = vi.fn();
-    const screen = render(
+    const screen = renderEditor(
       <TasksEditor value={"- [ ] write tests"} onChange={onChange} />,
     );
     const checkbox = screen.container.querySelector<HTMLInputElement>(
@@ -343,29 +481,30 @@ describe("TasksEditor component", () => {
     );
   });
 
-  it("renders read-only without a toolbar or editable surface", () => {
-    const screen = render(
-      <TasksEditor
-        value={"**Done** deal"}
-        onChange={() => undefined}
-        readOnly
-        variant="comment"
-      />,
-    );
-    expect(screen.queryByRole("toolbar")).toBeNull();
-    const surface = screen.container.querySelector(".tiptap");
-    expect(surface?.getAttribute("contenteditable")).toBe("false");
-    expect(surface?.querySelector("strong")?.textContent).toBe("Done");
+  it("renders pasted Markdown as rich content", async () => {
+    const markdown = "| Task |\n| --- |\n| [TSK-42](bbtask://TSK-42) |";
+    const onChange = vi.fn();
+    const screen = renderEditor(<TasksEditor value="" onChange={onChange} />);
+
+    fireEvent.paste(getEditorSurface(screen.container), {
+      clipboardData: {
+        files: [],
+        getData: (type: string) => (type === "text/plain" ? markdown : ""),
+      },
+    });
+
+    await waitFor(() => expect(screen.getByRole("table")).toBeTruthy());
     expect(
-      screen.container.querySelector('[data-variant="comment"]'),
+      screen.container.querySelector('[data-task-mention="TSK-42"]'),
     ).toBeTruthy();
+    expect(onChange.mock.lastCall?.[0]?.trimEnd()).toBe(markdown);
   });
 
   it("routes pasted and dropped files to onAttachFiles instead of inline upload", () => {
     const onAttachFiles = vi.fn();
     const onUploadImage = vi.fn();
     let editor: Editor | null = null;
-    render(
+    renderEditor(
       <TasksEditor
         value=""
         onChange={() => undefined}
@@ -374,25 +513,22 @@ describe("TasksEditor component", () => {
         onEditorReady={(ready) => (editor = ready)}
       />,
     );
-    const { handlePaste, handleDrop } = editor!.options.editorProps;
+    const { handleDrop } = editor!.options.editorProps;
     const file = new File(["png"], "shot.png", { type: "image/png" });
 
     const pasteEvent = {
       clipboardData: { files: [file] },
     } as unknown as ClipboardEvent;
-    expect(
-      handlePaste!.call(editor!.view, editor!.view, pasteEvent, null as never),
-    ).toBe(true);
+    expect(editor!.view.pasteText("", pasteEvent)).toBe(true);
     expect(onAttachFiles).toHaveBeenCalledWith([file]);
     expect(onUploadImage).not.toHaveBeenCalled();
 
-    // A files-free (text) paste falls through so ProseMirror inserts it.
     const textPaste = {
-      clipboardData: { files: [] },
+      clipboardData: { files: [], getData: () => "" },
     } as unknown as ClipboardEvent;
-    expect(
-      handlePaste!.call(editor!.view, editor!.view, textPaste, null as never),
-    ).toBe(false);
+    expect(editor!.view.pasteText("hello", textPaste)).toBe(true);
+    expect(editor!.getText()).toContain("hello");
+    expect(onAttachFiles).toHaveBeenCalledTimes(1);
 
     const preventDefault = vi.fn();
     const dropEvent = {
@@ -414,22 +550,45 @@ describe("TasksEditor component", () => {
 
   it("replaces the document when the value prop changes externally", async () => {
     const onChange = vi.fn();
-    const screen = render(
+    const screen = renderEditor(
       <TasksEditor value={"original"} onChange={onChange} />,
     );
     screen.rerender(<TasksEditor value={"replaced"} onChange={onChange} />);
     await screen.findByText("replaced");
-    // Echoing our own onChange output back must not reset the document.
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it("stays editable when the description is only a single image", async () => {
-    // A lone block image gives no text caret on its own; the fix relies on a
-    // trailing gap cursor so the user can still add text. Placing the caret at
-    // the end and typing must keep the image and add a paragraph, not replace
-    // or select the image node.
+  it("shows the formatting toolbar for a text selection and applies it", async () => {
+    const onChange = vi.fn();
     let editor: Editor | null = null;
-    render(
+    const screen = renderEditor(
+      <TasksEditor
+        value={"hello world"}
+        onChange={onChange}
+        onEditorReady={(ready) => (editor = ready)}
+      />,
+    );
+    const toolbar = screen.getByRole("toolbar", { hidden: true });
+    expect(toolbar.style.position).toBe("absolute");
+    expect(toolbar.style.visibility).toBe("hidden");
+
+    editor!.commands.setTextSelection({ from: 1, to: 6 });
+    await waitFor(() => expect(toolbar.style.visibility).toBe("visible"));
+    expect(toolbar.parentElement).toBe(
+      screen.container.querySelector(".bb-tasks-editor"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Bold" }));
+    await waitFor(() =>
+      expect(onChange).toHaveBeenLastCalledWith("**hello** world"),
+    );
+
+    editor!.commands.setTextSelection(3);
+    await waitFor(() => expect(toolbar.isConnected).toBe(false));
+  });
+
+  it("stays editable when the description is only a single image", async () => {
+    let editor: Editor | null = null;
+    renderEditor(
       <TasksEditor
         value={"![shot](https://example.com/a.png)"}
         onChange={() => undefined}
@@ -454,7 +613,7 @@ describe("TasksEditor submit-on-Enter", () => {
   it("submits on bare Enter when onSubmit is provided", () => {
     const onSubmit = vi.fn();
     let editor: Editor | null = null;
-    const screen = render(
+    const screen = renderEditor(
       <TasksEditor
         value="Draft"
         onChange={() => undefined}
@@ -481,7 +640,7 @@ describe("TasksEditor submit-on-Enter", () => {
   it("inserts a newline on Shift+Enter instead of submitting", () => {
     const onSubmit = vi.fn();
     let editor: Editor | null = null;
-    render(
+    renderEditor(
       <TasksEditor
         value="Line"
         onChange={() => undefined}
@@ -493,8 +652,6 @@ describe("TasksEditor submit-on-Enter", () => {
       />,
     );
     editor!.commands.focus("end");
-    // Returning false lets TipTap's default Enter keymap insert a hard break /
-    // new paragraph.
     expect(
       callHandleKeyDown(
         editor!,
@@ -511,7 +668,7 @@ describe("TasksEditor submit-on-Enter", () => {
   it("does not submit during IME composition", () => {
     const onSubmit = vi.fn();
     let editor: Editor | null = null;
-    render(
+    renderEditor(
       <TasksEditor
         value="候補"
         onChange={() => undefined}
@@ -530,7 +687,6 @@ describe("TasksEditor submit-on-Enter", () => {
     });
     expect(callHandleKeyDown(editor!, composing)).toBe(false);
 
-    // Legacy IME signal: some browsers still report keyCode 229 while composing.
     const keyCode229 = new KeyboardEvent("keydown", {
       key: "Enter",
       cancelable: true,
@@ -547,7 +703,7 @@ describe("TasksEditor submit-on-Enter", () => {
     try {
       const onSubmit = vi.fn();
       let editor: Editor | null = null;
-      const screen = render(
+      const screen = renderEditor(
         <TasksEditor
           value="Touch draft"
           onChange={() => undefined}
@@ -562,7 +718,6 @@ describe("TasksEditor submit-on-Enter", () => {
       const surface = getEditorSurface(screen.container);
       expect(surface.getAttribute("enterkeyhint")).toBe("enter");
 
-      // Bare Enter must remain a newline on touch devices.
       expect(
         callHandleKeyDown(
           editor!,
@@ -589,7 +744,7 @@ describe("TasksEditor submit-on-Enter", () => {
 
   it("does not claim Enter when onSubmit is omitted", () => {
     let editor: Editor | null = null;
-    render(
+    renderEditor(
       <TasksEditor
         value="Description"
         onChange={() => undefined}
@@ -611,7 +766,7 @@ describe("TasksEditor submit-on-Enter", () => {
   it("lets the mention popover own Enter while open", async () => {
     const onSubmit = vi.fn();
     let editor: Editor | null = null;
-    const screen = render(
+    const screen = renderEditor(
       <TasksEditor
         value=""
         onChange={() => undefined}
@@ -634,7 +789,6 @@ describe("TasksEditor submit-on-Enter", () => {
     );
     editor!.chain().focus().insertContent("@").run();
     await screen.findByText("Pick me");
-    // Enter selects the mention instead of submitting the comment.
     fireEvent.keyDown(getEditorSurface(screen.container), { key: "Enter" });
     await waitFor(() =>
       expect(

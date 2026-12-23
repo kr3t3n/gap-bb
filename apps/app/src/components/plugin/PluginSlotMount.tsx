@@ -1,23 +1,32 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import {
+  Component,
+  Suspense,
+  useLayoutEffect,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { Pill } from "@bb/shared-ui/pill";
+import { useRouteAnchorDelegate } from "@/components/ui/app-route-anchor";
 import { usePluginCss } from "@/lib/plugin-css";
+import { pluginRootProps } from "@/lib/portal-scope";
 import {
   PluginContext,
   PluginSlotOwnershipContext,
+  PluginSlotRevealingContext,
   type PluginSlotOwnershipRegistry,
 } from "./plugin-context";
 
-/**
- * Per-plugin error containment for mounted slot components (plugin design
- * §5.1): a throw inside one plugin's slot collapses that mount to a small
- * "plugin <id> crashed" chip and disables that slot instance for the rest of
- * the session (crossing routes/remounts), leaving every other slot and
- * plugin untouched.
- */
+const crashedSlotInstances = new Map<string, string | undefined>();
 
-// Slot instances disabled for this session, keyed by `pluginId`. A crash in
-// one instance disables that instance everywhere it mounts (same key).
-const crashedSlotInstances = new Set<string>();
+function isSlotInstanceCrashed(
+  instanceKey: string,
+  resetKey: string | undefined,
+): boolean {
+  return (
+    crashedSlotInstances.has(instanceKey) &&
+    crashedSlotInstances.get(instanceKey) === resetKey
+  );
+}
 const ownedStateReleasesBySlotInstance = new Map<
   string,
   Map<symbol, () => void>
@@ -56,31 +65,19 @@ function pluginSlotInstanceKey(
   pluginId: string,
   slotKind: string,
   slotId: string,
-  /**
-   * Discriminates concurrent mounts of ONE slot — the thread header renders a
-   * control per split pane. Without it a crash in one pane would disable the
-   * control in every pane and release their owned state too.
-   */
   instanceId?: string,
 ): string {
   const base = `${pluginId}/${slotKind}/${slotId}`;
   return instanceId === undefined ? base : `${base}/${instanceId}`;
 }
 
-/**
- * Re-enable a plugin's crashed slot instances (P3.4 calls this on plugin
- * reload so a fixed plugin gets a fresh chance). Already-mounted boundaries
- * that crashed keep their fallback until remounted — reload replaces the
- * registrations (new component identities), which remounts them.
- */
 export function resetCrashedPluginSlots(pluginId: string): void {
   const prefix = `${pluginId}/`;
-  for (const key of [...crashedSlotInstances]) {
+  for (const key of [...crashedSlotInstances.keys()]) {
     if (key.startsWith(prefix)) crashedSlotInstances.delete(key);
   }
 }
 
-/** Test-only. */
 export function resetAllCrashedPluginSlotsForTest(): void {
   crashedSlotInstances.clear();
 }
@@ -93,16 +90,23 @@ function CrashedPluginChip({ pluginId }: { pluginId: string }) {
   );
 }
 
+function MarkSlotRevealed({ onReveal }: { onReveal: () => void }) {
+  useLayoutEffect(onReveal, [onReveal]);
+  return null;
+}
+
 interface PluginSlotBoundaryProps {
   pluginId: string;
   instanceKey: string;
   children: ReactNode;
   fallback?: ReactNode;
+  resetKey?: string;
   onCrash?: (pluginId: string) => void;
 }
 
 interface PluginSlotBoundaryState {
   crashed: boolean;
+  resetKey: string | undefined;
 }
 
 class PluginSlotBoundary extends Component<
@@ -110,6 +114,14 @@ class PluginSlotBoundary extends Component<
   PluginSlotBoundaryState
 > {
   private readonly ownedStateReleases = new Map<symbol, () => void>();
+
+  private revealed = false;
+
+  private readonly isRevealing = () => !this.revealed;
+
+  private readonly markRevealed = () => {
+    this.revealed = true;
+  };
 
   private readonly ownershipRegistry: PluginSlotOwnershipRegistry = {
     register: (owner, release) => {
@@ -124,23 +136,39 @@ class PluginSlotBoundary extends Component<
 
   constructor(props: PluginSlotBoundaryProps) {
     super(props);
-    this.state = { crashed: crashedSlotInstances.has(props.instanceKey) };
+    this.state = {
+      crashed: isSlotInstanceCrashed(props.instanceKey, props.resetKey),
+      resetKey: props.resetKey,
+    };
   }
 
-  static getDerivedStateFromError(): PluginSlotBoundaryState {
+  static getDerivedStateFromError(): Pick<PluginSlotBoundaryState, "crashed"> {
     return { crashed: true };
+  }
+
+  static getDerivedStateFromProps(
+    props: PluginSlotBoundaryProps,
+    state: PluginSlotBoundaryState,
+  ): PluginSlotBoundaryState | null {
+    if (props.resetKey === state.resetKey) {
+      return null;
+    }
+    return {
+      crashed: isSlotInstanceCrashed(props.instanceKey, props.resetKey),
+      resetKey: props.resetKey,
+    };
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     releaseSlotInstanceOwnedState(this.props.instanceKey);
     this.ownedStateReleases.clear();
-    crashedSlotInstances.add(this.props.instanceKey);
+    crashedSlotInstances.set(this.props.instanceKey, this.props.resetKey);
     console.warn(
-      `[plugin:${this.props.pluginId}] slot "${this.props.instanceKey}" crashed and is disabled for this session: ${error.message}`,
+      this.props.resetKey === undefined
+        ? `[plugin:${this.props.pluginId}] slot "${this.props.instanceKey}" crashed and is disabled for this session: ${error.message}`
+        : `[plugin:${this.props.pluginId}] slot "${this.props.instanceKey}" crashed and is disabled until its input changes: ${error.message}`,
       info.componentStack,
     );
-    // Contained like the render itself: a throwing notifier must not turn a
-    // recovered slot into an unrecoverable one.
     try {
       this.props.onCrash?.(this.props.pluginId);
     } catch (notifyError) {
@@ -167,17 +195,22 @@ class PluginSlotBoundary extends Component<
   override render(): ReactNode {
     if (
       this.state.crashed ||
-      crashedSlotInstances.has(this.props.instanceKey)
+      isSlotInstanceCrashed(this.props.instanceKey, this.props.resetKey)
     ) {
-      return (
-        this.props.fallback ?? (
-          <CrashedPluginChip pluginId={this.props.pluginId} />
-        )
+      return this.props.fallback === undefined ? (
+        <CrashedPluginChip pluginId={this.props.pluginId} />
+      ) : (
+        this.props.fallback
       );
     }
     return (
       <PluginSlotOwnershipContext.Provider value={this.ownershipRegistry}>
-        {this.props.children}
+        <PluginSlotRevealingContext.Provider value={this.isRevealing}>
+          <Suspense fallback={null}>
+            <MarkSlotRevealed onReveal={this.markRevealed} />
+            {this.props.children}
+          </Suspense>
+        </PluginSlotRevealingContext.Provider>
       </PluginSlotOwnershipContext.Provider>
     );
   }
@@ -185,45 +218,28 @@ class PluginSlotBoundary extends Component<
 
 interface PluginSlotMountProps {
   pluginId: string;
-  /** e.g. "homepageSection", "navPanel" — combined with slotId per instance. */
   slotKind: string;
   slotId: string;
   children: ReactNode;
   crashFallback?: ReactNode;
-  /**
-   * Discriminates concurrent mounts of one slot so their crash state stays
-   * independent (see {@link pluginSlotInstanceKey}). Omit for slots that mount
-   * once, where a crash should disable the slot everywhere.
-   */
+  crashResetKey?: string;
   instanceId?: string;
-  /**
-   * Called once when this instance crashes. For slots whose fallback is
-   * silent host UI (the sidebar's built-in thread list), where the user would
-   * otherwise see the plugin simply vanish.
-   */
+  wrapRoot?: boolean;
   onCrash?: (pluginId: string) => void;
 }
 
-/**
- * The wrapper around every mounted plugin slot component: provides the
- * plugin id to the SDK hooks and contains crashes to this instance.
- *
- * The `data-bb-plugin={pluginId}` element is the scoping root for the
- * plugin's compiled stylesheet — `bb plugin build` prefixes every utility
- * selector with `:where([data-bb-plugin="<id>"], …)`, so plugin CSS can never leak
- * onto host elements or another plugin's pane (`data-bb-plugin-root` stays
- * for stylesheets built before the per-plugin scope). `display: contents`
- * keeps the wrapper layout-neutral.
- */
 export function PluginSlotMount({
   pluginId,
   slotKind,
   slotId,
   children,
   crashFallback,
+  crashResetKey,
   instanceId,
+  wrapRoot = true,
   onCrash,
 }: PluginSlotMountProps) {
+  const onRouteAnchorClick = useRouteAnchorDelegate();
   usePluginCss(pluginId);
   return (
     <PluginContext.Provider value={pluginId}>
@@ -236,15 +252,20 @@ export function PluginSlotMount({
           instanceId,
         )}
         fallback={crashFallback}
+        {...(crashResetKey === undefined ? {} : { resetKey: crashResetKey })}
         {...(onCrash ? { onCrash } : {})}
       >
-        <div
-          data-bb-plugin-root=""
-          data-bb-plugin={pluginId}
-          className="contents"
-        >
-          {children}
-        </div>
+        {wrapRoot ? (
+          <div
+            {...pluginRootProps(pluginId)}
+            className="contents"
+            onClick={onRouteAnchorClick}
+          >
+            {children}
+          </div>
+        ) : (
+          children
+        )}
       </PluginSlotBoundary>
     </PluginContext.Provider>
   );

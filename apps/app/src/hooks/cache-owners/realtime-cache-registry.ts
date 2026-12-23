@@ -1,38 +1,3 @@
-/**
- * Declarative map from realtime change kinds to the query state they dirty.
- *
- * This module IS the "change kind → query keys" table. The realtime protocol
- * delivers coarse `ChangedMessage`s (entity + change kinds + optional metadata);
- * each `REALTIME_*_CHANGE_REGISTRY` entry lists the dirty handlers that turn one
- * change kind into the precise set of queries to invalidate. New change kinds
- * are added here, in one place, and the `satisfies *Registry` constraints force
- * mapped kinds to use the right context shape (verified by
- * `realtime-cache-effects.test.ts`).
- *
- * Why this isn't a flat `invalidateQueries(prefix)` table:
- * - Scoping uses notification metadata, not just the change kind. Thread changes
- *   carry `projectId`, `eventTypes`, and `hasPendingInteraction` so we invalidate
- *   only the affected project's lists, only refresh prompt history when an
- *   appended batch actually contained a turn request, and patch the sidebar
- *   pending-interaction badge from metadata instead of refetching.
- * - Some handlers do surgical `setQueryData` rather than invalidation
- *   (`patchThreadListPendingInteractionState`) or mark queries stale without an
- *   active refetch (`mark*Stale` for read-state changes), which a uniform
- *   invalidate-by-prefix table cannot express.
- * - Some handlers enumerate the live cache to find the exact keys to touch
- *   (cached thread lists for an environment, ref-derived diff/work-status keys),
- *   avoiding broad prefix invalidation of unrelated queries.
- * - The `flush` priority ("immediate" for `status-changed`, "debounced" for the
- *   rest) is consumed by `realtime-cache-effects.ts`, which batches thread
- *   invalidations to absorb the event storm of an active agent turn while still
- *   flushing status changes instantly so controls/banners react without lag.
- *
- * Handlers run through `executeRealtimeDirtyHandlers`; a handler returns query
- * keys to invalidate, or performs its own cache write and returns `void`. Raw
- * cache writes live exclusively in `cache-owners/` (enforced by
- * `cache-owner-registry.test.ts`), so this registry and the per-owner helpers
- * are the single sanctioned path between the realtime protocol and query state.
- */
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type {
   EnvironmentChangeKind,
@@ -45,51 +10,58 @@ import type {
   ThreadWithRuntime,
 } from "@bb/domain";
 import {
-  getCachedEnvironmentRefWorkspaceStateInvalidationQueryKeys,
   getCachedGlobalThreadListInvalidationQueryKeys,
   getCachedProjectThreadListInvalidationQueryKeys,
-  getCachedRootOrderThreadListInvalidationQueryKeys,
   getCachedSidebarNavigationThreads,
   getCachedThreadListPlaceholder,
   getCachedThreadListQueryKeys,
-  getEnvironmentBranchListInvalidationQueryKeys,
   getEnvironmentRecordInvalidationQueryKeys,
   getEnvironmentWorkspaceStateInvalidationQueryKeys,
   getFetchingThreadListQueryKeys,
   isArchivedThreadListQueryKey,
-  removeEnvironmentDiffPatchQueries,
   updateCachedThreadListPendingInteractionState,
   updateCachedThreadListStatusState,
+  updateCachedThreadStatusState,
 } from "./query-cache";
+import { markPluginShellSummaryChanged } from "./plugin-shell-summary-order";
+import { invalidateSystemExecutionOptions } from "./system-cache-effects";
+import { markThreadTimelineUnseenEvents } from "./thread-timeline-unseen-events";
 import {
   getCachedThreadLists,
   iterateThreadListCacheEntries,
 } from "./thread-list-cache-data";
 import {
   allHostQueryKeyPrefix,
+  allMachineEnvironmentQueryKeyPrefix,
   allPluginCatalogSearchQueryKeyPrefix,
   allPluginContributionsQueryKeyPrefix,
   allPluginListQueryKeyPrefix,
   allPluginSettingsQueryKeyPrefix,
   allPluginSettingsViewQueryKeyPrefix,
   allPluginSourceQueryKeyPrefix,
+  pluginMarketplacesQueryKey,
+  pluginSafeModeQueryKey,
   allProjectCommandsQueryKeyPrefix,
   allThreadStorageFilePreviewQueryKeyPrefix,
   allThreadStorageFilesQueryKeyPrefix,
   allThreadStorageLocationsQueryKeyPrefix,
   allThreadStoragePathsQueryKeyPrefix,
   allSystemExecutionOptionsQueryKeyPrefix,
-  allThreadQueryKeyPrefix,
+  allSystemThemesQueryKeyPrefix,
   allTerminalsQueryKeyPrefix,
-  environmentDiffFilesQueryKeyPrefix,
   environmentFilePreviewQueryKeyPrefix,
-  environmentPullRequestQueryKey,
-  environmentWorkStatusQueryKeyPrefix,
   hostsQueryKey,
+  serverMoveStatusQueryKey,
+  systemAppUpdateQueryKey,
+  pluginInstallJobsQueryKey,
+  pluginUpdateJobsQueryKey,
   sidebarNavigationQueryKey,
+  systemAiServicesQueryKey,
   systemConfigQueryKey,
+  uiPreferencesQueryKey,
   allSystemProvidersQueryKeyPrefix,
   threadDefaultExecutionOptionsQueryKey,
+  threadTimelineTurnSummaryDetailsQueryKeyPrefix,
   threadQueryKey,
   threadTabsQueryKey,
   threadSearchQueryKeyPrefix,
@@ -100,7 +72,12 @@ import {
   threadStorageLocationQueryKey,
   threadStoragePathsForThreadQueryKeyPrefix,
   threadTimelineQueryKeyPrefix,
+  allHostProviderCliInstallJobsQueryKeyPrefix,
+  allHostProviderCliStatusQueryKeyPrefix,
+  hostProviderCliInstallJobsQueryKey,
+  hostProviderCliStatusQueryKey,
 } from "../queries/query-keys";
+import { systemEnvironmentProvidersQueryKey } from "../queries/environment-provider-queries";
 import { schedulePluginFrontendReconcile } from "../../lib/plugin-frontend-lazy";
 import {
   getProjectListInvalidationQueryKeys,
@@ -108,18 +85,13 @@ import {
   getProjectSourceDependentInvalidationQueryKeys,
   getThreadConversationOutlineInvalidationQueryKeys,
   getThreadDetailInvalidationQueryKeys,
-  getThreadListInvalidationQueryKeys,
   getThreadPendingInteractionInvalidationQueryKeys,
   getThreadPromptHistoryInvalidationQueryKeys,
   getThreadQueueContentInvalidationQueryKeys,
   getThreadTimelineInvalidationQueryKeys,
+  getThreadCompactedHistoryInvalidationQueryKeys,
   getThreadTimelineWindowInvalidationQueryKeys,
 } from "./cache-invalidation-groups";
-
-interface CollectCachedThreadIdsForEnvironmentArgs {
-  environmentId: string;
-  queryClient: QueryClient;
-}
 
 interface TimelineInvalidationQueryKeysArgs {
   queryClient: QueryClient;
@@ -127,6 +99,7 @@ interface TimelineInvalidationQueryKeysArgs {
 }
 
 interface ScheduleTrailingActiveRefetchArgs {
+  exact: boolean;
   queryClient: QueryClient;
   queryKey: QueryKey;
 }
@@ -152,33 +125,14 @@ const throttledActiveRefetchEntries = new WeakMap<
 >();
 
 interface ThrottledActiveRefetchArgs {
+  exact: boolean;
   minIntervalMs: number;
   queryClient: QueryClient;
   queryKey: QueryKey;
 }
 
-/**
- * `work-status-changed` arrives on every file-change burst while an agent
- * edits. Each active work-status refetch is a `git status` probe on the host,
- * and the default invalidation aborts the probe already in flight. Compact
- * clients render the tally/branch from this query, so it must stay live —
- * but one probe per second is enough. Changes inside the interval coalesce
- * into a single trailing refetch, and an in-flight probe is never cancelled.
- */
-const WORK_STATUS_REFETCH_MIN_INTERVAL_MS = 1_000;
+const THREAD_LIST_REFETCH_MIN_INTERVAL_MS = 1_000;
 
-/**
- * The trailing refetch is self-clocking: it fires as soon as the in-flight
- * fetch settles and any event arrived meanwhile. During a streaming turn events
- * always arrive, so with no floor the client requests a rebuild the instant the
- * previous one lands — a 100% duty cycle on a server-side projection that is
- * synchronous and blocks the server's event loop for everyone.
- *
- * Waiting out the observed build cost caps that duty cycle near 50%, which
- * leaves the loop time to serve the daemon endpoints the agent awaits between
- * tool calls. Fast threads are unaffected: their builds land in single-digit
- * milliseconds, so the floor collapses to the minimum.
- */
 const TRAILING_REFETCH_MIN_INTERVAL_MS = 50;
 const TRAILING_REFETCH_MAX_INTERVAL_MS = 1_000;
 
@@ -198,10 +152,11 @@ function timelineInvalidationKey(queryKey: QueryKey): string {
 function hasActiveFetchingQueries(
   queryClient: QueryClient,
   queryKey: QueryKey,
+  exact: boolean,
 ): boolean {
   return queryClient
     .getQueryCache()
-    .findAll({ queryKey, type: "active" })
+    .findAll({ exact, queryKey, type: "active" })
     .some((query) => query.state.fetchStatus !== "idle");
 }
 
@@ -215,33 +170,29 @@ function hasActiveQueries(
 }
 
 function refetchActiveQueriesWithoutCanceling({
+  exact,
   queryClient,
   queryKey,
 }: ScheduleTrailingActiveRefetchArgs): void {
-  const hadActiveFetch = hasActiveFetchingQueries(queryClient, queryKey);
+  const hadActiveFetch = hasActiveFetchingQueries(queryClient, queryKey, exact);
   void queryClient
-    .refetchQueries({ queryKey, type: "active" }, { cancelRefetch: false })
-    .catch(() => {
-      // Individual query state already captures the refetch error.
-    });
+    .refetchQueries(
+      { exact, queryKey, type: "active" },
+      { cancelRefetch: false },
+    )
+    .catch(() => {});
   if (hadActiveFetch) {
-    // A change that raced the in-flight read must not be lost.
-    scheduleTrailingActiveRefetch({ queryClient, queryKey });
+    scheduleTrailingActiveRefetch({ exact, queryClient, queryKey });
   }
 }
 
-/**
- * Marks matching queries stale immediately (so a remount refetches) and
- * refetches the active ones at most once per `minIntervalMs`: the first change
- * after a quiet period refetches right away, later changes inside the interval
- * coalesce into one trailing refetch. Never cancels an in-flight fetch.
- */
 function invalidateQueryKeyWithThrottledActiveRefetch({
+  exact,
   minIntervalMs,
   queryClient,
   queryKey,
 }: ThrottledActiveRefetchArgs): void {
-  queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+  void queryClient.invalidateQueries({ exact, queryKey, refetchType: "none" });
 
   const scheduleKey = timelineInvalidationKey(queryKey);
   let entries = throttledActiveRefetchEntries.get(queryClient);
@@ -251,12 +202,11 @@ function invalidateQueryKeyWithThrottledActiveRefetch({
   }
   const entry = entries.get(scheduleKey);
   if (entry?.timer) {
-    // A trailing refetch is already pending; this change rides along.
     return;
   }
   const run = () => {
     entries.set(scheduleKey, { lastRunAt: Date.now(), timer: null });
-    refetchActiveQueriesWithoutCanceling({ queryClient, queryKey });
+    refetchActiveQueriesWithoutCanceling({ exact, queryClient, queryKey });
   };
   const lastRunAt = entry?.lastRunAt ?? Number.NEGATIVE_INFINITY;
   const delayMs = Math.max(0, lastRunAt + minIntervalMs - Date.now());
@@ -268,6 +218,7 @@ function invalidateQueryKeyWithThrottledActiveRefetch({
 }
 
 function scheduleTrailingActiveRefetch({
+  exact,
   queryClient,
   queryKey,
 }: ScheduleTrailingActiveRefetchArgs): void {
@@ -281,14 +232,10 @@ function scheduleTrailingActiveRefetch({
     return;
   }
 
-  // Measured within this cycle only: from now (a fetch is already in flight —
-  // that is why we were scheduled) until it settles. Deliberately NOT measured
-  // across cycles, which would fold the previous delay into the next duration
-  // and grow the interval geometrically.
   const waitingSince = Date.now();
 
   const unsubscribe = queryClient.getQueryCache().subscribe(() => {
-    if (hasActiveFetchingQueries(queryClient, queryKey)) {
+    if (hasActiveFetchingQueries(queryClient, queryKey, exact)) {
       return;
     }
 
@@ -298,13 +245,12 @@ function scheduleTrailingActiveRefetch({
     const timer = setTimeout(() => {
       unsubscribers.delete(scheduleKey);
       void queryClient
-        .refetchQueries({ queryKey, type: "active" }, { cancelRefetch: false })
-        .catch(() => {
-          // Individual query state already captures the refetch error.
-        });
+        .refetchQueries(
+          { exact, queryKey, type: "active" },
+          { cancelRefetch: false },
+        )
+        .catch(() => {});
     }, delayMs);
-    // Replace the (already-called) unsubscriber with a timer canceller so
-    // disposal cannot refetch into a torn-down client.
     unsubscribers.set(scheduleKey, () => {
       clearTimeout(timer);
     });
@@ -328,18 +274,31 @@ function cancelTrailingActiveRefetch({
   }
 }
 
+function invalidateQueryKeyWithoutCancelingActiveFetch({
+  exact,
+  queryClient,
+  queryKey,
+}: ScheduleTrailingActiveRefetchArgs): void {
+  const hadActiveFetch = hasActiveFetchingQueries(queryClient, queryKey, exact);
+  void queryClient.invalidateQueries(
+    { exact, queryKey },
+    { cancelRefetch: false },
+  );
+  if (hadActiveFetch) {
+    scheduleTrailingActiveRefetch({ exact, queryClient, queryKey });
+  }
+}
+
 function invalidateQueryKeysWithoutCancelingActiveFetches({
   queryClient,
   queryKeys,
 }: TimelineInvalidationQueryKeysArgs): void {
   for (const queryKey of queryKeys) {
-    const hadActiveFetch = hasActiveFetchingQueries(queryClient, queryKey);
-    // Avoid aborting the active timeline request on every event batch, but keep
-    // one trailing refetch so an event that raced the in-flight read is not lost.
-    queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
-    if (hadActiveFetch) {
-      scheduleTrailingActiveRefetch({ queryClient, queryKey });
-    }
+    invalidateQueryKeyWithoutCancelingActiveFetch({
+      exact: false,
+      queryClient,
+      queryKey,
+    });
   }
 }
 
@@ -348,15 +307,17 @@ function invalidateTerminalTimelineQueryKeys({
   queryKeys,
 }: TimelineInvalidationQueryKeysArgs): void {
   for (const queryKey of queryKeys) {
-    // A terminal event changes the latest window from an in-turn projection to
-    // the canonical completed-turn projection. Letting an older read land after
-    // that boundary briefly restores the streaming shape before the paced
-    // trailing refetch corrects it. Completion is rare and authoritative, so
-    // cancel the stale read and fetch the terminal shape immediately.
     cancelTrailingActiveRefetch({ queryClient, queryKey });
     void queryClient.cancelQueries({ queryKey });
-    queryClient.invalidateQueries({ queryKey });
+    void queryClient.invalidateQueries({ queryKey });
   }
+}
+
+export function invalidateSidebarNavigation(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries(
+    { queryKey: sidebarNavigationQueryKey() },
+    { cancelRefetch: false },
+  );
 }
 
 export function disposeTrailingActiveRefetches(queryClient: QueryClient): void {
@@ -383,30 +344,30 @@ export const REALTIME_THREAD_CHANGE_REGISTRY = {
   "thread-created": {
     flush: "debounced",
     dirty: [
-      dirtyThreadListQueries, // New thread can appear in project lists.
-      dirtyThreadDetailQueries, // Detail may already be mounted after optimistic create/navigation.
-      dirtyThreadTimelineQueries, // Creation can seed initial timeline rows.
-      dirtyProjectPromptHistoryQueries, // Project thread changes can hide or reveal stored prompt history.
+      dirtyThreadListQueries,
+      dirtyThreadDetailQueries,
+      dirtyThreadTimelineQueries,
+      dirtyProjectPromptHistoryQueries,
     ],
   },
   "thread-deleted": {
     flush: "debounced",
     dirty: [
-      dirtyThreadListQueries, // Deleted thread must disappear from lists.
-      dirtyThreadDetailQueries, // Active detail should reconcile to deleted/not-found.
-      dirtyThreadTimelineQueries, // Active timeline should stop showing stale rows.
-      dirtyProjectPromptHistoryQueries, // Deleted prompts may leave project history.
+      dirtyThreadListQueries,
+      dirtyThreadDetailQueries,
+      dirtyThreadTimelineQueries,
+      dirtyProjectPromptHistoryQueries,
     ],
   },
   "events-appended": {
     flush: "debounced",
     dirty: [
-      dirtyThreadListQueriesForBackgroundActivity, // Sidebar rows render active workflow/background task state.
-      dirtyThreadDetailQueriesForBackgroundActivity, // Detail indicator reads activeBackgroundAgentCount.
-      dirtyThreadSearchQueriesForCompletedTurn, // Indexed conversation content may match a search query once the turn settles.
-      dirtyThreadTimelineQueries, // Timeline rows are built from appended events.
-      dirtyThreadPullRequestQueryForCompletedTurn, // A turn may create a remote PR without changing the workspace.
-      dirtyThreadPromptHistoryQueriesForTurnRequests, // Follow-up recall is built from client turn requests.
+      dirtyThreadListQueriesForBackgroundActivity,
+      dirtyThreadDetailQueriesForBackgroundActivity,
+      dirtyThreadSearchQueriesForCompletedTurn,
+      dirtyThreadTimelineQueriesForAppendedEvents,
+      dirtyThreadTurnDetailsForSettledBackgroundTask,
+      dirtyThreadTurnRequestQueries,
     ],
   },
   "history-rewritten": {
@@ -415,83 +376,69 @@ export const REALTIME_THREAD_CHANGE_REGISTRY = {
       dirtyThreadListQueries,
       dirtyThreadDetailQueries,
       dirtyThreadSearchQueries,
-      dirtyThreadTimelineRewriteQueries,
-      dirtyThreadQueueContentQueries,
+      getThreadTimelineInvalidationQueryKeys,
+      getThreadQueueContentInvalidationQueryKeys,
       dirtyProjectPromptHistoryQueries,
-      dirtyThreadPendingInteractionQueries,
+      getThreadPendingInteractionInvalidationQueryKeys,
     ],
+  },
+  "history-compacted": {
+    flush: "debounced",
+    dirty: [getThreadCompactedHistoryInvalidationQueryKeys],
   },
   "interactions-changed": {
     flush: "debounced",
+    patch: [patchThreadListPendingInteractionState],
     dirty: [
-      dirtyThreadSearchQueries, // Result rows render pending-interaction state.
-      dirtyThreadPendingInteractionQueries, // Composer reads the interaction list directly.
-      patchThreadListPendingInteractionState, // Sidebar badge patches from notification metadata.
+      dirtyThreadSearchQueries,
+      getThreadPendingInteractionInvalidationQueryKeys,
     ],
   },
   "status-changed": {
     flush: "immediate",
-    dirty: [
-      patchThreadListStatusState, // List rows patch status/runtime from notification metadata; refetch only without it.
-      dirtyThreadDetailQueries, // Detail controls and banners depend on status.
-    ],
+    patch: [patchThreadStatusState],
+    dirty: [refreshThreadListStatusState, dirtyThreadDetailQueries],
   },
   "title-changed": {
     flush: "debounced",
-    dirty: [
-      dirtyActiveThreadListQueries, // List rows render display title; archived pages only go stale.
-      dirtyThreadDetailQueries, // Detail headers and breadcrumbs render display title.
-    ],
+    dirty: [dirtyActiveThreadListQueries, dirtyThreadDetailQueries],
   },
   "queue-changed": {
     flush: "debounced",
     dirty: [
-      dirtyThreadQueueContentQueries, // Composer queue and recall include queued messages.
+      getThreadQueueContentInvalidationQueryKeys,
+      dirtyActiveThreadListQueries,
+      dirtyFailedThreadDetailQueries,
     ],
   },
   "archived-changed": {
     flush: "debounced",
     dirty: [
-      dirtyThreadListQueries, // Archive state moves threads between active/archived lists.
-      dirtyThreadDetailQueries, // Detail controls and banners depend on archive state.
-      dirtyProjectPromptHistoryQueries, // Archived prompts may leave project history.
+      dirtyThreadListQueries,
+      dirtyThreadDetailQueries,
+      dirtyProjectPromptHistoryQueries,
     ],
   },
   "pin-state-changed": {
     flush: "debounced",
-    dirty: [
-      dirtyThreadListQueries, // Pinned state and pin order change sidebar/list ordering.
-      dirtyThreadDetailQueries, // Detail consumers render the thread metadata contract.
-    ],
+    dirty: [dirtyThreadListQueries, dirtyThreadDetailQueries],
   },
   "parent-changed": {
     flush: "debounced",
-    dirty: [
-      dirtyThreadListQueries, // Sidebar grouping and child filters depend on parentThreadId.
-      dirtyThreadDetailQueries, // Detail metadata and parent UI render parentThreadId.
-    ],
+    dirty: [dirtyThreadListQueries, dirtyThreadDetailQueries],
   },
   "environment-changed": {
     flush: "immediate",
     dirty: [
-      dirtyActiveThreadListQueries, // Thread rows render environment/worktree metadata; archived pages only go stale.
-      dirtyThreadDetailQueries, // Detail views use the attached environment for workspace UI.
-      dirtyThreadDefaultExecutionOptionsQueries, // Environment changes can change inherited thread defaults.
-      dirtyThreadStorageQueriesForThread, // Thread storage is resolved through the attached environment.
+      dirtyActiveThreadListQueries,
+      dirtyThreadDetailQueries,
+      dirtyThreadDefaultExecutionOptionsQueries,
+      dirtyThreadStorageQueriesForThread,
     ],
   },
   "read-state-changed": {
     flush: "debounced",
-    dirty: [
-      markThreadDetailQueryStale, // Keep active detail mounted; refresh on next read.
-      markThreadListQueriesStale, // Unread badges should go stale without active refetch.
-    ],
-  },
-  "order-changed": {
-    flush: "debounced",
-    dirty: [
-      dirtyRootOrderThreadListQueries, // Root thread order affects root lists and global mention candidates.
-    ],
+    dirty: [markThreadDetailQueryStale, dirtyActiveThreadListQueries],
   },
   "tabs-changed": {
     flush: "immediate",
@@ -499,138 +446,153 @@ export const REALTIME_THREAD_CHANGE_REGISTRY = {
   },
   "terminals-changed": {
     flush: "debounced",
-    dirty: [
-      dirtyThreadTerminalQueries, // Terminal panel lists sessions by thread.
-    ],
+    dirty: [dirtyThreadTerminalQueries],
+  },
+  "storage-changed": {
+    flush: "debounced",
+    dirty: [dirtyThreadStorageContentQueries],
   },
 } satisfies ThreadChangeRegistry;
 
 export const REALTIME_ENVIRONMENT_CHANGE_REGISTRY = {
   "environment-created": {
     dirty: [
-      dirtyEnvironmentRecordQueries, // Newly persisted environment metadata.
-      dirtyEnvironmentWorkspaceStateQueries, // Initial work status/diff/preview state may exist.
-      dirtyEnvironmentBranchListQueries, // New environment can expose branch options.
+      dirtyEnvironmentRecordQueries,
+      dirtyEnvironmentWorkspaceStateQueries,
     ],
   },
   "environment-deleted": {
     dirty: [
-      dirtyEnvironmentRecordQueries, // Record should reconcile to deleted/not-found.
-      dirtyEnvironmentWorkspaceStateQueries, // Work status/diff/preview data is no longer valid.
-      dirtyEnvironmentBranchListQueries, // Branch options are scoped to the environment.
+      dirtyEnvironmentRecordQueries,
+      dirtyEnvironmentWorkspaceStateQueries,
     ],
   },
   "metadata-changed": {
     dirty: [
-      dirtyEnvironmentRecordQueries, // Branch/display metadata is rendered directly.
-      dirtyEnvironmentWorkspaceStateQueries, // Metadata can change workspace-state request resolution.
-      dirtyEnvironmentBranchListQueries, // Branch metadata can change merge-base options.
-      dirtyEnvironmentThreadListQueries, // Sidebar/worktree rows project environment labels from thread lists.
-      dirtyThreadSearchQueries, // Search rows cache thread list entries with environment labels.
+      dirtyEnvironmentRecordQueries,
+      dirtyEnvironmentWorkspaceStateQueries,
+      dirtyEnvironmentThreadListQueries,
+      dirtyThreadSearchQueries,
     ],
   },
   "status-changed": {
     dirty: [
-      dirtyEnvironmentRecordQueries, // Environment record renders current status.
-      dirtyEnvironmentWorkspaceStateQueries, // Status affects availability of workspace state.
-      dirtyEnvironmentBranchListQueries, // Status can affect branch option availability.
+      dirtyEnvironmentRecordQueries,
+      dirtyEnvironmentWorkspaceStateQueries,
+      dirtyEnvironmentThreadListQueries,
     ],
   },
   "work-status-changed": {
-    dirty: [
-      dirtyEnvironmentLiveWorkspaceStateQueries, // Refresh live workspace-derived views after file edits (PR state is remote and unaffected).
-    ],
+    dirty: [dirtyEnvironmentLiveWorkspaceStateQueries],
   },
   "git-refs-changed": {
-    dirty: [
-      dirtyEnvironmentRefDerivedWorkspaceStateQueries, // Only cached ref-derived workspace queries need refresh.
-      dirtyEnvironmentBranchListQueries, // Refs can add/remove/rename branch options.
-    ],
+    dirty: [],
   },
-  "thread-storage-changed": {
-    dirty: [
-      dirtyThreadStorageQueriesForEnvironment, // Storage file lists/previews use thread-scoped keys.
-    ],
+  "git-branches-changed": {
+    dirty: [],
   },
 } satisfies EnvironmentChangeRegistry;
 
 export const REALTIME_PROJECT_CHANGE_REGISTRY = {
   "project-created": {
-    dirty: [
-      dirtyProjectListQueries, // Navigation and settings are backed by sidebar navigation/project caches.
-    ],
+    dirty: [getProjectListInvalidationQueryKeys],
   },
   "project-updated": {
-    dirty: [
-      dirtyProjectListQueries, // Name/settings fields are embedded in sidebar navigation/project caches.
-    ],
+    dirty: [getProjectListInvalidationQueryKeys],
   },
   "project-deleted": {
-    dirty: [
-      dirtyProjectListQueries, // Deleted projects must disappear from navigation/pickers.
-    ],
+    dirty: [getProjectListInvalidationQueryKeys],
   },
   "project-sources-changed": {
-    dirty: [
-      dirtyProjectSourceDependentQueries, // Project sources back settings, file mentions, and branch pickers.
-    ],
+    dirty: [getProjectSourceDependentInvalidationQueryKeys],
   },
   "threads-changed": {
     dirty: [
-      dirtyProjectListQueries, // Sidebar navigation includes thread membership per project.
-      dirtyProjectPromptHistoryQueries, // Project thread changes can hide or reveal stored prompt history.
+      getProjectListInvalidationQueryKeys,
+      dirtyProjectPromptHistoryQueries,
     ],
   },
   "project-order-changed": {
-    dirty: [
-      dirtyProjectListQueries, // Sidebar order depends on project ordering.
-    ],
+    dirty: [getProjectListInvalidationQueryKeys],
   },
 } satisfies ProjectChangeRegistry;
 
 const HOST_CONNECTION_DIRTY_HANDLERS = [
-  dirtyHostAvailabilityQueries, // Host list/detail render connected/disconnected state.
-  dirtyProjectListQueries, // Project source availability depends on host connectivity.
-  dirtySystemProviderQueries, // Host-backed provider runtimes can appear/disappear.
-  dirtySystemExecutionOptionQueries, // Execution options include host/provider availability.
+  dirtyHostAvailabilityQueries,
+  getProjectListInvalidationQueryKeys,
+  dirtySystemProviderQueries,
 ] satisfies readonly RealtimeDirtyHandler<HostRealtimeDirtyContext>[];
 
 export const REALTIME_HOST_CHANGE_REGISTRY = {
   "host-connected": {
-    dirty: HOST_CONNECTION_DIRTY_HANDLERS,
+    dirty: [
+      ...HOST_CONNECTION_DIRTY_HANDLERS,
+      dirtyHostSystemExecutionOptionQueries,
+      dirtyAllThreadStorageQueries,
+    ],
   },
   "host-disconnected": {
     dirty: HOST_CONNECTION_DIRTY_HANDLERS,
+  },
+  "provider-model-catalog-changed": {
+    dirty: [dirtyHostSystemExecutionOptionQueries],
+  },
+  "provider-commands-changed": {
+    dirty: [dirtyProjectCommandCatalogQueries],
+  },
+  "provider-cli-status-changed": {
+    dirty: [
+      dirtyHostProviderCliStatusQueries,
+      dirtySystemProviderQueries,
+      dirtyHostSystemExecutionOptionQueries,
+    ],
+  },
+  "provider-cli-install-jobs-changed": {
+    dirty: [dirtyHostProviderCliInstallJobQueries],
   },
 } satisfies HostChangeRegistry;
 
 export const REALTIME_SYSTEM_CHANGE_REGISTRY = {
   "config-changed": {
     dirty: [
-      dirtySystemConfigQueries, // Experiments gate UI surfaces; other windows re-read after a settings write.
-      dirtyAllThreadTimelineQueries, // General settings can change whether diagnostic provider rows are projected.
+      dirtySystemConfigQueries,
+      dirtyMachineEnvironmentQueries,
+      dirtyAllThreadTimelineQueries,
       dirtySystemProviderQueries,
       dirtySystemExecutionOptionQueries,
+      dirtyEnvironmentProviderQueries,
     ],
   },
-  // Plugin load/dispose/enable/disable/reload changes the host-rendered
-  // contributions (thread actions, slash commands, mention providers), the
-  // Settings plugin list/forms, and the per-plugin useSettings() values.
-  // It also drives the live frontend-bundle reconcile (re-import changed
-  // bundles, drop removed ones) — a side effect, not a query invalidation.
   "plugins-changed": {
     dirty: [
+      dirtySystemConfigQueries,
       dirtyPluginContributionQueries,
       dirtyProjectCommandCatalogQueries,
       dirtyPluginManagementQueries,
+      dirtyEnvironmentProviderQueries,
       reconcilePluginFrontendBundles,
     ],
   },
+  "plugin-update-jobs-changed": {
+    dirty: [() => [pluginUpdateJobsQueryKey()]],
+  },
+  "plugin-install-jobs-changed": {
+    dirty: [dirtyPluginInstallJobQueries],
+  },
   "provider-registrations-changed": {
-    dirty: [
-      dirtySystemProviderQueries, // Provider plugins add/remove picker entries.
-      dirtySystemExecutionOptionQueries, // Refresh changed or boot-time partial provider rosters.
-    ],
+    dirty: [dirtySystemProviderQueries, dirtySystemExecutionOptionQueries],
+  },
+  "environment-availability-changed": {
+    dirty: [dirtyEnvironmentProviderQueries],
+  },
+  "ui-preferences-changed": {
+    dirty: [() => [uiPreferencesQueryKey()]],
+  },
+  "server-move-changed": {
+    dirty: [dirtyServerMoveStatusQueries],
+  },
+  "app-update-changed": {
+    dirty: [dirtyAppUpdateStatusQueries],
   },
 } satisfies SystemChangeRegistry;
 
@@ -643,11 +605,7 @@ interface RealtimeDirtyContext {
 interface ThreadRealtimeDirtyContext extends RealtimeDirtyContext {
   backgroundActivityChanged: boolean | undefined;
   eventTypes: readonly ThreadEventType[] | undefined;
-  /**
-   * `true` the first time a key is seen within the current flush of batched
-   * thread changes, `false` afterwards. Handlers whose effect is global (not
-   * thread-scoped) use it to run once per flush instead of once per thread.
-   */
+  timelineSequence: number | undefined;
   flushOnce: (key: string) => boolean;
   hasPendingInteraction: boolean | undefined;
   projectId: string | undefined;
@@ -668,14 +626,15 @@ export function createFlushOncePredicate(): (key: string) => boolean {
 
 interface EnvironmentRealtimeDirtyContext extends RealtimeDirtyContext {
   environmentId: string;
-  getCachedThreadIdsForEnvironment: () => string[];
 }
 
 interface ProjectRealtimeDirtyContext extends RealtimeDirtyContext {
   projectId: string | undefined;
 }
 
-type HostRealtimeDirtyContext = RealtimeDirtyContext;
+interface HostRealtimeDirtyContext extends RealtimeDirtyContext {
+  hostId: string | undefined;
+}
 
 type RealtimeDirtyHandler<Context extends RealtimeDirtyContext> = (
   context: Context,
@@ -688,7 +647,15 @@ interface ExecuteRealtimeDirtyHandlersArgs<
   handlers: readonly RealtimeDirtyHandler<Context>[];
 }
 
+interface ThreadRealtimePatchContext {
+  hasPendingInteraction: boolean | undefined;
+  queryClient: QueryClient;
+  statusChange: ThreadStatusChangeMetadata | undefined;
+  threadId: string;
+}
+
 interface ThreadChangeRule {
+  patch?: readonly ((context: ThreadRealtimePatchContext) => void)[];
   dirty: readonly RealtimeDirtyHandler<ThreadRealtimeDirtyContext>[];
   flush: ThreadChangeFlushPriority;
 }
@@ -730,8 +697,21 @@ export function executeRealtimeDirtyHandlers<
     if (!queryKeys) {
       continue;
     }
-    for (const queryKey of queryKeys) {
-      context.queryClient.invalidateQueries({ queryKey });
+    invalidateQueryKeysWithoutCancelingActiveFetches({
+      queryClient: context.queryClient,
+      queryKeys,
+    });
+  }
+}
+
+export function applyRealtimeThreadPatches(
+  changes: readonly ThreadChangeKind[],
+  context: ThreadRealtimePatchContext,
+): void {
+  for (const changeKind of changes) {
+    const rule: ThreadChangeRule = REALTIME_THREAD_CHANGE_REGISTRY[changeKind];
+    for (const patch of rule.patch ?? []) {
+      patch(context);
     }
   }
 }
@@ -741,12 +721,6 @@ export interface ThreadChangesByFlushPriority {
   immediate: ThreadChangeKind[] | null;
 }
 
-/**
- * Split a message's change kinds by the registry's flush priority. Streaming
- * publishes bundle debounced kinds with immediate ones (events-appended rides
- * with status-changed), so callers must apply the immediate kinds alone
- * instead of flushing every buffered invalidation along with them.
- */
 export function partitionThreadChangesByFlushPriority(
   changes: readonly ThreadChangeKind[],
 ): ThreadChangesByFlushPriority {
@@ -762,54 +736,20 @@ export function partitionThreadChangesByFlushPriority(
   return { debounced, immediate };
 }
 
-export function collectCachedThreadIdsForEnvironment({
-  environmentId,
-  queryClient,
-}: CollectCachedThreadIdsForEnvironmentArgs): string[] {
-  const threadIds = new Set<string>();
-  for (const [, thread] of queryClient.getQueriesData<ThreadWithRuntime>({
-    queryKey: allThreadQueryKeyPrefix(),
-  })) {
-    if (thread?.environmentId === environmentId) {
-      threadIds.add(thread.id);
-    }
-  }
-  for (const { data } of getCachedThreadLists(queryClient, {
-    queryKey: threadsQueryKey(),
-  })) {
-    for (const thread of iterateThreadListCacheEntries(data)) {
-      if (thread.environmentId === environmentId) {
-        threadIds.add(thread.id);
-      }
-    }
-  }
-  return Array.from(threadIds);
+function dirtyThreadListQueries(context: ThreadRealtimeDirtyContext): void {
+  invalidateThreadListQueries(context, true);
 }
 
-function dirtyThreadListQueries({
-  projectId,
-  queryClient,
-}: ThreadRealtimeDirtyContext): QueryKey[] {
-  if (projectId) {
-    for (const queryKey of getCachedGlobalThreadListInvalidationQueryKeys({
-      queryClient,
-    })) {
-      queryClient.invalidateQueries({ exact: true, queryKey });
-    }
-  }
-  return getThreadListInvalidationQueryKeys({ projectId, queryClient });
+function dirtyActiveThreadListQueries(
+  context: ThreadRealtimeDirtyContext,
+): void {
+  invalidateThreadListQueries(context, false);
 }
 
-/**
- * Same scope as {@link dirtyThreadListQueries}, but archived list pages are
- * only marked stale (`refetchType: "none"`): a status/title/environment change
- * on one thread does not justify refetching every un-windowed archived page
- * that the settings screen holds open. They refresh on the next mount.
- */
-function dirtyActiveThreadListQueries({
-  projectId,
-  queryClient,
-}: ThreadRealtimeDirtyContext): QueryKey[] {
+function invalidateThreadListQueries(
+  { projectId, queryClient }: ThreadRealtimeDirtyContext,
+  includeArchived: boolean,
+): void {
   const listQueryKeys = projectId
     ? [
         ...getCachedProjectThreadListInvalidationQueryKeys({
@@ -820,24 +760,41 @@ function dirtyActiveThreadListQueries({
       ]
     : getCachedThreadListQueryKeys(queryClient);
   for (const queryKey of listQueryKeys) {
-    queryClient.invalidateQueries({
+    if (!includeArchived && isArchivedThreadListQueryKey(queryKey)) {
+      void queryClient.invalidateQueries({
+        exact: true,
+        queryKey,
+        refetchType: "none",
+      });
+      continue;
+    }
+    invalidateQueryKeyWithThrottledActiveRefetch({
       exact: true,
+      minIntervalMs: THREAD_LIST_REFETCH_MIN_INTERVAL_MS,
+      queryClient,
       queryKey,
-      ...(isArchivedThreadListQueryKey(queryKey)
-        ? { refetchType: "none" }
-        : {}),
     });
   }
-  return [sidebarNavigationQueryKey(), threadSearchQueryKeyPrefix()];
+  for (const queryKey of [
+    sidebarNavigationQueryKey(),
+    threadSearchQueryKeyPrefix(),
+  ]) {
+    invalidateQueryKeyWithThrottledActiveRefetch({
+      exact: false,
+      minIntervalMs: THREAD_LIST_REFETCH_MIN_INTERVAL_MS,
+      queryClient,
+      queryKey,
+    });
+  }
 }
 
 function dirtyThreadListQueriesForBackgroundActivity(
   context: ThreadRealtimeDirtyContext,
-): QueryKey[] {
+): void {
   if (context.backgroundActivityChanged !== true) {
-    return [];
+    return;
   }
-  return dirtyActiveThreadListQueries(context);
+  dirtyActiveThreadListQueries(context);
 }
 
 function dirtyThreadDetailQueriesForBackgroundActivity(
@@ -849,29 +806,25 @@ function dirtyThreadDetailQueriesForBackgroundActivity(
   return dirtyThreadDetailQueries(context);
 }
 
-function dirtyRootOrderThreadListQueries({
-  projectId,
-  queryClient,
-}: ThreadRealtimeDirtyContext): void {
-  queryClient.invalidateQueries({ queryKey: sidebarNavigationQueryKey() });
-  for (const queryKey of getCachedRootOrderThreadListInvalidationQueryKeys({
-    projectId,
-    queryClient,
-  })) {
-    queryClient.invalidateQueries({ exact: true, queryKey });
-  }
-  if (!projectId) return;
-  for (const queryKey of getCachedRootOrderThreadListInvalidationQueryKeys({
-    queryClient,
-  })) {
-    queryClient.invalidateQueries({ exact: true, queryKey });
-  }
-}
-
 function dirtyThreadDetailQueries({
   threadId,
 }: ThreadRealtimeDirtyContext): QueryKey[] {
   return getThreadDetailInvalidationQueryKeys({ threadId });
+}
+
+function dirtyFailedThreadDetailQueries({
+  queryClient,
+  threadId,
+}: ThreadRealtimeDirtyContext): QueryKey[] {
+  if (!threadId) {
+    return [];
+  }
+  const cached = queryClient.getQueryData<ThreadWithRuntime>(
+    threadQueryKey(threadId),
+  );
+  return cached?.status === "error"
+    ? getThreadDetailInvalidationQueryKeys({ threadId })
+    : [];
 }
 
 function dirtyThreadDefaultExecutionOptionsQueries({
@@ -890,13 +843,6 @@ function dirtyThreadSearchQueries(): QueryKey[] {
   return [threadSearchQueryKeyPrefix()];
 }
 
-/**
- * Every client's list subscription receives every streaming thread's
- * `events-appended` batches. Re-issuing (and, by default, aborting) the open
- * search request on each 50-100 ms flush can starve it forever on a slow link,
- * so search only goes stale when a turn completes, once per flush, and without
- * cancelling a request in flight. Thread list changes cover the rest.
- */
 function dirtyThreadSearchQueriesForCompletedTurn({
   eventTypes,
   flushOnce,
@@ -908,19 +854,18 @@ function dirtyThreadSearchQueriesForCompletedTurn({
   if (!flushOnce("thread-search:turn-completed")) {
     return;
   }
-  queryClient.invalidateQueries(
-    { queryKey: threadSearchQueryKeyPrefix() },
-    { cancelRefetch: false },
-  );
+  invalidateQueryKeysWithoutCancelingActiveFetches({
+    queryClient,
+    queryKeys: [threadSearchQueryKeyPrefix()],
+  });
 }
 
 function dirtyThreadTimelineQueries({
   eventTypes,
+  timelineSequence,
   queryClient,
   threadId,
 }: ThreadRealtimeDirtyContext): void {
-  // Window only: completed turn-summary-details are immutable, so realtime
-  // event batches must not refetch open detail panels (see helper docs).
   const timelineQueryKeys = getThreadTimelineWindowInvalidationQueryKeys({
     threadId,
   });
@@ -929,15 +874,15 @@ function dirtyThreadTimelineQueries({
   });
   const outlineMayHaveChanged =
     eventTypes === undefined || eventTypes.includes("turn/completed");
+  if (threadId !== undefined && timelineSequence !== undefined) {
+    markThreadTimelineUnseenEvents(queryClient, threadId, timelineSequence);
+  }
   if (
     threadId !== undefined &&
     !hasActiveQueries(queryClient, threadTimelineQueryKeyPrefix(threadId))
   ) {
-    // Nobody is viewing this thread: mark the cached window stale so a remount
-    // refetches, but skip the fetch pacing/cancel machinery. List
-    // subscriptions deliver every streaming thread's batches to every client.
     for (const queryKey of [...timelineQueryKeys, ...outlineQueryKeys]) {
-      queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+      void queryClient.invalidateQueries({ queryKey, refetchType: "none" });
     }
     return;
   }
@@ -960,50 +905,74 @@ function dirtyThreadTimelineQueries({
   }
 }
 
-function dirtyThreadTimelineRewriteQueries({
-  threadId,
-}: ThreadRealtimeDirtyContext): QueryKey[] {
-  return getThreadTimelineInvalidationQueryKeys({ threadId });
+function dirtyThreadTimelineQueriesForAppendedEvents(
+  context: ThreadRealtimeDirtyContext,
+): void {
+  const { eventTypes, queryClient, threadId, timelineSequence } = context;
+  if (
+    threadId === undefined ||
+    !hasActiveQueries(queryClient, threadTimelineQueryKeyPrefix(threadId))
+  ) {
+    dirtyThreadTimelineQueries(context);
+    return;
+  }
+  if (timelineSequence !== undefined) {
+    markThreadTimelineUnseenEvents(queryClient, threadId, timelineSequence);
+  }
+  const outlineQueryKeys = getThreadConversationOutlineInvalidationQueryKeys({
+    threadId,
+  });
+  if (eventTypes === undefined) {
+    invalidateQueryKeysWithoutCancelingActiveFetches({
+      queryClient,
+      queryKeys: outlineQueryKeys,
+    });
+  } else if (eventTypes.includes("turn/completed")) {
+    invalidateTerminalTimelineQueryKeys({
+      queryClient,
+      queryKeys: outlineQueryKeys,
+    });
+  }
 }
 
-function dirtyThreadQueueContentQueries({
-  threadId,
-}: ThreadRealtimeDirtyContext): QueryKey[] {
-  return getThreadQueueContentInvalidationQueryKeys({ threadId });
-}
-
-function dirtyThreadPromptHistoryQueriesForTurnRequests({
+function dirtyThreadTurnDetailsForSettledBackgroundTask({
   eventTypes,
   threadId,
 }: ThreadRealtimeDirtyContext): QueryKey[] {
-  if (!eventTypes?.includes("client/turn/requested")) {
+  if (!threadId || !eventTypes?.includes("item/backgroundTask/completed")) {
     return [];
   }
-  return getThreadPromptHistoryInvalidationQueryKeys({ threadId });
+  return [threadTimelineTurnSummaryDetailsQueryKeyPrefix(threadId)];
 }
 
-function dirtyThreadPullRequestQueryForCompletedTurn({
+function dirtyThreadTurnRequestQueries({
   eventTypes,
   queryClient,
   threadId,
 }: ThreadRealtimeDirtyContext): QueryKey[] {
-  if (!threadId || !eventTypes?.includes("turn/completed")) {
-    return [];
-  }
+  if (!threadId || !eventTypes?.includes("client/turn/requested")) return [];
+  const queryKey = threadDefaultExecutionOptionsQueryKey(threadId);
+  void queryClient.cancelQueries({ queryKey });
+  return [
+    queryKey,
+    ...getThreadPromptHistoryInvalidationQueryKeys({ threadId }),
+  ];
+}
+
+export function getCachedThreadEnvironmentId({
+  queryClient,
+  threadId,
+}: {
+  queryClient: QueryClient;
+  threadId: string;
+}): string | null {
   const cachedThread =
     queryClient.getQueryData<ThreadWithRuntime>(threadQueryKey(threadId)) ??
     getCachedThreadListPlaceholder(queryClient, threadId) ??
     getCachedSidebarNavigationThreads(queryClient).find(
       (thread) => thread.id === threadId,
     );
-  const environmentId = cachedThread?.environmentId;
-  return environmentId ? [environmentPullRequestQueryKey(environmentId)] : [];
-}
-
-function dirtyThreadPendingInteractionQueries({
-  threadId,
-}: ThreadRealtimeDirtyContext): QueryKey[] {
-  return getThreadPendingInteractionInvalidationQueryKeys({ threadId });
+  return cachedThread?.environmentId ?? null;
 }
 
 function dirtyThreadTerminalQueries({
@@ -1018,12 +987,7 @@ function dirtyThreadStorageQueriesForThread({
   threadId,
 }: ThreadRealtimeDirtyContext): QueryKey[] {
   if (!threadId) {
-    return [
-      allThreadStorageFilesQueryKeyPrefix(),
-      allThreadStorageLocationsQueryKeyPrefix(),
-      allThreadStoragePathsQueryKeyPrefix(),
-      allThreadStorageFilePreviewQueryKeyPrefix(),
-    ];
+    return dirtyAllThreadStorageQueries();
   }
   return [
     threadStorageFilesForThreadQueryKeyPrefix(threadId),
@@ -1046,53 +1010,18 @@ function markThreadDetailQueryStale({
   if (!threadId) {
     return;
   }
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: threadQueryKey(threadId),
     refetchType: "none",
   });
-}
-
-function markThreadListQueriesStale({
-  projectId,
-  queryClient,
-}: ThreadRealtimeDirtyContext): void {
-  queryClient.invalidateQueries({
-    queryKey: sidebarNavigationQueryKey(),
-    refetchType: "none",
-  });
-  if (!projectId) {
-    queryClient.invalidateQueries({
-      queryKey: threadsQueryKey(),
-      refetchType: "none",
-    });
-    return;
-  }
-  for (const queryKey of getCachedProjectThreadListInvalidationQueryKeys({
-    projectId,
-    queryClient,
-  })) {
-    queryClient.invalidateQueries({
-      queryKey,
-      refetchType: "none",
-    });
-  }
-  for (const queryKey of getCachedGlobalThreadListInvalidationQueryKeys({
-    queryClient,
-  })) {
-    queryClient.invalidateQueries({
-      exact: true,
-      queryKey,
-      refetchType: "none",
-    });
-  }
 }
 
 function patchThreadListPendingInteractionState({
   hasPendingInteraction,
   queryClient,
   threadId,
-}: ThreadRealtimeDirtyContext): void {
-  if (!threadId || hasPendingInteraction === undefined) {
+}: ThreadRealtimePatchContext): void {
+  if (hasPendingInteraction === undefined) {
     return;
   }
   updateCachedThreadListPendingInteractionState(
@@ -1102,30 +1031,37 @@ function patchThreadListPendingInteractionState({
   );
 }
 
-/**
- * A status change rewrites a handful of row fields and never moves a thread
- * between lists, so when the notification carries them the cached rows are
- * patched in place. The alternative is what the fallback still does for
- * pushes without the row (older servers, writers inside a transaction that
- * cannot resolve the runtime): refetch every active thread list plus the
- * sidebar bootstrap, which is ~1 KB per unarchived thread, twice per turn.
- *
- * A list fetch already in flight read the database before this transition
- * and would overwrite the patch when it lands, so those queries are
- * invalidated, which cancels and restarts them.
- */
-function patchThreadListStatusState(
-  context: ThreadRealtimeDirtyContext,
-): QueryKey[] {
-  const { queryClient, statusChange, threadId } = context;
-  if (!threadId || !statusChange) {
-    return dirtyActiveThreadListQueries(context);
-  }
+function patchThreadStatusState({
+  queryClient,
+  statusChange,
+  threadId,
+}: ThreadRealtimePatchContext): void {
+  if (!statusChange) return;
   updateCachedThreadListStatusState(queryClient, threadId, statusChange);
-  for (const queryKey of getFetchingThreadListQueryKeys(queryClient)) {
-    queryClient.invalidateQueries({ exact: true, queryKey });
+  updateCachedThreadStatusState(queryClient, threadId, statusChange);
+}
+
+function refreshThreadListStatusState(
+  context: ThreadRealtimeDirtyContext,
+): void {
+  const { flushOnce, queryClient, statusChange, threadId } = context;
+  if (!threadId || !statusChange) {
+    dirtyActiveThreadListQueries(context);
+    return;
   }
-  return [threadSearchQueryKeyPrefix()]; // Result rows render status but are not list-shaped.
+  for (const queryKey of getFetchingThreadListQueryKeys(queryClient)) {
+    invalidateQueryKeyWithoutCancelingActiveFetch({
+      exact: true,
+      queryClient,
+      queryKey,
+    });
+  }
+  if (flushOnce("thread-search:status-changed")) {
+    invalidateQueryKeysWithoutCancelingActiveFetches({
+      queryClient,
+      queryKeys: [threadSearchQueryKeyPrefix()],
+    });
+  }
 }
 
 function dirtyEnvironmentRecordQueries(
@@ -1140,56 +1076,17 @@ function dirtyEnvironmentWorkspaceStateQueries(
   for (const queryKey of getEnvironmentWorkspaceStateInvalidationQueryKeys(
     context,
   )) {
-    context.queryClient.invalidateQueries({ queryKey });
+    void context.queryClient.invalidateQueries({ queryKey });
   }
-  // The observer-less patch cache must be evicted, not invalidated.
-  removeEnvironmentDiffPatchQueries(context);
 }
 
 function dirtyEnvironmentLiveWorkspaceStateQueries({
   environmentId,
   queryClient,
 }: EnvironmentRealtimeDirtyContext): void {
-  invalidateQueryKeyWithThrottledActiveRefetch({
-    minIntervalMs: WORK_STATUS_REFETCH_MIN_INTERVAL_MS,
-    queryClient,
-    queryKey: environmentWorkStatusQueryKeyPrefix(environmentId),
-  });
-  // The pull request is remote state: a local file edit cannot change it, so
-  // it is deliberately not refetched here (`turn/completed` and the pending
-  // check poll cover it).
-  queryClient.invalidateQueries({
+  void queryClient.invalidateQueries({
     queryKey: environmentFilePreviewQueryKeyPrefix(environmentId),
   });
-  queryClient.invalidateQueries({
-    queryKey: environmentDiffFilesQueryKeyPrefix(environmentId),
-  });
-  // Evict (not invalidate) the observer-less per-file patch cache so a
-  // content-only edit re-fetches fresh patches: `getQueryData` returning
-  // undefined is what makes the panel re-request a visible path. The TOC
-  // refetch above bumps `dataUpdatedAt`, which retriggers that re-request.
-  removeEnvironmentDiffPatchQueries({ environmentId, queryClient });
-}
-
-function dirtyEnvironmentRefDerivedWorkspaceStateQueries({
-  environmentId,
-  queryClient,
-}: EnvironmentRealtimeDirtyContext): void {
-  for (const queryKey of getCachedEnvironmentRefWorkspaceStateInvalidationQueryKeys(
-    queryClient,
-    { environmentId },
-  )) {
-    queryClient.invalidateQueries({ queryKey });
-  }
-  // A moved merge base affects every ref-derived diff target; evict the
-  // observer-less patch cache so the panel re-requests fresh patches.
-  removeEnvironmentDiffPatchQueries({ environmentId, queryClient });
-}
-
-function dirtyEnvironmentBranchListQueries(
-  context: EnvironmentRealtimeDirtyContext,
-): QueryKey[] {
-  return getEnvironmentBranchListInvalidationQueryKeys(context);
 }
 
 function dirtyEnvironmentThreadListQueries({
@@ -1219,34 +1116,66 @@ function dirtyEnvironmentThreadListQueries({
   return queryKeys;
 }
 
-function dirtyThreadStorageQueriesForEnvironment({
-  getCachedThreadIdsForEnvironment,
-}: EnvironmentRealtimeDirtyContext): QueryKey[] {
-  const queryKeys: QueryKey[] = [];
-  for (const threadId of getCachedThreadIdsForEnvironment()) {
-    queryKeys.push(threadStorageFilesForThreadQueryKeyPrefix(threadId));
-    queryKeys.push(threadStoragePathsForThreadQueryKeyPrefix(threadId));
-    queryKeys.push(threadStorageFilePreviewQueryKeyPrefix(threadId));
+function dirtyThreadStorageContentQueries({
+  threadId,
+}: ThreadRealtimeDirtyContext): QueryKey[] {
+  if (!threadId) {
+    return [
+      allThreadStorageFilesQueryKeyPrefix(),
+      allThreadStoragePathsQueryKeyPrefix(),
+      allThreadStorageFilePreviewQueryKeyPrefix(),
+    ];
   }
-  return queryKeys;
+  return [
+    threadStorageFilesForThreadQueryKeyPrefix(threadId),
+    threadStoragePathsForThreadQueryKeyPrefix(threadId),
+    threadStorageFilePreviewQueryKeyPrefix(threadId),
+  ];
 }
 
-function dirtyProjectListQueries(): QueryKey[] {
-  return getProjectListInvalidationQueryKeys();
-}
-
-function dirtyProjectSourceDependentQueries({
-  projectId,
-}: ProjectRealtimeDirtyContext): QueryKey[] {
-  return getProjectSourceDependentInvalidationQueryKeys({ projectId });
+function dirtyAllThreadStorageQueries(): QueryKey[] {
+  return [
+    allThreadStorageFilesQueryKeyPrefix(),
+    allThreadStorageLocationsQueryKeyPrefix(),
+    allThreadStoragePathsQueryKeyPrefix(),
+    allThreadStorageFilePreviewQueryKeyPrefix(),
+  ];
 }
 
 function dirtyHostAvailabilityQueries(): QueryKey[] {
   return [hostsQueryKey(), allHostQueryKeyPrefix()];
 }
 
-function dirtySystemConfigQueries(): QueryKey[] {
-  return [systemConfigQueryKey()];
+function dirtySystemConfigQueries({ queryClient }: RealtimeDirtyContext): void {
+  invalidateQueryKeysWithoutCancelingActiveFetches({
+    queryClient,
+    queryKeys: [
+      systemConfigQueryKey(),
+      systemAiServicesQueryKey(),
+      allSystemThemesQueryKeyPrefix(),
+    ],
+  });
+}
+
+function dirtyMachineEnvironmentQueries({
+  queryClient,
+}: RealtimeDirtyContext): void {
+  invalidateQueryKeysWithoutCancelingActiveFetches({
+    queryClient,
+    queryKeys: [allMachineEnvironmentQueryKeyPrefix()],
+  });
+}
+
+function dirtyServerMoveStatusQueries(): QueryKey[] {
+  return [serverMoveStatusQueryKey()];
+}
+
+function dirtyAppUpdateStatusQueries(): QueryKey[] {
+  return [systemAppUpdateQueryKey()];
+}
+
+function dirtyPluginInstallJobQueries(): QueryKey[] {
+  return [pluginInstallJobsQueryKey()];
 }
 
 function dirtyAllThreadTimelineQueries(): QueryKey[] {
@@ -1261,6 +1190,34 @@ function dirtySystemExecutionOptionQueries(): QueryKey[] {
   return [allSystemExecutionOptionsQueryKeyPrefix()];
 }
 
+function dirtyHostSystemExecutionOptionQueries({
+  hostId,
+  queryClient,
+}: HostRealtimeDirtyContext): QueryKey[] | void {
+  if (hostId === undefined) return [allSystemExecutionOptionsQueryKeyPrefix()];
+  void invalidateSystemExecutionOptions({ hostId, queryClient });
+}
+
+function dirtyHostProviderCliInstallJobQueries({
+  hostId,
+}: HostRealtimeDirtyContext): QueryKey[] {
+  return [
+    hostId === undefined
+      ? allHostProviderCliInstallJobsQueryKeyPrefix()
+      : hostProviderCliInstallJobsQueryKey(hostId),
+  ];
+}
+
+function dirtyHostProviderCliStatusQueries({
+  hostId,
+}: HostRealtimeDirtyContext): QueryKey[] {
+  return [
+    hostId === undefined
+      ? allHostProviderCliStatusQueryKeyPrefix()
+      : hostProviderCliStatusQueryKey(hostId),
+  ];
+}
+
 function dirtyPluginContributionQueries(): QueryKey[] {
   return [allPluginContributionsQueryKeyPrefix()];
 }
@@ -1269,24 +1226,25 @@ function dirtyProjectCommandCatalogQueries(): QueryKey[] {
   return [allProjectCommandsQueryKeyPrefix()];
 }
 
-function dirtyPluginManagementQueries(): QueryKey[] {
+function dirtyPluginManagementQueries({
+  queryClient,
+}: RealtimeDirtyContext): QueryKey[] {
+  markPluginShellSummaryChanged(queryClient);
   return [
     allPluginListQueryKeyPrefix(),
     allPluginSettingsViewQueryKeyPrefix(),
     allPluginSettingsQueryKeyPrefix(),
-    // Update/install operations change source detail and catalog search rows
-    // (installed/compatible flags) alongside the list.
     allPluginSourceQueryKeyPrefix(),
     allPluginCatalogSearchQueryKeyPrefix(),
+    pluginMarketplacesQueryKey(),
+    pluginSafeModeQueryKey(),
   ];
 }
 
-/**
- * Live frontend reload (plugin design §5.1): re-import changed plugin
- * bundles and replace their slot registrations wholesale. Debounced +
- * serialized inside plugin-frontend; touches the slot store, not the query
- * cache, hence the void return.
- */
+function dirtyEnvironmentProviderQueries(): QueryKey[] {
+  return [systemEnvironmentProvidersQueryKey()];
+}
+
 function reconcilePluginFrontendBundles(): void {
   schedulePluginFrontendReconcile();
 }

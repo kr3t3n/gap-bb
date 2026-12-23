@@ -1,16 +1,29 @@
-import { execFile } from "node:child_process";
+import {
+  hostToolchain,
+  execHostFile,
+  execPortableFile,
+} from "@bb/process-utils";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
+import { isAbsolute, join } from "node:path";
+import { calculateExponentialBackoffDelay } from "@bb/domain";
+import {
+  writeVerifiedFile,
+  type VerifiedFileExpectation,
+} from "@bb/file-transfer";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@bb/host-daemon-contract";
 import type { HostDaemonLogger } from "./logger.js";
-import type { FetchFn } from "./server-client.js";
-import { usesSecureInternalFetchTransport } from "./server-client.js";
+import { responseContent, type FetchFn } from "./server-client.js";
+import type { ServerRouteTarget } from "./server-routes.js";
 
-const execFileAsync = promisify(execFile);
+const execFileAsync = execHostFile;
 export const SELF_UPDATE_INITIAL_RETRY_DELAY_MS = 5_000;
 export const SELF_UPDATE_MAX_RETRY_DELAY_MS = 5 * 60 * 1000;
 const ATTEMPT_FILE_NAME = "host-daemon-update-attempt.json";
+const INSTALLED_ARTIFACT_DIGEST_FILE_NAME = "host-artifact.sha256";
+const ARTIFACT_DIGEST_HEADER = "x-bb-artifact-sha256";
+const ARTIFACT_DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
+const DOWNLOAD_DIR_NAME = "host-package-download";
+const HOST_PACKAGE_MAX_BYTES = 1024 * 1024 * 1024;
 
 interface UpdateVersion {
   protocolVersion: number;
@@ -47,7 +60,7 @@ interface CreateProtocolSelfUpdaterOptions {
   dataDir: string;
   enabled: boolean;
   logger: HostDaemonLogger;
-  serverUrl: string;
+  downloadTarget: () => ServerRouteTarget | null;
   fetchFn?: FetchFn;
   installTarball?: ProtocolSelfUpdateInstaller;
   runProcess?: SelfUpdateProcessRunner;
@@ -70,13 +83,6 @@ function parseUpdateVersion(value: unknown): UpdateVersion {
     protocolVersion: Number(value.protocolVersion),
     version: value.version,
   };
-}
-
-function retryDelayMs(attemptCount: number): number {
-  return Math.min(
-    SELF_UPDATE_INITIAL_RETRY_DELAY_MS * 2 ** Math.max(0, attemptCount - 1),
-    SELF_UPDATE_MAX_RETRY_DELAY_MS,
-  );
 }
 
 async function readLastAttempt(path: string): Promise<UpdateAttempt | null> {
@@ -102,9 +108,7 @@ async function readLastAttempt(path: string): Promise<UpdateAttempt | null> {
         protocolVersion: parsed.protocolVersion,
       };
     }
-  } catch {
-    // A missing or corrupt marker must not permanently disable repairs.
-  }
+  } catch {}
   return null;
 }
 
@@ -119,33 +123,93 @@ async function writeAttempt(
   await rename(temporary, path);
 }
 
-const defaultRunProcess: SelfUpdateProcessRunner = async (
+async function readInstalledArtifactDigest(
+  path: string,
+): Promise<string | null> {
+  try {
+    const digest = (await readFile(path, "utf8")).trim();
+    return ARTIFACT_DIGEST_PATTERN.test(digest) ? digest : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeInstalledArtifactDigest(
+  path: string,
+  digest: string,
+): Promise<void> {
+  const temporary = `${path}.${process.pid}.tmp`;
+  await writeFile(temporary, `${digest}\n`, { mode: 0o600 });
+  await rename(temporary, path);
+}
+
+function parseContentLength(value: string | null): number | null {
+  if (value === null || !/^[0-9]+$/u.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+async function packageDownload(response: Response): Promise<{
+  body: AsyncIterable<Uint8Array>;
+  digest: string;
+  expected: VerifiedFileExpectation;
+}> {
+  try {
+    if (!response.ok) {
+      throw new Error(
+        `Package download failed: ${response.status} ${response.statusText}`,
+      );
+    }
+    const digest = response.headers.get(ARTIFACT_DIGEST_HEADER);
+    if (digest === null || !ARTIFACT_DIGEST_PATTERN.test(digest)) {
+      throw new Error(
+        `Package download did not include a valid ${ARTIFACT_DIGEST_HEADER} header`,
+      );
+    }
+    const sizeBytes = parseContentLength(
+      response.headers.get("content-length"),
+    );
+    if (sizeBytes !== null && sizeBytes > HOST_PACKAGE_MAX_BYTES) {
+      throw new Error(
+        `Package download is ${sizeBytes} bytes, over the ${HOST_PACKAGE_MAX_BYTES}-byte limit`,
+      );
+    }
+    return {
+      body: responseContent(response),
+      digest,
+      expected: { maxBytes: HOST_PACKAGE_MAX_BYTES, sha256: digest, sizeBytes },
+    };
+  } catch (error) {
+    await response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
+}
+
+const SELF_UPDATE_PROCESS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
+export const defaultRunProcess: SelfUpdateProcessRunner = async (
   command,
   args,
   options,
 ) => {
+  if (process.platform === "win32") {
+    await execPortableFile(command, args, {
+      cwd: process.cwd(),
+      env: options.env,
+      maxBuffer: SELF_UPDATE_PROCESS_MAX_BUFFER_BYTES,
+    });
+    return;
+  }
   await execFileAsync(command, args, options);
 };
 
-// bb-app depends on native add-ons whose binaries are fetched or built by npm
-// lifecycle scripts. npm >= 12 blocks dependency install scripts for global
-// installs unless they are named in --allow-scripts; the installed package's
-// own package.json#allowScripts is not consulted for `npm install -g`.
-// npm 10 ignores the unknown flag; npm 11 accepts it.
 const BB_APP_ALLOW_SCRIPTS_ARG =
   "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher";
 
-async function defaultInstallTarball(
+export async function defaultInstallTarball(
   tarballPath: string,
   runProcess: SelfUpdateProcessRunner,
 ): Promise<void> {
-  const executableDirectory = dirname(process.execPath);
-  const inheritedPath = process.env.PATH;
-  const path = inheritedPath
-    ? `${executableDirectory}${delimiter}${inheritedPath}`
-    : executableDirectory;
-  // Installer-managed services keep bb-app under their enrollment data dir.
-  // Legacy/manual daemons omit this and retain their existing global behavior.
   const rawConfiguredPrefix = process.env.BB_APP_NPM_PREFIX?.trim();
   const configuredPrefix =
     rawConfiguredPrefix === "" ? undefined : rawConfiguredPrefix;
@@ -154,13 +218,19 @@ async function defaultInstallTarball(
   }
   const prefixArgs =
     configuredPrefix === undefined ? [] : ["--prefix", configuredPrefix];
-  await runProcess(
-    "npm",
-    ["install", "-g", BB_APP_ALLOW_SCRIPTS_ARG, ...prefixArgs, tarballPath],
-    {
-      env: { ...process.env, PATH: path },
-    },
-  );
+  const args = [
+    "install",
+    "-g",
+    BB_APP_ALLOW_SCRIPTS_ARG,
+    ...prefixArgs,
+    tarballPath,
+  ];
+  const npm = hostToolchain.npmCli("npm");
+  const launch =
+    npm === null
+      ? hostToolchain.command("npm", args)
+      : hostToolchain.command(npm.node, [npm.cli, ...args]);
+  await runProcess(launch.command, launch.args, { env: launch.env });
 }
 
 export function createProtocolSelfUpdater(
@@ -176,6 +246,10 @@ export function createProtocolSelfUpdater(
       ));
   const now = options.now ?? Date.now;
   const attemptPath = join(options.dataDir, ATTEMPT_FILE_NAME);
+  const installedArtifactDigestPath = join(
+    options.dataDir,
+    INSTALLED_ARTIFACT_DIGEST_FILE_NAME,
+  );
 
   return {
     async handleProtocolMismatch(
@@ -188,17 +262,21 @@ export function createProtocolSelfUpdater(
         );
         return "skipped";
       }
-      if (!usesSecureInternalFetchTransport(options.serverUrl)) {
+      const target = options.downloadTarget();
+      if (target === null) {
         options.logger.error(
-          { serverUrl: options.serverUrl },
+          {},
           "Refusing daemon auto-update over insecure transport; install the server's bb-app package manually. Keeping the current daemon running and retrying normally.",
         );
         return "failed";
       }
 
       try {
-        const versionUrl = new URL("/install/version", options.serverUrl);
-        const versionResponse = await fetchFn(versionUrl, { method: "GET" });
+        const versionUrl = new URL("/install/version", target.url);
+        const versionResponse = await fetchFn(versionUrl, {
+          method: "GET",
+          headers: target.headers,
+        });
         if (!versionResponse.ok) {
           throw new Error(
             `Version check failed: ${versionResponse.status} ${versionResponse.statusText}`,
@@ -229,7 +307,11 @@ export function createProtocolSelfUpdater(
         const delayMs =
           previousAttempt === null
             ? 0
-            : retryDelayMs(previousAttempt.attemptCount);
+            : calculateExponentialBackoffDelay({
+                attempt: previousAttempt.attemptCount,
+                baseDelayMs: SELF_UPDATE_INITIAL_RETRY_DELAY_MS,
+                maxDelayMs: SELF_UPDATE_MAX_RETRY_DELAY_MS,
+              });
         const retryAt =
           previousAttempt === null
             ? attemptedAt
@@ -255,26 +337,49 @@ export function createProtocolSelfUpdater(
           protocolVersion: server.protocolVersion,
         });
 
-        const tarballPath = join(
-          options.dataDir,
-          `bb-app-update-${process.pid}.tgz`,
-        );
+        const downloadDir = join(options.dataDir, DOWNLOAD_DIR_NAME);
+        await rm(downloadDir, { force: true, recursive: true });
         try {
-          const tarballUrl = new URL("/install/bb-app.tgz", options.serverUrl);
-          const response = await fetchFn(tarballUrl, { method: "GET" });
-          if (!response.ok) {
-            throw new Error(
-              `Package download failed: ${response.status} ${response.statusText}`,
-            );
-          }
-          await writeFile(
-            tarballPath,
-            new Uint8Array(await response.arrayBuffer()),
-            { mode: 0o600 },
+          const tarballUrl = new URL("/install/bb-app.tgz", target.url);
+          const installedDigest = await readInstalledArtifactDigest(
+            installedArtifactDigestPath,
           );
+          const response = await fetchFn(tarballUrl, {
+            method: "GET",
+            headers: {
+              ...target.headers,
+              ...(installedDigest === null
+                ? {}
+                : { "if-none-match": `"sha256-${installedDigest}"` }),
+            },
+          });
+          if (response.status === 304 && installedDigest !== null) {
+            options.logger.info(
+              { artifactDigest: installedDigest },
+              "The server-matched bb host artifact is already installed; restarting the daemon.",
+            );
+            return "updated";
+          }
+          const download = await packageDownload(response);
+          await mkdir(downloadDir, { recursive: true });
+          const partialPath = join(downloadDir, "bb-app.tgz.partial");
+          const tarballPath = join(downloadDir, "bb-app.tgz");
+          await writeVerifiedFile({
+            destinationPath: partialPath,
+            durable: false,
+            expected: download.expected,
+            label: "Host package",
+            mode: { kind: "create", mode: 0o600 },
+            source: download.body,
+          });
+          await rename(partialPath, tarballPath);
           await installTarball(tarballPath);
+          await writeInstalledArtifactDigest(
+            installedArtifactDigestPath,
+            download.digest,
+          );
         } finally {
-          await rm(tarballPath, { force: true });
+          await rm(downloadDir, { force: true, recursive: true });
         }
 
         options.logger.info(
@@ -283,7 +388,7 @@ export function createProtocolSelfUpdater(
             serverProtocolVersion: server.protocolVersion,
             serverVersion: server.version,
           },
-          "Installed the server-matched bb-app package; restarting the daemon.",
+          "Installed the server-matched bb host package; restarting the daemon.",
         );
         return "updated";
       } catch (error) {

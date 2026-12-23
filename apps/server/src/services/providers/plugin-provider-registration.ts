@@ -1,20 +1,9 @@
-/**
- * Maps a validated plugin provider declaration (`bb.providers.register`) onto
- * the registry's shapes: the client-facing `ProviderInfo` — the ONE client
- * shape every provider projects to — and the backend-only
- * `ProviderServerCapabilities`. Declarations are the only source of provider
- * metadata, so every field a consumer reads must be declarable.
- *
- * Every declared fact a registry consumer reads lands in one of the two
- * shapes — client-facing facts on `ProviderInfo`, backend-only ones on
- * `ProviderServerCapabilities`. The per-command options hook and the
- * cold-cache fallback models are kept on the registration itself: the hook
- * is code, not data, and the fallback list is served by the model-list
- * route, never by clients reading the info. The raw declaration is NOT kept:
- * a registration that carries it invites consumers to read around the
- * projection, and then there are two answers to every capability question.
- */
-import { isPluginOwnedIconPath } from "@bb/domain";
+import {
+  EMPTY_PROVIDER_NATIVE_ROOTS,
+  isNamespacedGlyph,
+  isPluginOwnedIconPath,
+} from "@bb/domain";
+import type { NormalizedPluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
 import type {
   AvailableModel,
   ProviderComposerAction,
@@ -23,6 +12,7 @@ import type {
   ProviderOptionDescriptor,
 } from "@bb/domain";
 import type {
+  experimental_PluginServerBridgeModel as PluginServerBridgeModel,
   PluginProviderDeclaration,
   PluginProviderOptionDescriptor,
   PluginProviderOptionsContext,
@@ -33,12 +23,6 @@ import type {
   ProviderServerCapabilities,
 } from "./provider-registry.js";
 
-/**
- * Picker labels for the coarse reasoning ladder. A declaration that gives
- * only the ladder (ids) gets these labels; one that declares
- * `experimental_reasoningLevels` supplies its own. The same labels the app
- * rendered from its own table before providers declared them.
- */
 const REASONING_LEVEL_LABELS: Readonly<Record<string, string>> = {
   none: "None",
   low: "Low",
@@ -50,11 +34,6 @@ const REASONING_LEVEL_LABELS: Readonly<Record<string, string>> = {
   ultra: "Ultra",
 };
 
-/**
- * The two service tiers BB's execution options carry today. A provider that
- * declares `supportsServiceTier` without `experimental_serviceTiers` gets
- * this pair, which is what the fast-mode toggle offers.
- */
 const DEFAULT_SERVICE_TIERS: readonly ProviderOptionDescriptor[] = [
   { id: "default", label: "Default" },
   { id: "fast", label: "Fast" },
@@ -69,14 +48,17 @@ function toOptionDescriptors(
     ...(option.description === undefined
       ? {}
       : { description: option.description }),
+    ...(option.experimental_icon === undefined
+      ? {}
+      : { icon: option.experimental_icon }),
   }));
 }
 
 function projectReasoningLevels(
   declaration: PluginProviderDeclaration,
 ): ProviderOptionDescriptor[] {
-  if (declaration.experimental_reasoningLevels !== undefined) {
-    return toOptionDescriptors(declaration.experimental_reasoningLevels);
+  if (declaration.reasoningLevels !== undefined) {
+    return toOptionDescriptors(declaration.reasoningLevels);
   }
   return declaration.capabilities.reasoningLevels.map((level) => ({
     id: level,
@@ -87,8 +69,8 @@ function projectReasoningLevels(
 function projectServiceTiers(
   declaration: PluginProviderDeclaration,
 ): ProviderOptionDescriptor[] | undefined {
-  if (declaration.experimental_serviceTiers !== undefined) {
-    return toOptionDescriptors(declaration.experimental_serviceTiers);
+  if (declaration.serviceTiers !== undefined) {
+    return toOptionDescriptors(declaration.serviceTiers);
   }
   return declaration.capabilities.supportsServiceTier
     ? [...DEFAULT_SERVICE_TIERS]
@@ -99,7 +81,7 @@ function projectExtensionKinds(
   pluginId: string,
   declaration: PluginProviderDeclaration,
 ): ProviderExtensionKinds | undefined {
-  const declared = declaration.experimental_extensionKinds;
+  const declared = declaration.extensionKinds;
   if (declared === undefined) return undefined;
   const kinds: ProviderExtensionKinds = {};
   for (const [name, kind] of Object.entries(declared)) {
@@ -111,16 +93,25 @@ function projectExtensionKinds(
   return kinds;
 }
 
-/** The declared cold-cache fallback list in the model-list wire shape. */
 export function projectFallbackModels(
   declaration: PluginProviderDeclaration,
 ): AvailableModel[] {
-  const fallback = declaration.experimental_models?.fallback ?? [];
-  return fallback.map((model) => ({
+  return projectDeclaredModels(declaration.models?.fallback ?? []);
+}
+
+export function projectDeclaredModels(
+  declared: readonly PluginServerBridgeModel[],
+): AvailableModel[] {
+  return declared.map((model) => ({
     id: model.id,
     model: model.id,
     displayName: model.displayName,
+    ...(model.routeProviderId && {
+      routeProviderId: model.routeProviderId,
+      routeProviderLabel: model.routeProviderLabel,
+    }),
     description: model.description,
+    reasoningDiscovery: "known",
     supportedReasoningEfforts: model.supportedReasoningEfforts.map(
       (effort) => ({
         reasoningEffort: effort.reasoningEffort,
@@ -132,21 +123,27 @@ export function projectFallbackModels(
   }));
 }
 
+function buildProviderLogoUrl(
+  providerId: string,
+  iconHash: string | null,
+): string {
+  const path = `/api/v1/system/providers/${providerId}/logo`;
+  return iconHash === null ? path : `${path}?h=${iconHash}`;
+}
+
 export function buildPluginProviderRegistration(args: {
   available: boolean;
   pluginId: string;
-  declaration: PluginProviderDeclaration;
-  /** The owning plugin's current non-secret settings, read per command. */
+  declaration: NormalizedPluginProviderDeclaration;
+  iconHash: string | null;
   readSettings: () => PluginProviderOptionsContext["settings"];
-}): Omit<ProviderRegistration, "source"> {
+}): Omit<
+  ProviderRegistration,
+  "pluginId" | "iconNames" | "reportBridgeFailure"
+> {
   const { declaration } = args;
   const { capabilities } = declaration;
-  // The declaration and `ProviderInfo` share one noun set, so these carry over
-  // by name; only `fork` still needs a projection (below).
   const {
-    experimental_providerHealth,
-    experimental_providerUsage,
-    experimental_providerInstallation,
     supportsThreadArchive,
     supportsThreadRename,
     supportsServiceTier,
@@ -154,11 +151,9 @@ export function buildPluginProviderRegistration(args: {
     permissionModes,
   } = capabilities;
 
-  // Skills slash-command typeahead is universal (BB injects skills into every
-  // provider), so it always leads; declared actions carry the composer's own
-  // fixed command syntax, identical to the core catalog entries.
   const composerActions: ProviderComposerAction[] = [
     { kind: "skills", trigger: "/" },
+    { kind: "skills", trigger: "$" },
   ];
   for (const action of declaration.composerActions) {
     composerActions.push(
@@ -174,44 +169,44 @@ export function buildPluginProviderRegistration(args: {
     );
   }
 
-  const strings = declaration.experimental_strings;
+  const strings = declaration.strings;
   const serviceTiers = projectServiceTiers(declaration);
   const extensionKinds = projectExtensionKinds(args.pluginId, declaration);
 
   const info: ProviderInfo = {
     id: declaration.id,
+    pluginId: args.pluginId,
     displayName: declaration.displayName,
-    ...(declaration.experimental_family === undefined
-      ? {}
-      : { family: declaration.experimental_family }),
+    ...(declaration.family === undefined ? {} : { family: declaration.family }),
     available: args.available,
-    experimental_providerHealth,
-    experimental_providerUsage,
-    experimental_providerInstallation,
-    // Served by the provider-logo route from the icon byte snapshot on the
-    // registration (see registerProvider in plugin-runtime.ts). The raw
-    // plugin-assets route serves only branding variants and built bundles, so
-    // declared icon paths are never exposed as URLs directly. A named host
-    // glyph has no bytes, so it gets no URL — the client falls back the same
-    // way it does for a provider with no icon at all.
+    ...(declaration.experimental_placement === "server"
+      ? { placement: "server" as const }
+      : {}),
+    maintenance: { ...declaration.maintenance },
     logoUrl:
-      declaration.icon !== undefined && isPluginOwnedIconPath(declaration.icon)
-        ? `/api/v1/system/providers/${declaration.id}/logo`
+      declaration.icon !== undefined &&
+      (isPluginOwnedIconPath(declaration.icon) ||
+        isNamespacedGlyph(declaration.icon))
+        ? buildProviderLogoUrl(declaration.id, args.iconHash)
         : null,
+    ...(declaration.icon !== undefined &&
+    !isPluginOwnedIconPath(declaration.icon) &&
+    !isNamespacedGlyph(declaration.icon)
+      ? { icon: { glyph: declaration.icon } }
+      : {}),
     capabilities: {
       supportsThreadArchive,
       supportsThreadRename,
       supportsServiceTier,
       supportsNativeUserQuestion,
       permissionModes: [...permissionModes],
-      // The one projection left: the declared fork ladder becomes the two
-      // booleans clients read. Any cloning at all enables the fork affordance,
-      // while rewind (edit-past-message) needs a session recreated at an
-      // earlier point.
       supportsFork: capabilities.fork !== "none",
       supportsSessionRewind: capabilities.fork === "checkpoint",
+      modelCatalogScope: declaration.models.scope,
     },
     composerActions,
+    completedTurnDisplay: declaration.completedTurnDisplay,
+    activeTurnDisplay: declaration.experimental_activeTurnDisplay,
     ...(strings === undefined
       ? {}
       : {
@@ -244,13 +239,20 @@ export function buildPluginProviderRegistration(args: {
   return {
     info,
     serverCapabilities,
+    guidedSignIn: declaration.internal_DO_NOT_USE_guidedSignIn,
     bridgeOptions: declaration.experimental_bridgeOptions ?? {},
-    // The validators themselves, for the ingest route; clients learn only
-    // which kinds exist (`ProviderInfo.extensionKinds`, projected by WS2a).
-    extensionKinds: declaration.experimental_extensionKinds ?? {},
+    extensionKinds: declaration.extensionKinds ?? {},
     visibility: declaration.experimental_visibility ?? "always",
+    placement: declaration.experimental_placement,
+    serverBridge: null,
     fallbackModels: projectFallbackModels(declaration),
-    envPassthrough: declaration.experimental_env?.passthrough ?? [],
+    envPassthrough: declaration.env?.passthrough ?? [],
+    nativeSkillRoots:
+      declaration.experimental_nativeSkillRoots ?? EMPTY_PROVIDER_NATIVE_ROOTS,
+    nativeCommandRoots:
+      declaration.experimental_nativeCommandRoots ??
+      EMPTY_PROVIDER_NATIVE_ROOTS,
+    resolvesNativeRoots: declaration.experimental_resolvesNativeRoots,
     deriveProviderOptions: (context) =>
       deriveValidatedProviderOptions({
         declaration,

@@ -1,160 +1,78 @@
-import type { PromptInput, ProvisioningTranscriptEntry } from "@bb/domain";
-import type { LoggedWorkSessionDeps } from "../../types.js";
-import { appendThreadProvisioningEvent } from "./thread-events.js";
+import { getEnvironment, getThread } from "@bb/db";
+import type { PromptInput } from "@bb/domain";
+import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import {
   applyGeneratedThreadTitle,
   generateThreadMetadataWithOutcome,
-  type ThreadMetadataGenerationOutcome,
+  readTitleInput,
 } from "./title-generation.js";
+import { dispatchThreadRenameCommand } from "./thread-commands.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
-import { INFERENCE_POLICY } from "../ai/inference.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 
-interface ThreadMetadataInferenceArgs {
-  environmentId: string | null;
-  generateBranchName: boolean;
+const pendingTitles = new WeakMap<object, Map<string, Promise<void>>>();
+
+interface ThreadTitleGenerationArgs {
   input: PromptInput[];
-  provisioningId: string;
+  projectId: string;
   threadId: string;
-  writeTranscript: boolean;
 }
 
-interface ThreadMetadataInferenceResult {
-  branchSlug: string | null;
-  titleApplied: boolean;
-  title: string | null;
-}
-
-interface MetadataTextArgs {
-  generateBranchName: boolean;
-  outcome: ThreadMetadataGenerationOutcome;
-}
-
-interface MetadataRequirements {
-  generateBranchName: boolean;
-}
-
-interface MetadataCompletedEntryArgs extends MetadataTextArgs {
-  startedAt: number;
-}
-
-function metadataStartedText(args: MetadataRequirements): string {
-  return args.generateBranchName
-    ? "Generating title and branch name"
-    : "Generating title";
-}
-
-function metadataCompletedText(args: MetadataTextArgs): string {
-  const hasTitle = Boolean(args.outcome.metadata?.title);
-  const hasBranchName =
-    args.generateBranchName && Boolean(args.outcome.metadata?.branchSlug);
-
-  if (hasTitle && hasBranchName) {
-    return "Generated title and branch name";
-  }
-  if (hasTitle) {
-    return "Generated title";
-  }
-  if (hasBranchName) {
-    return "Generated branch name";
-  }
-  if (args.generateBranchName) {
-    return "Using fallback branch name";
-  }
-  return "No title generated";
-}
-
-function metadataCompletedEntry(
-  args: MetadataCompletedEntryArgs,
-): ProvisioningTranscriptEntry {
-  return {
-    type: "step",
-    key: "metadata-completed",
-    text: metadataCompletedText(args),
-    status: "completed",
-    startedAt: args.startedAt,
-    metadata: {
-      durationMs: args.outcome.durationMs,
-      branchNameGenerated:
-        args.generateBranchName && Boolean(args.outcome.metadata?.branchSlug),
-      titleGenerated: Boolean(args.outcome.metadata?.title),
-      ...(args.outcome.reason ? { reason: args.outcome.reason } : {}),
-    },
-  };
-}
-
-export async function inferThreadMetadata(
-  deps: LoggedWorkSessionDeps,
-  args: ThreadMetadataInferenceArgs,
-): Promise<ThreadMetadataInferenceResult> {
-  const startedAt = Date.now();
-  const provisioningId = args.provisioningId;
-  const transcriptEnvironmentId = args.writeTranscript
-    ? args.environmentId
-    : null;
-  if (transcriptEnvironmentId) {
-    appendThreadProvisioningEvent(deps, {
-      threadId: args.threadId,
-      environmentId: transcriptEnvironmentId,
-      provisioningId,
-      status: "active",
-      entries: [
-        {
-          type: "step",
-          key: "metadata-started",
-          text: metadataStartedText(args),
-          status: "started",
-          startedAt,
-        },
-      ],
-    });
-  }
-
+async function inferThreadTitle(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  args: ThreadTitleGenerationArgs,
+): Promise<void> {
   const outcome = await generateThreadMetadataWithOutcome(deps, {
-    input: args.input,
+    input: await readTitleInput(deps, args),
     threadId: args.threadId,
-    timeoutMaxAttempts: INFERENCE_POLICY.threadMetadata.maxAttempts,
-    timeoutMs: INFERENCE_POLICY.threadMetadata.timeoutMs,
   });
+  const title = outcome.metadata?.title;
+  if (
+    !title ||
+    !applyGeneratedThreadTitle(deps, { threadId: args.threadId, title })
+  )
+    return;
+  const thread = getThread(deps.db, args.threadId);
+  const environment = thread?.environmentId
+    ? getEnvironment(deps.db, thread.environmentId)
+    : null;
+  if (
+    !thread ||
+    !environment ||
+    (thread.status !== "active" && thread.status !== "idle")
+  )
+    return;
+  dispatchThreadRenameCommand(deps, {
+    environment: { id: environment.id, hostId: environment.hostId },
+    providerId: thread.providerId,
+    threadId: thread.id,
+    title,
+  });
+}
 
-  if (transcriptEnvironmentId) {
-    appendThreadProvisioningEvent(deps, {
-      threadId: args.threadId,
-      environmentId: transcriptEnvironmentId,
-      provisioningId,
-      status: "active",
-      entries: [
-        metadataCompletedEntry({
-          generateBranchName: args.generateBranchName,
-          outcome,
-          startedAt,
-        }),
-      ],
-    });
-  }
-
-  let titleApplied = false;
-  if (outcome.metadata?.title) {
-    try {
-      titleApplied = applyGeneratedThreadTitle(deps, {
-        threadId: args.threadId,
-        title: outcome.metadata.title,
-      });
-    } catch (error) {
+export function startThreadTitleGeneration(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  args: ThreadTitleGenerationArgs,
+): void {
+  const pending = perDbRegistry(pendingTitles, deps.db);
+  if (pending.has(args.threadId)) return;
+  const settled = inferThreadTitle(deps, args)
+    .catch((error) =>
       deps.logger.warn(
         {
           threadId: args.threadId,
           ...runtimeErrorLogFields(deps.config, error),
         },
-        "Failed to apply generated thread title",
-      );
-    }
-  }
+        "Failed to generate thread title",
+      ),
+    )
+    .finally(() => pending.delete(args.threadId));
+  pending.set(args.threadId, settled);
+}
 
-  return {
-    branchSlug: args.generateBranchName
-      ? (outcome.metadata?.branchSlug ?? null)
-      : null,
-    title: outcome.metadata?.title ?? null,
-    titleApplied,
-  };
+export async function threadTitleSettled(
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db">,
+  threadId: string,
+): Promise<void> {
+  await perDbRegistry(pendingTitles, deps.db).get(threadId);
 }

@@ -58,8 +58,6 @@ describe("acquireDaemonLock compromise handling", () => {
     });
     const lockDirPath = path.join(dataDir, `${DAEMON_LOCK_FILE_NAME}.lock`);
 
-    // Simulate the refresh failing (the incident: EPERM on the periodic mtime
-    // touch): removing the lock dir makes the next refresh tick compromise.
     await fs.rm(lockDirPath, { recursive: true, force: true });
 
     await waitFor(
@@ -90,10 +88,6 @@ describe("acquireDaemonLock compromise handling", () => {
     });
     const lockDirPath = path.join(dataDir, `${DAEMON_LOCK_FILE_NAME}.lock`);
 
-    // The incident's shape: the refresh fails but the lock dir stays on
-    // disk. A foreign fresh mtime makes the next refresh tick compromise,
-    // and re-acquisition must retry until the dir ages past the stale
-    // window before reclaiming it.
     const foreignMtime = new Date(Date.now() + 500);
     fsSync.utimesSync(lockDirPath, foreignMtime, foreignMtime);
 
@@ -108,6 +102,37 @@ describe("acquireDaemonLock compromise handling", () => {
       code: "ENOENT",
     });
   }, 30_000);
+
+  it("reclaims an orphaned lock whose heartbeat is ahead of a clock that was set back", async () => {
+    const lockDirPath = path.join(dataDir, `${DAEMON_LOCK_FILE_NAME}.lock`);
+    await fs.mkdir(lockDirPath);
+    const heartbeatFromBeforeClockReset = new Date(
+      Date.now() + 19 * 24 * 60 * 60 * 1_000,
+    );
+    fsSync.utimesSync(
+      lockDirPath,
+      heartbeatFromBeforeClockReset,
+      heartbeatFromBeforeClockReset,
+    );
+    const { logger, warnings } = createRecordingLogger();
+
+    const release = await acquireDaemonLock(dataDir, {
+      staleMs: 2_000,
+      retryIntervalMs: 100,
+      retries: 40,
+      logger,
+      onLockLost: vi.fn(),
+    });
+
+    expect(warnings).toContain(
+      "Daemon lock heartbeat stopped; reclaiming the orphaned lock",
+    );
+    const reclaimed = await fs.stat(lockDirPath);
+    expect(reclaimed.mtimeMs).toBeLessThan(
+      heartbeatFromBeforeClockReset.getTime(),
+    );
+    await release();
+  }, 20_000);
 
   it("yields the data dir when another live process holds the lock", async () => {
     const { logger } = createRecordingLogger();
@@ -124,19 +149,13 @@ describe("acquireDaemonLock compromise handling", () => {
     const lockPath = path.join(dataDir, DAEMON_LOCK_FILE_NAME);
     const lockDirPath = `${lockPath}.lock`;
 
-    // A contender takes over the lock: replace the lock dir and keep its
-    // mtime fresh. Our next refresh tick sees a foreign mtime and
-    // compromises, and every re-acquire attempt stays ELOCKED because the
-    // contender's lock never goes stale.
     await fs.rm(lockDirPath, { recursive: true, force: true });
     await fs.mkdir(lockDirPath);
     const keepContenderFresh = setInterval(() => {
       const now = new Date();
       try {
         fsSync.utimesSync(lockDirPath, now, now);
-      } catch {
-        // The dir only disappears once the test is over.
-      }
+      } catch {}
     }, 200);
 
     try {

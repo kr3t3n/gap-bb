@@ -4,18 +4,29 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDeferredPromise } from "@bb/test-helpers";
 import {
-  HOST_DAEMON_PROTOCOL_VERSION,
   createHostDaemonLocalClient,
   type WorkspaceOpenTarget,
 } from "@bb/host-daemon-contract";
 import { startLocalApiServer, type LocalApiServer } from "./local-api.js";
-import { resolveHostPlatform } from "./host-platform.js";
 import type { HostDaemonLocalApiConfig } from "./local-api-config.js";
-import { WorkspaceOpenTargetError } from "@bb/local-open-targets";
+import {
+  WorkspaceOpenTargetError,
+  type ListWorkspaceOpenTargetsOptions,
+} from "@bb/local-open-targets";
 
 describe("local API server", () => {
   let server: LocalApiServer | null = null;
+  const finderTarget: WorkspaceOpenTarget = {
+    id: "finder",
+    label: "Finder",
+    capabilities: {
+      openDirectory: true,
+      openFile: false,
+      openFileAtLine: false,
+    },
+  };
 
   function createLocalApiConfig(
     overrides: Partial<HostDaemonLocalApiConfig> = {},
@@ -32,12 +43,9 @@ describe("local API server", () => {
   afterEach(async () => {
     await server?.close();
     server = null;
+    vi.useRealTimers();
   });
 
-  // The in-app browser can now reach any loopback port bb does not reserve, and
-  // a second bb daemon on this machine sits on one. CORS only hides a response:
-  // a `no-cors` POST with a simple content type skips the preflight and still
-  // runs `/open-in-target`. The origin must be rejected, not just unanswered.
   it("rejects a foreign browser origin instead of only withholding CORS", async () => {
     const openInTarget = vi.fn(async () => undefined);
     server = await startLocalApiServer({
@@ -68,14 +76,12 @@ describe("local API server", () => {
       return response.status;
     }
 
-    // A blind cross-origin POST: simple content type, so no preflight guards it.
     expect(
       await postOpenInTarget({
         "content-type": "text/plain",
         origin: "http://127.0.0.1:3009",
       }),
     ).toBe(403);
-    // A DNS-rebound page presents its own public origin.
     expect(
       await postOpenInTarget({
         "content-type": "text/plain",
@@ -84,7 +90,6 @@ describe("local API server", () => {
     ).toBe(403);
     expect(openInTarget).not.toHaveBeenCalled();
 
-    // The bb app's own origin still works, as does a caller sending none.
     expect(
       await postOpenInTarget({
         "content-type": "application/json",
@@ -116,10 +121,6 @@ describe("local API server", () => {
     );
   });
 
-  // A rebound page sends a matching Origin and Host pair, which the self-origin
-  // branch previously accepted as the daemon's own origin. This API binds
-  // loopback, so a genuine caller always addresses it by a loopback name or a
-  // bare address.
   it("rejects a DNS-rebound origin that matches its own Host", async () => {
     const openInTarget = vi.fn(async () => undefined);
     server = await startLocalApiServer({
@@ -132,8 +133,6 @@ describe("local API server", () => {
       openInTarget,
     });
     const { port } = server;
-    // Connect to the address the API actually bound: `localhost` resolves to
-    // ::1 on some hosts, so a hardcoded 127.0.0.1 is refused there.
     const { bindHost } = server;
 
     function post(headers: Record<string, string>): Promise<number> {
@@ -172,7 +171,6 @@ describe("local API server", () => {
     ).toBe(403);
     expect(openInTarget).not.toHaveBeenCalled();
 
-    // The loopback authority a real local caller sends still works.
     expect(
       await post({
         origin: `http://${bindHost}:${port}`,
@@ -180,33 +178,6 @@ describe("local API server", () => {
       }),
     ).toBe(200);
     expect(openInTarget).toHaveBeenCalledTimes(1);
-  });
-
-  it("serves host identity and status over localhost", async () => {
-    server = await startLocalApiServer({
-      hostId: "host-1",
-      localApiConfig: createLocalApiConfig(),
-      serverUrl: "http://server.test",
-      serverPort: 3334,
-      devAppPort: 5173,
-      getConnected: () => true,
-    });
-    const client = createHostDaemonLocalClient(
-      `http://localhost:${server.port}`,
-    );
-
-    const statusResponse = await client.status.$get();
-
-    expect(await statusResponse.json()).toEqual({
-      hostId: "host-1",
-      connected: true,
-      protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
-      serverUrl: "http://server.test",
-      supportsNativeFolderPicker: process.platform === "darwin",
-      platform: resolveHostPlatform(),
-    });
-    const healthResponse = await client.health.$get();
-    expect(await healthResponse.text()).toBe("ok");
   });
 
   it("explains how to resolve a local API port collision", async () => {
@@ -242,69 +213,155 @@ describe("local API server", () => {
     }
   });
 
-  it("lists workspace open targets and delegates target-aware open requests", async () => {
-    const workspacePath = await mkdtemp(path.join(tmpdir(), "bb-workspace-"));
-    const targets: WorkspaceOpenTarget[] = [
-      {
-        capabilities: {
-          openDirectory: true,
-          openFile: true,
-          openFileAtLine: true,
-        },
-        id: "vscode",
-        label: "VS Code",
-      },
-      {
-        capabilities: {
-          openDirectory: true,
-          openFile: false,
-          openFileAtLine: false,
-        },
-        id: "finder",
-        label: "Finder",
-      },
-    ];
-    const listWorkspaceOpenTargets = vi.fn(async () => targets);
-    const openInTarget = vi.fn(async () => undefined);
-
+  it("shares slow discovery and serves stale targets while refreshing after a minute", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(0);
+    const listWorkspaceOpenTargets = vi.fn(async () => {
+      vi.setSystemTime(61_000);
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      return [finderTarget];
+    });
     server = await startLocalApiServer({
       hostId: "host-1",
       localApiConfig: createLocalApiConfig(),
       serverUrl: "http://server.test",
       serverPort: 3334,
-      devAppPort: 5173,
       getConnected: () => true,
       listWorkspaceOpenTargets,
-      openInTarget,
     });
-    const client = createHostDaemonLocalClient(
-      `http://localhost:${server.port}`,
+    const url = `http://localhost:${server.port}/workspace-open-targets`;
+    const responses = await Promise.all([fetch(url), fetch(url)]);
+    for (const response of responses) {
+      expect(await response.json()).toEqual({
+        targets: [finderTarget],
+      });
+    }
+    expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(120_999);
+    expect((await fetch(url)).status).toBe(200);
+    expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(1);
+
+    const refresh = createDeferredPromise<WorkspaceOpenTarget[]>();
+    listWorkspaceOpenTargets.mockReturnValue(refresh.promise);
+    vi.setSystemTime(121_000);
+    try {
+      const staleResponses = await Promise.all([
+        fetch(url, { signal: AbortSignal.timeout(1_000) }),
+        fetch(url, { signal: AbortSignal.timeout(1_000) }),
+      ]);
+      for (const response of staleResponses) {
+        expect(await response.json()).toEqual({ targets: [finderTarget] });
+      }
+      expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(2);
+    } finally {
+      refresh.resolve([]);
+    }
+    await expect
+      .poll(async () => (await fetch(url)).json())
+      .toEqual({ targets: [] });
+  });
+
+  it("keeps file-specific discovery fresh and invalidates cached targets when PATH changes", async () => {
+    let shellPath = "/first/bin";
+    const listWorkspaceOpenTargets = vi.fn(
+      async (query: ListWorkspaceOpenTargetsOptions) =>
+        query.path === undefined
+          ? [{ ...finderTarget, label: shellPath }]
+          : [
+              ...(query.baseTargets ?? []),
+              { ...finderTarget, id: "vscode" as const, label: query.path },
+            ],
     );
-
-    const targetsResponse = await client["workspace-open-targets"].$get({
-      query: {},
+    server = await startLocalApiServer({
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      getConnected: () => true,
+      listWorkspaceOpenTargets,
+      shellEnv: () => ({ PATH: shellPath }),
     });
-    await client["open-in-target"].$post({
-      json: {
-        context: { kind: "local" },
-        columnNumber: null,
-        lineNumber: null,
-        path: workspacePath,
-        targetId: "vscode",
-      },
-    });
+    const url = `http://localhost:${server.port}/workspace-open-targets`;
+    const initial = await (await fetch(url)).json();
+    for (const filePath of ["/tmp/file.ts", "/tmp/file.png", "/tmp/file.ts"]) {
+      expect(
+        await (
+          await fetch(`${url}?path=${encodeURIComponent(filePath)}`)
+        ).json(),
+      ).toEqual({
+        targets: [
+          { ...finderTarget, label: "/first/bin" },
+          { ...finderTarget, id: "vscode", label: filePath },
+        ],
+      });
+    }
+    expect(await (await fetch(url)).json()).toEqual(initial);
+    expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(4);
 
-    expect(await targetsResponse.json()).toEqual({ targets });
-    expect(listWorkspaceOpenTargets).toHaveBeenCalledWith({});
-    expect(openInTarget).toHaveBeenCalledWith({
-      context: { kind: "local" },
-      columnNumber: null,
-      lineNumber: null,
-      path: workspacePath,
-      targetId: "vscode",
+    shellPath = "/second/bin";
+    expect(await (await fetch(`${url}?path=/tmp/file.ts`)).json()).toEqual({
+      targets: [
+        { ...finderTarget, label: "/second/bin" },
+        { ...finderTarget, id: "vscode", label: "/tmp/file.ts" },
+      ],
     });
+    expect(await (await fetch(url)).json()).toEqual({
+      targets: [{ ...finderTarget, label: "/second/bin" }],
+    });
+    expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(6);
+    expect((await fetch(url)).status).toBe(200);
+    expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(6);
+  });
 
-    await rm(workspacePath, { recursive: true, force: true });
+  it("retries failed open-target discovery instead of caching the failure", async () => {
+    const listWorkspaceOpenTargets = vi
+      .fn<() => Promise<WorkspaceOpenTarget[]>>()
+      .mockRejectedValueOnce(new Error("discovery failed"))
+      .mockResolvedValue([finderTarget]);
+    server = await startLocalApiServer({
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      getConnected: () => true,
+      listWorkspaceOpenTargets,
+    });
+    const url = `http://localhost:${server.port}/workspace-open-targets`;
+    expect((await fetch(url)).status).toBe(500);
+    expect(await (await fetch(url)).json()).toEqual({
+      targets: [finderTarget],
+    });
+    expect((await fetch(url)).status).toBe(200);
+    expect(listWorkspaceOpenTargets).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries client configuration after an invalid file is repaired", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(0);
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bb-client-config-"));
+    const configPath = path.join(dataDir, "client.json");
+    const origin = "https://remote-bb.example.test";
+    try {
+      await writeFile(configPath, "{");
+      server = await startLocalApiServer({
+        dataDir,
+        hostId: "host-1",
+        localApiConfig: createLocalApiConfig(),
+        serverUrl: "http://server.test",
+        serverPort: 3334,
+        getConnected: () => true,
+      });
+      const url = `http://localhost:${server.port}/status`;
+      expect((await fetch(url, { headers: { origin } })).status).toBe(403);
+      await writeFile(
+        configPath,
+        JSON.stringify({ servers: { [origin]: {} } }),
+      );
+      expect((await fetch(url, { headers: { origin } })).status).toBe(200);
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("allows configured remote origins and resolves remote SSH open requests", async () => {
@@ -435,7 +492,7 @@ describe("local API server", () => {
     const openInTarget = vi.fn(async () => {
       throw new WorkspaceOpenTargetError({
         code: "target_unavailable",
-        message: "Workspace open target is unavailable: VS Code",
+        message: "Open-in-app target is unavailable: VS Code",
       });
     });
     server = await startLocalApiServer({

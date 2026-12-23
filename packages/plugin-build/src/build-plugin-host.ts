@@ -3,15 +3,31 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   readdir,
-  rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { sourceImports } from "./source-imports.js";
+import {
+  isPluginSdkImportProvided,
+  PLUGIN_SDK_HOST_FALLBACK_SPECIFIER,
+} from "./plugin-sdk-runtime.js";
+import { renameIntoPlace } from "./rename-into-place.js";
 import { createPluginArtifactMeta } from "./plugin-artifact-meta.js";
-import { isRecord, validatePluginBuildManifest } from "./plugin-manifest.js";
+import { zodLocaleStubPlugin } from "./zod-locale-stub.mjs";
+import { zodResolutionPlugin } from "./zod-resolution.js";
+import {
+  isRecord,
+  resolveManifestEntryFile,
+  validatePluginBuildManifest,
+} from "./plugin-manifest.js";
+import {
+  describeUnresolvedSdkImport,
+  PLUGIN_SDK_PACKAGE_NAME,
+} from "./plugin-sdk-install.js";
 import {
   NODE_ESM_REQUIRE_BANNER,
   type PluginBuildToolchain,
@@ -21,153 +37,39 @@ const PLUGIN_SDK_HOST_RUNTIME_NAMESPACE = "bb-host-sdk-runtime";
 const HOST_STAGE_DIRECTORY_PREFIX = ".host-stage-";
 const HOST_STAGE_STALE_AFTER_MS = 60 * 60 * 1_000;
 
-// Managed plugins are installed with production dependencies only. The SDK
-// is intentionally a development/type dependency for plugin authors, so the
-// builder supplies its side-effect-free runtime helpers while bundling.
+const PLUGIN_SDK_DEFINE_HOST_ENTRY_RUNTIME = `
+export function experimental_defineHostEntry(args) {
+  return {
+    experimental_apiVersion: 1,
+    contract: args.contract,
+    handlers: args.handlers,
+    ...(args.experimental_signals === undefined ? {} : { experimental_signals: args.experimental_signals }),
+    ...(args.dispose === undefined ? {} : { dispose: args.dispose }),
+  };
+}
+`;
+
 const PLUGIN_SDK_ROOT_RUNTIME = `
-export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 1024 * 1024;
+export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
 export function defineRpcContract(contract) { return contract; }
-export function experimental_defineHostEntry(args) {
-  return {
-    experimental_apiVersion: 1,
-    contract: args.contract,
-    handlers: args.handlers,
-    ...(args.experimental_signals === undefined ? {} : { experimental_signals: args.experimental_signals }),
-    ...(args.dispose === undefined ? {} : { dispose: args.dispose }),
-  };
-}
-`;
+${PLUGIN_SDK_DEFINE_HOST_ENTRY_RUNTIME}`;
 
-const PLUGIN_SDK_HOST_RUNTIME = `
-export function experimental_defineHostEntry(args) {
-  return {
-    experimental_apiVersion: 1,
-    contract: args.contract,
-    handlers: args.handlers,
-    ...(args.experimental_signals === undefined ? {} : { experimental_signals: args.experimental_signals }),
-    ...(args.dispose === undefined ? {} : { dispose: args.dispose }),
-  };
-}
-`;
-
-/**
- * Build-time runtime stubs for public SDK entrypoints usable from a bb.host
- * artifact. Keep this table declarative so another daemon-side consumer can
- * add its published authoring surface without adding another manifest entry
- * or a parallel artifact builder.
- *
- * An entry belongs here only when the surface's *runtime* must come from the
- * host rather than from the plugin's own node_modules — the members below are
- * host-implemented and the SDK is a type-only devDependency for authors.
- * `@get-bb/plugin-sdk/provider-bridge` is deliberately absent: it is pure schema and
- * helper code with no daemon-pinned behavior, so a provider plugin depends on
- * the SDK for real and the build inlines its published bundle.
- */
-export const HOST_ARTIFACT_RUNTIME_STUBS: Record<string, string> = {
-  "@get-bb/plugin-sdk": PLUGIN_SDK_ROOT_RUNTIME,
-  "@get-bb/plugin-sdk/host": PLUGIN_SDK_HOST_RUNTIME,
-};
+const PLUGIN_SDK_HOST_FALLBACK_NAMESPACE = "bb-host-sdk-fallback";
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
-interface SourceToken {
-  kind: "identifier" | "punctuation" | "string";
-  value: string;
-}
-
-/** A small lexical scan avoids treating examples in comments/strings as imports. */
-function sourceTokens(source: string): SourceToken[] {
-  const tokens: SourceToken[] = [];
-  let index = 0;
-  while (index < source.length) {
-    const character = source[index] ?? "";
-    if (/\s/u.test(character)) {
-      index += 1;
-      continue;
-    }
-    if (character === "/" && source[index + 1] === "/") {
-      index = source.indexOf("\n", index + 2);
-      if (index === -1) break;
-      continue;
-    }
-    if (character === "/" && source[index + 1] === "*") {
-      const end = source.indexOf("*/", index + 2);
-      index = end === -1 ? source.length : end + 2;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      const quote = character;
-      let value = "";
-      index += 1;
-      while (index < source.length) {
-        const next = source[index] ?? "";
-        if (next === "\\") {
-          // Module package names never need escapes. Preserve the following
-          // character so an escaped quote cannot terminate the token early.
-          value += source[index + 1] ?? "";
-          index += 2;
-          continue;
-        }
-        if (next === quote) {
-          index += 1;
-          break;
-        }
-        value += next;
-        index += 1;
-      }
-      tokens.push({ kind: "string", value });
-      continue;
-    }
-    if (character === "`") {
-      // Static module specifiers cannot be template literals. Skip the whole
-      // literal; runtime imports inside substitutions still reach onResolve.
-      index += 1;
-      while (index < source.length) {
-        const next = source[index] ?? "";
-        if (next === "\\") index += 2;
-        else if (next === "`") {
-          index += 1;
-          break;
-        } else index += 1;
-      }
-      continue;
-    }
-    if (/[A-Za-z0-9_$]/u.test(character)) {
-      const start = index;
-      index += 1;
-      while (/[A-Za-z0-9_$]/u.test(source[index] ?? "")) index += 1;
-      tokens.push({
-        kind: "identifier",
-        value: source.slice(start, index),
-      });
-      continue;
-    }
-    tokens.push({ kind: "punctuation", value: character });
-    index += 1;
-  }
-  return tokens;
-}
-
-function sourceImportSpecifiers(source: string): string[] {
-  const tokens = sourceTokens(source);
-  const specifiers: string[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token?.kind !== "string") continue;
-    const previous = tokens[index - 1]?.value;
-    const callee = previous === "(" ? tokens[index - 2]?.value : undefined;
-    if (
-      previous === "from" ||
-      previous === "import" ||
-      callee === "import" ||
-      callee === "require"
-    ) {
-      specifiers.push(token.value);
-    }
-  }
-  return specifiers;
+function describeImportedNames(names: readonly string[]): string {
+  return [...new Set(names)]
+    .map((name) =>
+      name === "*"
+        ? "the whole module"
+        : name === "default"
+          ? "the default export"
+          : name,
+    )
+    .join(", ");
 }
 
 function privateBbImportError(specifier: string): string {
@@ -234,18 +136,7 @@ async function readPluginHostConfig(rootDir: string): Promise<{
   if (host === undefined) {
     throw new Error(`no host entry in ${packageJsonPath}`);
   }
-  if (isAbsolute(host)) {
-    throw new Error(`manifest bb.host must be relative, got "${host}"`);
-  }
-  const hostEntry = resolve(rootDir, host);
-  if (hostEntry !== rootDir && !hostEntry.startsWith(rootDir + "/")) {
-    throw new Error(`manifest bb.host escapes the plugin directory: "${host}"`);
-  }
-  try {
-    await stat(hostEntry);
-  } catch {
-    throw new Error(`manifest bb.host points at a missing file: ${host}`);
-  }
+  const hostEntry = await resolveManifestEntryFile(rootDir, host, "bb.host");
   return {
     hostEntry,
     packageName: manifest.name,
@@ -258,6 +149,7 @@ interface PluginHostBuildResult {
   mapPath: string;
   metaPath: string;
   artifactDigest: string;
+  inputs: string[];
 }
 
 async function removeStaleHostStageDirectories(distDir: string): Promise<void> {
@@ -280,7 +172,6 @@ async function removeStaleHostStageDirectories(distDir: string): Promise<void> {
   );
 }
 
-/** Build the optional Node host entry into a self-contained remote artifact. */
 export async function buildPluginHost(
   rootDir: string,
   bbVersion: string,
@@ -288,6 +179,7 @@ export async function buildPluginHost(
 ): Promise<PluginHostBuildResult> {
   const { hostEntry, packageName, pluginVersion } =
     await readPluginHostConfig(rootDir);
+  const workingDir = await realpath(rootDir);
   const distDir = join(rootDir, "dist");
   await mkdir(distDir, { recursive: true });
   const jsPath = join(distDir, "host.js");
@@ -302,39 +194,91 @@ export async function buildPluginHost(
       toolchain.esbuild
     )) as typeof import("esbuild");
     const packageNameByDirectory = new Map<string, string | null>();
-    await esbuild.build({
+    const sourceImportsByFile = new Map<string, string[]>();
+    const bundle = await esbuild.build({
+      absWorkingDir: workingDir,
+      metafile: true,
       entryPoints: [hostEntry],
       outfile: stagedJsPath,
       bundle: true,
       format: "esm",
       platform: "node",
+      minify: true,
+      keepNames: true,
       plugins: [
+        zodResolutionPlugin("host"),
+        zodLocaleStubPlugin(),
         {
           name: "provide-public-host-sdk-runtime",
           setup(build) {
-            const runtimeStubFilter = new RegExp(
-              `^(?:${Object.keys(HOST_ARTIFACT_RUNTIME_STUBS)
-                .map(escapeRegex)
-                .join("|")})$`,
+            const rootFilter = new RegExp(
+              `^${escapeRegex(PLUGIN_SDK_PACKAGE_NAME)}$`,
             );
-            build.onResolve({ filter: runtimeStubFilter }, (args) => ({
+            build.onResolve({ filter: rootFilter }, (args) => ({
               path: args.path,
               namespace: PLUGIN_SDK_HOST_RUNTIME_NAMESPACE,
             }));
             build.onLoad(
-              {
-                filter: /.*/,
-                namespace: PLUGIN_SDK_HOST_RUNTIME_NAMESPACE,
-              },
-              (args) => {
-                const contents = HOST_ARTIFACT_RUNTIME_STUBS[args.path];
-                if (contents === undefined) {
-                  throw new Error(
-                    `no host artifact runtime stub registered for "${args.path}"`,
-                  );
-                }
-                return { contents, loader: "js" };
-              },
+              { filter: /.*/, namespace: PLUGIN_SDK_HOST_RUNTIME_NAMESPACE },
+              () => ({ contents: PLUGIN_SDK_ROOT_RUNTIME, loader: "js" }),
+            );
+            const hostFilter = new RegExp(
+              `^${escapeRegex(PLUGIN_SDK_HOST_FALLBACK_SPECIFIER)}$`,
+            );
+            build.onResolve({ filter: hostFilter }, async (args) => {
+              if (args.pluginData === PLUGIN_SDK_HOST_FALLBACK_NAMESPACE) {
+                return undefined;
+              }
+              const installed = await build.resolve(args.path, {
+                resolveDir: args.resolveDir,
+                kind: args.kind,
+                importer: args.importer,
+                pluginData: PLUGIN_SDK_HOST_FALLBACK_NAMESPACE,
+              });
+              if (installed.errors.length === 0 && installed.path !== "") {
+                return { path: installed.path };
+              }
+              const importerSource = /\.[cm]?[jt]sx?$/u.test(args.importer)
+                ? await readFile(args.importer, "utf8").catch(() => null)
+                : null;
+              const beyondStub =
+                importerSource === null
+                  ? []
+                  : sourceImports(importerSource)
+                      .filter(
+                        (entry) =>
+                          entry.fromClause && entry.specifier === args.path,
+                      )
+                      .flatMap((entry) => entry.names)
+                      .filter(
+                        (name) =>
+                          !isPluginSdkImportProvided("host", args.path, [name]),
+                      );
+              if (beyondStub.length > 0) {
+                return {
+                  errors: [
+                    {
+                      text: await describeUnresolvedSdkImport({
+                        specifier: PLUGIN_SDK_HOST_FALLBACK_SPECIFIER,
+                        resolveDir: args.resolveDir,
+                        need: `a host entry that imports ${describeImportedNames(beyondStub)} needs`,
+                        esbuildErrors: installed.errors,
+                      }),
+                    },
+                  ],
+                };
+              }
+              return {
+                path: args.path,
+                namespace: PLUGIN_SDK_HOST_FALLBACK_NAMESPACE,
+              };
+            });
+            build.onLoad(
+              { filter: /.*/, namespace: PLUGIN_SDK_HOST_FALLBACK_NAMESPACE },
+              () => ({
+                contents: PLUGIN_SDK_DEFINE_HOST_ENTRY_RUNTIME,
+                loader: "js",
+              }),
             );
           },
         },
@@ -344,9 +288,6 @@ export async function buildPluginHost(
             build.onResolve({ filter: /^@bb(?:\/|$)/ }, (args) => ({
               errors: [{ text: privateBbImportError(args.path) }],
             }));
-            // esbuild removes type-only imports before resolution. Inspect
-            // loaded source too, so in-repo plugins cannot use private BB
-            // types that an external plugin would not be able to resolve.
             build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
               const owner = await owningPackageName(
                 args.path,
@@ -358,39 +299,17 @@ export async function buildPluginHost(
                 };
               }
               const source = await readFile(args.path, "utf8");
-              for (const specifier of sourceImportSpecifiers(source)) {
+              const specifiers = sourceImports(source).map(
+                (entry) => entry.specifier,
+              );
+              for (const specifier of specifiers) {
                 if (specifier === "@bb" || specifier.startsWith("@bb/")) {
                   return {
                     errors: [{ text: privateBbImportError(specifier) }],
                   };
                 }
-                // Resolve imports esbuild may erase (notably `import type`) so
-                // a builtin cannot bypass the package boundary with a relative
-                // path into a private workspace package.
-                if (!specifier.startsWith(".") && !isAbsolute(specifier)) {
-                  continue;
-                }
-                const resolvedImport = await build.resolve(specifier, {
-                  importer: args.path,
-                  kind: "import-statement",
-                  resolveDir: dirname(args.path),
-                });
-                if (resolvedImport.errors.length > 0 || !resolvedImport.path) {
-                  continue;
-                }
-                const importedOwner = await owningPackageName(
-                  resolvedImport.path,
-                  packageNameByDirectory,
-                );
-                if (
-                  importedOwner === "@bb" ||
-                  importedOwner?.startsWith("@bb/")
-                ) {
-                  return {
-                    errors: [{ text: privateBbImportError(importedOwner) }],
-                  };
-                }
               }
+              sourceImportsByFile.set(args.path, specifiers);
               return undefined;
             });
           },
@@ -398,9 +317,105 @@ export async function buildPluginHost(
       ],
       target: "node22",
       sourcemap: true,
+      sourcesContent: false,
       banner: { js: NODE_ESM_REQUIRE_BANNER },
       logLevel: "error",
     });
+    const skippedImports = new Map<
+      string,
+      { importer: string; specifiers: string[] }
+    >();
+    if (bundle.metafile === undefined)
+      throw new Error("Missing host build import graph");
+    for (const [input, metadata] of Object.entries(bundle.metafile.inputs)) {
+      const importer = resolve(workingDir, input);
+      const owner = await owningPackageName(importer, packageNameByDirectory);
+      if (owner === "@bb" || owner?.startsWith("@bb/"))
+        throw new Error(privateBbImportError(owner));
+      const bundledImports = new Set(
+        metadata.imports
+          .filter((entry) => !entry.external)
+          .map((entry) => entry.original ?? entry.path),
+      );
+      const specifiers = [
+        ...new Set(sourceImportsByFile.get(importer) ?? []),
+      ].filter(
+        (specifier) =>
+          !bundledImports.has(specifier) &&
+          (specifier.startsWith(".") || isAbsolute(specifier)),
+      );
+      if (specifiers.length > 0)
+        skippedImports.set(`bb-host-imports:${skippedImports.size}`, {
+          importer,
+          specifiers,
+        });
+    }
+    if (skippedImports.size > 0) {
+      await esbuild.build({
+        absWorkingDir: workingDir,
+        entryPoints: [...skippedImports.keys()],
+        outdir: stageDir,
+        bundle: true,
+        write: false,
+        platform: "node",
+        logLevel: "error",
+        plugins: [
+          {
+            name: "validate-erased-host-imports",
+            setup(build) {
+              build.onResolve(
+                { filter: /.*/, namespace: "bb-host-imports" },
+                async (args) => {
+                  const resolved = await build.resolve(args.path, {
+                    resolveDir: args.resolveDir,
+                    importer: skippedImports.get(args.importer)?.importer,
+                    kind: "import-statement",
+                  });
+                  return resolved.errors.length > 0 || !resolved.path
+                    ? { path: args.path, external: true }
+                    : resolved;
+                },
+              );
+              build.onResolve({ filter: /^bb-host-imports:/ }, (args) => ({
+                path: args.path,
+                namespace: "bb-host-imports",
+              }));
+              build.onLoad(
+                { filter: /.*/, namespace: "bb-host-imports" },
+                (args) => {
+                  const entry = skippedImports.get(args.path);
+                  if (entry === undefined)
+                    throw new Error(
+                      `Unknown host import validation entry: ${args.path}`,
+                    );
+                  return {
+                    contents: entry.specifiers
+                      .map(
+                        (specifier) => `import ${JSON.stringify(specifier)};`,
+                      )
+                      .join("\n"),
+                    resolveDir: dirname(entry.importer),
+                    loader: "js",
+                  };
+                },
+              );
+              build.onLoad(
+                { filter: /.*/, namespace: "file" },
+                async (args) => {
+                  const owner = await owningPackageName(
+                    args.path,
+                    packageNameByDirectory,
+                  );
+                  if (owner === "@bb" || owner?.startsWith("@bb/"))
+                    return { errors: [{ text: privateBbImportError(owner) }] };
+                  return { contents: "", loader: "js" };
+                },
+              );
+            },
+          },
+        ],
+      });
+    }
     const artifactDigest = createHash("sha256")
       .update(await readFile(stagedJsPath))
       .digest("hex");
@@ -419,10 +434,13 @@ export async function buildPluginHost(
         2,
       ) + "\n",
     );
-    await rename(stagedJsPath, jsPath);
-    await rename(join(stageDir, "host.js.map"), mapPath);
-    await rename(stagedMetaPath, metaPath);
-    return { jsPath, mapPath, metaPath, artifactDigest };
+    await renameIntoPlace(stagedJsPath, jsPath);
+    await renameIntoPlace(join(stageDir, "host.js.map"), mapPath);
+    await renameIntoPlace(stagedMetaPath, metaPath);
+    const inputs = Object.keys(bundle.metafile.inputs)
+      .filter((input) => !/^[\w-]{2,}:/u.test(input))
+      .map((input) => resolve(workingDir, input));
+    return { jsPath, mapPath, metaPath, artifactDigest, inputs };
   } finally {
     await rm(stageDir, { recursive: true, force: true });
   }

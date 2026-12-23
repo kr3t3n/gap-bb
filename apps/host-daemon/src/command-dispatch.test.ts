@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import type { AgentRuntime } from "@bb/agent-runtime";
 import type {
@@ -8,19 +7,24 @@ import type {
   ProviderCliStatus,
 } from "@bb/host-daemon-contract";
 import type { HostWorkspace } from "@bb/host-workspace";
-import { createDeferredPromise } from "@bb/test-helpers";
-import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
+import { createDeferredPromise, makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it, vi, type Mock } from "vitest";
 import {
   dispatchCommand,
   dispatchOnlineRpcCommand,
 } from "./command-dispatch.js";
 import {
   DISPATCH_TEST_BRIDGE_LAUNCH,
-  DISPATCH_TEST_RUNTIME_BRIDGE_LAUNCH,
+  dispatchTestRuntimeBridgeLaunch,
+  makeDispatchOptions,
   silentLogger,
+  fetchDispatchTestArtifact,
+  unexpectedProviderMaintenance,
 } from "../test/command/dispatch-helpers.js";
 import type { CommandOf } from "./command-dispatch-support.js";
+import { PROVIDER_INSTALLATION_GATE_TTL_MS } from "./provider-installation-gate.js";
 import { RuntimeManager } from "./runtime-manager.js";
+import { stageInjectedSkillSources } from "./injected-skills.js";
 
 const WORKSPACE_PATH = "/tmp/bb-command-dispatch-test";
 
@@ -37,22 +41,6 @@ interface BusySkillCatalogFixture {
   runtime: FakeDispatchRuntime;
   source: HostDaemonInjectedSkillSource;
 }
-
-const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
-});
 
 async function writeInjectedSkillSource(
   args: WriteInjectedSkillSourceArgs,
@@ -73,8 +61,8 @@ async function writeInjectedSkillSource(
     "utf8",
   );
   return {
-    kind: "workspace-path",
-    sourceType: "project",
+    kind: "host-path",
+    sourceType: "shared-user",
     name: "release-notes",
     description: "Use release-notes when command dispatch tests run.",
     sourceRootPath,
@@ -82,12 +70,6 @@ async function writeInjectedSkillSource(
   };
 }
 
-/**
- * Builds the thread-brick scenario the catalog-deferral fix targets: an
- * environment whose runtime was created with an injected skill catalog, made
- * busy by an active thread, after which the skill source content changes so
- * the next staged catalog hash no longer matches the loaded runtime's.
- */
 async function setupBusySkillCatalogEnvironment(args: {
   activeThreadId: string;
 }): Promise<BusySkillCatalogFixture> {
@@ -127,31 +109,20 @@ async function unexpectedWorkspaceCall(): Promise<never> {
 function createWorkspace(workspacePath = WORKSPACE_PATH): HostWorkspace {
   return {
     path: workspacePath,
-    managed: false,
     isGitRepo: false,
     isWorktree: false,
+    gitCommonDir: null,
     getDefaultBranch: unexpectedWorkspaceCall,
     getCurrentBranch: unexpectedWorkspaceCall,
     getHeadSha: unexpectedWorkspaceCall,
-    getLocalStateFingerprint: unexpectedWorkspaceCall,
-    getSharedGitRefsFingerprint: unexpectedWorkspaceCall,
+    getLocalStateSnapshot: unexpectedWorkspaceCall,
+    getSharedGitRefsSnapshot: unexpectedWorkspaceCall,
     getAdditionalWorkspaceWriteRoots: vi.fn(async () => []),
-    getStatus: unexpectedWorkspaceCall,
-    getDiff: unexpectedWorkspaceCall,
-    diffFiles: unexpectedWorkspaceCall,
-    diffPatch: unexpectedWorkspaceCall,
-    getPullRequest: unexpectedWorkspaceCall,
-    runPullRequestAction: unexpectedWorkspaceCall,
-    listFiles: unexpectedWorkspaceCall,
     commit: unexpectedWorkspaceCall,
-    reset: unexpectedWorkspaceCall,
-    squashMerge: unexpectedWorkspaceCall,
-    destroy: vi.fn(async () => undefined),
   };
 }
 
 interface FakeDispatchRuntime extends AgentRuntime {
-  /** Test-only mutator for the runtime-owned per-thread turn state. */
   setActiveTurn: (threadId: string, turnId: string) => void;
   setIdle: (threadId: string) => void;
 }
@@ -173,7 +144,7 @@ function createRuntime(): FakeDispatchRuntime {
       hostedThreadIds.add(args.threadId);
       return { providerThreadId: "provider-thread-1" };
     }),
-    runTurn: vi.fn(async () => undefined),
+    runTurn: vi.fn(async () => ({ status: "started" as const })),
     steerTurn: vi.fn(async () => ({ status: "steered" as const })),
     stopThread: vi.fn(async (args: { threadId: string }) => {
       activeTurnsByThreadId.delete(args.threadId);
@@ -181,6 +152,7 @@ function createRuntime(): FakeDispatchRuntime {
       return { providerCheckpointId: null };
     }),
     clearThreadGoal: vi.fn(async () => ({ cleared: true })),
+    stopBackgroundTask: vi.fn(async () => ({ stopped: true })),
     renameThread: vi.fn(async () => undefined),
     archiveThread: vi.fn(async () => undefined),
     unarchiveThread: vi.fn(async () => undefined),
@@ -188,6 +160,7 @@ function createRuntime(): FakeDispatchRuntime {
       models: [],
       selectedOnlyModels: [],
     })),
+    listCommands: vi.fn(async () => ({ commands: [] })),
     providerHealth: vi.fn(async () => ({ supported: false as const })),
     providerUsage: vi.fn(async () => ({ supported: false as const })),
     providerInstallationStatus: vi.fn(async () => {
@@ -198,6 +171,7 @@ function createRuntime(): FakeDispatchRuntime {
     }),
     listRunningProviders: vi.fn(() => ["fake"]),
     getActiveTurnId: (threadId) => activeTurnsByThreadId.get(threadId) ?? null,
+    getActiveTurnRequestIds: () => [],
     waitForActiveTurn: vi.fn(
       async (threadId: string) => activeTurnsByThreadId.get(threadId) ?? null,
     ),
@@ -209,6 +183,10 @@ function createRuntime(): FakeDispatchRuntime {
     hasThread: (threadId) => hostedThreadIds.has(threadId),
     getLiveThreadIds: vi.fn(() => [...activeTurnsByThreadId.keys()]),
     hasOpenBackgroundWork: () => false,
+    reconfigureSkillRoots: vi.fn(async () => ({
+      appliedToEveryProvider: false,
+    })),
+    listOpenBackgroundWork: () => [],
     shutdown: vi.fn(async () => undefined),
     setActiveTurn: (threadId, turnId) => {
       hostedThreadIds.add(threadId);
@@ -245,13 +223,16 @@ function createTurnSubmitCommand(
       bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
       workspaceContext: {
         workspacePath: WORKSPACE_PATH,
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_1",
       providerId: "codex",
       providerThreadId: "provider-thread-1",
+      providerThreadPrompted: true,
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
+      contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
     },
@@ -266,7 +247,10 @@ function createProviderCliInstallEventStream(
   return new ReadableStream({
     start(controller) {
       for (const event of events) {
-        controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+        const line = encoder.encode(`${JSON.stringify(event)}\r\n`);
+        controller.enqueue(line.subarray(0, 3));
+        controller.enqueue(line.subarray(3, -1));
+        controller.enqueue(line.subarray(-1));
       }
       controller.close();
     },
@@ -317,6 +301,48 @@ function supportedCodexInstallationStatus(): ProviderCliStatus {
   };
 }
 
+function createInstallationGatedThreadStart(
+  threadId: string,
+  environmentId = "env-1",
+): CommandOf<"thread.start"> {
+  return {
+    bridgeLaunch: {
+      ...DISPATCH_TEST_BRIDGE_LAUNCH,
+      capabilities: {
+        ...DISPATCH_TEST_BRIDGE_LAUNCH.capabilities,
+        providerInstallation: true,
+      },
+    },
+    type: "thread.start",
+    environmentId,
+    threadId,
+    workspaceContext: {
+      workspacePath: WORKSPACE_PATH,
+    },
+    projectId: "proj_1",
+    providerId: "codex",
+    requestId: `creq_${threadId}`,
+    input: [{ type: "text", text: "hello", mentions: [] }],
+    options: {
+      model: "gpt-5",
+      serviceTier: "default",
+      reasoningLevel: "medium",
+      providerOptions: {},
+      permissionMode: "full",
+      permissionScope: "full",
+      approvalReviewer: null,
+      permissionEscalation: null,
+    },
+    instructions: "Be concise.",
+    additionalWorkspaceFolders: [],
+    dynamicTools: [],
+    mcpServers: [],
+    contributedEnv: [],
+    injectedSkillSources: [],
+    instructionMode: "append",
+  };
+}
+
 async function runSuccessfulClaudeCodeUpdateVerification(args: {
   before: ProviderCliStatus;
   after: ProviderCliStatus;
@@ -345,6 +371,7 @@ async function runSuccessfulClaudeCodeUpdateVerification(args: {
   const result = await dispatchOnlineRpcCommand(
     {
       type: "provider.installation.run",
+      contributedEnv: [],
       bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
       providerId: "claude-code",
       action: "update",
@@ -359,6 +386,8 @@ async function runSuccessfulClaudeCodeUpdateVerification(args: {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       providerInstallationStatus,
       providerInstallationRun: async () => ({
         available: true,
@@ -383,11 +412,51 @@ async function runSuccessfulClaudeCodeUpdateVerification(args: {
         createProviderCliInstallEventStream(events),
       threadStorageRootPath: "/tmp/bb-thread-storage",
     },
+    new AbortController().signal,
   );
   return { events, providerInstallationStatus, result };
 }
 
 describe("dispatchCommand", () => {
+  it("probes projectless commands in a stable empty directory and preserves selected workspaces", async () => {
+    const dataDir = await makeTempDir("bb-command-catalog-");
+    const workspace = path.join(dataDir, "workspace");
+    await fs.mkdir(workspace);
+    await fs.writeFile(path.join(workspace, "project-file"), "project");
+    const directories: string[] = [];
+    const options = makeDispatchOptions({
+      dataDir,
+      runtimeManager: new RuntimeManager({
+        createRuntime,
+        provisionWorkspace: async () => createWorkspace(),
+      }),
+      listCommands: async ({ cwd }) => {
+        directories.push(cwd);
+        const files = await fs.readdir(cwd);
+        return { commands: files.map((name) => ({ name, description: "" })) };
+      },
+    });
+    for (const cwd of [null, null, workspace]) {
+      const result = await dispatchOnlineRpcCommand(
+        {
+          type: "provider.list_commands",
+          contributedEnv: [],
+          providerId: "pi",
+          bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+          cwd,
+        },
+        options,
+        new AbortController().signal,
+      );
+      expect(result).toEqual({
+        commands:
+          cwd === null ? [] : [{ name: "project-file", description: "" }],
+      });
+    }
+    expect(directories[0]).toBe(directories[1]);
+    expect(directories[2]).toBe(workspace);
+  });
+
   it("steers an auto submit when the active turn appears after the server snapshot", async () => {
     const runtime = createRuntime();
     const manager = new RuntimeManager({
@@ -408,7 +477,11 @@ describe("dispatchCommand", () => {
     );
 
     const result = await dispatchCommand(
-      createTurnSubmitCommand({ mode: "auto", expectedTurnId: null }),
+      createTurnSubmitCommand({
+        mode: "auto",
+        expectedTurnId: null,
+        interrupt: true,
+      }),
       {
         dataDir: "/tmp/bb-data",
         logger: silentLogger,
@@ -416,12 +489,13 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
     );
 
-    expect(result).toEqual({ appliedAs: "steer" });
+    expect(result).toEqual({ trace: { spans: [] } });
     expect(runtime.waitForActiveTurn).toHaveBeenCalledWith("thread-1", {
       timeoutMs: 5_000,
     });
@@ -451,6 +525,7 @@ describe("dispatchCommand", () => {
       createTurnSubmitCommand({
         mode: "auto",
         expectedTurnId: "turn-old",
+        interrupt: true,
       }),
       {
         dataDir: "/tmp/bb-data",
@@ -459,12 +534,13 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
     );
 
-    expect(result).toEqual({ appliedAs: "steer" });
+    expect(result).toEqual({ trace: { spans: [] } });
     expect(runtime.steerTurn).toHaveBeenCalledWith(
       expect.objectContaining({ expectedTurnId: "turn-new" }),
     );
@@ -484,7 +560,11 @@ describe("dispatchCommand", () => {
     runtime.setIdle("thread-1");
 
     const result = await dispatchCommand(
-      createTurnSubmitCommand({ mode: "auto", expectedTurnId: null }),
+      createTurnSubmitCommand({
+        mode: "auto",
+        expectedTurnId: null,
+        interrupt: true,
+      }),
       {
         dataDir: "/tmp/bb-data",
         logger: silentLogger,
@@ -492,12 +572,13 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
     );
 
-    expect(result).toEqual({ appliedAs: "new-turn" });
+    expect(result).toEqual({ trace: { spans: [] } });
     expect(runtime.waitForActiveTurn).not.toHaveBeenCalled();
     expect(runtime.runTurn).toHaveBeenCalledOnce();
   });
@@ -518,7 +599,11 @@ describe("dispatchCommand", () => {
 
     await expect(
       dispatchCommand(
-        createTurnSubmitCommand({ mode: "auto", expectedTurnId: null }),
+        createTurnSubmitCommand({
+          mode: "auto",
+          expectedTurnId: null,
+          interrupt: true,
+        }),
         {
           dataDir: "/tmp/bb-data",
           logger: silentLogger,
@@ -526,6 +611,7 @@ describe("dispatchCommand", () => {
           fetchProjectAttachment: async () => {
             throw new Error("Unexpected project attachment fetch");
           },
+          ...unexpectedProviderMaintenance,
           runtimeManager: manager,
           threadStorageRootPath: "/tmp/bb-thread-storage",
         },
@@ -553,6 +639,7 @@ describe("dispatchCommand", () => {
     const flush = vi.fn(async () => flushDeferred.promise);
     const command: CommandOf<"thread.stop"> = {
       type: "thread.stop",
+      aimedAt: null,
       intent: "interrupt",
       environmentId: "env-1",
       threadId: "thread-1",
@@ -568,6 +655,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     }).then((result) => {
@@ -617,6 +706,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
@@ -654,6 +745,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
@@ -691,6 +784,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
@@ -728,13 +823,16 @@ describe("dispatchCommand", () => {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: WORKSPACE_PATH,
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj-1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
       },
@@ -747,6 +845,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
@@ -774,8 +874,7 @@ describe("dispatchCommand", () => {
       .mockReturnValueOnce(newRuntime);
     const manager = new RuntimeManager({
       createRuntime: createRuntimeSpy,
-      provisionWorkspace: async (args) =>
-        createWorkspace("path" in args ? args.path : args.targetPath),
+      provisionWorkspace: async (args) => createWorkspace(args.path),
     });
     await manager.ensureEnvironment({
       environmentId: "env-old",
@@ -804,13 +903,16 @@ describe("dispatchCommand", () => {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: "/tmp/bb-command-dispatch-new",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
       },
@@ -827,11 +929,13 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
 
-    expect(result).toEqual({ appliedAs: "new-turn" });
+    expect(result).toEqual({ trace: { spans: [] } });
     expect(oldRuntime.stopThread).toHaveBeenCalledWith({
       threadId: "thread-1",
     });
@@ -847,6 +951,7 @@ describe("dispatchCommand", () => {
         threadId: "thread-1",
       }),
     );
+    expect(newRuntime.runTurn).toHaveBeenCalledOnce();
     expect(
       (oldRuntime.stopThread as unknown as Mock).mock.invocationCallOrder[0],
     ).toBeLessThan(
@@ -869,10 +974,9 @@ describe("dispatchCommand", () => {
       providerCheckpointId: "pi-entry-at-stop",
     });
 
-    // The thread already points at its new environment, which the daemon has
-    // never loaded. The stop must still reach the turn in the old runtime.
     const command: CommandOf<"thread.stop"> = {
       type: "thread.stop",
+      aimedAt: null,
       intent: "interrupt",
       environmentId: "env-new",
       threadId: "thread-1",
@@ -886,6 +990,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
@@ -916,15 +1022,16 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     };
 
-    // The server already settled this thread as idle. Waiting for an active
-    // turn would burn the full stop timeout on every runtime released.
     await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "release",
         environmentId: "env-release",
         threadId: "thread-1",
@@ -934,12 +1041,11 @@ describe("dispatchCommand", () => {
     expect(runtime.waitForActiveTurn).not.toHaveBeenCalled();
     expect(runtime.stopThread).toHaveBeenCalledWith({ threadId: "thread-1" });
 
-    // An interrupt keeps the wait: the stop can race a start whose
-    // turn/started event the runtime has not observed yet.
     runtime.setIdle("thread-1");
     await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "interrupt",
         environmentId: "env-release",
         threadId: "thread-1",
@@ -951,7 +1057,7 @@ describe("dispatchCommand", () => {
     });
   });
 
-  it("skips a release when a turn started after the server read the thread", async () => {
+  it("reports a retained turn instead of releasing a turn that started after the server read the thread", async () => {
     const runtime = createRuntime();
     const manager = new RuntimeManager({
       createRuntime: () => runtime,
@@ -961,34 +1067,52 @@ describe("dispatchCommand", () => {
       environmentId: "env-release-race",
       workspacePath: "/tmp/bb-release-race",
     });
-    // The server chose a release from an idle read. A send won the race and
-    // started a turn before this command reached the daemon.
     runtime.setActiveTurn("thread-1", "turn-new");
+    const options = {
+      dataDir: "/tmp/bb-data",
+      logger: silentLogger,
+      eventSink: { emit: vi.fn(), flush: vi.fn(async () => undefined) },
+      fetchProjectAttachment: async () => {
+        throw new Error("Unexpected project attachment fetch");
+      },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
+      runtimeManager: manager,
+      threadStorageRootPath: "/tmp/bb-thread-storage",
+    };
 
     const result = await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "release",
         environmentId: "env-release-race",
         threadId: "thread-1",
       },
-      {
-        dataDir: "/tmp/bb-data",
-        logger: silentLogger,
-        eventSink: { emit: vi.fn(), flush: vi.fn(async () => undefined) },
-        fetchProjectAttachment: async () => {
-          throw new Error("Unexpected project attachment fetch");
-        },
-        runtimeManager: manager,
-        threadStorageRootPath: "/tmp/bb-thread-storage",
-      },
+      options,
     );
 
-    // Stopping here would end accepted work and leave the server holding an
-    // active thread with no runtime.
     expect(runtime.stopThread).not.toHaveBeenCalled();
     expect(runtime.getActiveTurnId("thread-1")).toBe("turn-new");
-    expect(result).toEqual({ providerCheckpointId: null });
+    expect(result).toEqual({
+      providerCheckpointId: null,
+      activeTurnRetained: true,
+    });
+
+    const interrupted = await dispatchCommand(
+      {
+        type: "thread.stop",
+        aimedAt: null,
+        intent: "interrupt",
+        environmentId: "env-release-race",
+        threadId: "thread-1",
+      },
+      options,
+    );
+
+    expect(runtime.stopThread).toHaveBeenCalledWith({ threadId: "thread-1" });
+    expect(runtime.getActiveTurnId("thread-1")).toBeNull();
+    expect(interrupted).toEqual({ providerCheckpointId: null });
   });
 
   it("treats thread.stop as successful when no runtime holds the thread", async () => {
@@ -998,6 +1122,7 @@ describe("dispatchCommand", () => {
     });
     const command: CommandOf<"thread.stop"> = {
       type: "thread.stop",
+      aimedAt: null,
       intent: "interrupt",
       environmentId: "env-missing-runtime",
       threadId: "thread-1",
@@ -1011,6 +1136,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       }),
@@ -1043,6 +1170,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
@@ -1079,6 +1208,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
@@ -1096,8 +1227,7 @@ describe("dispatchCommand", () => {
       .mockReturnValueOnce(newRuntime);
     const manager = new RuntimeManager({
       createRuntime: createRuntimeSpy,
-      provisionWorkspace: async (args) =>
-        createWorkspace("path" in args ? args.path : args.targetPath),
+      provisionWorkspace: async (args) => createWorkspace(args.path),
     });
     await manager.ensureEnvironment({
       environmentId: "env-old",
@@ -1107,8 +1237,6 @@ describe("dispatchCommand", () => {
       environmentId: "env-new",
       workspacePath: "/tmp/bb-rename-new",
     });
-    // The switch moves the thread mid-turn, so the old runtime still runs it
-    // while the thread already points at the new environment.
     oldRuntime.setActiveTurn("thread-1", "turn-old");
 
     const command: CommandOf<"thread.rename"> = {
@@ -1125,6 +1253,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
@@ -1147,8 +1277,7 @@ describe("dispatchCommand", () => {
       .mockReturnValueOnce(newRuntime);
     const manager = new RuntimeManager({
       createRuntime: createRuntimeSpy,
-      provisionWorkspace: async (args) =>
-        createWorkspace("path" in args ? args.path : args.targetPath),
+      provisionWorkspace: async (args) => createWorkspace(args.path),
     });
     await manager.ensureEnvironment({
       environmentId: "env-old",
@@ -1175,13 +1304,16 @@ describe("dispatchCommand", () => {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: "/tmp/bb-goal-new",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
       },
@@ -1195,6 +1327,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       }),
@@ -1226,6 +1360,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
@@ -1245,7 +1381,7 @@ describe("dispatchCommand", () => {
         ...DISPATCH_TEST_BRIDGE_LAUNCH,
         capabilities: {
           ...DISPATCH_TEST_BRIDGE_LAUNCH.capabilities,
-          experimental_providerInstallation: true,
+          providerInstallation: true,
         },
       },
       type: "thread.start",
@@ -1253,7 +1389,6 @@ describe("dispatchCommand", () => {
       threadId: "thread-1",
       workspaceContext: {
         workspacePath: WORKSPACE_PATH,
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_1",
       providerId: "example-agent",
@@ -1270,7 +1405,10 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
+      contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
     };
@@ -1306,6 +1444,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         providerInstallationStatus: async () => unsupportedCodexStatus,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
@@ -1330,7 +1470,6 @@ describe("dispatchCommand", () => {
       threadId: "thread-1",
       workspaceContext: {
         workspacePath: WORKSPACE_PATH,
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_1",
       providerId: "codex",
@@ -1347,7 +1486,10 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
+      contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
     };
@@ -1365,6 +1507,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       providerInstallationStatus,
       runtimeManager: manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
@@ -1386,7 +1530,7 @@ describe("dispatchCommand", () => {
         ...DISPATCH_TEST_BRIDGE_LAUNCH,
         capabilities: {
           ...DISPATCH_TEST_BRIDGE_LAUNCH.capabilities,
-          experimental_providerInstallation: true,
+          providerInstallation: true,
         },
       },
       type: "thread.rewind.prepare",
@@ -1394,7 +1538,6 @@ describe("dispatchCommand", () => {
       threadId: "thread-1",
       workspaceContext: {
         workspacePath: WORKSPACE_PATH,
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_1",
       providerId: "codex",
@@ -1412,7 +1555,10 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
+      contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
     };
@@ -1444,13 +1590,18 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         providerInstallationStatus,
         runtimeManager: manager,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       }),
     ).resolves.toEqual({ providerThreadId: "provider-thread-rewind-1" });
     expect(providerInstallationStatus).toHaveBeenCalledWith(
-      expect.objectContaining({ requirement: "thread_rewind" }),
+      expect.objectContaining({
+        requirement: "thread_rewind",
+        checkUpdates: false,
+      }),
     );
     expect(runtime.prepareThreadRewind).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1460,6 +1611,7 @@ describe("dispatchCommand", () => {
         threadId: "thread-1",
       }),
     );
+    await manager.invalidateProviderMaintenanceRuntime();
     await expect(
       dispatchCommand(
         { ...command, leaseId: "lease-old-codex" },
@@ -1473,6 +1625,8 @@ describe("dispatchCommand", () => {
           fetchProjectAttachment: async () => {
             throw new Error("Unexpected project attachment fetch");
           },
+          fetchPluginHostArtifact: fetchDispatchTestArtifact,
+          ...unexpectedProviderMaintenance,
           providerInstallationStatus: async () => ({
             ...supportedCodexStatus,
             currentVersion: "0.140.0",
@@ -1505,6 +1659,8 @@ describe("dispatchCommand", () => {
           fetchProjectAttachment: async () => {
             throw new Error("Unexpected project attachment fetch");
           },
+          fetchPluginHostArtifact: fetchDispatchTestArtifact,
+          ...unexpectedProviderMaintenance,
           runtimeManager: manager,
           threadStorageRootPath: "/tmp/bb-thread-storage",
         },
@@ -1513,6 +1669,319 @@ describe("dispatchCommand", () => {
     expect(runtime.discardThreadRewind).toHaveBeenCalledWith({
       leaseId: "lease-1",
     });
+  });
+
+  it("reuses a supported installation probe across thread tokens but not executable overrides", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+    });
+    const providerInstallationStatus = vi.fn(async () =>
+      supportedCodexInstallationStatus(),
+    );
+    const options = makeDispatchOptions({
+      runtimeManager: manager,
+      providerInstallationStatus,
+    });
+
+    const start = (threadId: string, executable: string) => {
+      const command = createInstallationGatedThreadStart(threadId);
+      command.contributedEnv = [
+        {
+          name: "BB_CODEX_BRIDGE_APP_SERVER_COMMAND",
+          value: executable,
+          source: { plugin: "managed-codex" },
+          reason: "plugin ships Codex",
+          recordValue: false,
+        },
+        {
+          name: "BB_THREAD_TOKEN",
+          value: `token-${threadId}`,
+          source: { core: "thread-token" },
+          reason: "thread identity",
+          recordValue: false,
+        },
+      ];
+      return command;
+    };
+    const first = start("thread-1", "/bin/codex");
+    const second = start("thread-2", "/bin/codex");
+    for (const command of [first, second]) {
+      await expect(dispatchCommand(command, options)).resolves.toEqual({
+        providerThreadId: "provider-thread-1",
+      });
+      expect(runtime.startThread).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          threadId: command.threadId,
+          contributedEnv: [
+            command.contributedEnv[0],
+            expect.objectContaining({ value: `token-${command.threadId}` }),
+          ],
+        }),
+      );
+    }
+
+    expect(runtime.startThread).toHaveBeenCalledTimes(2);
+    expect(providerInstallationStatus).toHaveBeenCalledOnce();
+    expect(providerInstallationStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        checkUpdates: false,
+        contributedEnv: [first.contributedEnv[0]],
+      }),
+    );
+
+    const third = start("thread-3", "/bin/codex-nightly");
+    await dispatchCommand(third, options);
+    expect(providerInstallationStatus).toHaveBeenCalledTimes(2);
+    expect(providerInstallationStatus).toHaveBeenLastCalledWith(
+      expect.objectContaining({ contributedEnv: [third.contributedEnv[0]] }),
+    );
+  });
+
+  it("retries concurrent thread starts when a shell env refresh interrupts their shared probe", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+      shellEnv: { PATH: "/old/bin" },
+    });
+    const staleProbe = createDeferredPromise<ProviderCliStatus>();
+    const providerInstallationStatus = vi
+      .fn<() => Promise<ProviderCliStatus>>()
+      .mockReturnValueOnce(staleProbe.promise)
+      .mockResolvedValueOnce(supportedCodexInstallationStatus());
+    const options = makeDispatchOptions({
+      runtimeManager: manager,
+      providerInstallationStatus,
+    });
+
+    const starts = Promise.all([
+      dispatchCommand(createInstallationGatedThreadStart("thread-1"), options),
+      dispatchCommand(createInstallationGatedThreadStart("thread-2"), options),
+    ]);
+    await vi.waitFor(() =>
+      expect(providerInstallationStatus).toHaveBeenCalledOnce(),
+    );
+
+    await manager.replaceBaseShellEnv({ PATH: "/new/bin" });
+    staleProbe.reject(new Error("Runtime shutting down"));
+
+    await expect(starts).resolves.toEqual([
+      { providerThreadId: "provider-thread-1" },
+      { providerThreadId: "provider-thread-1" },
+    ]);
+    expect(providerInstallationStatus).toHaveBeenCalledTimes(2);
+    expect(runtime.startThread).toHaveBeenCalledTimes(2);
+  });
+
+  it("keys the rewind requirement separately from thread start", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+    });
+    const providerInstallationStatus = vi.fn(async () =>
+      supportedCodexInstallationStatus(),
+    );
+    const options = makeDispatchOptions({
+      runtimeManager: manager,
+      providerInstallationStatus,
+    });
+    const start = createInstallationGatedThreadStart("thread-1");
+    const rewind: CommandOf<"thread.rewind.prepare"> = {
+      bridgeLaunch: start.bridgeLaunch,
+      type: "thread.rewind.prepare",
+      environmentId: start.environmentId,
+      threadId: start.threadId,
+      workspaceContext: start.workspaceContext,
+      projectId: start.projectId,
+      providerId: start.providerId,
+      leaseId: "lease-1",
+      sourceProviderThreadId: "provider-source-1",
+      retainThroughProviderCheckpoint: "turn-before-edit",
+      options: start.options,
+      instructions: start.instructions,
+      additionalWorkspaceFolders: [],
+      dynamicTools: start.dynamicTools,
+      mcpServers: start.mcpServers,
+      contributedEnv: [],
+      injectedSkillSources: start.injectedSkillSources,
+      instructionMode: start.instructionMode,
+    };
+
+    await dispatchCommand(start, options);
+    await expect(dispatchCommand(rewind, options)).resolves.toEqual({
+      providerThreadId: "provider-thread-rewind-1",
+    });
+
+    expect(providerInstallationStatus).toHaveBeenCalledTimes(2);
+    expect(providerInstallationStatus).toHaveBeenLastCalledWith(
+      expect.objectContaining({ requirement: "thread_rewind" }),
+    );
+  });
+
+  it("re-probes and launches with the new PATH when the shell env refresh finds a change", async () => {
+    const oldPath = "/usr/bin:/bin";
+    const newPath = "/home/u/.local/bin:/usr/bin:/bin";
+    const runtime = createRuntime();
+    const createdRuntimeShellPaths: (string | undefined)[] = [];
+    const manager = new RuntimeManager({
+      createRuntime: (runtimeOptions) => {
+        createdRuntimeShellPaths.push(runtimeOptions.shellEnv?.PATH);
+        return runtime;
+      },
+      provisionWorkspace: async () => createWorkspace(),
+      shellEnv: { PATH: oldPath },
+    });
+    let loginShellPath = oldPath;
+    const refreshShellEnv = vi.fn(async () => {
+      await manager.replaceBaseShellEnv({ PATH: loginShellPath });
+    });
+    const providerInstallationStatus = vi.fn(async () =>
+      supportedCodexInstallationStatus(),
+    );
+    const options = makeDispatchOptions({
+      runtimeManager: manager,
+      providerInstallationStatus,
+      refreshShellEnv,
+    });
+
+    await dispatchCommand(
+      createInstallationGatedThreadStart("thread-1"),
+      options,
+    );
+    await dispatchCommand(
+      createInstallationGatedThreadStart("thread-2"),
+      options,
+    );
+    expect(providerInstallationStatus).toHaveBeenCalledOnce();
+
+    loginShellPath = newPath;
+    await dispatchCommand(
+      createInstallationGatedThreadStart("thread-3", "env-2"),
+      options,
+    );
+
+    expect(providerInstallationStatus).toHaveBeenCalledTimes(2);
+    expect(manager.getShellEnv().PATH).toBe(newPath);
+    expect(createdRuntimeShellPaths).toEqual([oldPath, newPath]);
+    expect(refreshShellEnv).toHaveBeenCalledTimes(3);
+  });
+
+  it("remembers the first probe after a shell env change", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+      shellEnv: { PATH: "/old/bin" },
+    });
+    const refreshShellEnv = async () => {
+      await manager.replaceBaseShellEnv({ PATH: "/new/bin" });
+    };
+    const providerInstallationStatus = vi.fn(async () => {
+      await refreshShellEnv();
+      return supportedCodexInstallationStatus();
+    });
+    const options = makeDispatchOptions({
+      runtimeManager: manager,
+      providerInstallationStatus,
+      refreshShellEnv,
+    });
+
+    await dispatchCommand(
+      createInstallationGatedThreadStart("thread-1"),
+      options,
+    );
+    await dispatchCommand(
+      createInstallationGatedThreadStart("thread-2"),
+      options,
+    );
+
+    expect(manager.getShellEnv().PATH).toBe("/new/bin");
+    expect(providerInstallationStatus).toHaveBeenCalledOnce();
+  });
+
+  it("does not remember a not-installed provider that enforces a minimum version", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+    });
+    const providerInstallationStatus = vi
+      .fn<() => Promise<ProviderCliStatus>>()
+      .mockResolvedValueOnce({
+        ...supportedCodexInstallationStatus(),
+        installed: false,
+        executablePath: null,
+        currentVersion: null,
+        npmGlobalPackageVersion: null,
+        installAction: {
+          kind: "install",
+          label: "Install",
+          command: "npm i -g @openai/codex",
+        },
+      })
+      .mockResolvedValueOnce({
+        ...supportedCodexInstallationStatus(),
+        currentVersion: "0.135.0",
+        npmGlobalPackageVersion: "0.135.0",
+        versionUnsupported: true,
+      });
+    const options = makeDispatchOptions({
+      runtimeManager: manager,
+      providerInstallationStatus,
+    });
+
+    await expect(
+      dispatchCommand(createInstallationGatedThreadStart("thread-1"), options),
+    ).resolves.toEqual({ providerThreadId: "provider-thread-1" });
+    await expect(
+      dispatchCommand(createInstallationGatedThreadStart("thread-2"), options),
+    ).rejects.toMatchObject({ code: "provider_cli_unsupported_version" });
+
+    expect(providerInstallationStatus).toHaveBeenCalledTimes(2);
+    expect(runtime.startThread).toHaveBeenCalledOnce();
+  });
+
+  it("expires the remembered probe after the gate TTL", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    try {
+      const runtime = createRuntime();
+      const manager = new RuntimeManager({
+        createRuntime: () => runtime,
+        provisionWorkspace: async () => createWorkspace(),
+      });
+      const providerInstallationStatus = vi.fn(async () =>
+        supportedCodexInstallationStatus(),
+      );
+      const options = makeDispatchOptions({
+        runtimeManager: manager,
+        providerInstallationStatus,
+      });
+
+      await dispatchCommand(
+        createInstallationGatedThreadStart("thread-1"),
+        options,
+      );
+      now.mockReturnValue(PROVIDER_INSTALLATION_GATE_TTL_MS - 1);
+      await dispatchCommand(
+        createInstallationGatedThreadStart("thread-2"),
+        options,
+      );
+      expect(providerInstallationStatus).toHaveBeenCalledOnce();
+
+      now.mockReturnValue(PROVIDER_INSTALLATION_GATE_TTL_MS);
+      await dispatchCommand(
+        createInstallationGatedThreadStart("thread-3"),
+        options,
+      );
+      await vi.waitFor(() => {
+        expect(providerInstallationStatus).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("invalidates the provider maintenance runtime after a verified provider update", async () => {
@@ -1548,48 +2017,55 @@ describe("dispatchCommand", () => {
     );
     const command: CommandOf<"provider.installation.run"> = {
       type: "provider.installation.run",
+      contributedEnv: [],
       bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
       providerId: "codex",
       action: "update",
     };
 
-    const result = await dispatchOnlineRpcCommand(command, {
-      dataDir,
-      logger: silentLogger,
-      eventSink: {
-        emit: vi.fn(),
-        flush: vi.fn(async () => undefined),
-      },
-      fetchProjectAttachment: async () => {
-        throw new Error("Unexpected project attachment fetch");
-      },
-      runtimeManager: manager,
-      providerInstallationRun: async () => ({
-        available: true,
-        command: {
-          command: "codex",
-          args: ["update"],
-          displayCommand: "codex update",
+    const result = await dispatchOnlineRpcCommand(
+      command,
+      {
+        dataDir,
+        logger: silentLogger,
+        eventSink: {
+          emit: vi.fn(),
+          flush: vi.fn(async () => undefined),
         },
-        verification: { kind: "version_changed", previousVersion: "0.1.0" },
-      }),
-      providerInstallationStatus: async () => ({
-        executableName: "codex",
-        executablePath: "/usr/local/bin/codex",
-        installed: true,
-        installSource: "external",
-        currentVersion: "0.2.0",
-        latestVersion: "0.2.0",
-        minimumSupportedVersion: null,
-        npmPackageName: null,
-        npmGlobalPackageVersion: null,
-        installAction: null,
-        needsUpdate: false,
-        versionUnsupported: false,
-      }),
-      streamProviderInstallation,
-      threadStorageRootPath: "/tmp/bb-thread-storage",
-    });
+        fetchProjectAttachment: async () => {
+          throw new Error("Unexpected project attachment fetch");
+        },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
+        runtimeManager: manager,
+        providerInstallationRun: async () => ({
+          available: true,
+          command: {
+            command: "codex",
+            args: ["update"],
+            displayCommand: "codex update",
+          },
+          verification: { kind: "version_changed", previousVersion: "0.1.0" },
+        }),
+        providerInstallationStatus: async () => ({
+          executableName: "codex",
+          executablePath: "/usr/local/bin/codex",
+          installed: true,
+          installSource: "external",
+          currentVersion: "0.2.0",
+          latestVersion: "0.2.0",
+          minimumSupportedVersion: null,
+          npmPackageName: null,
+          npmGlobalPackageVersion: null,
+          installAction: null,
+          needsUpdate: false,
+          versionUnsupported: false,
+        }),
+        streamProviderInstallation,
+        threadStorageRootPath: "/tmp/bb-thread-storage",
+      },
+      new AbortController().signal,
+    );
 
     expect(result).toEqual({ events });
     expect(streamProviderInstallation).toHaveBeenCalledWith(
@@ -1646,6 +2122,7 @@ describe("dispatchCommand", () => {
       const result = await dispatchOnlineRpcCommand(
         {
           type: "provider.installation.run",
+          contributedEnv: [],
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           providerId: testCase.provider,
           action: testCase.action,
@@ -1660,6 +2137,8 @@ describe("dispatchCommand", () => {
           fetchProjectAttachment: async () => {
             throw new Error("Unexpected project attachment fetch");
           },
+          fetchPluginHostArtifact: fetchDispatchTestArtifact,
+          ...unexpectedProviderMaintenance,
           providerInstallationRun: async () => ({
             available: true,
             command: {
@@ -1676,6 +2155,7 @@ describe("dispatchCommand", () => {
           streamProviderInstallation,
           threadStorageRootPath: "/tmp/bb-thread-storage",
         },
+        new AbortController().signal,
       );
 
       expect(result).toEqual({ events: testCase.events });
@@ -1705,6 +2185,7 @@ describe("dispatchCommand", () => {
     const result = await dispatchOnlineRpcCommand(
       {
         type: "provider.installation.run",
+        contributedEnv: [],
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         providerId: "claude-code",
         action: "update",
@@ -1719,6 +2200,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         providerInstallationStatus,
         providerInstallationRun: async () => ({
           available: true,
@@ -1753,6 +2236,7 @@ describe("dispatchCommand", () => {
           ]),
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
+      new AbortController().signal,
     );
 
     expect(providerInstallationStatus).toHaveBeenCalledOnce();
@@ -1789,6 +2273,7 @@ describe("dispatchCommand", () => {
     const result = await dispatchOnlineRpcCommand(
       {
         type: "provider.installation.run",
+        contributedEnv: [],
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         providerId: "claude-code",
         action: "update",
@@ -1803,6 +2288,8 @@ describe("dispatchCommand", () => {
         fetchProjectAttachment: async () => {
           throw new Error("Unexpected project attachment fetch");
         },
+        fetchPluginHostArtifact: fetchDispatchTestArtifact,
+        ...unexpectedProviderMaintenance,
         providerInstallationStatus,
         providerInstallationRun: async () => ({
           available: false,
@@ -1812,6 +2299,7 @@ describe("dispatchCommand", () => {
         streamProviderInstallation,
         threadStorageRootPath: "/tmp/bb-thread-storage",
       },
+      new AbortController().signal,
     );
 
     expect(providerInstallationStatus).not.toHaveBeenCalled();
@@ -1872,12 +2360,7 @@ describe("dispatchCommand", () => {
     ]);
   });
 
-  // Regression: a thread.start whose freshly staged skill catalog differed
-  // from the busy runtime's catalog used to fail the command (and brick the
-  // thread) instead of reusing the runtime. This drives the real plumbing —
-  // the handler's targetThreadId carried through workspace resolution into
-  // RuntimeManager.ensureEnvironment.
-  it("reuses a busy runtime when thread.start carries a changed skill catalog", async () => {
+  it("injects the current skill snapshot when spawning beside an active sibling", async () => {
     const fixture = await setupBusySkillCatalogEnvironment({
       activeThreadId: "sibling-thread",
     });
@@ -1888,7 +2371,6 @@ describe("dispatchCommand", () => {
       threadId: "thread-1",
       workspaceContext: {
         workspacePath: WORKSPACE_PATH,
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_1",
       providerId: "codex",
@@ -1905,7 +2387,10 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
+      contributedEnv: [],
       injectedSkillSources: [fixture.source],
       instructionMode: "append",
     };
@@ -1920,6 +2405,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       providerInstallationStatus: async () =>
         supportedCodexInstallationStatus(),
       runtimeManager: fixture.manager,
@@ -1928,18 +2415,32 @@ describe("dispatchCommand", () => {
 
     expect(result.providerThreadId).toBe("provider-thread-1");
     expect(fixture.runtime.startThread).toHaveBeenCalledTimes(1);
+    const currentCatalog = await stageInjectedSkillSources({
+      workspacePath: fixture.dataDir,
+      dataDir: fixture.dataDir,
+      injectedSkillSources: [fixture.source],
+    });
+    expect(currentCatalog.catalogHash).not.toBe(fixture.originalCatalogHash);
+    await expect(
+      fs.readFile(
+        path.join(
+          currentCatalog.skillRoots[0]!.path,
+          "release-notes",
+          "SKILL.md",
+        ),
+        "utf8",
+      ),
+    ).resolves.toContain("second-token");
+    expect(fixture.runtime.startThread).toHaveBeenCalledWith(
+      expect.objectContaining({ skillRoots: currentCatalog.skillRoots }),
+    );
     expect(fixture.createRuntimeSpy).toHaveBeenCalledTimes(1);
     expect(fixture.runtime.shutdown).not.toHaveBeenCalled();
-    // The stale catalog stays bound; the refresh is deferred until idle.
     expect(fixture.manager.get("env-1")?.skillCatalogHash).toBe(
       fixture.originalCatalogHash,
     );
   });
 
-  // Regression: the self-brick case — an agent installs a skill mid-turn, so
-  // the next turn.submit for its own (active) thread stages a different
-  // catalog hash. The command must reuse the busy runtime instead of failing
-  // and dropping the message.
   it("reuses a busy runtime when turn.submit carries a changed skill catalog", async () => {
     const fixture = await setupBusySkillCatalogEnvironment({
       activeThreadId: "thread-1",
@@ -1965,13 +2466,16 @@ describe("dispatchCommand", () => {
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: WORKSPACE_PATH,
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
+        contributedEnv: [],
         injectedSkillSources: [fixture.source],
         instructionMode: "append",
       },
@@ -1988,17 +2492,17 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       runtimeManager: fixture.manager,
       threadStorageRootPath: "/tmp/bb-thread-storage",
     });
 
-    expect(result).toEqual({ appliedAs: "new-turn" });
+    expect(result).toEqual({ trace: { spans: [] } });
     expect(fixture.runtime.runTurn).toHaveBeenCalledTimes(1);
-    // The runtime already hosts the thread, so no resume round-trip happens.
     expect(fixture.runtime.resumeThread).not.toHaveBeenCalled();
     expect(fixture.createRuntimeSpy).toHaveBeenCalledTimes(1);
     expect(fixture.runtime.shutdown).not.toHaveBeenCalled();
-    // The stale catalog stays bound; the refresh is deferred until idle.
     expect(fixture.manager.get("env-1")?.skillCatalogHash).toBe(
       fixture.originalCatalogHash,
     );
@@ -2019,6 +2523,8 @@ describe("dispatchCommand", () => {
       fetchProjectAttachment: async () => {
         throw new Error("Unexpected project attachment fetch");
       },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
       providerHealth,
       providerUsage,
       runtimeManager: manager,
@@ -2032,8 +2538,18 @@ describe("dispatchCommand", () => {
           providerId: "pi",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           cwd: "/tmp/workspace",
+          contributedEnv: [
+            {
+              name: "BB_PI_BRIDGE_COMMAND",
+              value: "/opt/pi/bin/pi",
+              source: { plugin: "managed-pi" },
+              reason: "plugin ships Pi",
+              recordValue: false,
+            },
+          ],
         },
         options,
+        new AbortController().signal,
       ),
     ).resolves.toEqual({ supported: false });
     await expect(
@@ -2044,17 +2560,27 @@ describe("dispatchCommand", () => {
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         },
         options,
+        new AbortController().signal,
       ),
     ).resolves.toEqual({ supported: false });
 
     expect(providerHealth).toHaveBeenCalledWith({
       providerId: "pi",
       cwd: "/tmp/workspace",
-      bridgeLaunch: DISPATCH_TEST_RUNTIME_BRIDGE_LAUNCH,
+      bridgeLaunch: dispatchTestRuntimeBridgeLaunch(options.dataDir),
+      contributedEnv: [
+        {
+          name: "BB_PI_BRIDGE_COMMAND",
+          value: "/opt/pi/bin/pi",
+          source: { plugin: "managed-pi" },
+          reason: "plugin ships Pi",
+          recordValue: false,
+        },
+      ],
     });
     expect(providerUsage).toHaveBeenCalledWith({
       providerId: "pi",
-      bridgeLaunch: DISPATCH_TEST_RUNTIME_BRIDGE_LAUNCH,
+      bridgeLaunch: dispatchTestRuntimeBridgeLaunch(options.dataDir),
     });
   });
 });

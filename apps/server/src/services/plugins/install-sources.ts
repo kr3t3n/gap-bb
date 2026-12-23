@@ -14,69 +14,61 @@ import {
   stat,
 } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { CORE_PLUGIN_DIRECTORIES } from "@bb/domain";
+import { mapFilesConcurrently } from "@bb/file-transfer";
 import semver from "semver";
 import {
+  hostToolchain,
+  killPortableProcess,
+  killProcessGroup,
   omitNpmScriptPolicyEnv,
   spawnPortableOutputProcess,
+  supportsProcessGroups,
 } from "@bb/process-utils";
+import {
+  installCancellationSignal,
+  PluginInstallCancelledError,
+} from "./install-cancellation.js";
+import { sliceUtf16Tail } from "@bb/text-utils";
 
-/**
- * What a `git:` spec asks for.
- *
- * - "ref" is one branch, tag, or commit, classified later with ls-remote.
- * - "range" is a semver range resolved over `[tagPrefix]vX.Y.Z` tags.
- * - "ref-or-range" is the implicit form: the spec reads as a semver range,
- *   but a repository is free to name a branch `1.x`. Classification decides,
- *   and a spec that is both is refused rather than guessed. See
- *   {@link isGitSemverRangeSpec}.
- */
 type ParsedGitSelector =
   | { kind: "ref"; ref: string }
   | { kind: "range"; range: string; tagPrefix: string }
   | { kind: "ref-or-range"; ref: string; range: string };
 
-/**
- * Parsed `bb plugin install` source spec (design §6). The original spec is
- * retained for display/diagnostics; normalized persistence is authoritative.
- */
 type ParsedPluginSource =
   | { kind: "path"; path: string }
   | { kind: "builtin"; name: string }
   | {
       kind: "git";
-      /** Clone URL (https, or an on-disk repo path). */
       url: string;
-      /** The spec as written after "@"; "HEAD" when it was omitted. */
       spec: string;
       selector: ParsedGitSelector;
-      /** Cache namespace relative to plugins/cache/git: "<host>/<path>". */
       cachePath: string;
     }
   | {
       kind: "npm";
       name: string;
-      /** Empty for an omitted spec (`npm:pkg`). */
       spec: string;
       specKind: "default" | "exact" | "tag" | "range";
     };
 
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 export const DEFAULT_GIT_REF = "HEAD";
-/** Forces the rest of a git spec to read as a semver range: `semver:^1.2.0`. */
 const GIT_RANGE_SPEC_PREFIX = "semver:";
-/** Forces the rest of a git spec to read as a literal ref: `ref:1.x`. */
 const GIT_REF_SPEC_PREFIX = "ref:";
-/** `v1`, `1.2`, and `v1.2.3` are ordinary tag names, not ranges. */
 const BARE_VERSION_SPEC_PATTERN = /^v?\d+(?:\.\d+)*$/u;
 const GIT_TAG_PREFIX_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u;
 const MAX_GIT_TAG_PREFIX_LENGTH = 128;
-// Loose npm package-name shape; enough to keep names safe as path segments.
 const NPM_NAME_PATTERN = /^(@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 const BUILTIN_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 export function isCommitSha(ref: string): boolean {
   return COMMIT_SHA_PATTERN.test(ref);
 }
+
+const WINDOWS_DRIVE_PATH_PATTERN = /^([A-Za-z]):[\\/]+/u;
+const WINDOWS_LOCAL_CACHE_DIGEST_LENGTH = 12;
 
 function assertSafeSegments(value: string, label: string): void {
   const segments = value.split("/");
@@ -89,13 +81,6 @@ function assertSafeSegments(value: string, label: string): void {
   }
 }
 
-/**
- * Whether a git spec reads as a semver range rather than as a ref name.
- *
- * A bare version token is excluded: `v1`, `v1.2`, and `v1.2.3` all parse as
- * semver ranges, but they are how repositories actually name tags, so they
- * keep resolving as the literal tag. Write `semver:v1` to range over them.
- */
 function isGitSemverRangeSpec(spec: string): boolean {
   return (
     semver.validRange(spec) !== null &&
@@ -104,11 +89,6 @@ function isGitSemverRangeSpec(spec: string): boolean {
   );
 }
 
-/**
- * Validate a monorepo tag prefix such as `thread-hover-cards/`, which
- * versions one plugin of a repository with `thread-hover-cards/vX.Y.Z` tags.
- * An empty prefix means repository-wide `vX.Y.Z` tags.
- */
 export function normalizeGitTagPrefix(value: string): string {
   if (value.length === 0) return value;
   if (
@@ -126,11 +106,6 @@ export function normalizeGitTagPrefix(value: string): string {
   return value;
 }
 
-/**
- * The canonical install spec for a semver range over tags. The explicit
- * `semver:` form never collides with a ref of the same name, so generated
- * specs (marketplace entries, `--tag-prefix`) always use it.
- */
 export function gitRangeSourceSpec(args: {
   url: string;
   range: string;
@@ -143,16 +118,10 @@ export function gitRangeSourceSpec(args: {
   return `git:${args.url}@${GIT_RANGE_SPEC_PREFIX}${prefix}${args.range}`;
 }
 
-/** The tag a released `version` carries under `tagPrefix`. */
 export function gitSemverTagName(tagPrefix: string, version: string): string {
   return `${tagPrefix}v${version}`;
 }
 
-/**
- * The release a tag names under `tagPrefix`, or null when the tag is not a
- * `[tagPrefix]vX.Y.Z` release tag. The version must be canonical semver, so
- * `v1.2` and `v1.2.3+build` are not releases of this scheme.
- */
 export function gitSemverTagVersion(
   tag: string,
   tagPrefix: string,
@@ -171,8 +140,6 @@ function parseGitSelector(spec: string): ParsedGitSelector {
     return { kind: "ref", ref };
   }
   if (spec.startsWith(GIT_RANGE_SPEC_PREFIX)) {
-    // "semver:<range>" or "semver:<tagPrefix>:<range>". Neither a range nor a
-    // ref name can contain ":", so the split is unambiguous.
     const parts = spec.slice(GIT_RANGE_SPEC_PREFIX.length).split(":");
     if (parts.length > 2) {
       throw new Error(`invalid git semver spec "${spec}"`);
@@ -186,8 +153,6 @@ function parseGitSelector(spec: string): ParsedGitSelector {
     }
     return { kind: "range", range, tagPrefix };
   }
-  // Git ref names cannot contain ":", so the only specs that legitimately
-  // carry one are the selector prefixes handled above.
   if (spec.includes(":")) {
     throw new Error(
       `invalid git spec "${spec}" — use "ref:<name>" or "semver:[<tagPrefix>:]<range>"`,
@@ -218,7 +183,12 @@ function parseGitSource(spec: string): ParsedPluginSource {
   } catch {
     throw new Error(`invalid git url "${urlish}"`);
   }
-  if (decodedUrlish.split("/").some((segment) => segment === "..")) {
+  const isWindowsPath = WINDOWS_DRIVE_PATH_PATTERN.test(urlish);
+  if (
+    decodedUrlish
+      .split(isWindowsPath ? /[\\/]/u : "/")
+      .some((segment) => segment === "..")
+  ) {
     throw new Error(`invalid git repository path "${urlish}"`);
   }
   if (/^https?:\/\//.test(urlish)) {
@@ -227,12 +197,24 @@ function parseGitSource(spec: string): ParsedPluginSource {
     host = parsed.host;
     repoPath = parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
   } else if (urlish.startsWith("/")) {
-    // An on-disk repository (dev setups, tests). Grouped under "local".
     url = urlish;
     host = "local";
     repoPath = urlish.replace(/^\/+/, "").replace(/\.git$/, "");
+  } else if (isWindowsPath) {
+    url = urlish;
+    host = "local";
+    const normalized = urlish
+      .replace(WINDOWS_DRIVE_PATH_PATTERN, "$1/")
+      .replaceAll("\\", "/")
+      .replace(/\/+$/u, "")
+      .replace(/\.git$/, "");
+    const name = normalized.slice(normalized.lastIndexOf("/") + 1);
+    const digest = createHash("sha256")
+      .update(normalized.toLowerCase())
+      .digest("hex")
+      .slice(0, WINDOWS_LOCAL_CACHE_DIGEST_LENGTH);
+    repoPath = name.length === 0 ? "" : `${name}-${digest}`;
   } else if (/^[a-z0-9]/i.test(urlish)) {
-    // Shorthand: git:github.com/user/repo@ref
     url = `https://${urlish}`;
     const parsed = new URL(url);
     host = parsed.host;
@@ -291,7 +273,6 @@ function parseBuiltinSource(spec: string): ParsedPluginSource {
   return { kind: "builtin", name: spec };
 }
 
-/** Parse an install source spec. Bare HTTP(S) URLs are managed Git sources. */
 export function parsePluginSource(source: string): ParsedPluginSource {
   if (source.startsWith("builtin:")) return parseBuiltinSource(source.slice(8));
   if (source.startsWith("git:")) return parseGitSource(source.slice(4));
@@ -302,13 +283,10 @@ export function parsePluginSource(source: string): ParsedPluginSource {
   return { kind: "path", path };
 }
 
-/**
- * Normalize a nested-plugin selector to a POSIX relative path inside a
- * repository. A leading "./" is accepted; absolute paths, backslashes, empty
- * segments, "." and ".." are rejected. The repository root itself is never a
- * nested plugin, so a selector that normalizes to nothing is rejected too.
- */
-export function normalizePluginSubdirectory(value: string): string {
+export function normalizePluginSubdirectory(
+  value: string,
+  label = "plugin subdirectory",
+): string {
   const trimmed = value.startsWith("./") ? value.slice(2) : value;
   if (
     trimmed.length === 0 ||
@@ -316,20 +294,15 @@ export function normalizePluginSubdirectory(value: string): string {
     trimmed.includes("\\") ||
     /^[a-zA-Z]:/.test(trimmed)
   ) {
-    throw new Error(`invalid plugin subdirectory "${value}"`);
+    throw new Error(`invalid ${label} "${value}"`);
   }
-  assertSafeSegments(trimmed, "plugin subdirectory");
+  assertSafeSegments(trimmed, label);
   if (trimmed.split("/").includes(".git")) {
-    throw new Error(`invalid plugin subdirectory "${value}"`);
+    throw new Error(`invalid ${label} "${value}"`);
   }
   return trimmed;
 }
 
-/**
- * Plugin roots that live inside `root`, as paths relative to it. Ancestors
- * win: moving a directory moves everything under it, so a root nested inside
- * another preserved root is dropped. `root` itself is never returned.
- */
 export function nestedPluginRoots(root: string, paths: string[]): string[] {
   const relatives = paths
     .map((path) => relative(root, path))
@@ -349,7 +322,6 @@ export function nestedPluginRoots(root: string, paths: string[]): string[] {
   return kept;
 }
 
-/** Plugin root inside a checkout: the checkout itself for a root install. */
 export function pluginRootDir(
   checkoutDir: string,
   subdirectory: string | null,
@@ -359,13 +331,21 @@ export function pluginRootDir(
     : join(checkoutDir, ...subdirectory.split("/"));
 }
 
-/** Managed npm install prefix; the plugin root is <prefix>/node_modules/<name>. */
 export function npmInstallPrefix(
   dataDir: string,
   name: string,
   version: string,
 ): string {
-  return join(dataDir, "plugins", "npm", ...`${name}@${version}`.split("/"));
+  return join(
+    dataDir,
+    "plugins",
+    CORE_PLUGIN_DIRECTORIES.npmPackages,
+    ...`${name}@${version}`.split("/"),
+  );
+}
+
+export function npmPackageRoot(prefix: string, packageName: string): string {
+  return join(prefix, "node_modules", ...packageName.split("/"));
 }
 
 function resolveInside(
@@ -387,7 +367,6 @@ function resolveInside(
   return target;
 }
 
-/** Resolve symlinks and require target to remain within root. */
 export async function realPathInside(
   root: string,
   target: string,
@@ -408,7 +387,6 @@ export async function realPathInside(
   return realTarget;
 }
 
-/** Immutable npm install prefix: node_modules lives beneath this directory. */
 export function npmArtifactCacheDir(
   dataDir: string,
   packageName: string,
@@ -418,13 +396,12 @@ export function npmArtifactCacheDir(
     throw new Error(`invalid npm package name "${packageName}"`);
   }
   return resolveInside(
-    join(dataDir, "plugins", "cache", "npm"),
+    join(dataDir, "plugins", CORE_PLUGIN_DIRECTORIES.cache, "npm"),
     [...packageName.split("/"), version],
     "npm artifact",
   );
 }
 
-/** Immutable git checkout directory for an exact commit. */
 export function gitArtifactCacheDir(
   dataDir: string,
   cachePath: string,
@@ -432,34 +409,86 @@ export function gitArtifactCacheDir(
 ): string {
   if (!isCommitSha(commit)) throw new Error(`invalid git commit "${commit}"`);
   return resolveInside(
-    join(dataDir, "plugins", "cache", "git"),
+    join(dataDir, "plugins", CORE_PLUGIN_DIRECTORIES.cache, "git"),
     [...cachePath.split("/"), commit],
     "git artifact",
   );
 }
 
-/** Stable hash of names, kinds, link targets, and file bytes in a directory. */
-export async function hashInstallDir(rootDir: string): Promise<string> {
-  const hash = createHash("sha256");
-  async function visit(directory: string, prefix: string): Promise<void> {
-    const entries = await readdir(directory, { withFileTypes: true });
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
+type HashedEntry =
+  | { kind: "directory"; name: string }
+  | { kind: "link"; name: string; path: string }
+  | { kind: "file"; name: string; path: string; mode: number };
+
+const HASH_READ_AHEAD = 16;
+
+async function listHashedEntries(
+  directory: string,
+  prefix: string,
+): Promise<HashedEntry[]> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  entries.sort((left, right) => left.name.localeCompare(right.name));
+  const nested = await mapFilesConcurrently(
+    entries,
+    async (entry): Promise<HashedEntry[]> => {
       const path = join(directory, entry.name);
       const name = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
       const stats = await lstat(path);
       if (stats.isDirectory()) {
-        hash.update(`d\0${name}\0`);
-        await visit(path, name);
-      } else if (stats.isSymbolicLink()) {
-        hash.update(`l\0${name}\0${await readlink(path)}\0`);
-      } else if (stats.isFile()) {
-        hash.update(`f\0${name}\0${stats.mode & 0o777}\0`);
-        hash.update(await readFile(path));
+        return [
+          { kind: "directory", name },
+          ...(await listHashedEntries(path, name)),
+        ];
       }
+      if (stats.isSymbolicLink()) return [{ kind: "link", name, path }];
+      if (stats.isFile()) {
+        return [{ kind: "file", name, path, mode: stats.mode & 0o777 }];
+      }
+      return [];
+    },
+  );
+  return nested.flat();
+}
+
+function readHashedEntry(
+  entry: HashedEntry,
+): Promise<{ bytes: string | Buffer } | { error: unknown }> {
+  const read =
+    entry.kind === "directory"
+      ? Promise.resolve(`d\0${entry.name}\0`)
+      : entry.kind === "link"
+        ? readlink(entry.path).then((target) => `l\0${entry.name}\0${target}\0`)
+        : readFile(entry.path);
+  return read.then(
+    (bytes) => ({ bytes }),
+    (error: unknown) => ({ error }),
+  );
+}
+
+export async function hashInstallDir(rootDir: string): Promise<string> {
+  const entries = await listHashedEntries(rootDir, "");
+  const hash = createHash("sha256");
+  const reads = new Map<
+    number,
+    Promise<{ bytes: string | Buffer } | { error: unknown }>
+  >();
+  for (let index = 0; index < entries.length; index += 1) {
+    for (
+      let ahead = index;
+      ahead < Math.min(entries.length, index + HASH_READ_AHEAD);
+      ahead += 1
+    ) {
+      if (!reads.has(ahead)) reads.set(ahead, readHashedEntry(entries[ahead]!));
     }
+    const entry = entries[index]!;
+    const read = await reads.get(index)!;
+    reads.delete(index);
+    if ("error" in read) throw read.error;
+    if (entry.kind === "file") {
+      hash.update(`f\0${entry.name}\0${entry.mode}\0`);
+    }
+    hash.update(read.bytes);
   }
-  await visit(rootDir, "");
   return `sha256:${hash.digest("hex")}`;
 }
 
@@ -501,7 +530,6 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-/** Restore or clean the backup left by a process stop during promotion. */
 export async function recoverInterruptedGitPluginPromotion(
   targetDir: string,
 ): Promise<void> {
@@ -522,11 +550,6 @@ export async function recoverInterruptedGitPluginPromotion(
   await rm(promotingDir, { recursive: true, force: true });
 }
 
-/**
- * Promote staged bytes into a never-overwritten cache path. EXDEV falls back
- * to a fully fsynced sibling copy followed by an atomic rename. An identical
- * target left by an interrupted attempt wins and the staging copy is dropped.
- */
 export async function promoteImmutableDir(args: {
   stagingDir: string;
   targetDir: string;
@@ -535,17 +558,18 @@ export async function promoteImmutableDir(args: {
   await rm(`${args.targetDir}.promoting`, { recursive: true, force: true });
   const corruptDir = `${args.targetDir}.corrupt`;
   let movedCorruptTarget = false;
+  if (
+    (await hashInstallDir(args.targetDir).catch(() => null)) ===
+    args.contentHash
+  ) {
+    await rm(args.stagingDir, { recursive: true, force: true });
+    return;
+  }
   try {
-    if ((await hashInstallDir(args.targetDir)) === args.contentHash) {
-      await rm(args.stagingDir, { recursive: true, force: true });
-      return;
-    }
     await rm(corruptDir, { recursive: true, force: true });
     await rename(args.targetDir, corruptDir);
     movedCorruptTarget = true;
-  } catch {
-    // Missing targets are the normal first-install case.
-  }
+  } catch {}
   await rm(`${args.targetDir}.promoting`, { recursive: true, force: true });
   try {
     await rename(args.stagingDir, args.targetDir);
@@ -585,29 +609,92 @@ export async function promoteImmutableDir(args: {
   }
 }
 
-/**
- * Promote a git plugin from its staged checkout into the repo+commit cache.
- *
- * One checkout serves every plugin of a multi-plugin repository, so a promote
- * must never replace a tree another plugin already built into. Only the
- * selected plugin root moves, and copies of the built trees that live inside
- * that root ride along from the target. Copying leaves the live checkout whole
- * until the final promotion if the process stops during preservation. The
- * content hash covers the plugin root alone for the same reason.
- *
- * Returns the content hash of the promoted plugin root, which differs from
- * the staged hash when a nested plugin was carried over.
- */
+async function moveEntry(from: string, to: string): Promise<void> {
+  try {
+    await rename(from, to);
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      error.code !== "EXDEV"
+    ) {
+      throw error;
+    }
+    await cp(from, to, {
+      recursive: true,
+      preserveTimestamps: true,
+      verbatimSymlinks: true,
+    });
+    await rm(from, { recursive: true, force: true });
+  }
+}
+
+async function protectedCheckoutRoots(
+  targetDir: string,
+  installedRoots: string[],
+): Promise<Set<string>> {
+  const realTargetDir = await realpath(targetDir);
+  const roots = new Set(installedRoots);
+  for (const root of installedRoots) {
+    const real = await realpath(join(targetDir, root)).catch(() => null);
+    if (real === null) continue;
+    const fromRoot = relative(realTargetDir, real);
+    if (fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`)) {
+      roots.add(fromRoot);
+    }
+  }
+  return roots;
+}
+
+async function adoptMissingEntries(
+  stagingDir: string,
+  targetDir: string,
+  skip: string,
+  installedRoots: Set<string>,
+  relativeDir = "",
+): Promise<void> {
+  const entries = await readdir(join(stagingDir, relativeDir), {
+    withFileTypes: true,
+  });
+  for (const entry of entries) {
+    const relativePath =
+      relativeDir.length === 0 ? entry.name : join(relativeDir, entry.name);
+    if (
+      relativePath === skip ||
+      relativePath === ".git" ||
+      installedRoots.has(relativePath)
+    ) {
+      continue;
+    }
+    const from = join(stagingDir, relativePath);
+    const to = join(targetDir, relativePath);
+    const existing = await lstat(to).catch(() => null);
+    if (existing === null) {
+      if (!skip.startsWith(`${relativePath}${sep}`)) {
+        await moveEntry(from, to);
+        continue;
+      }
+      await mkdir(to);
+    } else if (!existing.isDirectory() || !entry.isDirectory()) {
+      continue;
+    }
+    await adoptMissingEntries(
+      stagingDir,
+      targetDir,
+      skip,
+      installedRoots,
+      relativePath,
+    );
+  }
+}
+
 export async function promoteGitPluginArtifact(args: {
   stagingDir: string;
   targetDir: string;
   subdirectory: string | null;
   contentHash: string;
-  /**
-   * Plugin roots inside this plugin's root, relative to it, whose built files
-   * belong to another plugin. See `nestedPluginRoots`.
-   */
   preserveNestedRoots: string[];
+  installedRoots: string[];
 }): Promise<string> {
   const targetExists = await stat(args.targetDir)
     .then(() => true)
@@ -620,28 +707,35 @@ export async function promoteGitPluginArtifact(args: {
     });
     return args.contentHash;
   }
-  // A selected path can be an in-repository symlink. Move the directory that
-  // validation built, not the symlink whose target the staging cleanup removes.
+  const realStagingDir = await realpath(args.stagingDir);
   const stagingRoot = await realPathInside(
-    args.stagingDir,
-    pluginRootDir(args.stagingDir, args.subdirectory),
+    realStagingDir,
+    pluginRootDir(realStagingDir, args.subdirectory),
     "git plugin subdirectory",
     args.subdirectory === null,
   );
   const targetRoot = pluginRootDir(args.targetDir, args.subdirectory);
   let preservedCount = 0;
   try {
-    // An identical target is settled before anything moves: `promoteImmutableDir`
-    // drops the staging tree in that case, and the carried-over plugins are in
-    // it by then.
     if (
       (await hashInstallDir(targetRoot).catch(() => null)) === args.contentHash
     ) {
       await rm(args.stagingDir, { recursive: true, force: true });
       return args.contentHash;
     }
-    // Garbage collection of a nested plugin can leave its parent directories
-    // behind or empty, so the plugin root of a reinstall needs one.
+    const realSubdirectory = relative(realStagingDir, stagingRoot);
+    const installedRoots = await protectedCheckoutRoots(
+      args.targetDir,
+      args.installedRoots,
+    );
+    if (realSubdirectory.length > 0 && !installedRoots.has("")) {
+      await adoptMissingEntries(
+        realStagingDir,
+        args.targetDir,
+        realSubdirectory,
+        installedRoots,
+      );
+    }
     await mkdir(dirname(targetRoot), { recursive: true });
     for (const nested of args.preserveNestedRoots) {
       const from = join(targetRoot, nested);
@@ -664,7 +758,7 @@ export async function promoteGitPluginArtifact(args: {
     }
     await promoteImmutableDir({
       stagingDir: stagingRoot,
-      targetDir: targetRoot,
+      targetDir: join(args.targetDir, realSubdirectory),
       contentHash: args.contentHash,
     });
   } finally {
@@ -675,30 +769,28 @@ export async function promoteGitPluginArtifact(args: {
     : await hashInstallDir(targetRoot);
 }
 
-/**
- * Run a materialization command (git/npm), buffering output. Throws a clear
- * error when the binary is missing, the command times out, or it exits
- * non-zero (with the stderr tail — that is where git/npm explain themselves).
- */
 export async function runInstallCommand(
   command: string,
   args: string[],
   options?: {
     notFoundHint?: string;
-    /**
-     * Keep the whole output up to this size and fail past it, for commands
-     * whose full stdout is parsed. Without it only the last 8 KB survives,
-     * which is enough to explain a failure but not to read a tag listing.
-     */
     maxStdoutBytes?: number;
   },
 ): Promise<string> {
   const timeoutMs = 5 * 60_000;
+  const cancellation = installCancellationSignal();
+  if (cancellation?.aborted) throw new PluginInstallCancelledError();
+  const npmCliPath = command === "npm" ? hostToolchain.bundledNpmCli() : null;
   const child = spawnPortableOutputProcess({
-    command,
-    args,
+    command: npmCliPath === null ? command : process.execPath,
+    args: npmCliPath === null ? args : [npmCliPath, ...args],
+    detached: supportsProcessGroups(),
     env: omitNpmScriptPolicyEnv(process.env),
   });
+  const killCommand = () => {
+    if (supportsProcessGroups()) killProcessGroup({ child, signal: "SIGKILL" });
+    else killPortableProcess(child, "SIGKILL");
+  };
   let stderr = "";
   let stdout = "";
   let stdoutBytes = 0;
@@ -708,24 +800,31 @@ export async function runInstallCommand(
     stdoutBytes += chunk.byteLength;
     const limit = options?.maxStdoutBytes;
     if (limit === undefined) {
-      if (stdout.length > 8192) stdout = stdout.slice(-8192);
+      if (stdout.length > 8192) stdout = sliceUtf16Tail(stdout, 8192);
     } else if (stdoutBytes > limit && !overflowed) {
       overflowed = true;
-      child.kill("SIGKILL");
+      killCommand();
     }
   });
   child.stderr.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
-    if (stderr.length > 8192) stderr = stderr.slice(-8192);
+    if (stderr.length > 8192) stderr = sliceUtf16Tail(stderr, 8192);
   });
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    killCommand();
+  };
+  cancellation?.addEventListener("abort", cancel, { once: true });
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      killCommand();
       reject(new Error(`${command} ${args[0]} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     timer.unref?.();
     child.on("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      cancellation?.removeEventListener("abort", cancel);
       if (error.code === "ENOENT") {
         reject(
           new Error(
@@ -738,6 +837,11 @@ export async function runInstallCommand(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      cancellation?.removeEventListener("abort", cancel);
+      if (cancelled) {
+        reject(new PluginInstallCancelledError());
+        return;
+      }
       if (overflowed) {
         reject(
           new Error(
@@ -750,7 +854,7 @@ export async function runInstallCommand(
         resolve();
         return;
       }
-      const tail = stderr.trim().slice(-1000);
+      const tail = sliceUtf16Tail(stderr.trim(), 1000);
       reject(
         new Error(
           `${command} ${args[0]} failed (exit ${code ?? "signal"})${tail ? `: ${tail}` : ""}`,

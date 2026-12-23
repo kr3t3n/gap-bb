@@ -4,7 +4,9 @@ import {
   hasTimelineExplorationIntent,
   type ThreadTimelineViewRow,
   type TimelineViewWorkRow,
+  type TimelineWorkSummaryChild,
 } from "@bb/thread-view";
+import { deferredTimelineContentItemId } from "./deferred-content.js";
 
 interface CollectTimelineAutoExpansionRowIdsArgs {
   rows: readonly ThreadTimelineViewRow[];
@@ -12,34 +14,54 @@ interface CollectTimelineAutoExpansionRowIdsArgs {
 }
 
 export interface TimelineAutoExpansionRowIds {
-  liveFrontierRowIds: ReadonlySet<string>;
+  /**
+   * Rows the timeline opens for as long as the condition holds and closes
+   * again when it stops: the active scope's live frontier.
+   */
+  liveExpandedRowIds: ReadonlySet<string>;
   terminalFrontierRowIds: ReadonlySet<string>;
 }
 
-export function isWorkRowExpandable(row: TimelineViewWorkRow): boolean {
+function isWorkRowExpandable(row: TimelineViewWorkRow): boolean {
   switch (row.workKind) {
     case "web-search":
     case "web-fetch":
     case "approval":
       return false;
+    case "image-generation":
+      return row.status !== "pending" || Boolean(row.path || row.error);
     case "image-view":
       return true;
     case "question":
-      // Resolving and answered rows both carry a recorded answer in their
-      // body. Pending/interrupted stay title-only. Matches the
-      // body-collapse rule in QuestionWorkRowBody.
       return row.lifecycle === "answered" || row.lifecycle === "resolving";
+    case "form":
+      return (
+        row.presentation.detail !== undefined &&
+        row.presentation.detail.trim().length > 0
+      );
     case "command":
-    case "tool":
       return !hasTimelineExplorationIntent(row);
+    case "tool":
+      return true;
+    case "file-read":
+    case "search":
+      return false;
+    case "plan-steps":
+      return row.steps.length > 0;
+    case "extension":
+      return (
+        row.presentation.detail !== undefined &&
+        row.presentation.detail.trim().length > 0
+      );
     case "file-change":
       return true;
     case "delegation":
-      return row.childRows.length > 0 || row.output.trim().length > 0;
+      return (
+        row.childRows === null ||
+        row.childRows.length > 0 ||
+        row.output.trim().length > 0
+      );
     case "workflow":
-      // The phase/agent tree (or terminal summary/error) lives in the body; a
-      // degraded row with none of them stays title-only. Matches the
-      // body-collapse rule in WorkflowWorkRowBody.
       return (
         row.workflow !== null || row.summary !== null || row.error !== null
       );
@@ -53,7 +75,10 @@ export function isRowExpandable(row: ThreadTimelineViewRow): boolean {
     case "conversation":
       return false;
     case "system":
-      return row.detail !== null && row.detail.trim().length > 0;
+      return (
+        deferredTimelineContentItemId(row) !== null ||
+        (row.detail !== null && row.detail.trim().length > 0)
+      );
     case "bundle-summary":
     case "step-summary":
       return row.children.length > 0;
@@ -66,20 +91,11 @@ export function isRowExpandable(row: ThreadTimelineViewRow): boolean {
   }
 }
 
-/**
- * Bundle and step summaries whose children are all non-expandable get the
- * base max-height cap with overflow fades. Summaries that contain any
- * expandable child do not — capping then would put the child's own scroll
- * body inside a scrolling parent, which is poor UX. The expandability test
- * reuses `isWorkRowExpandable` so the cap rule and the per-row expand
- * affordance can never disagree.
- */
 export function isNonExpandableSummary(
-  children: readonly TimelineViewWorkRow[],
+  children: readonly TimelineWorkSummaryChild[],
 ): boolean {
   return (
-    children.length > 0 &&
-    children.every((child) => !isWorkRowExpandable(child))
+    children.length > 0 && children.every((child) => !isRowExpandable(child))
   );
 }
 
@@ -91,12 +107,11 @@ function shouldAutoExpandLiveFrontierRow(row: ThreadTimelineViewRow): boolean {
     case "system":
       return row.status === "pending";
     case "bundle-summary":
-      return true;
+      return row.rollUp !== true;
     case "work":
       return (
         row.workKind === "delegation" ||
         row.workKind === "image-view" ||
-        // A running workflow auto-opens so live agent progress is visible.
         (row.workKind === "workflow" && row.status === "pending")
       );
     case "conversation":
@@ -129,7 +144,8 @@ function visitForTerminalFrontierAutoExpand(
     if (
       row.kind === "work" &&
       row.workKind === "delegation" &&
-      row.status === "pending"
+      row.status === "pending" &&
+      row.childRows !== null
     ) {
       visitForTerminalFrontierAutoExpand(row.childRows, ids);
     }
@@ -172,7 +188,8 @@ function visitForLiveFrontierAutoExpand(
     if (
       row.kind === "work" &&
       row.workKind === "delegation" &&
-      row.status === "pending"
+      row.status === "pending" &&
+      row.childRows !== null
     ) {
       visitForLiveFrontierAutoExpand(row.childRows, true, ids);
     }
@@ -184,11 +201,11 @@ export function collectTimelineAutoExpansionRowIds({
   scopeActive,
 }: CollectTimelineAutoExpansionRowIdsArgs): TimelineAutoExpansionRowIds {
   const terminalFrontierRowIds = new Set<string>();
-  const liveFrontierRowIds = new Set<string>();
+  const liveExpandedRowIds = new Set<string>();
   visitForTerminalFrontierAutoExpand(rows, terminalFrontierRowIds);
-  visitForLiveFrontierAutoExpand(rows, scopeActive, liveFrontierRowIds);
+  visitForLiveFrontierAutoExpand(rows, scopeActive, liveExpandedRowIds);
   return {
-    liveFrontierRowIds,
+    liveExpandedRowIds,
     terminalFrontierRowIds,
   };
 }

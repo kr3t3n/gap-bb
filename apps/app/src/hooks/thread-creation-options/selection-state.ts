@@ -1,9 +1,13 @@
-import type { PermissionMode, ReasoningLevel, ServiceTier } from "@bb/domain";
+import type {
+  PermissionMode,
+  ReasoningLevel,
+  ServiceTier,
+  SessionOptionSelections,
+} from "@bb/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
   ExistingThreadExecutionInputSources,
-  SystemProvidersQuery,
 } from "@bb/server-contract";
 import type {
   StoredPermissionMode,
@@ -28,30 +32,36 @@ export type ScopedExecutionInputSources =
   | CreateExecutionInputSources
   | ExistingThreadExecutionInputSources;
 
+export interface ExecutionOptionsRouting {
+  environmentId?: string;
+  hostId?: string;
+  projectId?: string;
+}
+
+export interface ProviderRouting {
+  query: ExecutionOptionsRouting;
+  newMachine: boolean;
+}
+
 export interface UsePromptModelReasoningOptions {
   enabled?: boolean;
   environmentId?: string;
-  /**
-   * The machine the environment lives on. Component-local composers route
-   * host-scoped provider catalogs by host so threads in different
-   * environments on one machine share a single execution-options query.
-   */
   environmentHostId?: string;
   scope?: ThreadCreationOptionsScope;
   resetKey?: string | number | null;
   initialProviderId?: string;
-  /** When no project default or persisted choice exists, select the first
-   * ready provider reported by the routed machine. */
   preferReadyProviderWhenUnset?: boolean;
   initialModel?: string;
   initialServiceTier?: ServiceTier;
   initialReasoningLevel?: ReasoningLevel;
   initialPermissionMode?: PermissionMode;
   initialEnvironmentSelectionValue?: string;
+  sessionOptionSelections?: SessionOptionSelections;
   preferenceProjectId?: string | null;
+  catalogProjectId?: string;
   resolveProviderRouting?: (
     environmentSelectionValue: string,
-  ) => SystemProvidersQuery;
+  ) => ProviderRouting;
 }
 
 export interface UseNewThreadCreationOptions extends UsePromptModelReasoningOptions {
@@ -234,8 +244,6 @@ export function buildExecutionInputSources({
     touchedFields.has("serviceTier") ||
     touchedFields.has("reasoningLevel") ||
     touchedFields.has("permissionMode");
-  // Existing-thread submissions are all-or-nothing once an execution control is
-  // touched, so the server never merges stale last-run values with new UI picks.
   const forcesExplicitExecutionFields =
     scope === "component-local" && hasTouchedExecutionField;
 
@@ -309,9 +317,6 @@ export function resolvePermissionModeSelection({
   if (permissionModes.includes(rawPermissionMode)) {
     return rawPermissionMode;
   }
-  // Auto is the product default. Providers without native automatic review
-  // fall back to Full Access rather than implying that Accept Edits provides
-  // equivalent automatic approval behavior.
   if (permissionModes.includes("auto")) {
     return "auto";
   }
@@ -322,10 +327,6 @@ export function resolvePermissionModeSelection({
 }
 
 export function formatModelLabel(value: string): string {
-  // Case-normalises a raw model id into a displayable label. The brand prefix
-  // strip ("Claude " / "GPT-") is a presentation rule applied by the picker
-  // itself (see `stripModelBrandPrefix`) so stories and prod render identically
-  // without anyone having to remember to format.
   return value
     .split("-")
     .map((part) => {

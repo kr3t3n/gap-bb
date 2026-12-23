@@ -1,36 +1,45 @@
-import { createHash } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  PLUGIN_CATALOG_CATEGORIES as BUILTIN_DISCOVERY_CATEGORIES,
+  type PluginMarketplaceCategory,
+} from "@bb/domain";
+import {
   deletePluginMarketplace,
-  getInstalledPlugin,
   getPluginMarketplace,
   getPluginMarketplaceIcon,
   listInstalledPlugins,
   listInstalledPluginsFromMarketplace,
+  listPluginMarketplaceIconMetadata,
   listPluginMarketplaces,
   recordPluginMarketplaceRefreshFailure,
   replacePluginMarketplaceIcons,
   setInstalledPluginDirectProvenance,
+  setPluginMarketplaceEnabled,
   upsertPluginMarketplace,
   type DbConnection,
+  type InstalledPluginRow,
+  type PluginMarketplaceIconRow,
   type PluginMarketplaceRow,
 } from "@bb/db";
-import type {
-  InstalledPlugin,
-  PluginCatalogAuthor,
-  PluginCatalogInstallPlan,
-  PluginCatalogResolvedSource,
-  PluginCatalogSearchResult,
-  PluginCatalogStatus,
-  PluginMarketplace,
-  PluginMarketplaceRefreshResult,
+import {
+  CURATED_PLUGIN_MARKETPLACE_NAME,
+  type InstalledPlugin,
+  type PluginCatalogAuthor,
+  type PluginCatalogCollection,
+  type PluginCatalogCollectionMembership,
+  type PluginCatalogInstallPlan,
+  type PluginCatalogResolvedSource,
+  type PluginCatalogSearchResult,
+  type PluginCatalogStatus,
+  type PluginMarketplace,
+  type PluginMarketplaceRefreshResult,
 } from "@bb/server-contract";
+import { brandingAssetHash } from "../plugins/app-bundle.js";
 import {
   builtinPluginSource,
   listBundledPluginRegistrations,
-  PLUGIN_CATALOG_CATEGORIES,
   type BundledPluginRegistration,
 } from "../plugins/builtin-registry.js";
 import {
@@ -39,26 +48,50 @@ import {
 } from "../plugins/manifest.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import {
+  SERVER_MOVE_FROZEN_RETRY_MS,
+  isServerMoveFrozen,
+} from "../server-move/freeze-state.js";
+import {
   evaluateCompatibility,
   listGitSemverTags,
   resolveGitRef,
   selectGitSemverTag,
 } from "../plugins/update-resolver.js";
+import { normalizePluginSubdirectory } from "../plugins/install-sources.js";
 import { fetchMarketplaceIcons } from "./marketplace-icons.js";
+import {
+  readMarketplaceScreenshots,
+  readStoredMarketplaceScreenshot,
+  removeMarketplaceScreenshots,
+  replaceMarketplaceScreenshots,
+  storedMarketplaceScreenshots,
+  storedMarketplaceScreenshotsCommit,
+  type MarketplaceScreenshotFile,
+} from "./marketplace-screenshots.js";
+import {
+  fetchMarketplaceStats,
+  installCountsFromStatsJson,
+} from "./marketplace-stats.js";
 import {
   marketplaceErrorMessage,
   publicMarketplaceFetch,
   type MarketplaceFetch,
 } from "./marketplace-http.js";
 import {
-  BUILTIN_PUBLISHER_KEY,
-  BUILTIN_PUBLISHER_LABEL,
+  BUNDLED_MARKETPLACE_NAME,
+  catalogEntryMetadata,
   entryIconName,
   entryIconTinted,
   entryRepositoryUrl,
+  entryOverview,
   entrySourceDisplay,
-  CURATED_MARKETPLACE_NAME,
+  curatedMarketplaceManifestUrls,
+  isBundledMarketplaceEntry,
+  marketplaceCategories,
+  marketplaceCollections,
+  marketplaceRowIconBase,
   parseMarketplaceManifestJson,
+  parseStoredMarketplaceManifest,
   resolvedEntrySource,
   type MarketplaceEntry,
   type MarketplaceManifest,
@@ -71,11 +104,12 @@ import {
   parseMarketplaceSource,
 } from "./marketplace-source.js";
 import { BUNDLED_CURATED_MARKETPLACE } from "./curated-marketplace.js";
+import { loadBundledMarketplace } from "./bundled-marketplace.js";
 import { marketplacePublisherLabel } from "./marketplace-publishers.js";
+import { createKeyedLock } from "../lib/async-deduper.js";
 
 const MARKETPLACE_REFRESH_INTERVAL_MS = 2 * 60 * 60 * 1_000;
 
-/** branding.icon paths are validated as SVG, so bundled icons are only ever this. */
 const BUNDLED_ICON_CONTENT_TYPE = "image/svg+xml";
 
 interface PluginCatalogIcon {
@@ -86,82 +120,74 @@ interface PluginCatalogIcon {
 
 export interface PluginCatalogEntrySelector {
   entryId: string;
-  /** Omitted resolves the entry across every registered marketplace. */
   marketplace?: string;
 }
 
 interface PluginCatalogInstallInput extends PluginCatalogEntrySelector {
-  /** Source facts shown in a third-party marketplace confirmation. */
   confirmedSource?: PluginCatalogResolvedSource;
 }
 
 export interface PluginCatalogService {
   status(): PluginCatalogStatus;
-  /**
-   * Conditionally re-read the official manifest and its icons. Discovery
-   * metadata only: a refresh never installs, updates, or runs plugin code.
-   * Rejects when the attempt failed; the last-known-good catalog stays.
-   */
-  refresh(attemptedAt?: number): Promise<void>;
-  /**
-   * Refresh one marketplace, or every one of them. Never rejects for a failed
-   * refresh: each marketplace reports its own outcome, so one broken
-   * third-party listing cannot take the rest of the store down with it.
-   */
   refreshMarketplaces(args?: {
     name?: string;
     attemptedAt?: number;
   }): Promise<PluginMarketplaceRefreshResult[]>;
   search(query: string): Promise<PluginCatalogSearchResult[]>;
-  /** What an install with the same selector would do, resolved beforehand. */
+  collections(): PluginCatalogCollection[];
+  categories(): PluginMarketplaceCategory[];
   installPlan(
     selector: PluginCatalogEntrySelector,
   ): Promise<PluginCatalogInstallPlan>;
   install(input: PluginCatalogInstallInput): Promise<InstalledPlugin>;
-  /**
-   * Bytes behind GET /plugin-catalog/icons/:marketplace/:entryId: a fetched
-   * marketplace icon from the cache, or a bundled entry's own compact icon
-   * read from its plugin directory.
-   */
+  describeEntry(selector: PluginCatalogEntrySelector): {
+    entryId: string;
+    marketplace: string;
+    displayName: string;
+  };
   icon(
     marketplace: string,
     entryId: string,
   ): Promise<PluginCatalogIcon | undefined>;
+
+  screenshot(
+    marketplace: string,
+    entryId: string,
+    position: number,
+  ): Promise<PluginCatalogIcon | undefined>;
   listMarketplaces(): PluginMarketplace[];
-  /** Validate, store, and refresh a marketplace. Installs nothing. */
-  addMarketplace(source: string): Promise<PluginMarketplace>;
-  /**
-   * Forget a marketplace. Its catalog rows and cached icons are deleted; its
-   * installed plugins keep running as direct installs with their full source
-   * intent and exact resolution intact.
-   */
+  addMarketplace(input: {
+    source: string;
+    subdirectory: string | null;
+  }): Promise<PluginMarketplace>;
   removeMarketplace(name: string): Promise<{ convertedPluginIds: string[] }>;
+  setMarketplaceEnabled(
+    name: string,
+    enabled: boolean,
+  ): Promise<PluginMarketplace>;
   startPeriodicRefresh(): void;
   stopPeriodicRefresh(): void;
 }
 
-/** Resolution of an entry id (plus an optional marketplace) to what installs. */
-type ResolvedCatalogEntry =
-  | { kind: "marketplace"; row: PluginMarketplaceRow; entry: MarketplaceEntry }
-  | {
-      kind: "bundled";
-      entry: BundledPluginRegistration & { category: string };
-    };
+type ResolvedCatalogEntry = {
+  row: PluginMarketplaceRow;
+  entry: MarketplaceEntry;
+};
 
-/**
- * The plugin store over the official plugins bundled with the app plus every
- * registered marketplace catalog. Bundled entries install from the local
- * bundled copy — no network, no catalog row; installed plugins update by
- * riding app releases. Marketplace entries come from a validated
- * last-known-good catalog and install from their listed source with catalog
- * provenance, so they trace back to the marketplace that listed them.
- */
+interface ReservedCollectionIndex {
+  catalogsByMarketplace: ReadonlyMap<string, MarketplaceManifest>;
+  collections: readonly PluginCatalogCollection[];
+  categories: readonly PluginMarketplaceCategory[];
+  membershipsByEntry: ReadonlyMap<
+    string,
+    readonly PluginCatalogCollectionMembership[]
+  >;
+}
+
 export function createPluginCatalogService(deps: {
   db: DbConnection;
   appVersion: string;
-  /** Manifest URL of the official marketplace (BB_MARKETPLACE_URL). */
   marketplaceUrl: string;
-  /** BB data directory; git marketplaces stage their checkouts under it. */
   dataDir: string;
   plugins: Pick<
     PluginService,
@@ -169,45 +195,15 @@ export function createPluginCatalogService(deps: {
   >;
   bundledPlugins?: readonly BundledPluginRegistration[];
   fetch?: MarketplaceFetch;
-  now?: () => number;
-  schedule?: (callback: () => void, delayMs: number) => () => void;
   notifyCatalogChanged?: () => void;
   warn?: (message: string) => void;
 }): PluginCatalogService {
   const bundledPlugins =
     deps.bundledPlugins ?? listBundledPluginRegistrations();
-  const officialPlugins = bundledPlugins.map((plugin) => ({
-    ...plugin,
-    category: plugin.category ?? "Other",
-  }));
-  const categoryOrder = new Map<string, number>(
-    PLUGIN_CATALOG_CATEGORIES.map((category, index) => [category, index]),
+  const curatedManifestUrls = curatedMarketplaceManifestUrls(
+    deps.marketplaceUrl,
   );
-  // The Browse tab groups by the curated tag vocabulary: the catalog's own
-  // categories, lowercased and kebab-cased. Other tags stay searchable but do
-  // not create sections.
-  const categoryByTag = new Map<string, string>(
-    PLUGIN_CATALOG_CATEGORIES.map((category) => [
-      category
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/gu, "-")
-        .replace(/^-+|-+$/gu, ""),
-      category,
-    ]),
-  );
-  const now = deps.now ?? Date.now;
-  // Manifests and entry icons share one guarded socket: https on port 443, no
-  // credentials, no redirects, and a DNS answer that must route only through
-  // the public internet. An entry can name any icon URL, so the icon fetch
-  // needs the same protection as the manifest fetch.
   const fetchMarketplace = deps.fetch ?? publicMarketplaceFetch;
-  const schedule =
-    deps.schedule ??
-    ((callback: () => void, delayMs: number) => {
-      const timer = setTimeout(callback, delayMs);
-      timer.unref();
-      return () => clearTimeout(timer);
-    });
   const stagingDir = join(deps.dataDir, "marketplaces", "staging");
   let stagingReady: Promise<void> | null = null;
 
@@ -222,60 +218,86 @@ export function createPluginCatalogService(deps: {
     return stagingReady;
   }
 
-  seedOfficialMarketplace();
+  seedBundledMarketplace(Date.now());
+  seedCuratedMarketplace();
+  let reservedCollections = buildReservedCollectionIndex();
 
-  // One in-flight operation per marketplace name, plus one for adds, so a
-  // concurrent add/refresh/remove pair cannot interleave its writes.
-  const locks = new Map<string, Promise<unknown>>();
+  const withLock = createKeyedLock<string>();
   const ADD_LOCK_KEY = "\0add";
   let cancelPeriodic: (() => void) | null = null;
   let periodicStopped = true;
 
-  function withLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
-    const previous = locks.get(key) ?? Promise.resolve();
-    const result = previous.then(operation, operation);
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    locks.set(key, tail);
-    return result.finally(() => {
-      if (locks.get(key) === tail) locks.delete(key);
+  function seedBundledMarketplace(refreshedAt: number): void {
+    const bundled = loadBundledMarketplace(bundledPlugins);
+    upsertPluginMarketplace(deps.db, {
+      name: BUNDLED_MARKETPLACE_NAME,
+      sourceKind: "path",
+      manifestUrl: bundled.directory,
+      sourceGitRef: null,
+      sourceGitSubdirectory: null,
+      sourceGitCommit: null,
+      manifestJson: bundled.manifestJson,
+      statsJson: null,
+      etag: null,
+      lastModified: null,
+      lastSuccessfulRefreshAt: refreshedAt,
+      lastAttemptedRefreshAt: refreshedAt,
+      lastError: null,
     });
   }
 
-  /**
-   * Guarantee a parseable last-known-good row before anything reads it. A
-   * stored catalog that no longer parses (a downgrade, a corrupt write) or one
-   * fetched from a different manifest URL falls back to the bundled snapshot
-   * rather than leaving the store empty.
-   */
-  function seedOfficialMarketplace(): void {
-    const existing = getPluginMarketplace(deps.db, CURATED_MARKETPLACE_NAME);
-    if (
-      existing !== undefined &&
-      existing.sourceKind === "https" &&
-      existing.manifestUrl === deps.marketplaceUrl
-    ) {
+  function seedCuratedMarketplace(): void {
+    const existing = getPluginMarketplace(
+      deps.db,
+      CURATED_PLUGIN_MARKETPLACE_NAME,
+    );
+    const isCurrentSource =
+      existing?.sourceKind === "https" &&
+      existing.manifestUrl === curatedManifestUrls.primary;
+    const isFallbackSource =
+      existing?.sourceKind === "https" &&
+      curatedManifestUrls.fallback !== null &&
+      existing.manifestUrl === curatedManifestUrls.fallback;
+    if (existing !== undefined && (isCurrentSource || isFallbackSource)) {
       try {
         parseMarketplaceManifestJson(
           existing.manifestJson,
           "stored marketplace catalog",
+          deps.warn,
         );
+        if (isFallbackSource) {
+          upsertPluginMarketplace(deps.db, {
+            name: CURATED_PLUGIN_MARKETPLACE_NAME,
+            sourceKind: "https",
+            manifestUrl: curatedManifestUrls.primary,
+            sourceGitRef: null,
+            sourceGitSubdirectory: null,
+            sourceGitCommit: null,
+            manifestJson: existing.manifestJson,
+            statsJson: existing.statsJson,
+            etag: null,
+            lastModified: null,
+            lastSuccessfulRefreshAt: existing.lastSuccessfulRefreshAt,
+            lastAttemptedRefreshAt: existing.lastAttemptedRefreshAt,
+            lastError: existing.lastError,
+          });
+        }
         return;
       } catch (error) {
         deps.warn?.(
-          `stored ${CURATED_MARKETPLACE_NAME} catalog was rejected; using the bundled snapshot: ${marketplaceErrorMessage(error)}`,
+          `stored ${CURATED_PLUGIN_MARKETPLACE_NAME} catalog was rejected; using the bundled snapshot: ${marketplaceErrorMessage(error)}`,
         );
       }
     }
     upsertPluginMarketplace(deps.db, {
-      name: CURATED_MARKETPLACE_NAME,
+      name: CURATED_PLUGIN_MARKETPLACE_NAME,
       sourceKind: "https",
-      manifestUrl: deps.marketplaceUrl,
+      manifestUrl: curatedManifestUrls.primary,
       sourceGitRef: null,
+      sourceGitSubdirectory: null,
       sourceGitCommit: null,
       manifestJson: JSON.stringify(BUNDLED_CURATED_MARKETPLACE),
+      statsJson: existing?.statsJson ?? null,
       etag: null,
       lastModified: null,
       lastSuccessfulRefreshAt: null,
@@ -290,31 +312,35 @@ export function createPluginCatalogService(deps: {
     return row;
   }
 
-  /**
-   * The stored catalog of a marketplace. A row that no longer parses is
-   * reported once and treated as empty: one corrupt third-party document must
-   * not take the whole store down.
-   */
   function catalogOf(row: PluginMarketplaceRow): MarketplaceManifest | null {
     try {
-      return parseMarketplaceManifestJson(
-        row.manifestJson,
-        `stored "${row.name}" marketplace catalog`,
-      );
+      return parseStoredMarketplaceManifest(row, deps.warn);
     } catch (error) {
       deps.warn?.(marketplaceErrorMessage(error));
       return null;
     }
   }
 
-  /** Official first, then every other marketplace by name. */
   function orderedMarketplaces(): PluginMarketplaceRow[] {
     return listPluginMarketplaces(deps.db).sort((left, right) => {
-      const officialDifference =
-        Number(right.name === CURATED_MARKETPLACE_NAME) -
-        Number(left.name === CURATED_MARKETPLACE_NAME);
-      return officialDifference || left.name.localeCompare(right.name);
+      const rankDifference =
+        marketplaceRank(left.name) - marketplaceRank(right.name);
+      return rankDifference || left.name.localeCompare(right.name);
     });
+  }
+
+  function enabledMarketplaces(): PluginMarketplaceRow[] {
+    return orderedMarketplaces().filter((row) => row.enabled);
+  }
+
+  function requireEnabledRow(name: string): PluginMarketplaceRow {
+    const row = requireRow(name);
+    if (!row.enabled) {
+      throw new Error(
+        `marketplace "${name}" is disabled; enable it with \`bb marketplace enable ${name}\``,
+      );
+    }
+    return row;
   }
 
   function marketplaceView(row: PluginMarketplaceRow): PluginMarketplace {
@@ -323,9 +349,12 @@ export function createPluginCatalogService(deps: {
       name: row.name,
       displayName: catalog?.displayName ?? row.name,
       description: catalog?.description ?? null,
-      official: row.name === CURATED_MARKETPLACE_NAME,
+      official: isReservedMarketplace(row.name),
+      enabled: row.enabled,
+      canDisable: row.name !== BUNDLED_MARKETPLACE_NAME,
       sourceKind: row.sourceKind,
       source: marketplaceSourceDisplay(marketplaceSourceFromRow(row)),
+      subdirectory: row.sourceGitSubdirectory,
       resolvedCommit: row.sourceGitCommit,
       entryCount: catalog?.plugins.length ?? 0,
       lastRefreshAt: row.lastSuccessfulRefreshAt,
@@ -334,12 +363,57 @@ export function createPluginCatalogService(deps: {
     };
   }
 
-  /**
-   * Compatibility of a plugin whose own manifest bb already has. Only bundled
-   * plugins qualify before an install: a marketplace listing declares no
-   * ranges, so its entry is offered as compatible and the install pipeline
-   * refuses it once the fetched package.json says otherwise.
-   */
+  function buildReservedCollectionIndex(
+    overrides: ReadonlyMap<string, MarketplaceManifest> = new Map(),
+  ): ReservedCollectionIndex {
+    const catalogsByMarketplace = new Map<string, MarketplaceManifest>();
+    const collectionsByKey = new Map<string, PluginCatalogCollection>();
+    const membershipsByEntry = new Map<
+      string,
+      PluginCatalogCollectionMembership[]
+    >();
+    const marketplacesByExposedId = new Map<string, string>();
+    for (const row of enabledMarketplaces()) {
+      if (!isReservedMarketplace(row.name)) continue;
+      const catalog = overrides.get(row.name) ?? catalogOf(row);
+      if (catalog === null) continue;
+      catalogsByMarketplace.set(row.name, catalog);
+      for (const collection of marketplaceCollections(catalog)) {
+        const existingMarketplace = marketplacesByExposedId.get(collection.id);
+        if (existingMarketplace !== undefined) {
+          throw new Error(
+            `duplicate reserved marketplace collection id "${collection.id}" in "${existingMarketplace}" and "${row.name}"`,
+          );
+        }
+        marketplacesByExposedId.set(collection.id, row.name);
+        const collectionKey = catalogEntryKey(row.name, collection.id);
+        collectionsByKey.set(collectionKey, collection);
+        collection.pluginIds.forEach((pluginId, rank) => {
+          const entryKey = catalogEntryKey(row.name, pluginId);
+          const memberships = membershipsByEntry.get(entryKey) ?? [];
+          memberships.push({ id: collection.id, rank });
+          membershipsByEntry.set(entryKey, memberships);
+        });
+      }
+    }
+    const curated = catalogsByMarketplace.get(CURATED_PLUGIN_MARKETPLACE_NAME);
+    const categoriesById = new Map<string, PluginMarketplaceCategory>();
+    for (const category of [
+      ...(curated === undefined ? [] : marketplaceCategories(curated)),
+      ...BUILTIN_DISCOVERY_CATEGORIES,
+    ]) {
+      if (!categoriesById.has(category.id)) {
+        categoriesById.set(category.id, category);
+      }
+    }
+    return {
+      catalogsByMarketplace,
+      collections: [...collectionsByKey.values()],
+      categories: [...categoriesById.values()],
+      membershipsByEntry,
+    };
+  }
+
   function compatibilityProblem(ranges: {
     bbRange: string | undefined;
     sdkRange: string | undefined;
@@ -354,9 +428,6 @@ export function createPluginCatalogService(deps: {
       : compatibility.effective.map((problem) => problem.message).join("; ");
   }
 
-  // Manifests are read per search so a dev checkout editing a bundled
-  // plugin's package.json sees fresh store metadata; this small local catalog
-  // is cheap enough not to cache.
   function entryManifest(
     entry: BundledPluginRegistration,
   ): Promise<PluginManifest | null> {
@@ -370,11 +441,24 @@ export function createPluginCatalogService(deps: {
     });
   }
 
-  /**
-   * A bundled plugin's own compact icon, hashed so the browse card's URL
-   * busts its cache with the plugin's bytes. Null when the manifest names a
-   * host glyph instead of shipping an SVG, or the file cannot be read.
-   */
+  async function requireBundledManifest(
+    bundled: BundledPluginRegistration,
+  ): Promise<{ manifest: PluginManifest; problem: string | null }> {
+    const manifest = await entryManifest(bundled);
+    if (manifest === null) {
+      throw new Error(
+        `official plugin "${bundled.name}" is unavailable in this build`,
+      );
+    }
+    return {
+      manifest,
+      problem: compatibilityProblem({
+        bbRange: manifest.bbEngineRange,
+        sdkRange: manifest.bbPluginSdkRange,
+      }),
+    };
+  }
+
   async function bundledIcon(
     manifest: PluginManifest,
   ): Promise<{ bytes: Buffer; hash: string } | null> {
@@ -382,10 +466,7 @@ export function createPluginCatalogService(deps: {
     if (path === undefined) return null;
     try {
       const bytes = await readFile(path);
-      return {
-        bytes,
-        hash: createHash("sha256").update(bytes).digest("hex").slice(0, 16),
-      };
+      return { bytes, hash: brandingAssetHash(bytes) };
     } catch (error: unknown) {
       deps.warn?.(
         `bundled plugin ${manifest.id} icon is unreadable: ${
@@ -396,68 +477,6 @@ export function createPluginCatalogService(deps: {
     }
   }
 
-  function bundledSearchResult(
-    entry: { name: string; pluginId: string; category: string },
-    manifest: PluginManifest,
-    iconHash: string | null,
-  ): PluginCatalogSearchResult {
-    const problem = compatibilityProblem({
-      bbRange: manifest.bbEngineRange,
-      sdkRange: manifest.bbPluginSdkRange,
-    });
-    return {
-      entryId: entry.name,
-      pluginId: entry.pluginId,
-      displayName: manifest.name,
-      description: manifest.description,
-      icon: manifest.branding.icon ?? null,
-      iconUrl:
-        iconHash === null
-          ? null
-          : entryIconAssetUrl(CURATED_MARKETPLACE_NAME, entry.name, iconHash),
-      // A bundled icon is the plugin's own compact SVG, authored to take the
-      // surrounding text color.
-      iconTinted: iconHash !== null,
-      category: entry.category,
-      source: builtinPluginSource(entry.name),
-      // The build ships the code; there is no separate repository to open.
-      repositoryUrl: null,
-      // Plugins bundled with the app are BB's own, so the store groups them
-      // with the official marketplace rather than inventing a fourth origin.
-      marketplace: CURATED_MARKETPLACE_NAME,
-      marketplaceDisplayName: BUNDLED_CURATED_MARKETPLACE.displayName,
-      // Listed under the curated marketplace, but published by the build, so
-      // it groups and badges as its own publisher.
-      publisherKey: BUILTIN_PUBLISHER_KEY,
-      publisherLabel: BUILTIN_PUBLISHER_LABEL,
-      official: true,
-      // Bundled plugins are BB's own; attribute them like the seed entries.
-      author: { name: "BB Team", url: "https://getbb.app" },
-      installed: getInstalledPlugin(deps.db, entry.pluginId) !== undefined,
-      compatible: problem === null,
-      incompatibleReason: problem,
-    };
-  }
-
-  /**
-   * Section an entry belongs to. The official marketplace uses BB's curated
-   * vocabulary so its sections stay stable; a third-party marketplace has no
-   * such vocabulary, so its first tag becomes the section label.
-   */
-  function entryCategory(entry: MarketplaceEntry, official: boolean): string {
-    const tags = entry.tags ?? [];
-    if (official) {
-      for (const tag of tags) {
-        const category = categoryByTag.get(tag);
-        if (category !== undefined) return category;
-      }
-      return "Other";
-    }
-    const first = tags[0];
-    return first === undefined ? "Other" : titleCaseTag(first);
-  }
-
-  /** Same-origin URL of the bytes `icon(marketplace, entryId)` serves. */
   function entryIconAssetUrl(
     marketplace: string,
     entryId: string,
@@ -466,66 +485,124 @@ export function createPluginCatalogService(deps: {
     return `/api/v1/plugin-catalog/icons/${encodeURIComponent(marketplace)}/${encodeURIComponent(entryId)}?h=${contentHash}`;
   }
 
-  /** The cached icon's same-origin URL and how the app paints it. */
-  function entryIconAsset(
-    marketplace: string,
-    entryId: string,
-  ): { iconUrl: string | null; iconTinted: boolean } {
-    const icon = getPluginMarketplaceIcon(deps.db, marketplace, entryId);
-    return icon === undefined
-      ? { iconUrl: null, iconTinted: false }
-      : {
-          iconUrl: entryIconAssetUrl(marketplace, entryId, icon.contentHash),
-          iconTinted: entryIconTinted(icon.contentType),
-        };
-  }
-
-  function catalogSearchResult(args: {
+  async function catalogSearchResult(args: {
     entry: MarketplaceEntry;
     row: PluginMarketplaceRow;
     catalog: MarketplaceManifest;
+    installedPlugin: InstalledPluginRow | undefined;
     installedEntryIds: ReadonlySet<string>;
-  }): PluginCatalogSearchResult {
-    const { entry, row, catalog } = args;
-    const official = row.name === CURATED_MARKETPLACE_NAME;
+    marketplaceIcon:
+      | Pick<PluginMarketplaceIconRow, "contentHash" | "contentType">
+      | undefined;
+    installs: number | null;
+    collections: readonly PluginCatalogCollectionMembership[];
+    storedScreenshots?: ReadonlyMap<number, { contentHash: string }>;
+  }): Promise<PluginCatalogSearchResult | null> {
+    const { entry, row, catalog, installedPlugin, marketplaceIcon } = args;
+    const official = isReservedMarketplace(row.name);
+    const bundled = bundledRegistration(entry);
+    const manifest =
+      bundled === undefined ? null : await entryManifest(bundled);
+    if (bundled !== undefined && manifest === null) return null;
+    const pluginId = bundled?.pluginId ?? entry.id;
+    const entryId = bundled?.name ?? entry.id;
+    const bundledIconAsset =
+      manifest === null ? null : await bundledIcon(manifest);
+    const iconAsset =
+      bundled === undefined
+        ? marketplaceIcon === undefined
+          ? { iconUrl: null, iconTinted: false }
+          : {
+              iconUrl: entryIconAssetUrl(
+                row.name,
+                entryId,
+                marketplaceIcon.contentHash,
+              ),
+              iconTinted: entryIconTinted(marketplaceIcon.contentType),
+            }
+        : bundledIconAsset === null
+          ? { iconUrl: null, iconTinted: false }
+          : {
+              iconUrl: entryIconAssetUrl(
+                row.name,
+                entryId,
+                bundledIconAsset.hash,
+              ),
+              iconTinted: true,
+            };
+    const compatibility =
+      manifest === null
+        ? null
+        : compatibilityProblem({
+            bbRange: manifest.bbEngineRange,
+            sdkRange: manifest.bbPluginSdkRange,
+          });
+    const metadata = catalogEntryMetadata({
+      manifest: catalog,
+      entry,
+      base: marketplaceRowIconBase(row),
+      ...(args.storedScreenshots === undefined
+        ? {}
+        : { storedScreenshots: args.storedScreenshots }),
+    });
+    const overview = entryOverview(entry, deps.warn);
+    const publisherLabel = marketplacePublisherLabel({
+      marketplaceName: row.name,
+      displayName: catalog.displayName,
+    });
+    const installed =
+      args.installedEntryIds.has(catalogEntryKey(row.name, entryId)) ||
+      (installedPlugin !== undefined &&
+        installedPluginMayComeFromEntry(installedPlugin, entry));
     return {
-      entryId: entry.id,
-      // An entry id is the plugin id it installs; the install aborts when the
-      // fetched manifest declares another one.
-      pluginId: entry.id,
-      displayName: entry.displayName,
-      description: entry.description,
-      icon: entryIconName(entry),
-      ...entryIconAsset(row.name, entry.id),
-      category: entryCategory(entry, official),
+      entryId,
+      pluginId,
+      displayName: manifest?.name ?? entry.displayName,
+      description: manifest?.description ?? entry.description,
+      icon: manifest?.branding.icon ?? entryIconName(entry),
+      ...iconAsset,
+      ...metadata,
+      ...(overview === undefined ? {} : { overview }),
+      collections: [...args.collections],
       source: entrySourceDisplay(entry),
       repositoryUrl: entryRepositoryUrl(entry),
       marketplace: row.name,
       marketplaceDisplayName: catalog.displayName,
       publisherKey: row.name,
-      publisherLabel: marketplacePublisherLabel({
-        marketplaceName: row.name,
-        displayName: catalog.displayName,
-      }),
+      publisherLabel,
       official,
+      listings: [
+        {
+          marketplace: row.name,
+          marketplaceDisplayName: catalog.displayName,
+          publisherLabel,
+          entryId,
+          official,
+          source: entrySourceDisplay(entry),
+        },
+      ],
       author: entryAuthor(entry),
-      installed:
-        args.installedEntryIds.has(catalogEntryKey(row.name, entry.id)) ||
-        getInstalledPlugin(deps.db, entry.id) !== undefined,
-      // The listing declares no ranges, so bb cannot judge a marketplace
-      // entry until it has fetched the plugin's own manifest.
-      compatible: true,
-      incompatibleReason: null,
+      installed,
+      installedByDefault: bundled?.autoInstall ?? false,
+      conflictingInstallSource:
+        installed || installedPlugin === undefined
+          ? null
+          : installedPlugin.source,
+      installs: args.installs,
+      compatible: compatibility === null,
+      incompatibleReason: compatibility,
     };
   }
 
-  /**
-   * A bundled plugin owns its id. A remote entry that claims the same id would
-   * appear twice in search, and an install would take the catalog route rather
-   * than the local bundled one. Such an entry is dropped and the drop is
-   * recorded on the marketplace row, so the rest of the catalog still
-   * publishes.
-   */
+  function bundledRegistration(
+    entry: MarketplaceEntry,
+  ): BundledPluginRegistration | undefined {
+    if (!isBundledMarketplaceEntry(entry)) return undefined;
+    return bundledPlugins.find(
+      (plugin) => plugin.name === entry.source.bundled.plugin,
+    );
+  }
+
   function rejectBundledIdCollisions(catalog: MarketplaceManifest): {
     catalog: MarketplaceManifest;
     error: string | null;
@@ -536,31 +613,94 @@ export function createPluginCatalogService(deps: {
     );
     if (colliding.length === 0) return { catalog, error: null };
     const ids = colliding.map((entry) => entry.id).join(", ");
+    const filteredCatalog = structuredClone(catalog);
+    for (const collidingEntry of colliding) {
+      const index = filteredCatalog.plugins.findIndex(
+        (entry) => entry.id === collidingEntry.id,
+      );
+      if (index >= 0) filteredCatalog.plugins.splice(index, 1);
+    }
     return {
-      catalog: {
-        ...catalog,
-        plugins: catalog.plugins.filter((entry) => !bundledIds.has(entry.id)),
-      },
+      catalog: filteredCatalog,
       error: `dropped ${colliding.length} catalog ${colliding.length === 1 ? "entry" : "entries"} whose id matches a bundled plugin: ${ids}`,
     };
+  }
+
+  async function refreshedStatsJson(
+    row: PluginMarketplaceRow,
+  ): Promise<string | null> {
+    if (
+      row.name !== CURATED_PLUGIN_MARKETPLACE_NAME ||
+      row.sourceKind !== "https"
+    ) {
+      return null;
+    }
+    try {
+      const stats = await fetchMarketplaceStats({
+        manifestUrl: curatedManifestUrls.fallback ?? row.manifestUrl,
+        fetch: fetchMarketplace,
+      });
+      return stats === null ? null : JSON.stringify(stats);
+    } catch (error) {
+      deps.warn?.(
+        `${row.name} install counts were not refreshed: ${marketplaceErrorMessage(error)}`,
+      );
+      return row.statsJson;
+    }
+  }
+
+  async function storeScreenshots(
+    marketplaceName: string,
+    commit: string | null,
+    screenshots: readonly MarketplaceScreenshotFile[],
+  ): Promise<void> {
+    try {
+      await replaceMarketplaceScreenshots({
+        dataDir: deps.dataDir,
+        marketplaceName,
+        commit,
+        screenshots,
+      });
+    } catch (error) {
+      deps.warn?.(
+        `marketplace ${marketplaceName} screenshots were not stored: ${marketplaceErrorMessage(error)}`,
+      );
+    }
   }
 
   async function performRefresh(
     row: PluginMarketplaceRow,
     attemptedAt: number,
   ): Promise<void> {
+    if (row.name === BUNDLED_MARKETPLACE_NAME) {
+      seedBundledMarketplace(attemptedAt);
+      reservedCollections = buildReservedCollectionIndex();
+      deps.notifyCatalogChanged?.();
+      return;
+    }
     let collisionError: string | null = null;
     const source = marketplaceSourceFromRow(row);
     if (source.kind === "git") await prepareMarketplaceStaging();
+    const screenshotsMatchCommit =
+      source.kind !== "git" ||
+      (await storedMarketplaceScreenshotsCommit(deps.dataDir, row.name)) ===
+        row.sourceGitCommit;
     const materialized = await materializeMarketplace({
       source,
       cached: {
         manifestJson: row.manifestJson,
         etag: row.etag,
         lastModified: row.lastModified,
+        commit: screenshotsMatchCommit ? row.sourceGitCommit : null,
       },
       stagingDir,
       fetch: fetchMarketplace,
+      ...(deps.warn === undefined ? {} : { warn: deps.warn }),
+      ...(row.name === CURATED_PLUGIN_MARKETPLACE_NAME &&
+      row.sourceKind === "https" &&
+      curatedManifestUrls.fallback !== null
+        ? { fallbackManifestUrl: curatedManifestUrls.fallback }
+        : {}),
     });
     try {
       if (materialized.catalog.name !== row.name) {
@@ -570,6 +710,9 @@ export function createPluginCatalogService(deps: {
       }
       const rejection = rejectBundledIdCollisions(materialized.catalog);
       const catalog = rejection.catalog;
+      const nextReservedCollections = isReservedMarketplace(row.name)
+        ? buildReservedCollectionIndex(new Map([[row.name, catalog]]))
+        : null;
       collisionError = rejection.error;
       if (collisionError !== null) {
         deps.warn?.(`marketplace ${row.name} refresh ${collisionError}`);
@@ -578,25 +721,32 @@ export function createPluginCatalogService(deps: {
         collisionError === null
           ? materialized.manifestJson
           : JSON.stringify(catalog);
-      // An unchanged manifest still retries entries whose icon never cached,
-      // so one bad icon fetch is not permanent.
       const icons = await fetchMarketplaceIcons({
         db: deps.db,
         marketplaceName: row.name,
         base: materialized.iconBase,
         entries: catalog.plugins,
-        onlyMissing: materialized.unchanged,
+        rereadLocalIcons: !materialized.unchanged,
         fetch: fetchMarketplace,
         ...(deps.warn === undefined ? {} : { warn: deps.warn }),
       });
-      // The catalog and all icon rows form one snapshot. Network work happens
-      // first, then SQLite publishes the complete snapshot in one commit.
+      const screenshots =
+        materialized.unchanged || materialized.iconBase.kind !== "dir"
+          ? null
+          : await readMarketplaceScreenshots({
+              marketplaceName: row.name,
+              base: materialized.iconBase,
+              entries: catalog.plugins,
+              ...(deps.warn === undefined ? {} : { warn: deps.warn }),
+            });
+      const statsJson = await refreshedStatsJson(row);
       deps.db.transaction((tx) => {
         upsertPluginMarketplace(tx, {
           name: row.name,
           ...marketplaceSourceColumns(source),
           sourceGitCommit: materialized.commit,
           manifestJson,
+          statsJson,
           etag: materialized.etag,
           lastModified: materialized.lastModified,
           lastSuccessfulRefreshAt: attemptedAt,
@@ -605,6 +755,12 @@ export function createPluginCatalogService(deps: {
         });
         replacePluginMarketplaceIcons(tx, row.name, icons);
       });
+      if (screenshots !== null) {
+        await storeScreenshots(row.name, materialized.commit, screenshots);
+      }
+      if (nextReservedCollections !== null) {
+        reservedCollections = nextReservedCollections;
+      }
       deps.notifyCatalogChanged?.();
     } finally {
       await materialized.dispose();
@@ -617,6 +773,14 @@ export function createPluginCatalogService(deps: {
   ): Promise<PluginMarketplaceRefreshResult> {
     return withLock(name, async () => {
       const row = requireRow(name);
+      if (!row.enabled) {
+        return {
+          name,
+          ok: false,
+          error: `marketplace "${name}" is disabled`,
+          marketplace: marketplaceView(row),
+        };
+      }
       try {
         await performRefresh(row, attemptedAt);
         return {
@@ -647,15 +811,13 @@ export function createPluginCatalogService(deps: {
     name?: string;
     attemptedAt?: number;
   }): Promise<PluginMarketplaceRefreshResult[]> {
-    const attemptedAt = args?.attemptedAt ?? now();
+    const attemptedAt = args?.attemptedAt ?? Date.now();
     if (args?.name !== undefined) {
-      requireRow(args.name);
+      requireEnabledRow(args.name);
       return [await refreshOne(args.name, attemptedAt)];
     }
     const results: PluginMarketplaceRefreshResult[] = [];
-    // Sequential on purpose: a refresh is a background chore, and one
-    // marketplace's clone must not compete with another for git and disk.
-    for (const row of orderedMarketplaces()) {
+    for (const row of enabledMarketplaces()) {
       results.push(await refreshOne(row.name, attemptedAt));
     }
     return results;
@@ -664,22 +826,41 @@ export function createPluginCatalogService(deps: {
   function scheduleNextPeriodicRefresh(): void {
     if (periodicStopped) return;
     cancelPeriodic?.();
-    const lastAttempt = requireRow(
-      CURATED_MARKETPLACE_NAME,
-    ).lastAttemptedRefreshAt;
+    const remote = enabledMarketplaces().filter(
+      (row) => row.name !== BUNDLED_MARKETPLACE_NAME,
+    );
+    if (remote.length === 0) {
+      schedulePeriodicRefresh(MARKETPLACE_REFRESH_INTERVAL_MS);
+      return;
+    }
+    const attempts = remote.map((row) => row.lastAttemptedRefreshAt);
+    const lastAttempt = attempts.includes(null)
+      ? null
+      : Math.min(...attempts.filter((attempt) => attempt !== null));
     const delay =
       lastAttempt === null
         ? 0
         : Math.max(
             0,
-            MARKETPLACE_REFRESH_INTERVAL_MS - Math.max(0, now() - lastAttempt),
+            MARKETPLACE_REFRESH_INTERVAL_MS -
+              Math.max(0, Date.now() - lastAttempt),
           );
-    cancelPeriodic = schedule(runPeriodicRefresh, delay);
+    schedulePeriodicRefresh(delay);
+  }
+
+  function schedulePeriodicRefresh(delay: number): void {
+    const timer = setTimeout(runPeriodicRefresh, delay);
+    timer.unref();
+    cancelPeriodic = () => clearTimeout(timer);
   }
 
   function runPeriodicRefresh(): void {
     if (periodicStopped) return;
     cancelPeriodic = null;
+    if (isServerMoveFrozen(deps.db)) {
+      schedulePeriodicRefresh(SERVER_MOVE_FROZEN_RETRY_MS);
+      return;
+    }
     void refreshMarketplaces()
       .then((results) => {
         for (const result of results) {
@@ -697,40 +878,34 @@ export function createPluginCatalogService(deps: {
       .finally(scheduleNextPeriodicRefresh);
   }
 
-  /**
-   * Which entry an id installs. An explicit marketplace names one catalog;
-   * without one, exactly one marketplace match installs, no match falls back
-   * to the bundled official plugin of that name, and several matches are
-   * refused so the user picks with `<id>@<marketplace>`.
-   */
   function resolveEntry(
     selector: PluginCatalogEntrySelector,
   ): ResolvedCatalogEntry {
     const { entryId } = selector;
     if (selector.marketplace !== undefined) {
-      const row = requireRow(selector.marketplace);
-      const entry = catalogOf(row)?.plugins.find(
-        (candidate) => candidate.id === entryId,
+      const row = requireEnabledRow(selector.marketplace);
+      const entry = catalogOf(row)?.plugins.find((candidate) =>
+        entryMatchesSelector(candidate, entryId),
       );
-      if (entry !== undefined) return { kind: "marketplace", row, entry };
-      // Plugins bundled with the app are BB's own, and the store lists them
-      // under bb-community, so "<id>@bb-community" names them too.
-      const bundled =
-        selector.marketplace === CURATED_MARKETPLACE_NAME
-          ? officialPlugins.find((candidate) => candidate.name === entryId)
-          : undefined;
-      if (bundled !== undefined) return { kind: "bundled", entry: bundled };
+      if (entry !== undefined) return { row, entry };
       throw new Error(
         `unknown marketplace entry "${entryId}@${selector.marketplace}"`,
       );
     }
     const matches: { row: PluginMarketplaceRow; entry: MarketplaceEntry }[] =
       [];
-    for (const row of orderedMarketplaces()) {
-      const entry = catalogOf(row)?.plugins.find(
-        (candidate) => candidate.id === entryId,
+    for (const row of enabledMarketplaces()) {
+      const entry = catalogOf(row)?.plugins.find((candidate) =>
+        entryMatchesSelector(candidate, entryId),
       );
       if (entry !== undefined) matches.push({ row, entry });
+    }
+    const [first, ...rest] = matches;
+    if (
+      first !== undefined &&
+      rest.every((match) => entriesShareSource(first.entry, match.entry))
+    ) {
+      return first;
     }
     if (matches.length > 1) {
       const choices = matches
@@ -740,89 +915,53 @@ export function createPluginCatalogService(deps: {
         `"${entryId}" is listed by several marketplaces; install one of: ${choices}`,
       );
     }
-    const only = matches[0];
-    if (only !== undefined) {
-      return { kind: "marketplace", row: only.row, entry: only.entry };
-    }
-    const bundled = officialPlugins.find(
-      (candidate) => candidate.name === entryId,
-    );
-    if (bundled === undefined) {
-      throw new Error(`unknown plugin catalog entry "${entryId}"`);
-    }
-    return { kind: "bundled", entry: bundled };
+    throw new Error(`unknown plugin catalog entry "${entryId}"`);
   }
 
-  /**
-   * The tag and commit a git entry resolves to right now. Network work, so it
-   * runs for the install confirmation only; a failure is reported in the plan
-   * rather than blocking it, because the install itself resolves again.
-   */
+  function entryMatchesSelector(
+    entry: MarketplaceEntry,
+    entryId: string,
+  ): boolean {
+    return (
+      entry.id === entryId ||
+      (isBundledMarketplaceEntry(entry) &&
+        entry.source.bundled.plugin === entryId)
+    );
+  }
+
   async function resolveGitEntrySource(
     git: Extract<MarketplaceEntry["source"], { git: unknown }>["git"],
   ): Promise<PluginCatalogResolvedSource> {
-    const base = {
-      kind: "git" as const,
-      url: git.url,
-      ...(git.subdir === undefined ? {} : { subdir: git.subdir }),
-    };
+    const base = gitSourceView(git);
     try {
       if ("ref" in git) {
         const resolved = await resolveGitRef({ url: git.url, ref: git.ref });
         return resolved.outcome === "resolved"
-          ? { ...base, ref: git.ref, resolvedCommit: resolved.commit }
-          : { ...base, ref: git.ref, unresolvedReason: resolved.detail };
+          ? { ...base, resolvedCommit: resolved.commit }
+          : { ...base, unresolvedReason: resolved.detail };
       }
       const tagPrefix = git.tagPrefix ?? "";
       const tags = await listGitSemverTags({ url: git.url, tagPrefix });
       const selected = selectGitSemverTag({ tags, range: git.range });
-      const ranged = {
-        ...base,
-        range: git.range,
-        ...(git.tagPrefix === undefined ? {} : { tagPrefix: git.tagPrefix }),
-      };
       return selected === null
         ? {
-            ...ranged,
+            ...base,
             unresolvedReason: `no release tag of ${git.url} matches ${git.range}`,
           }
         : {
-            ...ranged,
+            ...base,
             resolvedTag: selected.tag,
             resolvedCommit: selected.commit,
           };
     } catch (error) {
-      return {
-        ...base,
-        ...("ref" in git
-          ? { ref: git.ref }
-          : {
-              range: git.range,
-              ...(git.tagPrefix === undefined
-                ? {}
-                : { tagPrefix: git.tagPrefix }),
-            }),
-        unresolvedReason: marketplaceErrorMessage(error),
-      };
+      return { ...base, unresolvedReason: marketplaceErrorMessage(error) };
     }
   }
 
-  /**
-   * The exact version and integrity an npm entry resolves to right now, the
-   * npm counterpart of {@link resolveGitEntrySource}. A range or a dist-tag
-   * can name different code minute to minute, so a confirmation that shows
-   * only "package@^1.0.0" does not identify what the install will run.
-   */
   async function resolveNpmEntrySource(
     npm: Extract<MarketplaceEntry["source"], { npm: unknown }>["npm"],
   ): Promise<PluginCatalogResolvedSource> {
-    const base = {
-      kind: "npm" as const,
-      package: npm.package,
-      ...(npm.range === undefined ? {} : { range: npm.range }),
-      ...(npm.tag === undefined ? {} : { tag: npm.tag }),
-      ...(npm.registry === undefined ? {} : { registry: npm.registry }),
-    };
+    const base = npmSourceView(npm);
     try {
       const resolved = await deps.plugins.resolveCatalogNpmSource({
         packageName: npm.package,
@@ -841,8 +980,6 @@ export function createPluginCatalogService(deps: {
       return {
         ...base,
         resolvedVersion: resolved.version,
-        // A registry that publishes no integrity is reported as it is; bb
-        // does not invent one, and the install then binds on version only.
         ...(resolved.integrity.length === 0
           ? {}
           : { resolvedIntegrity: resolved.integrity }),
@@ -854,50 +991,14 @@ export function createPluginCatalogService(deps: {
 
   async function resolvedEntrySourceView(
     entry: MarketplaceEntry,
-    official: boolean,
   ): Promise<PluginCatalogResolvedSource> {
-    if ("npm" in entry.source) {
-      const npm = entry.source.npm;
-      // The official catalog is reviewed and its sources are BB's own, so its
-      // confirmation does not pay for a registry round trip.
-      if (official) {
-        return {
-          kind: "npm",
-          package: npm.package,
-          ...(npm.range === undefined ? {} : { range: npm.range }),
-          ...(npm.tag === undefined ? {} : { tag: npm.tag }),
-          ...(npm.registry === undefined ? {} : { registry: npm.registry }),
-        };
-      }
-      return resolveNpmEntrySource(npm);
+    if ("bundled" in entry.source) {
+      throw new Error("a bundled marketplace entry has no remote source");
     }
-    const git = entry.source.git;
-    // The official catalog is reviewed and its sources are BB's own, so its
-    // confirmation does not pay for a network round trip. A third-party
-    // listing is exactly where the true resolved commit matters.
-    if (official) {
-      return {
-        kind: "git",
-        url: git.url,
-        ...(git.subdir === undefined ? {} : { subdir: git.subdir }),
-        ...("ref" in git
-          ? { ref: git.ref }
-          : {
-              range: git.range,
-              ...(git.tagPrefix === undefined
-                ? {}
-                : { tagPrefix: git.tagPrefix }),
-            }),
-      };
-    }
-    return resolveGitEntrySource(git);
+    if ("npm" in entry.source) return resolveNpmEntrySource(entry.source.npm);
+    return resolveGitEntrySource(entry.source.git);
   }
 
-  /**
-   * The exact artifact a confirmed third-party install is bound to. The
-   * install pipeline refuses anything else, so a mutable range, dist-tag, or
-   * branch cannot deliver different full-trust code after the confirmation.
-   */
   type ConfirmedEntryBinding =
     | { kind: "git"; commit: string }
     | { kind: "npm"; version: string; integrity: string | undefined };
@@ -905,11 +1006,11 @@ export function createPluginCatalogService(deps: {
   async function installMarketplaceEntry(
     row: PluginMarketplaceRow,
     entry: MarketplaceEntry,
-    binding?: ConfirmedEntryBinding,
+    binding: ConfirmedEntryBinding,
   ): Promise<InstalledPlugin> {
-    // Compatibility is the install pipeline's call: it reads the ranges from
-    // the plugin's own package.json once the source is fetched, and refuses
-    // the install there.
+    if (isBundledMarketplaceEntry(entry)) {
+      throw new Error("a bundled marketplace entry must install from disk");
+    }
     const resolved = resolvedEntrySource(entry);
     return deps.plugins.installCatalogPlugin({
       marketplace: row.name,
@@ -920,8 +1021,8 @@ export function createPluginCatalogService(deps: {
       ...(resolved.npmRegistry === undefined
         ? {}
         : { npmRegistry: resolved.npmRegistry }),
-      ...(binding?.kind === "git" ? { expectedGitCommit: binding.commit } : {}),
-      ...(binding?.kind === "npm"
+      ...(binding.kind === "git" ? { expectedGitCommit: binding.commit } : {}),
+      ...(binding.kind === "npm"
         ? {
             expectedNpmVersion: binding.version,
             ...(binding.integrity === undefined
@@ -932,16 +1033,14 @@ export function createPluginCatalogService(deps: {
     });
   }
 
-  async function confirmedThirdPartySource(args: {
+  async function confirmedMarketplaceSource(args: {
     entry: MarketplaceEntry;
     confirmed: PluginCatalogResolvedSource | undefined;
   }): Promise<ConfirmedEntryBinding> {
     if (args.confirmed === undefined) {
-      throw new Error(
-        "install refused: confirm the third-party marketplace source first",
-      );
+      throw new Error("install refused: confirm the marketplace source first");
     }
-    const current = await resolvedEntrySourceView(args.entry, false);
+    const current = await resolvedEntrySourceView(args.entry);
     if (!isDeepStrictEqual(current, args.confirmed)) {
       throw new Error(
         "install refused: the marketplace source changed after confirmation; review it again",
@@ -969,30 +1068,19 @@ export function createPluginCatalogService(deps: {
 
   return {
     status() {
-      const marketplaceEntryCount = orderedMarketplaces().reduce(
+      const marketplaceEntryCount = enabledMarketplaces().reduce(
         (total, row) => total + (catalogOf(row)?.plugins.length ?? 0),
         0,
       );
       return {
-        pluginCount: bundledPlugins.length + marketplaceEntryCount,
+        pluginCount: marketplaceEntryCount,
         includedPluginCount: bundledPlugins.filter(
           (plugin) => plugin.autoInstall,
         ).length,
         optionalPluginCount:
-          bundledPlugins.filter((plugin) => !plugin.autoInstall).length +
-          marketplaceEntryCount,
+          marketplaceEntryCount -
+          bundledPlugins.filter((plugin) => plugin.autoInstall).length,
       };
-    },
-
-    async refresh(attemptedAt = now()) {
-      const [result] = await refreshMarketplaces({
-        name: CURATED_MARKETPLACE_NAME,
-        attemptedAt,
-      });
-      scheduleNextPeriodicRefresh();
-      if (result !== undefined && !result.ok) {
-        throw new Error(result.error ?? "marketplace refresh failed");
-      }
     },
 
     refreshMarketplaces,
@@ -1006,10 +1094,13 @@ export function createPluginCatalogService(deps: {
           hash: row.contentHash,
         };
       }
-      // Bundled entries have no fetched icon: their compact SVG ships in the
-      // plugin directory, so serve it from there under the same route.
-      if (marketplace !== CURATED_MARKETPLACE_NAME) return undefined;
-      const bundled = officialPlugins.find((entry) => entry.name === entryId);
+      if (marketplace !== BUNDLED_MARKETPLACE_NAME) return undefined;
+      const catalog = catalogOf(requireRow(BUNDLED_MARKETPLACE_NAME));
+      const entry = catalog?.plugins.find((candidate) =>
+        entryMatchesSelector(candidate, entryId),
+      );
+      const bundled =
+        entry === undefined ? undefined : bundledRegistration(entry);
       if (bundled === undefined) return undefined;
       const manifest = await entryManifest(bundled);
       const icon = manifest === null ? null : await bundledIcon(manifest);
@@ -1022,27 +1113,43 @@ export function createPluginCatalogService(deps: {
           };
     },
 
+    screenshot(marketplace, entryId, position) {
+      return readStoredMarketplaceScreenshot(
+        deps.dataDir,
+        marketplace,
+        entryId,
+        position,
+      );
+    },
+
     listMarketplaces() {
       return orderedMarketplaces().map(marketplaceView);
     },
 
-    async addMarketplace(rawSource) {
+    collections() {
+      return [...reservedCollections.collections];
+    },
+
+    categories() {
+      return [...reservedCollections.categories];
+    },
+
+    async addMarketplace(input) {
       return withLock(ADD_LOCK_KEY, async () => {
-        const source = parseMarketplaceSource(rawSource);
+        const source = parseMarketplaceSource(input.source, input.subdirectory);
         if (source.kind === "git") await prepareMarketplaceStaging();
         const materialized = await materializeMarketplace({
           source,
           cached: null,
           stagingDir,
           fetch: fetchMarketplace,
+          ...(deps.warn === undefined ? {} : { warn: deps.warn }),
         });
         try {
           const name = materialized.catalog.name;
-          // The manifest's own name is the marketplace's identity, so a
-          // listing cannot impersonate the catalog BB curates.
-          if (name === CURATED_MARKETPLACE_NAME) {
+          if (isReservedMarketplace(name)) {
             throw new Error(
-              `marketplace name "${CURATED_MARKETPLACE_NAME}" is reserved for the marketplace BB curates`,
+              `marketplace name "${name}" is reserved for a marketplace that ships with bb`,
             );
           }
           if (getPluginMarketplace(deps.db, name) !== undefined) {
@@ -1053,17 +1160,27 @@ export function createPluginCatalogService(deps: {
             marketplaceName: name,
             base: materialized.iconBase,
             entries: materialized.catalog.plugins,
-            onlyMissing: false,
+            rereadLocalIcons: true,
             fetch: fetchMarketplace,
             ...(deps.warn === undefined ? {} : { warn: deps.warn }),
           });
-          const addedAt = now();
+          const screenshots =
+            materialized.iconBase.kind === "dir"
+              ? await readMarketplaceScreenshots({
+                  marketplaceName: name,
+                  base: materialized.iconBase,
+                  entries: materialized.catalog.plugins,
+                  ...(deps.warn === undefined ? {} : { warn: deps.warn }),
+                })
+              : null;
+          const addedAt = Date.now();
           deps.db.transaction((tx) => {
             upsertPluginMarketplace(tx, {
               name,
               ...marketplaceSourceColumns(source),
               sourceGitCommit: materialized.commit,
               manifestJson: materialized.manifestJson,
+              statsJson: null,
               etag: materialized.etag,
               lastModified: materialized.lastModified,
               lastSuccessfulRefreshAt: addedAt,
@@ -1072,6 +1189,9 @@ export function createPluginCatalogService(deps: {
             });
             replacePluginMarketplaceIcons(tx, name, icons);
           });
+          if (screenshots !== null) {
+            await storeScreenshots(name, materialized.commit, screenshots);
+          }
           deps.notifyCatalogChanged?.();
           return marketplaceView(requireRow(name));
         } finally {
@@ -1082,10 +1202,8 @@ export function createPluginCatalogService(deps: {
 
     async removeMarketplace(name) {
       return withLock(name, async () => {
-        if (name === CURATED_MARKETPLACE_NAME) {
-          throw new Error(
-            `marketplace "${CURATED_MARKETPLACE_NAME}" cannot be removed`,
-          );
+        if (isReservedMarketplace(name)) {
+          throw new Error(`marketplace "${name}" cannot be removed`);
         }
         requireRow(name);
         const convertedPluginIds = deps.db.transaction((tx) => {
@@ -1101,87 +1219,166 @@ export function createPluginCatalogService(deps: {
           deletePluginMarketplace(tx, name);
           return converted;
         });
+        await removeMarketplaceScreenshots(deps.dataDir, name).catch(
+          (error: unknown) => {
+            deps.warn?.(
+              `marketplace ${name} screenshots were not removed: ${marketplaceErrorMessage(error)}`,
+            );
+          },
+        );
         deps.notifyCatalogChanged?.();
         return { convertedPluginIds };
       });
     },
 
-    async search(rawQuery) {
-      const query = rawQuery.trim().toLowerCase();
-      const bundledEntries = await Promise.all(
-        officialPlugins.map(async (entry) => {
-          const manifest = await entryManifest(entry);
-          if (manifest === null) return null;
-          const icon = await bundledIcon(manifest);
-          return {
-            pluginId: entry.pluginId,
-            tags: [] as string[],
-            marketplaceRank: 0,
-            result: bundledSearchResult(entry, manifest, icon?.hash ?? null),
-          };
-        }),
-      );
-      const installedEntryIds = new Set(
-        listInstalledPlugins(deps.db)
-          .filter(
-            (
-              row,
-            ): row is typeof row & {
-              catalogEntryId: string;
-              catalogMarketplaceName: string;
-            } =>
-              row.catalogMarketplaceName !== null &&
-              row.catalogEntryId !== null,
-          )
-          .map((row) =>
-            catalogEntryKey(row.catalogMarketplaceName, row.catalogEntryId),
-          ),
-      );
-      const catalogEntries = orderedMarketplaces().flatMap((row, index) => {
-        const catalog = catalogOf(row);
-        if (catalog === null) return [];
-        return catalog.plugins.map((entry) => ({
-          pluginId: entry.id,
-          tags: entry.tags ?? [],
-          marketplaceRank: index,
-          result: catalogSearchResult({
-            entry,
-            row,
-            catalog,
-            installedEntryIds,
-          }),
-        }));
+    async setMarketplaceEnabled(name, enabled) {
+      const changed = await withLock(name, async () => {
+        const row = requireRow(name);
+        if (!enabled && name === BUNDLED_MARKETPLACE_NAME) {
+          throw new Error(
+            `marketplace "${name}" ships with bb and cannot be disabled`,
+          );
+        }
+        if (row.enabled === enabled) return false;
+        setPluginMarketplaceEnabled(deps.db, name, enabled);
+        reservedCollections = buildReservedCollectionIndex();
+        deps.notifyCatalogChanged?.();
+        return true;
       });
-      return [...bundledEntries, ...catalogEntries]
-        .filter((entry) => entry !== null)
-        .filter(
-          (entry) =>
-            query.length === 0 ||
-            [
-              entry.result.entryId,
-              entry.pluginId,
-              entry.result.displayName,
-              entry.result.description,
-              entry.result.category,
-              entry.result.marketplaceDisplayName,
-              ...entry.tags,
-            ]
-              .join("\n")
-              .toLowerCase()
-              .includes(query),
-        )
+      if (changed && enabled && name !== BUNDLED_MARKETPLACE_NAME) {
+        void refreshOne(name, Date.now()).then((result) => {
+          if (!result.ok) {
+            deps.warn?.(
+              `${name} catalog refresh after enabling failed: ${result.error ?? "unknown error"}`,
+            );
+          }
+        });
+      }
+      return marketplaceView(requireRow(name));
+    },
+
+    async search(rawQuery) {
+      const terms = rawQuery.toLowerCase().match(/\S+/g) ?? [];
+      const collectionIndex = reservedCollections;
+      const categoryOrder = new Map<string, number>(
+        collectionIndex.categories.map((category, index) => [
+          category.displayName,
+          index,
+        ]),
+      );
+      const curatedRow = getPluginMarketplace(
+        deps.db,
+        CURATED_PLUGIN_MARKETPLACE_NAME,
+      );
+      const curatedInstalls = installCountsFromStatsJson(
+        curatedRow?.statsJson ?? null,
+        (message) => deps.warn?.(message),
+      );
+      const installedRows = listInstalledPlugins(deps.db);
+      const installedById = new Map(installedRows.map((row) => [row.id, row]));
+      const installedEntryIds = new Set<string>();
+      for (const row of installedRows) {
+        if (
+          row.catalogMarketplaceName !== null &&
+          row.catalogEntryId !== null
+        ) {
+          installedEntryIds.add(
+            catalogEntryKey(row.catalogMarketplaceName, row.catalogEntryId),
+          );
+        }
+      }
+      const enabledMarketplaceRows = enabledMarketplaces();
+      const marketplaceIcons = new Map(
+        listPluginMarketplaceIconMetadata(
+          deps.db,
+          enabledMarketplaceRows.map((row) => row.name),
+        ).map((icon) => [
+          catalogEntryKey(icon.marketplaceName, icon.entryId),
+          icon,
+        ]),
+      );
+      const catalogEntryPromises = enabledMarketplaceRows.flatMap(
+        (row, index) => {
+          const catalog = isReservedMarketplace(row.name)
+            ? (collectionIndex.catalogsByMarketplace.get(row.name) ?? null)
+            : catalogOf(row);
+          if (catalog === null) return [];
+          const screenshotsByEntry =
+            row.sourceKind === "https"
+              ? null
+              : storedMarketplaceScreenshots(deps.dataDir, row.name);
+          return catalog.plugins.map(async (entry) => {
+            const bundled = bundledRegistration(entry);
+            const pluginId = bundled?.pluginId ?? entry.id;
+            const storedScreenshots = screenshotsByEntry?.get(entry.id);
+            const result = await catalogSearchResult({
+              entry,
+              row,
+              catalog,
+              installedPlugin: installedById.get(pluginId),
+              installedEntryIds,
+              marketplaceIcon: marketplaceIcons.get(
+                catalogEntryKey(row.name, entry.id),
+              ),
+              ...(storedScreenshots === undefined ? {} : { storedScreenshots }),
+              installs: isReservedMarketplace(row.name)
+                ? (curatedInstalls.get(pluginId) ?? null)
+                : null,
+              collections:
+                collectionIndex.membershipsByEntry.get(
+                  catalogEntryKey(row.name, entry.id),
+                ) ?? [],
+            });
+            return result === null
+              ? null
+              : {
+                  pluginId,
+                  entry,
+                  installedFromListing: installedEntryIds.has(
+                    catalogEntryKey(row.name, result.entryId),
+                  ),
+                  tags: entry.tags ?? [],
+                  marketplaceRank: index,
+                  result,
+                };
+          });
+        },
+      );
+      const catalogEntries = mergeSharedSourceListings(
+        (await Promise.all(catalogEntryPromises)).filter(
+          (entry) => entry !== null,
+        ),
+      );
+      return catalogEntries
+        .filter((entry) => {
+          if (terms.length === 0) return true;
+          const searchableText = [
+            entry.result.entryId,
+            entry.pluginId,
+            entry.result.displayName,
+            entry.result.description,
+            entry.result.category ?? "",
+            ...entry.result.listings.map(
+              (listing) => listing.marketplaceDisplayName,
+            ),
+            ...entry.tags,
+          ]
+            .join("\n")
+            .toLowerCase();
+          return terms.every((term) => searchableText.includes(term));
+        })
         .sort((left, right) => {
-          // Marketplace first (official leads), then the section vocabulary,
-          // then name: the Browse tab groups by walking this order.
           const marketplaceDifference =
             left.marketplaceRank - right.marketplaceRank;
           if (marketplaceDifference !== 0) return marketplaceDifference;
+          const leftCategory = left.result.category ?? "";
+          const rightCategory = right.result.category ?? "";
           const categoryDifference =
-            (categoryOrder.get(left.result.category) ?? categoryOrder.size) -
-            (categoryOrder.get(right.result.category) ?? categoryOrder.size);
+            (categoryOrder.get(leftCategory) ?? categoryOrder.size) -
+            (categoryOrder.get(rightCategory) ?? categoryOrder.size);
           return (
             categoryDifference ||
-            left.result.category.localeCompare(right.result.category) ||
+            leftCategory.localeCompare(rightCategory) ||
             left.result.displayName.localeCompare(right.result.displayName)
           );
         })
@@ -1190,29 +1387,20 @@ export function createPluginCatalogService(deps: {
 
     async installPlan(selector) {
       const resolved = resolveEntry(selector);
-      if (resolved.kind === "bundled") {
-        const manifest = await entryManifest(resolved.entry);
-        if (manifest === null) {
-          throw new Error(
-            `official plugin "${resolved.entry.name}" is unavailable in this build`,
-          );
-        }
-        const problem = compatibilityProblem({
-          bbRange: manifest.bbEngineRange,
-          sdkRange: manifest.bbPluginSdkRange,
-        });
+      const bundled = bundledRegistration(resolved.entry);
+      if (bundled !== undefined) {
+        const { manifest, problem } = await requireBundledManifest(bundled);
         return {
           kind: "bundled",
-          entryId: resolved.entry.name,
-          pluginId: resolved.entry.pluginId,
+          entryId: bundled.name,
+          pluginId: bundled.pluginId,
           displayName: manifest.name,
-          source: builtinPluginSource(resolved.entry.name),
+          source: builtinPluginSource(bundled.name),
           compatible: problem === null,
           incompatibleReason: problem,
         };
       }
       const { row, entry } = resolved;
-      const official = row.name === CURATED_MARKETPLACE_NAME;
       return {
         kind: "marketplace",
         entryId: entry.id,
@@ -1220,66 +1408,48 @@ export function createPluginCatalogService(deps: {
         displayName: entry.displayName,
         marketplace: row.name,
         marketplaceDisplayName: catalogOf(row)?.displayName ?? row.name,
-        official,
+        official: isReservedMarketplace(row.name),
         author: entryAuthor(entry),
         source: resolvedEntrySource(entry).source,
-        resolvedSource: await resolvedEntrySourceView(entry, official),
+        resolvedSource: await resolvedEntrySourceView(entry),
         compatible: true,
         incompatibleReason: null,
       };
     },
 
+    describeEntry(selector) {
+      const { row, entry } = resolveEntry(selector);
+      return {
+        entryId: bundledRegistration(entry)?.name ?? entry.id,
+        marketplace: row.name,
+        displayName: entry.displayName,
+      };
+    },
+
     async install(input) {
       const resolved = resolveEntry(input);
-      if (resolved.kind === "marketplace") {
-        // Hold the marketplace lock for the whole install. Without it a
-        // removal could delete the row, or a refresh could retarget the
-        // entry, between resolving the plan and writing catalog provenance —
-        // and the plugin would trace back to a listing that no longer says
-        // what it said. The entry is resolved again inside the lock so the
-        // install runs against the row that is current under it.
-        return withLock(resolved.row.name, async () => {
-          const current = resolveEntry({
-            ...input,
-            marketplace: resolved.row.name,
-          });
-          if (current.kind !== "marketplace") {
-            throw new Error(
-              `install refused: "${input.entryId}" is no longer listed by marketplace "${resolved.row.name}"`,
-            );
-          }
-          const thirdParty = current.row.name !== CURATED_MARKETPLACE_NAME;
-          if (!thirdParty && input.confirmedSource !== undefined) {
-            throw new Error(
-              "install refused: confirmedSource applies only to third-party marketplaces",
-            );
-          }
-          const binding = thirdParty
-            ? await confirmedThirdPartySource({
-                entry: current.entry,
-                confirmed: input.confirmedSource,
-              })
-            : undefined;
-          return installMarketplaceEntry(current.row, current.entry, binding);
+      return withLock(resolved.row.name, async () => {
+        const current = resolveEntry({
+          ...input,
+          marketplace: resolved.row.name,
         });
-      }
-      if (input.confirmedSource !== undefined) {
-        throw new Error(
-          "install refused: confirmedSource applies only to third-party marketplaces",
-        );
-      }
-      const manifest = await entryManifest(resolved.entry);
-      if (manifest === null) {
-        throw new Error(
-          `official plugin "${resolved.entry.name}" is unavailable in this build`,
-        );
-      }
-      const problem = compatibilityProblem({
-        bbRange: manifest.bbEngineRange,
-        sdkRange: manifest.bbPluginSdkRange,
+        const bundled = bundledRegistration(current.entry);
+        if (bundled !== undefined) {
+          if (input.confirmedSource !== undefined) {
+            throw new Error(
+              "install refused: confirmedSource does not apply to plugins bundled with bb",
+            );
+          }
+          const { problem } = await requireBundledManifest(bundled);
+          if (problem !== null) throw new Error(`install refused: ${problem}`);
+          return deps.plugins.installOfficialPlugin(bundled.name);
+        }
+        const binding = await confirmedMarketplaceSource({
+          entry: current.entry,
+          confirmed: input.confirmedSource,
+        });
+        return installMarketplaceEntry(current.row, current.entry, binding);
       });
-      if (problem !== null) throw new Error(`install refused: ${problem}`);
-      return deps.plugins.installOfficialPlugin(resolved.entry.name);
     },
 
     startPeriodicRefresh() {
@@ -1296,26 +1466,177 @@ export function createPluginCatalogService(deps: {
   };
 }
 
-/** Collision-free key for an entry within one marketplace. */
+function gitSourceView(
+  git: Extract<MarketplaceEntry["source"], { git: unknown }>["git"],
+): Extract<PluginCatalogResolvedSource, { kind: "git" }> {
+  return {
+    kind: "git",
+    url: git.url,
+    ...(git.subdir === undefined ? {} : { subdir: git.subdir }),
+    ...("ref" in git
+      ? { ref: git.ref }
+      : {
+          range: git.range,
+          ...(git.tagPrefix === undefined ? {} : { tagPrefix: git.tagPrefix }),
+        }),
+  };
+}
+
+function npmSourceView(
+  npm: Extract<MarketplaceEntry["source"], { npm: unknown }>["npm"],
+): Extract<PluginCatalogResolvedSource, { kind: "npm" }> {
+  return {
+    kind: "npm",
+    package: npm.package,
+    ...(npm.range === undefined ? {} : { range: npm.range }),
+    ...(npm.tag === undefined ? {} : { tag: npm.tag }),
+    ...(npm.registry === undefined ? {} : { registry: npm.registry }),
+  };
+}
+
+interface CatalogSearchCandidate {
+  pluginId: string;
+  entry: MarketplaceEntry;
+  installedFromListing: boolean;
+  tags: readonly string[];
+  marketplaceRank: number;
+  result: PluginCatalogSearchResult;
+}
+
+function mergeSharedSourceListings(
+  candidates: readonly CatalogSearchCandidate[],
+): CatalogSearchCandidate[] {
+  const groups: CatalogSearchCandidate[][] = [];
+  const groupIndexes = new Map<string, number>();
+  for (const candidate of candidates) {
+    const sourceKey = entrySourceKey(candidate.entry);
+    const groupKey =
+      sourceKey === null ? null : `${candidate.pluginId}\u0000${sourceKey}`;
+    const groupIndex =
+      groupKey === null ? undefined : groupIndexes.get(groupKey);
+    const group = groupIndex === undefined ? undefined : groups[groupIndex];
+    if (group !== undefined) {
+      group.push(candidate);
+      continue;
+    }
+    if (groupKey !== null) groupIndexes.set(groupKey, groups.length);
+    groups.push([candidate]);
+  }
+  return groups.map(mergeListingGroup);
+}
+
+function mergeListingGroup(
+  group: readonly CatalogSearchCandidate[],
+): CatalogSearchCandidate {
+  const [top] = group;
+  if (top === undefined) throw new Error("empty catalog listing group");
+  if (group.length === 1) return top;
+  const primary =
+    group.find((candidate) => candidate.installedFromListing) ?? top;
+  const installed = group.some((candidate) => candidate.result.installed);
+  return {
+    ...primary,
+    marketplaceRank: top.marketplaceRank,
+    tags: [...new Set(group.flatMap((candidate) => candidate.tags))],
+    result: {
+      ...primary.result,
+      listings: group.flatMap((candidate) => candidate.result.listings),
+      collections: group.flatMap((candidate) => candidate.result.collections),
+      installed,
+      conflictingInstallSource: installed
+        ? null
+        : primary.result.conflictingInstallSource,
+      installs:
+        group.find((candidate) => candidate.result.installs !== null)?.result
+          .installs ?? null,
+    },
+  };
+}
+
+function entriesShareSource(
+  left: MarketplaceEntry,
+  right: MarketplaceEntry,
+): boolean {
+  if (left.id !== right.id) return false;
+  const leftKey = entrySourceKey(left);
+  return leftKey !== null && leftKey === entrySourceKey(right);
+}
+
+function entrySourceKey(entry: MarketplaceEntry): string | null {
+  if ("bundled" in entry.source) return null;
+  if ("npm" in entry.source) {
+    const { npm } = entry.source;
+    return ["npm", npm.registry ?? "", npm.package].join("\u0000");
+  }
+  const { git } = entry.source;
+  return [
+    "git",
+    gitRepositoryKey(git.url),
+    git.subdir === undefined ? "" : normalizePluginSubdirectory(git.subdir),
+  ].join("\u0000");
+}
+
+function installedPluginMayComeFromEntry(
+  plugin: InstalledPluginRow,
+  entry: MarketplaceEntry,
+): boolean {
+  switch (plugin.provenance) {
+    case "builtin":
+      return (
+        "bundled" in entry.source &&
+        plugin.sourceBuiltinName === entry.source.bundled.plugin
+      );
+    case "catalog":
+      return false;
+    case "direct":
+      if ("npm" in entry.source) {
+        return plugin.sourceNpmPackage === entry.source.npm.package;
+      }
+      if ("git" in entry.source) {
+        return (
+          plugin.sourceGitUrl !== null &&
+          gitRepositoryKey(plugin.sourceGitUrl) ===
+            gitRepositoryKey(entry.source.git.url) &&
+          plugin.sourceGitSubdirectory === (entry.source.git.subdir ?? null)
+        );
+      }
+      return false;
+  }
+}
+
+function gitRepositoryKey(url: string): string {
+  return url
+    .replace(/\/+$/u, "")
+    .replace(/\.git$/u, "")
+    .toLowerCase();
+}
+
 function catalogEntryKey(marketplace: string, entryId: string): string {
   return `${marketplace}\u0000${entryId}`;
 }
 
-/** Display author of an entry, linking to its own URL or GitHub profile. */
+function isReservedMarketplace(name: string): boolean {
+  return (
+    name === BUNDLED_MARKETPLACE_NAME ||
+    name === CURATED_PLUGIN_MARKETPLACE_NAME
+  );
+}
+
+function marketplaceRank(name: string): number {
+  if (name === BUNDLED_MARKETPLACE_NAME) return 0;
+  if (name === CURATED_PLUGIN_MARKETPLACE_NAME) return 1;
+  return 2;
+}
+
 function entryAuthor(entry: MarketplaceEntry): PluginCatalogAuthor {
   const url =
     entry.author.url ??
     (entry.author.github === undefined
       ? null
       : `https://github.com/${entry.author.github}`);
-  return { name: entry.author.name, url };
-}
-
-/** `git-tools` reads as "Git Tools" in a section heading. */
-function titleCaseTag(tag: string): string {
-  return tag
-    .split("-")
-    .filter((word) => word.length > 0)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(" ");
+  return {
+    name: entry.author.name,
+    github: entry.author.github ?? null,
+    url,
+  };
 }

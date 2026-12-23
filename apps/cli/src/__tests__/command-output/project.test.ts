@@ -5,8 +5,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   setupCommandOutputTestEnvironment,
   collectLogLines,
-  collectLogPayloads,
-  getHelpOutput,
   readlineMocks,
   resolveLocalHostIdMock,
   runCommand,
@@ -21,26 +19,43 @@ describe("bb project command output", () => {
   const register: CommandRegistrar = (program) =>
     registerProjectCommands(program, () => "http://server");
 
-  it("documents that attachment upload reads the CLI machine", async () => {
-    const help = await getHelpOutput(
-      ["project", "attachment", "upload"],
-      register,
+  it("lists recently used repos on the local machine and notes a partial scan", async () => {
+    resolveLocalHostIdMock.mockResolvedValue("host-local");
+    const get = vi.fn(async () => ({
+      repos: [
+        {
+          path: "/home/user/code/app",
+          name: "app",
+          lastActivityAt: "2026-10-06T10:00:00.000Z",
+          originUrl: "git@github.com:example/app.git",
+          projectId: "proj_app",
+        },
+        {
+          path: "/home/user/code/fresh",
+          name: "fresh",
+          lastActivityAt: "2026-10-01T10:00:00.000Z",
+          originUrl: null,
+          projectId: null,
+        },
+      ],
+      truncated: true,
+      unreadableCount: 0,
+    }));
+    stubServerApi({ "v1.hosts.:id.discovered-repos.$get": get });
+
+    await runCommand(["project", "discover"], register);
+
+    expect(get).toHaveBeenCalledWith({ param: { id: "host-local" } });
+    const lines = collectLogLines(vi.mocked(console.log));
+    expect(lines.join("\n")).toMatch(
+      /app\s+\/home\/user\/code\/app\s+2026-10-06\s+proj_app/u,
     );
-
-    expect(help).toContain("Upload a file read from this CLI machine");
-    expect(help).toContain("--client-file <path>");
-    expect(help.replace(/\s+/gu, " ")).toContain(
-      "not the thread execution host",
+    expect(lines.join("\n")).toMatch(
+      /fresh\s+\/home\/user\/code\/fresh\s+2026-10-01\s+-/u,
     );
-  });
-
-  it("documents project creation machine selectors", async () => {
-    const help = await getHelpOutput(["project", "create"], register);
-
-    expect(help).toContain("--machine <id-or-name>");
-    expect(help).toContain("Execution machine ID or unambiguous name");
-    expect(help).toContain("--host <id-or-name>");
-    expect(help).toContain("Alias for --machine");
+    expect(lines.at(-1)).toBe(
+      "The scan ran out of time, so the list may be partial.",
+    );
   });
 
   it("uploads binary bytes read on a remote CLI machine with explicit metadata", async () => {
@@ -164,7 +179,7 @@ describe("bb project command output", () => {
         new Response(
           JSON.stringify({
             code: "invalid_request",
-            message: "Attachment exceeds 10MB limit",
+            message: "huge.png is 36MB, over the 35MB attachment limit",
           }),
           {
             status: 400,
@@ -187,31 +202,11 @@ describe("bb project command output", () => {
         ),
       ).rejects.toThrow("process.exit:1");
       expect(console.error).toHaveBeenCalledWith(
-        "Error: HTTP 400: Attachment exceeds 10MB limit",
+        "Error: HTTP 400: huge.png is 36MB, over the 35MB attachment limit",
       );
     } finally {
       await rm(clientDir, { force: true, recursive: true });
     }
-  });
-
-  it("bb project list --json prints raw projects", async () => {
-    const projects = [
-      {
-        id: "proj-1",
-        name: "Alpha",
-        createdAt: 1,
-        updatedAt: 2,
-      },
-    ];
-    const get = vi.fn(async () => projects);
-    stubServerApi({ "v1.projects.$get": get });
-
-    await runCommand(["project", "list", "--json"], register);
-
-    expect(
-      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
-    ).toEqual(projects);
-    expect(get).toHaveBeenCalledWith({ query: {} });
   });
 
   it("bb project list can include the personal project", async () => {
@@ -232,30 +227,6 @@ describe("bb project command output", () => {
     ).toEqual(projects);
   });
 
-  it("bb project list renders the shared borderless table", async () => {
-    const projects = [
-      {
-        id: "proj-1",
-        name: "Alpha",
-        sources: [
-          { hostId: "host-test-001", type: "local_path", path: "/tmp/alpha" },
-        ],
-        createdAt: 1,
-        updatedAt: 2,
-      },
-    ];
-    const get = vi.fn(async () => projects);
-    stubServerApi({ "v1.projects.$get": get });
-
-    await runCommand(["project", "list"], register);
-
-    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      "",
-      "ID      Name   Path\n------  -----  ----------\nproj-1  Alpha  /tmp/alpha",
-      "",
-    ]);
-  });
-
   it("bb project files resolves a machine name and prints JSON", async () => {
     const getFiles = vi.fn(async () => ({
       files: [{ name: "remote.txt", path: "remote.txt" }],
@@ -266,7 +237,6 @@ describe("bb project command output", () => {
         {
           id: "host-remote",
           name: "builder",
-          type: "persistent",
           status: "connected",
           lastSeenAt: 1,
           createdAt: 1,
@@ -294,18 +264,11 @@ describe("bb project command output", () => {
   });
 
   it("bb project content routes by environment and prints the portable DTO as JSON", async () => {
-    const getContent = vi.fn(
-      async () =>
-        new Response("environment text", {
-          headers: {
-            "content-type": "text/plain",
-            "x-bb-content-encoding": "utf8",
-          },
-        }),
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response("environment text", {
+        headers: { "content-type": "text/plain" },
+      }),
     );
-    stubServerApi({
-      "v1.projects.:id.files.content.$get": getContent,
-    });
 
     await runCommand(
       [
@@ -320,10 +283,9 @@ describe("bb project command output", () => {
       register,
     );
 
-    expect(getContent).toHaveBeenCalledWith({
-      param: { id: "proj-1" },
-      query: { environmentId: "env-remote", path: "README.md" },
-    });
+    expect(String(vi.mocked(fetch).mock.calls[0]?.[0])).toMatch(
+      /\/api\/v1\/environments\/env-remote\/files\/README\.md$/u,
+    );
     expect(
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual({
@@ -411,7 +373,6 @@ describe("bb project command output", () => {
           {
             id: "host-remote",
             name: "builder",
-            type: "persistent",
             status: "connected",
             lastSeenAt: 1,
             createdAt: 1,
@@ -475,93 +436,11 @@ describe("bb project command output", () => {
     expect(resolveLocalHostIdMock).not.toHaveBeenCalled();
   });
 
-  it("bb project create rejects an unknown machine selection", async () => {
-    stubServerApi({
-      "v1.hosts.$get": vi.fn(async () => [
-        {
-          id: "host-primary",
-          name: "workstation",
-          type: "persistent",
-          status: "connected",
-          lastSeenAt: 1,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ]),
-    });
-
-    await expect(
-      runCommand(
-        [
-          "project",
-          "create",
-          "--name",
-          "Alpha",
-          "--root",
-          "/tmp/alpha",
-          "--machine",
-          "builder",
-        ],
-        register,
-      ),
-    ).rejects.toThrow("process.exit:1");
-
-    expect(console.error).toHaveBeenCalledWith(
-      "Error: Machine 'builder' was not found. Available machines: workstation (host-primary).",
-    );
-  });
-
-  it("bb project create rejects an ambiguous machine name", async () => {
-    stubServerApi({
-      "v1.hosts.$get": vi.fn(async () => [
-        {
-          id: "host-builder-1",
-          name: "builder",
-          type: "persistent",
-          status: "connected",
-          lastSeenAt: 1,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-        {
-          id: "host-builder-2",
-          name: "builder",
-          type: "persistent",
-          status: "connected",
-          lastSeenAt: 1,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ]),
-    });
-
-    await expect(
-      runCommand(
-        [
-          "project",
-          "create",
-          "--name",
-          "Alpha",
-          "--root",
-          "/tmp/alpha",
-          "--host",
-          "builder",
-        ],
-        register,
-      ),
-    ).rejects.toThrow("process.exit:1");
-
-    expect(console.error).toHaveBeenCalledWith(
-      "Error: Machine name 'builder' is ambiguous. Matches: builder (host-builder-1), builder (host-builder-2).",
-    );
-  });
-
   it("project creation and source add reject a disconnected machine", async () => {
     const hosts = [
       {
         id: "host-remote",
         name: "builder",
-        type: "persistent",
         status: "disconnected",
         lastSeenAt: 1,
         createdAt: 1,
@@ -626,7 +505,6 @@ describe("bb project command output", () => {
         {
           id: "host-remote",
           name: "builder",
-          type: "persistent",
           status: "connected",
           lastSeenAt: 1,
           createdAt: 1,
@@ -677,7 +555,6 @@ describe("bb project command output", () => {
         {
           id: "host-remote",
           name: "builder",
-          type: "persistent",
           status: "connected",
           lastSeenAt: 1,
           createdAt: 1,
